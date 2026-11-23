@@ -335,6 +335,20 @@ pub enum AuthFailure {
 }
 
 impl AuthFailure {
+    /// A fixed snake_case code for the log's `reason` field
+    /// (`llm_proxy_request_refused`, specs/Fleet-Observability.md § 3.5);
+    /// [`Self::describe`] is the text for people.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing_credential",
+            Self::Malformed(_) => "malformed_credential",
+            Self::Rejected(TokenRejection::Unknown) => "unknown_token",
+            Self::Rejected(TokenRejection::Revoked) => "revoked_token",
+            Self::Rejected(TokenRejection::Expired) => "expired_token",
+            Self::Unavailable => "verifier_unavailable",
+        }
+    }
+
     /// A short, secret-free label for logs and response bodies.
     pub fn describe(&self) -> &'static str {
         match self {

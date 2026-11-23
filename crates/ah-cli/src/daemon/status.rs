@@ -14,6 +14,7 @@ use chrono::Utc;
 use clap::Args;
 
 use super::{DaemonPidFile, RestEndpoint, is_pid_alive, resolve_pid_file_path};
+use ah_rest_server::bootstrap_token::{DEFAULT_STATE_DIR, STATE_DIR_ENV};
 
 /// Arguments for `ah daemon status`.
 #[derive(Args, Debug, Clone)]
@@ -29,7 +30,7 @@ pub struct StatusArgs {
 
 impl StatusArgs {
     pub async fn run(self, json: bool) -> Result<()> {
-        let path = resolve_pid_file_path(self.pid_file.as_deref());
+        let path = resolve_status_pid_file_path(self.pid_file.as_deref());
         let outcome = compute_status(&path);
         let (stdout_text, exit_code) = if json || self.json {
             render_status_json(&outcome)?
@@ -77,12 +78,73 @@ pub struct DaemonFacts {
     pub log_file: Option<PathBuf>,
 }
 
+/// Where `status` looks for the PID file.
+///
+/// The explicit sources (`--pid-file`, `AH_DAEMON_PID_FILE`, `AH_HOME`) mean
+/// exactly [`resolve_pid_file_path`]. Without any of them the answer is the
+/// user's default PID file if it is there, else the hub's
+/// (`$AH_HUB_STATE_DIR`, else `/var/lib/ah`, then `server.pid`): the appliance's
+/// unit runs the hub with `AH_HOME` set to its state directory, which an
+/// operator's `ssh admin@host sudo ah server status` does not have. Only
+/// `status` reads this way; `serve` and the other users of
+/// [`resolve_pid_file_path`] keep writing and reading the user default
+/// (specs/CLI/server.md § `ah server status`).
+pub fn resolve_status_pid_file_path(override_path: Option<&Path>) -> PathBuf {
+    let explicit = override_path.is_some()
+        || std::env::var_os("AH_DAEMON_PID_FILE").is_some()
+        || std::env::var_os("AH_HOME").is_some();
+    let state_dir = std::env::var_os(STATE_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(DEFAULT_STATE_DIR), PathBuf::from);
+    resolve_status_pid_file_from(
+        explicit,
+        resolve_pid_file_path(override_path),
+        state_dir.join("server.pid"),
+    )
+}
+
+/// Pure core of [`resolve_status_pid_file_path`], with the environment already
+/// read, so it is testable without touching process-wide state.
+///
+/// `user_default` is what [`resolve_pid_file_path`] returned. A candidate whose
+/// metadata cannot be read because of permissions counts as present: the hub's
+/// state directory is `0700 ah:ah`, so for a non-root caller its PID file is
+/// there but unreachable, and [`compute_status`] then says so rather than
+/// reporting a missing file at the user default.
+pub fn resolve_status_pid_file_from(
+    explicit: bool,
+    user_default: PathBuf,
+    hub_pid_file: PathBuf,
+) -> PathBuf {
+    if explicit || is_present_or_unreadable(&user_default) {
+        return user_default;
+    }
+    if is_present_or_unreadable(&hub_pid_file) {
+        return hub_pid_file;
+    }
+    user_default
+}
+
+/// Whether `path` exists, or may exist but is out of this user's reach.
+fn is_present_or_unreadable(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() == ErrorKind::PermissionDenied,
+    }
+}
+
 /// Inspect the PID file and decide whether the daemon is alive.
 pub fn compute_status(path: &Path) -> StatusOutcome {
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return StatusOutcome::NotRunning(format!("no PID file at {}", path.display()));
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return StatusOutcome::NotRunning(format!(
+                "PID file {} is not readable by this user ({e}); run with sudo",
+                path.display()
+            ));
         }
         Err(e) => {
             return StatusOutcome::NotRunning(format!(
@@ -352,5 +414,120 @@ mod tests {
         assert_eq!(parsed["status"], "running");
         assert_eq!(parsed["rest"]["port"], 3001);
         assert_eq!(parsed["fleet"]["port"], 4433);
+    }
+
+    /// A PID file document for the fallback tests.
+    fn pid_doc(pid: u32) -> DaemonPidFile {
+        DaemonPidFile {
+            pid,
+            version: "0.0.0".to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            control_sock: PathBuf::from("/tmp/sock"),
+            ..Default::default()
+        }
+    }
+
+    /// The operator runs `sudo ah server status` on the appliance: root's
+    /// user default (`~/.local/state/agent-harbor/server.pid`) does not exist,
+    /// the hub's `$AH_HUB_STATE_DIR/server.pid` does. Status must find it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_falls_back_to_the_hub_state_dir_pid_file() {
+        let user = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        let hub_pid = hub.path().join("server.pid");
+        write_pid_file_atomic(&hub_pid, &pid_doc(std::process::id())).unwrap();
+        let path =
+            resolve_status_pid_file_from(false, user.path().join("server.pid"), hub_pid.clone());
+        assert_eq!(path, hub_pid);
+        let (text, exit) = render_status(&compute_status(&path));
+        assert!(text.starts_with("running\n"), "{text}");
+        assert!(
+            text.contains(&format!("pid={}", std::process::id())),
+            "{text}"
+        );
+        assert_eq!(exit, 0);
+    }
+
+    /// The user's own PID file wins over the hub fallback when it exists.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_prefers_the_user_default_over_the_hub_fallback() {
+        let user = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        let user_pid = user.path().join("server.pid");
+        let hub_pid = hub.path().join("server.pid");
+        write_pid_file_atomic(&user_pid, &pid_doc(std::process::id())).unwrap();
+        write_pid_file_atomic(&hub_pid, &pid_doc(std::process::id())).unwrap();
+        assert_eq!(
+            resolve_status_pid_file_from(false, user_pid.clone(), hub_pid),
+            user_pid
+        );
+    }
+
+    /// Neither file exists: the message names the user default, as before.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_names_the_user_default_when_no_pid_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_pid = dir.path().join("user/server.pid");
+        let hub_pid = dir.path().join("hub/server.pid");
+        let path = resolve_status_pid_file_from(false, user_pid.clone(), hub_pid);
+        assert_eq!(path, user_pid);
+        let (text, exit) = render_status(&compute_status(&path));
+        assert!(
+            text.contains(&format!("no PID file at {}", user_pid.display())),
+            "{text}"
+        );
+        assert_eq!(exit, 1);
+    }
+
+    /// An explicit `--pid-file`, `AH_DAEMON_PID_FILE` or `AH_HOME` is exactly
+    /// what the caller asked about: the hub fallback never overrides it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_explicit_pid_file_wins_over_the_hub_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let explicit = dir.path().join("explicit/server.pid");
+        let hub = dir.path().join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        let hub_pid = hub.join("server.pid");
+        write_pid_file_atomic(&hub_pid, &pid_doc(std::process::id())).unwrap();
+        assert_eq!(
+            resolve_status_pid_file_from(true, explicit.clone(), hub_pid),
+            explicit
+        );
+    }
+
+    /// `/var/lib/ah` is `0700 ah:ah`. The hub's file exists but the caller may
+    /// not traverse the directory: status must say so (and to use sudo)
+    /// instead of claiming the daemon is not running at the root user default.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_says_when_the_hub_pid_file_is_not_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores mode bits: the case cannot be produced, so skip.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let user_pid = dir.path().join("user/server.pid");
+        let hub = dir.path().join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        let hub_pid = hub.join("server.pid");
+        write_pid_file_atomic(&hub_pid, &pid_doc(std::process::id())).unwrap();
+        std::fs::set_permissions(&hub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let path = resolve_status_pid_file_from(false, user_pid, hub_pid.clone());
+        let (text, exit) = render_status(&compute_status(&path));
+        // Restore before asserting so the tempdir can be removed.
+        std::fs::set_permissions(&hub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(path, hub_pid);
+        assert!(text.contains("not readable by this user"), "{text}");
+        assert!(text.contains("sudo"), "{text}");
+        assert_eq!(exit, 1);
     }
 }

@@ -39,9 +39,13 @@
 #   document; its `fs_setup` formats /dev/sdf). The same blank disk is linked as
 #   /dev/sdf by a udev rule of this test. That rule is the one piece of the
 #   machine that is not the shipped image: on AWS the `/dev/sdf` name of an NVMe
-#   volume comes from the provider's udev rules, which no local VM reproduces
-#   (milestone M3, "Known limits"), so what is tested is the image's behaviour
-#   once the name exists.
+#   volume comes from the provider's udev rules (`amazon-ec2-utils`, which the
+#   image ships and the checks below find installed), whose `ebsnvme-id` reads
+#   the name from the identify data a real EBS volume returns. QEMU's emulated
+#   disks return none, so real Nitro naming is not reproducible in a VM and the
+#   `/dev/sdf` link here only stands in for it (milestone M3, "Known limits"):
+#   what is tested is the image's behaviour once the name exists, plus that the
+#   shipped rules are present.
 # * `retained`: the AWS document with a disk that already carries an `ah-data`
 #   file system and a sentinel file, as a retained volume re-attached to a new
 #   instance does. It must be mounted as it is: same UUID, sentinel intact (the
@@ -243,6 +247,8 @@ let
         ];
       };
 
+      # Synthetic stand-in for the shipped EC2 rules' `/dev/sdf` link (see the
+      # `aws` machine above): real Nitro naming cannot be reproduced in QEMU.
       services.udev.extraRules = lib.optionalString sdfLink ''
         SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_SERIAL}=="0${vendor}_Volume_12345678", SYMLINK+="sdf"
       '';
@@ -287,6 +293,11 @@ pkgs.testers.runNixOSTest {
     KEY = "${keys.snakeOilEd25519PrivateKey}"
     PUBLIC_ADDRESS = "${publicAddress}"
     RETAINED_UUID = "${retainedUuid}"
+
+    ADMIN_SSH = (
+        "ssh -i /root/operator-key -o BatchMode=yes -o StrictHostKeyChecking=no "
+        "-o UserKnownHostsFile=/dev/null -o PasswordAuthentication=no admin@127.0.0.1 "
+    )
 
     problems = []
 
@@ -354,10 +365,7 @@ pkgs.testers.runNixOSTest {
         expect(machine, "the admin account has no password", "passwd -S admin | grep -Eq '^admin (L|NP) '")
         machine.copy_from_host(KEY, "/root/operator-key")
         machine.succeed("chmod 600 /root/operator-key")
-        ssh = (
-            "ssh -i /root/operator-key -o BatchMode=yes -o StrictHostKeyChecking=no "
-            "-o UserKnownHostsFile=/dev/null -o PasswordAuthentication=no admin@127.0.0.1 "
-        )
+        ssh = ADMIN_SSH
         expect(machine, "ssh as admin with the operator's key", ssh + "id -un | grep -qx admin", timeout=120)
         expect(machine, "admin may sudo", ssh + "sudo -n true")
         token = expect(machine, "admin retrieves the bootstrap token with sudo", ssh + "sudo -n ah server bootstrap-token", timeout=120)
@@ -368,6 +376,22 @@ pkgs.testers.runNixOSTest {
             "ssh with a different key is refused",
             "ssh-keygen -q -t ed25519 -N \"\" -f /root/other-key && ! " + ssh.replace("/root/operator-key", "/root/other-key") + "true",
         )
+
+    def check_polish(machine):
+        """The appliance polish of the first boot check (milestone M6)."""
+        # The EC2 udev rules are installed (they name a Nitro NVMe volume
+        # /dev/sdf); that they work on a real instance is not testable here.
+        expect(machine, "the EC2 NVMe udev rules are installed", "test -e /etc/udev/rules.d/70-ec2-nvme-devices.rules")
+        expect(machine, "the EC2 rules call ebsnvme-id", "grep -q ebsnvme-id /etc/udev/rules.d/70-ec2-nvme-devices.rules")
+        expect(machine, "the EC2 rules parse (udevadm verify)", "udevadm verify /etc/udev/rules.d/70-ec2-nvme-devices.rules")
+        expect(machine, "cloud-init is on the system PATH", "command -v cloud-init")
+        # The payload consumer must not start the (refused, dormant) enrollment
+        # daemon: no refused start in the journal, no failed trigger.
+        expect(machine, "the payload consumer skips the enrollment daemon trigger", "systemctl show -p Environment ah-bootstrap-from-carrier.service | grep -q AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER=1")
+        expect(machine, "no refused start of the enrollment daemon in the journal", "! journalctl -b --no-pager | grep -q 'ah-enrollment-daemon.service may be requested by dependency only'")
+        expect(machine, "the payload consumer logged no failed daemon trigger", "! journalctl -b --no-pager -u ah-bootstrap-from-carrier | grep -q 'trigger_enrollment_daemon failed'")
+        # The ESP's `umask=0077` mount is pinned by the evaluation test: this
+        # framework mounts its own virtual disk layout, not the image's ESP.
 
     def check_services(machine):
         machine.execute("systemctl start ah-fleet-hub.service nginx.service", timeout=300)
@@ -380,6 +404,16 @@ pkgs.testers.runNixOSTest {
             "the launcher's public address reached the executor gateway URL",
             f"grep -qx 'AH_EXECUTOR_GATEWAY_URL=https://{PUBLIC_ADDRESS}:9443' /run/ah-hub-gateway/gateway.env",
         )
+        # The operator's `sudo ah server status` finds the hub's PID file in
+        # the state directory without any environment, and names its pid.
+        main_pid = machine.execute("systemctl show -p MainPID --value ah-fleet-hub.service")[1].strip()
+        # The hub writes its PID file once its listeners are up, a moment after
+        # the health endpoint first answers: wait for it, as an operator would.
+        status_cmd = ADMIN_SSH + "sudo -n ah server status"
+        expect(machine, "`sudo ah server status` reports the hub running", poll_cmd(f"{status_cmd} | grep -qx running", tries=30), timeout=180)
+        status = machine.execute(status_cmd, timeout=120)[1]
+        if "running" not in status.splitlines()[:1] or f"pid={main_pid}" not in status:
+            problems.append(f"[{machine.name}] `sudo ah server status` did not report the hub (MainPID {main_pid}): {status.strip()[-300:]}")
         failed = machine.execute("systemctl --failed --no-legend --plain")[1].strip()
         if failed:
             problems.append(f"[{machine.name}] failed units:\n{failed}")
@@ -404,6 +438,7 @@ pkgs.testers.runNixOSTest {
     check_volume(hetzner)
     expect(hetzner, "the volume was formatted when blank (ah-hub-volume-mount said so)", "journalctl -b -u ah-hub-volume-mount --no-pager | grep -q 'creating an ext4 file system labelled ah-data'")
     check_bootstrap_consumed(hetzner)
+    check_polish(hetzner)
     check_admin(hetzner)
     check_services(hetzner)
     finish(hetzner)
@@ -416,6 +451,7 @@ pkgs.testers.runNixOSTest {
     check_volume(aws)
     expect(aws, "cloud-init formatted the blank /dev/sdf", "journalctl -b -u cloud-config --no-pager | grep -qi 'creating file system ah-data'")
     check_bootstrap_consumed(aws)
+    check_polish(aws)
     check_admin(aws)
     check_services(aws)
     finish(aws)
@@ -429,6 +465,7 @@ pkgs.testers.runNixOSTest {
     expect(retained, "the retained volume keeps its UUID (not reformatted)", f"test \"$(blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1))\" = {RETAINED_UUID}")
     expect(retained, "the retained volume keeps its content", f"grep -qx retained-from-an-earlier-instance {VOL}/sentinel")
     check_bootstrap_consumed(retained)
+    check_polish(retained)
     finish(retained)
     retained.shutdown()
 

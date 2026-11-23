@@ -12,7 +12,7 @@ override changes it; nothing checked it, so a future
 `overrides.<format>.contents` or packager setting could drop a link from one
 format with every test green.
 
-Issue: issues/2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org.
+Issue (resolved, in git history): issues/2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org.
 
 For each packaging/nfpm config, real nFPM packages are built in the four
 formats and listed the way each package manager lists them (dpkg-deb -c,

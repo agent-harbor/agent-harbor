@@ -202,6 +202,9 @@ impl Fleet {
                 policy: None,
                 default_account: None,
                 session_affinity: hints.session_affinity,
+                // No capture session of this opening is live: a session
+                // affinity is a hint like the others, honoured below the bound.
+                session_affinity_live: false,
                 native_session_affinity: hints.native_session_affinity,
                 associated_account: hints.associated_account,
                 exclude: &[],
@@ -450,8 +453,9 @@ fn recorded(fleet: &Fleet, order: &AdmittedOrder) -> Option<(AdmissionDecision, 
 /// (admitted, none); an account whose gate cannot read its window
 /// (unavailable, five_hour); an interactive opening nothing admits
 /// (overridden, five_hour); the same opening of an automated launch waits,
-/// and its wait's cause is five_hour; an opening whose candidates are all at
-/// their cap is bound by the load fallback (overridden, max_concurrent); a
+/// and its wait's cause is five_hour; an interactive opening whose candidates
+/// are all at their cap is bound as cap_override (overridden, max_concurrent)
+/// and an automated one waits for max_concurrent; a
 /// named, affinity or associated binding records nothing. The listener-side
 /// recording (one count per opening, named openings and switches excluded,
 /// denied) runs end to end in `test_admission_and_cap_counters_end_to_end`.
@@ -500,23 +504,51 @@ fn test_admission_decisions_by_decision_and_cause() {
         AdmissionCause::of_deferral(ah_credentials::WEEKLY_ADMISSION_DEFERRED_CAUSE),
         AdmissionCause::Weekly
     );
+    assert_eq!(
+        AdmissionCause::of_deferral(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE),
+        AdmissionCause::MaxConcurrent
+    );
+    // The weekly twin of the five-hour override records its own window, and
+    // the override of the fail-safe cap records max_concurrent, whatever the
+    // slot's gate outcome.
+    let mut weekly = order.ranked[0].clone();
+    weekly.reason = SelectionReason::WeeklyOverride;
+    assert_eq!(
+        BindingDecision::of(&weekly).admission_decision(),
+        Some((AdmissionDecision::Overridden, AdmissionCause::FiveHour)),
+        "the slot's denying window, here the five-hour one"
+    );
+    let mut cap = order.ranked[0].clone();
+    cap.reason = SelectionReason::CapOverride;
+    assert_eq!(
+        BindingDecision::of(&cap).admission_decision(),
+        Some((AdmissionDecision::Overridden, AdmissionCause::MaxConcurrent))
+    );
 
     // Every candidate at its cap (2, which the gate admits two sessions
-    // under): the load fallback binds over it.
+    // under): an interactive opening is bound over it as cap_override.
     let full = Fleet::record(&[
         Spec::weekly("account-A", 50, 24 * HOUR).live(2),
         Spec::weekly("account-B", 50, 96 * HOUR).live(2),
     ])
     .with_cap(2);
     let order = full.open(Hints::default());
-    assert_eq!(order.ranked[0].reason, SelectionReason::LoadFallback);
+    assert_eq!(order.ranked[0].reason, SelectionReason::CapOverride);
     assert_eq!(
         recorded(&full, &order),
         Some((AdmissionDecision::Overridden, AdmissionCause::MaxConcurrent))
     );
+    let waiting = full.open_as(Hints::default(), LaunchClass::Automated);
+    let wait = waiting.deferred.expect("an automated opening at the cap waits");
+    assert_eq!(
+        AdmissionCause::of_deferral(wait.cause),
+        AdmissionCause::MaxConcurrent
+    );
     // A load fallback below the cap (every candidate limited or backed off)
     // is overridden for another cause.
-    let below = BindingDecision::of(&order.ranked[0]).with_load(AccountLoad { live: 3, cap: 25 });
+    let mut fallback = order.ranked[0].clone();
+    fallback.reason = SelectionReason::LoadFallback;
+    let below = BindingDecision::of(&fallback).with_load(AccountLoad { live: 3, cap: 25 });
     assert_eq!(
         below.admission_decision(),
         Some((AdmissionDecision::Overridden, AdmissionCause::Other))
@@ -1155,9 +1187,10 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
 /// none); each decision agrees with the binding reasons
 /// `account_bindings_total` counted (admitted = policy + only_account,
 /// overridden five_hour = five_hour_override, overridden max_concurrent =
-/// load_fallback, all of them over the shipped cap of 2); the opening of an
-/// agent no account serves is `denied`; every `load_fallback` binding and both
-/// affinity reopenings (of an account far over its cap) count over the cap,
+/// cap_override + load_fallback, all of them over the shipped cap of 2); the
+/// opening of an agent no account serves is `denied`; every `cap_override` and
+/// `load_fallback` binding and both affinity reopenings (of an account far
+/// over its cap) count over the cap,
 /// and the named bindings (made on idle accounts) do not.
 ///
 /// Falsified by counting a named or affinity opening (MUT M5), or by
@@ -1220,8 +1253,17 @@ async fn test_admission_and_cap_counters_end_to_end() {
         "five-hour overrides are the five_hour_override bindings",
     );
     log.check(
-        fallback == claude(BINDINGS, &[("reason", "load_fallback")]) && fallback >= 1.0,
-        "the load fallback over the cap is overridden for max_concurrent (vacuity: at least one)",
+        fallback
+            == claude(BINDINGS, &[("reason", "cap_override")])
+                + claude(BINDINGS, &[("reason", "load_fallback")])
+            && claude(BINDINGS, &[("reason", "cap_override")]) >= 1.0,
+        "the openings bound over the cap (cap_override, and any load fallback at the cap) are \
+         overridden for max_concurrent (vacuity: at least one cap_override)",
+    );
+    log.check(
+        claude(OVER_CAP, &[("reason", "cap_override")])
+            == claude(BINDINGS, &[("reason", "cap_override")]),
+        "every cap_override binding counts over the cap",
     );
     log.check(
         total(
@@ -1368,7 +1410,8 @@ fn unified(weekly: &str, five_hour: Option<&str>, reset_secs: i64) -> Vec<(Strin
 /// `rolling_5h`, `other` for an answer that names none); the repeats while it
 /// stays limited enter nothing, and a new limit after a reading that shows the
 /// window not limited enters again. The cause follows MAS-AREQ2: `forced` only
-/// for named and `five_hour_override` sessions, `placed` for every other one
+/// for named sessions and the overrides (`five_hour_override`,
+/// `weekly_override`, `cap_override`), `placed` for every other one
 /// (affinity and associated included) and whenever one placed session is live,
 /// `outside` with none. The listener counting both runs end to end in
 /// `test_weekly_limit_interrupted_sessions_by_five_hour_state`.
@@ -1497,7 +1540,15 @@ fn test_limit_events_count_transitions_by_window_and_cause() {
         .filter(|reason| reason.is_forced())
         .map(SelectionReason::as_str)
         .collect();
-    assert_eq!(forced, ["named", "five_hour_override"]);
+    assert_eq!(
+        forced,
+        [
+            "named",
+            "five_hour_override",
+            "weekly_override",
+            "cap_override"
+        ]
+    );
 }
 
 /// What the T8 provider answers one account's requests with.

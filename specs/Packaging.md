@@ -31,6 +31,9 @@ metadata for user fleets. PKG-AREQ7 records the operator's decision of
 2026-11-21 on signing the fleet's pinned macOS app and moving it to
 Electron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a
 fleet Mac's deploy installs and activates the full end-user app and checks it.
+PKG-AREQ9 records the operator's decisions of 2026-11-22 on where the
+fleet-pin signing CI lives, signing the standalone `ah` with the app, and the
+Electron 44 version; it amends PKG-AREQ5 and PKG-AREQ7.
 
 ### Source
 
@@ -158,6 +161,10 @@ The operator's decision of 2026-11-21 sets the next version: Electron 44.10.2,
 taken once the fleet's app is Developer ID signed, so that the signature
 `UNNotification` needs is present
 ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
+Amended 2026-11-22 by the operator
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+the target is the Agent Harbor nixpkgs fork's current Electron 44 release,
+44.11.3 on 2026-11-22, not 44.10.2.
 ☐ Not yet moved.
 
 ### PKG-AREQ6: Every release publishes the metadata a fleet needs to roll it out `[status:proposed]`
@@ -184,6 +191,14 @@ latest release, and the release gate failing a release without one.
 from the pin on a fleet Mac when the cache is warmed by hand, and is ad-hoc
 signed ([§ Nix-Built macOS App](#nix-built-macos-app)).
 
+Amended by the operator's decisions of 2026-11-22
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+the CI job of item 1 is a dispatched workflow in this repository that also
+signs and notarizes the standalone `ah`, and publishes both to R2 by
+revision; the pin records the revision and the hashes (item 3); and
+item 4's Electron version is the fork's current 44.x, not 44.10.2. The text
+below is the decision of 2026-11-21, with each amended point marked.
+
 Operator decision of 2026-11-21 (relayed by the campaign manager):
 "App signing (PKG): the fleet's pinned macOS app must be properly signed.
 After the Nix build, the CI that builds the fleet pin signs and notarizes
@@ -208,6 +223,8 @@ It requires, in this order:
    The same-build CLI record is written in that step or after it, so it
    describes the signed bundle and the CLI installed beside it
    ([§ Same-build CLI](#same-build-cli)).
+   _Amended 2026-11-22:_ the job is the dispatched workflow of PKG-AREQ9 in
+   this repository, and the same step signs the standalone `ah`.
 2. **Secrets stay in CI.** The Developer ID certificate and its password,
    the provisioning profiles and the App Store Connect notarization key
    exist only as CI secrets of the job that signs. No fleet host, developer
@@ -225,6 +242,9 @@ It requires, in this order:
    verify. The same rules as now apply otherwise (a running copy is left
    alone until the next switch). The operator's installed `/Applications`
    copy on a development Mac is not replaced by tests of this work.
+   _Amended 2026-11-22:_ the hash recorded with the pin is that of the
+   signed app's zip in R2, and the pin records it beside the revision and
+   the standalone `ah`'s zip hash (PKG-AREQ9, items 6 and 7).
 4. **Then Electron 44.** Once the signed fleet build is in place, the app
    moves from Electron 41.10.7
    ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved))
@@ -234,6 +254,10 @@ It requires, in this order:
    it is implemented: on 2026-11-21 the fork's `agent-harbor` branch
    (`114b90db26c3`) carries `electron_44-bin` 44.11.3; it carried 44.10.2
    from `b2d0aba3299d` until `95d5fd355660` moved it to 44.11.2.
+   _Amended 2026-11-22, settling the flag:_ the operator chose "Electron 44";
+   44.10.2 was only the fork's version when the decision was written. The
+   target is the fork's current Electron 44 release when the move is made,
+   44.11.3 on 2026-11-22 (PKG-AREQ9, item 9).
 5. **Notifications are checked in the signed fleet build.** Electron 42 and
    later post macOS notifications through `UNNotification`, which needs a
    code-signed app (the reason PKG-AREQ5 stopped at 41). On a fleet Mac
@@ -252,8 +276,10 @@ the user could use it. _Observed by:_ on a fleet Mac after a pin `home-switch`,
 Developer ID and the source revision of the pin
 (`AgentHarborSourceRevision`), `spctl --assess --type execute` and
 `xcrun stapler validate` accepting it, `ELECTRON_RUN_AS_NODE=1` with the app's
-executable printing the Node.js of Electron 44.10.2, and a notification the
-app posts showing in Notification Center.
+executable printing the Node.js of the Electron 44 release the app pins
+(44.10.2 in the decision of 2026-11-21; the fork's current 44.x, 44.11.3 on
+2026-11-22, after the amendment), and a notification the app posts showing
+in Notification Center.
 
 ### PKG-AREQ8: A fleet Mac's deploy installs the full end-user app, activates every part of it, and checks it `[status:approved]`
 
@@ -317,6 +343,239 @@ the bundle and none registered, and m3 kept FSKit only through a Developer ID
 build installed by hand.
 _Observed by:_ the end-to-end check of item 4, run after each deploy on each
 fleet Mac.
+
+### PKG-AREQ9: A dispatched workflow in this repository signs a pinned revision's app and standalone `ah` and publishes them to R2 `[status:approved]`
+
+☐ Approved, not implemented. No such workflow exists yet. Decided 2026-11-22
+by the operator (relayed by the campaign manager). It amends
+[PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)
+(where its CI job lives, what it signs, which Electron 44) and
+[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+(the next Electron version).
+
+The operator's decisions of 2026-11-22, as relayed:
+
+- **Where signing CI lives.** Fleet-pin signing CI lives in
+  `agent-harbor/agent-harbor`. A new workflow there signs and notarizes any
+  pinned revision with the repository's existing secrets; nothing is copied
+  elsewhere. It publishes the signed zip to R2 under a per-revision key, and
+  the pin repository records only the revision and that zip's hash. "Specify
+  the key layout in Packaging.md with the workflow."
+- **The standalone `ah`.** The same CI step also signs and notarizes the
+  standalone `ah` with the team identity, and fleet Macs install that signed
+  copy next to the app. The daemon's same-build/team rule stays as strict as
+  it is.
+- **Electron.** Use the Agent Harbor nixpkgs fork's current 44.x, not
+  44.10.2. The operator chose "Electron 44"; 44.10.2 was only the fork's
+  version when the decision of 2026-11-21 was written.
+
+It requires:
+
+1. **Location.** The workflow is
+   `.github/workflows/fleet-pin-sign-macos.yml` in this repository (the file
+   name is this specification's choice). It reads the repository secrets
+   that the release workflow's `build-macos` job already uses, under the same
+   names. No secret is copied to another repository (the pin repository, the
+   infra repository, the dotfiles), to a GitHub environment, or to a host,
+   as PKG-AREQ7 item 2 requires.
+2. **Trigger.** `workflow_dispatch` only, with one required input,
+   `revision`: the full 40-hex commit SHA of this repository to sign. A
+   branch name, tag or abbreviated SHA is refused, because the R2 key and the
+   pin both name the exact commit. The workflow file and its steps come from
+   the ref the run is dispatched on, and everything that goes into the bundle
+   comes from `revision`: the Nix build, the entitlements files and the
+   provisioning-profile layout. Any revision of this repository may be signed,
+   so signing does not wait for a release. Runs for one revision are
+   serialized (a `concurrency` group keyed on `revision`). The runner is the
+   label set `build-macos` uses (`[self-hosted, nix-darwin, aarch64-darwin]`).
+3. **Secrets, by name and use.** Each is imported into a file or temporary
+   keychain under `$RUNNER_TEMP` and removed at the end of the job, also on
+   failure, as `build-macos`'s "Clean Up Credentials" step does:
+   - `PROD_MACOS_CERTIFICATE`, `PROD_MACOS_CERTIFICATE_PWD`: the Developer ID
+     Application `.p12` and its password, converted to the PEM that
+     `rcodesign sign --pem-source` reads.
+   - `PROD_MACOS_SIGNING_IDENTITY`: the identity the imported certificate
+     must carry. `build-macos` takes the identity from the certificate and
+     does not read this secret. This workflow refuses to sign when the two
+     differ.
+   - `APPLE_TEAM_ID`: the team that every signed Mach-O file and bundle must
+     name. After signing, the job checks the `TeamIdentifier` that
+     `codesign -dv` prints for each one.
+   - `PROVISION_PROFILE_APP`, `PROVISION_PROFILE_EXTENSION`: the host app's
+     profile, embedded at `Contents/embedded.provisionprofile`, and the FSKit
+     extension's profile. `build-macos` skips a missing profile. Here a
+     missing profile fails the run, because a fleet app without the FSKit
+     extension fails PKG-AREQ8 item 1.
+   - `NOTARY_API_KEY`, `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`: the App
+     Store Connect API key used to submit both zips to Apple's notary
+     service.
+   - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `CLOUDFLARE_ACCOUNT_ID`: the
+     R2 credentials and account with which the publish job's "Upload macOS
+     artifacts to Cloudflare R2" step writes through
+     `scripts/upload-macos-cloudflare.sh` (rclone).
+4. **Build.** At `revision`, the job builds
+   `packages.aarch64-darwin.agent-harbor-macos-app-release` with Nix, with
+   the FSKit extension built on the runner and passed through its
+   `fskitExtension` override ([§ Nix-Built macOS App](#nix-built-macos-app)).
+   It also builds `packages.aarch64-darwin.ah-release`, the standalone CLI of
+   the same release channel and revision, which the app's derivation already
+   takes as its `ah-binary`.
+5. **Signing, `ah` first, then the app.**
+   - _The standalone `ah`._ The job copies the `ah-release` output out of the
+     store into a relocatable directory, `ah-<rev12>-arm64/`, holding `bin/`
+     (the real executable `.ah-wrapped`, `llm-api-proxy`, `ah-command-relay`)
+     and `lib/`. The `bin/ah` wrapper is rewritten, as `just sign-macos-cli`
+     rewrites it, to `exec` the copy's `bin/.ah-wrapped`. Its default
+     `AH_SANDBOX_TOOLS_DIR` is changed from the store path to the signed app's
+     `Contents/Resources/sandbox-tools`, which is of the same revision. The
+     non-system dylibs go into `lib/` through
+     [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh),
+     as for the app's `Contents/Resources/cli/`. No load command may name
+     `/nix/store`: the hardened runtime's library validation loads only
+     libraries signed by the same team, so an ad-hoc-signed store dylib would
+     not load. The job signs every Mach-O file in the directory inside out
+     with the Developer ID: `rcodesign sign --for-notarization` (hardened
+     runtime and a secure timestamp), identifier `com.agentharbor.<name>`
+     for each executable (`com.agentharbor.ah` for `.ah-wrapped`). These are the fixed identifiers
+     `just sign-macos-cli` uses, so the Keychain's designated requirement
+     stays the same across pins
+     ([Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)).
+   - _The same-build CLI record._ The job then computes the cdhash of the
+     signed `bin/.ah-wrapped` and writes the app's
+     `Contents/Resources/cli/same-build-cli`. Its `executable=` is the path
+     at which item 8 installs that file, and its `cdhash=` is the cdhash of
+     the signed file. A secure timestamp and notarization leave the code
+     directory, and therefore the cdhash, unchanged. The record therefore
+     describes the bytes the fleet runs.
+   - _The app._ The four steps of "Signing" in
+     [§ Nix-Built macOS App](#nix-built-macos-app) run over a writable copy of
+     the store output. The record above is written before step 3 seals the
+     bundle's resources.
+6. **Notarization and packaging.** Each zip is made with
+   `ditto -c -k --keepParent`, which keeps the frameworks' symlinks and the
+   extended attributes, and is then notarized:
+   - `AgentHarbor-<rev12>-arm64.zip` holds `Agent Harbor.app`. The job
+     submits a zip of the signed app, waits for acceptance, staples the
+     ticket to the app (`xcrun stapler staple`), and zips the stapled app
+     again. The published zip holds the stapled app.
+   - `ah-<rev12>-arm64.zip` holds `ah-<rev12>-arm64/`. It is submitted as is
+     and published as notarized. A bare Mach-O file cannot carry a stapled
+     ticket. Gatekeeper looks the ticket up online when it assesses one of
+     these files, and the fleet's installer gives none of them the quarantine
+     attribute.
+
+   Before upload, the job checks the outputs as PKG-AREQ7's observation does:
+   `codesign --verify --deep --strict`, `spctl --assess --type execute` and
+   `xcrun stapler validate` accept the app; `AgentHarborSourceRevision`
+   equals `revision`; every Mach-O file carries `APPLE_TEAM_ID`; and the
+   record's `cdhash=` equals the `CDHash=` of the signed `bin/.ah-wrapped`.
+
+7. **R2 key layout.** The job writes to the bucket the macOS release uses
+   (`downloads-agent-harbor`, the default of
+   `scripts/upload-macos-cloudflare.sh`) under its own prefix:
+
+   ```text
+   fleet/macos/<revision>/AgentHarbor-<rev12>-arm64.zip
+   fleet/macos/<revision>/ah-<rev12>-arm64.zip
+   fleet/macos/<revision>/SHA256SUMS
+   ```
+
+   `<revision>` is the full 40-hex SHA. `<rev12>` is its first 12 hex
+   digits. `SHA256SUMS` is `shasum -a 256` output for the two zips. The
+   reasons:
+   - The release keys `macos/v<version>/` by version, but every commit
+     between two releases has the same Cargo version, so a version cannot
+     name a pinned revision. The full SHA can, and it is what the pin
+     records, so the URL follows from the pin without a lookup.
+   - The file names follow the release's `AgentHarbor-<version>-arm64.dmg`,
+     with the short revision in place of the version, so a downloaded zip
+     still names its revision. `arm64` is the only macOS architecture
+     (PKG-AREQ4).
+   - A separate `fleet/` prefix keeps these builds out of `macos/`, which
+     `install.sh`, the nixpkgs package and the channel probe
+     ([§ Channel probe](#channel-probe)) read. It also has no `latest`
+     alias. A fleet Mac installs only what its pin names, and an unreleased
+     revision is never offered as a release.
+   - The keys are immutable. The job uploads the two zips first and
+     `SHA256SUMS` last, so `SHA256SUMS` marks a complete set. A second run
+     for a revision that already has `SHA256SUMS` signs nothing. It
+     re-verifies the published zips against `SHA256SUMS`, reports their
+     hashes and succeeds. Signing the revision again would produce
+     different bytes (new timestamps and notarization tickets), and the hash
+     already in a pin would then no longer match.
+
+   ☐ Open (this specification's question, not decided by the operator): the
+   bucket is served publicly at `downloads.agent-harbor.com`, so whoever
+   knows a revision could download an unreleased build. The other option is
+   a bucket with no public domain, which fleet Macs read with a read-only R2
+   token. That token is a read credential, not a signing secret.
+
+8. **Pin record and fleet install.** The pin repository records the
+   revision and the SHA-256 of each published zip, and nothing else. The URLs
+   follow from item 7. For example, with field names left to the pin
+   repository's specification:
+
+   ```toml
+   revision = "<40 hex>"
+   app_zip_sha256 = "<64 hex>"
+   ah_zip_sha256 = "<64 hex>"
+   ```
+
+   The run's summary prints these three values, so whoever moves the pin
+   copies them from the run. A fleet Mac's deploy (today
+   `installAgentHarborApp` of `home-switch`, later the infra pin design's
+   nix-darwin module) downloads both zips. It refuses either one whose
+   SHA-256 differs from the pin, and checks the signatures of item 6. It
+   then installs the app at `/Applications/Agent Harbor.app` (PKG-AREQ7
+   item 3, PKG-AREQ8) and the standalone `ah` beside it at
+   `/Library/Application Support/Agent Harbor/fleet-cli/<revision>/`, a
+   root-owned path that does not depend on the user, as the record's
+   `executable=` requires. A `current` link in that directory points at the
+   installed revision. The fleet's `PATH`, and the `ah` of its LaunchAgent
+   (`services.agent-harbor.launchAgentAh` under nix-darwin), use `current`.
+   An earlier revision's directory stays until no process runs from it. On
+   fleet Macs this replaces running `just sign-macos-cli` after each pin
+   bump. That step stays the way to sign `ah` on a developer Mac.
+
+9. **Electron 44 from the fork.** When the app moves off Electron 41.10.7
+   (PKG-AREQ7 item 4), `electron-app/package.json` pins the exact Electron
+   44 release that the Agent Harbor nixpkgs fork's `agent-harbor` branch
+   carries at that time. On 2026-11-22 that is 44.11.3: `electron_44-bin`
+   and the source-built `electron_44` at the branch head `114b90db26c3`,
+   moved there by `453930852c75`. The `aarch64-darwin` archive hash must be
+   the same in both places, as it was for 41.10.7. 44.10.2 is not the
+   target. The "to confirm" flag of PKG-AREQ7 item 4 is settled.
+10. **The daemon's rule stays as it is.** The bundled daemon of the signed
+    app is team-signed, so it requires peers of its team and ignores the
+    same-build record
+    ([Sensitive-Data-Sources.md § Daemon authentication as implemented (SDS5)](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+    The CI-signed standalone `ah` carries the same team, so the daemon admits
+    it under that unchanged rule. The other direction works too: a daemon
+    that is the signed standalone `ah` (a nix-darwin LaunchAgent) admits the
+    app's bundled CLI by team. Neither the rule nor the record format
+    changes. The record is still written (item 5), so the bundle never
+    carries a record that describes bytes other than the ones the fleet
+    runs.
+
+_Why:_ the release workflow already holds every credential that signing
+needs, so a workflow beside it signs pinned revisions without new secrets
+and without moving any. Keying the published files by revision lets a pin
+name exactly one signed build. Signing the standalone `ah` in the same step
+gives it the team identity that the daemon's unchanged rule and the
+Keychain's team partition require, so the fleet needs neither a per-Mac
+signing step nor an exception in the daemon.
+_Observed by:_ a dispatched run for a pinned revision that leaves the three
+keys of item 7 in R2 and prints the hashes; a second run for that revision
+that signs nothing and prints the same hashes; on a fleet Mac after the pin
+deploy, the checks of PKG-AREQ7 and PKG-AREQ8 item 4, `codesign -dvvv` on
+`/Library/Application Support/Agent Harbor/fleet-cli/current/bin/.ah-wrapped` naming
+`APPLE_TEAM_ID`, and `ah credentials status` from that `ah` succeeding
+against the app's bundled daemon.
+
+This decision overrides, for the fleet pin, the alternative that
+[Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)
+rejected, "A CI job publishing a Developer ID-signed `ah`". ☐ That section
+is not yet updated to say so.
 
 ## Public Release Channels
 
@@ -771,12 +1030,17 @@ former `AH_WEBUI_DIST`/`WEBUI_EMBED_DIR` variables were no-ops and were removed.
 Build contract:
 
 - The CSR bundle MUST be built (and, for Nix, `git add`-ed) **before** the `ah`
-  binary is compiled. The release pipeline runs `just build-webui-csr-embed`
-  before the portable/musl builds; the
+  binary is compiled. The
   macOS/Windows Electron builds run the CSR build before compiling `ah`. The
-  Linux packages job builds its nFPM packages before its embed, because their
-  `ah`, `ah-fs-snapshots-daemon` and `llm-api-proxy` are the
-  `*-portable-release` outputs (next bullet).
+  Linux packages job builds its nFPM packages and the binaries of its
+  portable and musl static tarballs before its embed, and the aarch64
+  portable tarball job runs no embed, because their `ah`,
+  `ah-fs-snapshots-daemon` and `llm-api-proxy` are release-channel outputs
+  (`*-portable-release`, and `ah-musl-release` for the static tarball; next
+  bullet). Each job runs the `ah` of its own tarballs and refuses one whose
+  `--version` does not report `channel release`
+  (`scripts/check_tarball_ah_channel.py`), as the Linux packages job does for
+  the nFPM packages' `ah`.
 - `git add`-ing the bundle dirties the tree, and the release-channel Nix
   outputs refuse a dirty tree, already at evaluation ([Local-State-Channels.md
   § Build channels](Local-State-Channels.md#build-channels)). A release job
@@ -788,7 +1052,10 @@ Build contract:
   (`webuiClientDir` in `nix/packages.nix`). The nFPM packages' release-channel
   payloads are the same derivations as the Electron x64 app's, and they embed
   the same flake-built bundle. `scripts/build-lightweight-packages.sh` selects
-  them when `AH_BUILD_CHANNEL=release`.
+  them when `AH_BUILD_CHANNEL=release`, and so does
+  `scripts/build-channel-output.sh`, through which the tarballs'
+  `just build-portable-*` and `just build-musl-ah` recipes build theirs; both
+  take the suffix from `scripts/lib/build-channel.sh`.
 - The Linux packages job does not build the Electron app. It reuses the app
   the Electron x64 job built, and so starts only when that job has finished.
   Besides its AppImage, `.deb` and `.rpm`, the Electron x64 job uploads the
@@ -818,11 +1085,22 @@ Verification contract (post-build/post-install, proves the bundle is _served_):
 
 - `scripts/verify-webui-embed.sh` — preflight: the source CSR bundle exists and
   is usable (`just verify-webui-embed`).
-- `scripts/assert-ah-webui-embedded.sh` (+ `.ps1` for Windows) — starts
-  `ah webui`, fetches `/`, and FAILS if it is the "WebUI not available" fallback
-  rather than the real SPA. Wired into the release jobs: the Linux portable
-  binary, the macOS `ah`, and the Windows `ah.exe` each run it. `just
-verify-webui-served <binary>`.
+- `scripts/assert-ah-webui-embedded.sh` (+ `.ps1` for Windows) — starts the
+  server in the foreground (`ah server start --no-access-point-loop`, with its
+  log in the check's own directory), fetches `/`, and FAILS if it is the "WebUI
+  not available" fallback rather than the real SPA. Wired into the release jobs:
+  the Linux portable binary, the macOS `ah`, and the Windows `ah.exe` each run
+  it. `just verify-webui-served <binary>`. The server gets 120 s to answer,
+  counted from its spawn (the time `ah`'s own clients allow a daemon,
+  `DEFAULT_DAEMON_DISCOVERY_TIMEOUT`). The `.sh` check first runs the binary
+  once (`server start --help`), timed and bounded on its own, because the first
+  launch of a freshly signed macOS binary is slow before any `ah` code runs. A
+  server that exits fails the check at once. When the server exits or does not
+  answer in time, the check prints the server's output, its log and its exit
+  status or process state; a server that answers with the wrong page fails on
+  what it served.
+  `just test-assert-webui-sh` and `just test-assert-webui-ps1` hold this
+  contract.
 - The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
   fetch `/` and reject the fallback page for any package that ships `ah`
   (previously they accepted "responds but no assets" as a pass).
@@ -1760,6 +2038,7 @@ The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 > Not yet built on a Mac in CI; see [Verification](#verification-of-the-nix-built-app).
 > ☐ The fleet's copy is not yet Developer ID signed and notarized in CI
 > ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
+> [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved),
 > "Signing" below); fleet Macs install the ad-hoc-signed store output.
 
 **Problem.** A fleet host that pins this repository's flake by revision gets
@@ -1801,9 +2080,11 @@ The alternatives were rejected for these reasons:
   from the one `electron` version in `electron-app/package.json`. Fetching the
   upstream archive is exactly what nixpkgs' own `electron-bin` does on Darwin,
   at the version the app requires; the Agent Harbor nixpkgs fork carries
-  41.10.7 with the same hash. The next pin is Electron 44.10.2, after the
-  fleet's app is signed
-  ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
+  41.10.7 with the same hash. The next pin is the fork's current Electron 44
+  release (44.11.3 on 2026-11-22; the decision of 2026-11-21 named 44.10.2,
+  amended 2026-11-22), after the fleet's app is signed
+  ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
+  [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)).
 - **electron-builder inside the sandbox.** It downloads Electron and its
   helper binaries at build time, and it signs through Apple's `codesign` and
   Keychain. Neither works in a sandboxed build.
@@ -1917,9 +2198,13 @@ same-build CLI record ([below](#same-build-cli)) before it seals the bundle's
 resources. The signed, stapled bundle is published with its hash, and fleet
 Macs install that bundle, not the ad-hoc store output (see Installation). The
 ad-hoc store output stays what `nix build` gives a developer. ☐ Not
-implemented: no CI job signs the fleet's app yet, and where the signed bundle
-is published and how the pin records its hash are to be specified with that
-job.
+implemented: no CI job signs the fleet's app yet. The job, where it publishes
+the signed bundle and what the pin records were specified on 2026-11-22
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)): a dispatched workflow in this repository,
+`.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the
+standalone `ah` of a revision and publishes them as zips under
+`fleet/macos/<revision>/` in R2, and the pin records the revision and the
+zips' SHA-256 hashes.
 
 The standalone `ah` package (`packages.aarch64-darwin.ah`) has its own
 post-build step, `just sign-macos-cli <output>`: on the Mac, with the
@@ -1927,6 +2212,12 @@ developer's `CODESIGN_IDENTITY`, it installs a signed copy outside the store,
 so that the macOS Keychain keeps the device CA key in the team's partition
 across upgrades
 ([Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)).
+For fleet Macs the operator's decision of 2026-11-22 replaces it: the CI step
+that signs the fleet's app also signs and notarizes the release channel's
+standalone `ah` with the Developer ID, and fleet Macs install that copy at
+`/Library/Application Support/Agent Harbor/fleet-cli/<revision>/`
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), ☐ not implemented). `just sign-macos-cli`
+stays the way to sign it on a developer Mac.
 
 **Installation.** The app is installed by copying it to `/Applications`. A
 symlink is not enough, because system extension activation and Launch
@@ -1939,7 +2230,8 @@ sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/
 ```
 
 Fleet Macs install the CI-signed bundle of the pinned revision the same way,
-by `ditto` into `/Applications`, after checking its recorded hash; the
+by `ditto` into `/Applications`, after checking the hash the pin records for
+its zip and unpacking it ([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), items 7 and 8); the
 commands above and the snippet below show the ad-hoc store output, which is
 what a host without the signed bundle installs ☐ (the fleet's installers
 still copy the store output until PKG-AREQ7 is implemented).
@@ -2075,6 +2367,14 @@ requires its team and ignores the record (above), so the fleet's standalone
 is signed with the same identity in the same CI step (it then needs no record)
 or the daemon's rule is changed to honour the record next to a team. The
 decision of 2026-11-21 names the app only.
+_Settled 2026-11-22_ by the operator
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), items 5, 8 and 10): the same CI step signs
+and notarizes the standalone `ah` with the team identity, and the daemon's
+rule is not changed. The step signs that `ah` first and then writes the
+record, naming `/Library/Application Support/Agent Harbor/fleet-cli/<revision>/bin/.ah-wrapped`
+and the cdhash of the signed file, before it seals the app. The team-signed
+daemon admits the signed `ah` by its team and still ignores the record. The
+record stays accurate for the bytes the fleet installs. ☐ Not implemented.
 
 **One version.** The app and the CLI derivations carry the same version,
 the Cargo workspace version (`agentHarborVersion` in

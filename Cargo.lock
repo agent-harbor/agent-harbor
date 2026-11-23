@@ -4017,6 +4017,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "url",
 ]
@@ -4699,6 +4700,7 @@ dependencies = [
  "gethostname 0.5.0",
  "orgize",
  "proc-macro2",
+ "proptest",
  "regex",
  "rowan 0.15.18",
  "serde",

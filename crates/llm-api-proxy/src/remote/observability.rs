@@ -1184,8 +1184,8 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
         MetricKind::Counter,
         "Limits the agent's accounts entered (a window going from not limited to limited), by \
          window (weekly, rolling_5h, other) and cause (placed: at least one live session was \
-         placed by Agent Harbor; forced: every live session was a named account or a \
-         five_hour_override; outside: no live session).",
+         placed by Agent Harbor; forced: every live session was a named account or an override, \
+         five_hour_override, weekly_override or cap_override; outside: no live session).",
         snapshot.limit_events.iter().map(|count| {
             (
                 vec![
@@ -2011,7 +2011,7 @@ mod tests {
         );
         assert_eq!(
             count("ah_llm_proxy_account_over_cap_bindings_total{agent=\"claude\","),
-            9,
+            11,
             "{text}"
         );
         assert!(

@@ -2375,7 +2375,7 @@
 
 ** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EWS8
    :complexity: large
    :requires: os.linux
@@ -2422,6 +2422,23 @@
     - [ ] Burn inputs above ladder rung 4: a measured per-session burn (rung 3 or better) fed to the
       gate at both sites, the piece EWS8 step 2 named as missing (moved from EWS8).
 
+*** Spec Changes
+    - spec: specs/Credentials-Management.md
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). Status: not yet implemented in the local launcher's non-balanced strategies and its account resolution.
+      commits: 696ad7fb410, a4ea62df8e
+      approval: pending
+    - spec: specs/Remote-LLM-Proxy-Account-Selection.md
+      sections: Which account a session gets (steps 2, 3 and 5); the 201 answer's selection_reason
+      summary: S2: a session-affinity record of an AH session no longer live, the conversation record and the associated_account hint bind only an account below its concurrency bound that admission did not refuse, else the opening spills to step 4; step 5 binds only below the bound, a limited account only while no unlimited account is merely at its bound; with every account at its bound an interactive opening takes cap_override and any other is answered 409 remote_proxy_admission_deferred (cause concurrency_cap, retry 60 s); selection_reason adds five_hour_override, weekly_override and cap_override.
+      commits: a4ea62df8e
+      approval: pending
+    - spec: specs/Account-Selection-Test-Strategy.md
+      sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap.
+      commits: 696ad7fb410, a4ea62df8e
+      approval: pending
+
 *** Verification
     - test_name: test_weekly_gate_window_is_derived
       file: crates/ah-credentials/tests/weekly_admission.rs
@@ -2440,7 +2457,7 @@
     - test_name: test_weekly_gate_only_admits_in_stage_2
       file: crates/llm-api-proxy/tests/remote_account_selection_weekly.rs
       description: SEL-T-129, SEL-P-S32, SEL-P-L24: an excluded candidate stays excluded, the boost never chooses a refused one, refuse-all applies the outcome of OD-25, no fallback binds a refused account, and the local launcher and the proxy host decide alike (SEL-T-132).
-      status: pending
+      status: passing 2026-11-21 on ews9-s2 (red before the fix; MUT-110 at the load fallback and before the boost each red)
       allowed_mocks: none (the production proxy ordering and library)
       falsifying_mutation: MUT-110, the refusal lost before the boost or at the load fallback: red
       vacuity_guard: at least 50 decisions with a weekly refusal and 20 refuse-all decisions
@@ -2485,6 +2502,47 @@
       may pass it. The live series show it does not today: up to 143 live sessions on one
       account against a configured 25
       (=issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org=).
+    - 2026-11-22, S2 (the fail-safe cap at every binding path, the weekly reason spelling): landed
+      with one comparison open. Verified: =just test-rust-package ah-credentials= 864/864; the
+      llm-api-proxy package fails only in tests that fail on the S1 base too; each per-path mutation
+      and MUT-110 turns its test red. Remaining, follow-up S2b: the ah-cli package run failed 272
+      tests; 239 of them fail on the base (origin/agents) too; the following failed with S2 and passed
+      once on the base (host load 100 to 300) and are not yet compared by focused reruns on each side:
+      - =ah-cli::account_limits_cli_hub e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order=
+      - =ah-cli::account_limits_hub_view e2e_al40_relayed_and_fallback_answers_carry_no_secret=
+      - =ah-cli::daemon_hot_upgrade_m3 e2e_public_activation_reaps_runner_references_whose_process_is_gone=
+      - =ah-cli::daemon_hot_upgrade_m3 session_list_marks_and_filters_the_sessions_whose_runner_is_behind=
+      - =ah-cli::daemon_lifecycle sigterm_triggers_graceful_shutdown=
+      - =ah-cli::daemon_reconnect events_ahr_contiguous_after_daemon_restart=
+      - =ah-cli::declared_enrollment_e2e test_declared_enrollment_signs_in_and_enrolls_without_ah_login=
+      - =ah-cli::direct_sessions_reach_hub_m20 direct_launch_files_file_and_file_diff_are_answered_through_the_hub=
+      - =ah-cli::fleet_connect_m4_e2e e2e_autostart_registers_and_starts_on_login=
+      - =ah-cli::fleet_connect_m4_e2e e2e_both_modes_off_preserves_every_local_feature=
+      - =ah-cli::fleet_connect_m4_e2e e2e_remote_tasks_disable_keeps_fleet_access=
+      - =ah-cli::fleet_connect_m4_e2e test_a_scoped_daemon_never_rewrites_the_real_users_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_daemon_start_heals_a_stale_autostart_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_remote_tasks_does_not_touch_operator_rows=
+      - =ah-cli::fleet_failure_never_fails_command_e2e e2e_enrollment_failure_never_fails_the_user_command=
+      - =ah-cli::guest_session_host_fs guest_session_host_filesystem_is_untouched=
+      - =ah-cli::live_recorder_lineage_e2e the_live_recorder_resolves_the_lineage_of_a_status_line_report=
+      - =ah-cli::login_api_key_e2e test_login_reuses_a_running_daemon_of_another_build=
+      - =ah-cli::login_api_key_e2e test_login_self_enrolls_executor_on_single_user_server=
+      - =ah-cli::login_bootstrap_token_e2e test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint=
+      - =ah-cli::login_bootstrap_token_e2e test_login_with_bootstrap_token_enrolls_workstation=
+      - =ah-cli::login_enroll_m6 test_login_m6_an_enrollment_outlives_the_sign_in=
+      - =ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux=
+      - =ah-cli::remote_llm_proxy_e2e e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_killed_mid_provision=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_never_returns=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_normal_lifecycle=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_state_lost_quarantine_reclaims=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_fs_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_job_launcher_runs_with_its_daemons_identity=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_idles_out_with_a_resident_tray_client=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_stays_up_with_an_ordinary_stream_client=
+      Also open: the local launcher's non-balanced strategies and its account resolution keep no
+      bound (the issue above, in progress).
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
@@ -2669,7 +2727,7 @@
       sessions live on the account at that instant: =placed= when at least one was bound by Agent Harbor's
       choice (=policy=, =only_account=, =load_fallback=, =switched=, =session_affinity=,
       =native_session_affinity=, =associated_account=), =forced= when all are =named= or
-      =five_hour_override=, =outside= when none is live. The minimum new state: the limit book reports
+      an override (=five_hour_override=, =weekly_override=, =cap_override=), =outside= when none is live. The minimum new state: the limit book reports
       whether a mark or a reading is a transition.
     - [X] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families (landed with
       this entry, before the code); =tests/admin_surface.rs= pins the new family set.
@@ -2795,6 +2853,14 @@
       The proxy tells them apart: each capture session keeps the =SelectionReason= it was issued with
       (=CaptureSessions::issue=, =remote/server.rs=); a runtime switch rewrites it to =switched=, which is
       Agent Harbor's choice and counts as =placed=.
+    - *The later overrides (merge of =agents=, 2026-11-23).* EWS9-S2 added the reasons =weekly_override= and
+      =cap_override= after S1 landed, and with them a =concurrency_cap= wait and the slot outcome
+      =CapOverridden=. They join every closed =reason= set (=SelectionReason::ALL=, so they are exported at 0);
+      admission counts =weekly_override= as =overridden= with its window, and =cap_override= and a
+      =CapOverridden= slot as =overridden= with =max_concurrent=; the =concurrency_cap= wait is =deferred= with
+      =max_concurrent=; both overrides are =forced= for the limit-event cause, as =five_hour_override= is (each is
+      launched after a warning, the explicit override =MAS-AREQ2='s measure lists). The manager's rule of
+      2026-11-22 named the overrides that existed then; this extends it and is reported to the manager.
     - *Limit events at the proxy (S3).* The proxy learns of a limit only from the answer to a request, so a
       session is live at every entry it sees and =cause="outside"= is exported at 0 and stays there; a
       request detoured to an account counts as one placed session on it; scoped windows (one model's) are

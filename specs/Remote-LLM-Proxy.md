@@ -682,8 +682,9 @@ session id, prompt, model or path.
 - `account_reset_order_bindings_total{agent,outcome}` counts each new binding
   once, at the point `account_bindings_total` counts it, so the four outcomes add
   up to that family's count per agent. A binding is applicable when its reason is
-  `policy`, `load_fallback` or `five_hour_override` (scored selection or the load
-  fallback, never a named account, a session or native-session affinity, an
+  `policy`, `load_fallback`, `five_hour_override`, `weekly_override` or
+  `cap_override` (scored selection, the load fallback or an override the library
+  chose, never a named account, a session or native-session affinity, an
   associated account, an only account or a switch) and at least two candidates
   that passed the hard exclusions (limited, unhealthy, refused, inactive,
   expired, outside the repository policy) each hold at least 10% unspent weekly
@@ -702,9 +703,12 @@ session id, prompt, model or path.
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
   `409 remote_proxy_admission_deferred` answer, with `cause` `five_hour` or
-  `weekly` from its wait. `overridden` is a binding as `five_hour_override` (`cause` the
-  override's window), or a `load_fallback` binding of an account at or above its
-  cap, with `cause` `max_concurrent`: the path on which the cap is not enforced.
+  `weekly` from its wait, or `max_concurrent` for the `concurrency_cap` wait of an
+  opening whose every account is at its bound. `overridden` is a binding as
+  `five_hour_override` or `weekly_override` (`cause` the override's window), a
+  binding as `cap_override` (`cause` `max_concurrent`, the fail-safe cap it goes
+  above), or a `load_fallback` binding of an account at or above its cap, with
+  `cause` `max_concurrent`.
   `unavailable` is a binding whose account's gate could not decide (`cause` its
   window), `admitted` one the gate admitted (`cause` `none`), and `denied` an
   unnamed opening refused with no account and no wait (`cause` `max_concurrent`
@@ -714,7 +718,7 @@ session id, prompt, model or path.
   set and are exported at `0` although no code path produces them yet:
   `entitlement_unknown` (no entitlement check refuses an account today), and
   `denied` with `max_concurrent` (an opening whose candidates are all at their cap
-  is bound by the load fallback, so the cap never refuses one).
+  is bound as `cap_override` or waits, so the cap never refuses one).
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
   else the configured `max-concurrent-per-account`, for every account the proxy
@@ -734,8 +738,10 @@ session id, prompt, model or path.
   from the sessions live on the account at that instant: `placed` when at least
   one of them was bound by Agent Harbor's choice (`policy`, `only_account`,
   `load_fallback`, `switched`, `session_affinity`, `native_session_affinity`,
-  `associated_account`), `forced` when all of them are bound as `named` or
-  `five_hour_override` (the two forced launches `MAS-AREQ2`'s measure lists),
+  `associated_account`), `forced` when all of them are bound as `named` or as an
+  override, `five_hour_override`, `weekly_override` or `cap_override` (the named
+  account and the explicit override after a warning that `MAS-AREQ2`'s measure
+  lists; the two later overrides are launched with a warning as the first is),
   `outside` when none is live (spending outside Agent Harbor). Affinity and
   associated bindings count as placed because they continue a placement Agent
   Harbor made or follow its repository policy; counting them as forced would make

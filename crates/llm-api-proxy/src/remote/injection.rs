@@ -1353,6 +1353,11 @@ pub struct SelectionRequest {
     pub named: Option<String>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<String>,
+    /// The AH session still has a live capture session on the
+    /// [`Self::session_affinity`] account: the opening continues a session
+    /// live there, which is no new binding
+    /// ([`super::selection::OrderInputs::session_affinity_live`]).
+    pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues
     /// (`continues_native_session`, decision Q119).
     pub native_session_affinity: Option<String>,
@@ -1391,6 +1396,7 @@ impl SelectionRequest {
             agent,
             named: None,
             session_affinity: None,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             policy: None,
@@ -2031,6 +2037,7 @@ impl RegistryCredentialSource {
             policy: policy.as_ref(),
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
+            session_affinity_live: request.session_affinity_live,
             native_session_affinity: request.native_session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
@@ -3067,17 +3074,26 @@ impl RemoteAccounts {
         request: &CaptureSessionRequest,
         agent: AgentSoftware,
     ) -> Result<SelectedCredential, InjectionError> {
+        let session_affinity = self.sessions.affinity(agent, &request.ah_session_id);
+        let now = chrono::Utc::now();
+        // A reopening of an AH session whose capture session is still live on
+        // its affinity account continues that session: no new binding, so no
+        // concurrency bound or gate refuses it (`MAS-INV5`).
+        let session_affinity_live = session_affinity.as_deref().is_some_and(|account| {
+            self.sessions.is_live_on(agent, &request.ah_session_id, account, now)
+        });
         let selection = SelectionRequest {
             agent,
             named: request.account.clone(),
-            session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            session_affinity,
+            session_affinity_live,
             native_session_affinity: request
                 .continues_native_session
                 .as_deref()
                 .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
-            live: self.sessions.live_bindings(chrono::Utc::now()),
+            live: self.sessions.live_bindings(now),
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: request.launch_class.unwrap_or(ah_credentials::LaunchClass::Interactive),

@@ -1,0 +1,42 @@
+#+TITLE: A plain-base AWS create holds up every other queued operation while it runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor on =nsp-pickup= (NSP10 deliverable 5), by reading =crates/ah-cli/src/agent/operations_worker.rs=
+  :area: crates/ah-cli/src/agent/operations_worker.rs (=drain_pass=, =process_create=, =create_aws_session=)
+  :END:
+
+* Observed
+
+  The operations worker's drain pass claims one operation, runs it to its end
+  and only then claims the next. Since NSP10 deliverable 5, an AWS create for
+  an account and region without the session image runs a session on the plain
+  base image: it waits up to 240 s for the instance's address and pinned SSH,
+  then copies the static =ah= and runs the session base image's provisioning
+  over SSH, inside the create. On one replica every other queued operation
+  (deletes, other sessions' creates) waits behind it for minutes.
+
+  The claim itself is no longer at risk: the worker renews a running op's
+  claim (=process_op_renewing_claim=, the same change), so a peer replica does
+  not re-run the create. Only the queue's latency is affected. The image path
+  is unaffected: its create is one =RunInstances=.
+
+* Expected
+
+  =specs/Durable-Execution-State-and-HA.md= §4 dispatches queued operations
+  fairly across orgs ("Weighted fair dispatch across orgs, not bare FIFO"); one
+  org's slow create should not hold up another org's operations. The command
+  dispatch worker already runs its long-running verbs on tasks of their own
+  (=drain_once_concurrent=); the operations worker has no counterpart. How many
+  long creates may run at once, and how that interacts with the
+  =OperationsWorker= connection budget, needs deciding first.
+
+* Reproduce
+
+  Reading only: the sequential loop in =drain_pass= and
+  =PLAIN_BASE_REACHABLE_WITHIN= (240 s) plus the provisioning in
+  =create_aws_session=. The local route tests
+  (=crates/ah-cli/tests/nsp10_plain_ami_fallback.rs=) queue one create at a
+  time, so they do not show it.

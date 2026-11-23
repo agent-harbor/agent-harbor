@@ -1734,9 +1734,11 @@ fn should_use_acp_socket_forwarding(
 /// * any other socket — e.g. the ephemeral `tm-<pid>-<n>.sock` a local
 ///   `ah task create` owns and removes when it exits right after opening the
 ///   task window — is not the daemon's, may already be **gone**, and will
-///   never come back. Waiting for it would only delay a doomed connect, so such
-///   launches keep the daemon-client route they used before the direct route
-///   existed.
+///   never come back. Waiting for it would only delay a doomed connect, so
+///   such launches are handed the daemon's own socket instead
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]); before that they kept
+///   the daemon-client route, a second sequenced producer the daemon dropped
+///   as replays.
 ///
 /// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
 /// executor or a harness that owns its socket) is not affected: this only
@@ -1765,6 +1767,15 @@ fn recording_daemon_pid_file() -> PathBuf {
     std::env::var_os("AH_DAEMON_PID_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(ah_server::paths::default_pid_file_path)
+}
+
+/// The control socket of that daemon (`ah_tui::record`'s
+/// `daemon_control_socket_path_for_recording`), under the same rule: read
+/// before the daemon coordinates are scrubbed.
+fn recording_daemon_control_socket() -> PathBuf {
+    std::env::var_os("AH_DAEMON_CONTROL_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
 /// The task-manager sockets the daemon recorded in `pid_file` owns or is
@@ -1815,21 +1826,55 @@ enum RecordedAcpEventRoute {
     /// names the daemon (its PID file) so the wrapper can wait for a socket
     /// the daemon is still binding and stop waiting once the daemon is gone.
     DirectToDaemon { daemon_pid_file: PathBuf },
-    /// The socket is not the daemon's: keep the daemon-client route.
-    DaemonClient,
+    /// The recorder's socket is not the daemon's (a local `ah task create`'s
+    /// short-lived one): the wrapper is handed the direct route to the
+    /// daemon's own socket instead of the recorder's, naming the daemon as
+    /// [`Self::DirectToDaemon`] does. Its events then join the recording the
+    /// recorder streams to that daemon as unsequenced frames. The
+    /// daemon-client route would make the wrapper a second sequenced
+    /// producer of the session beside the recorder, whose frames the daemon
+    /// drops as replays of the recorder's (`specs/ACP.md` § "Which daemon a
+    /// recorded launch reports to").
+    DirectToDaemonSocket {
+        daemon_pid_file: PathBuf,
+        daemon_socket: PathBuf,
+    },
+    /// Neither socket is known: the daemon runs and advertises no
+    /// task-manager socket. Keep the daemon-client route, to the daemon this
+    /// launch's recorder reports to. Its coordinates are handed to the
+    /// wrapper explicitly ([`ah_core::task_manager_wire::AcpClientDaemon`]):
+    /// the wrapper runs after the `AH_HOME` scrub, and its own discovery
+    /// would name the default daemon of whatever `HOME` it has.
+    DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon,
+    },
 }
 
+/// `daemon_socket` is the daemon's own task-manager socket, when one is known
+/// ([`daemon_task_manager_socket_candidates`]).
 fn recorded_acp_event_route(
     caller_requested_direct: bool,
     adds_direct_route: bool,
     daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    daemon_socket: Option<PathBuf>,
 ) -> RecordedAcpEventRoute {
     if caller_requested_direct {
         RecordedAcpEventRoute::DirectAsRequested
     } else if adds_direct_route {
         RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
+    } else if let Some(daemon_socket) = daemon_socket {
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file,
+            daemon_socket,
+        }
     } else {
-        RecordedAcpEventRoute::DaemonClient
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: daemon_pid_file,
+                control_sock: daemon_control_sock,
+            },
+        }
     }
 }
 
@@ -10108,13 +10153,13 @@ impl AgentStartArgs {
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
         // The outer recorder already owns the daemon's sequence counter.
-        // Give the Harbor ACP wrapper its supplied direct route so metadata
-        // (e.g. `model_selected`) joins that recording without a second
-        // sequenced producer — but only when the recorder's socket is the
-        // daemon's own task-manager socket, and naming that daemon so the
-        // wrapper waits for its socket only while it is running or starting.
-        // See `recorded_acp_requests_direct_route` for why any other socket
-        // must keep the daemon-client path. Decided here, before
+        // Give the Harbor ACP wrapper the direct route so metadata (e.g.
+        // `model_selected`) joins that recording without a second sequenced
+        // producer: to the recorder's socket when it is the daemon's own, and
+        // otherwise to the daemon's own socket in its place (see
+        // `recorded_acp_requests_direct_route` for why the recorder's other
+        // socket cannot serve), naming that daemon so the wrapper waits for
+        // its socket only while it is running or starting. Decided here, before
         // `scrub_internal_env_vars` removes the daemon coordinates the
         // decision reads; only a recorded ACP launch reads the daemon's PID
         // file for it. The wrapper strips both variables before spawning the
@@ -10123,8 +10168,12 @@ impl AgentStartArgs {
         std::env::remove_var(
             ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
         );
+        for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
+            std::env::remove_var(key);
+        }
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
             let daemon_pid_file = recording_daemon_pid_file();
+            let daemon_control_sock = recording_daemon_control_socket();
             let candidates = daemon_task_manager_socket_candidates(
                 &daemon_pid_file,
                 ah_core::task_manager_wire::task_manager_socket_path(),
@@ -10138,6 +10187,8 @@ impl AgentStartArgs {
                     &candidates,
                 ),
                 daemon_pid_file,
+                daemon_control_sock,
+                candidates.first().cloned(),
             );
             match &route {
                 RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
@@ -10158,12 +10209,43 @@ impl AgentStartArgs {
                          task-manager socket"
                     );
                 }
-                RecordedAcpEventRoute::DaemonClient => tracing::info!(
-                    socket = ?self.task_manager_socket,
-                    daemon_sockets = ?candidates,
-                    "Recorded ACP launch keeps the daemon-client event route: its task-manager \
-                     socket is not the daemon's"
-                ),
+                RecordedAcpEventRoute::DirectToDaemonSocket {
+                    daemon_pid_file,
+                    daemon_socket,
+                } => {
+                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+                    std::env::set_var(
+                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                        daemon_pid_file,
+                    );
+                    // The wrapper's `--task-manager-socket`; the recorder
+                    // keeps its own.
+                    config = config.task_manager_socket(daemon_socket.clone());
+                    tracing::info!(
+                        recorder_socket = ?self.task_manager_socket,
+                        daemon_socket = %daemon_socket.display(),
+                        daemon_pid_file = %daemon_pid_file.display(),
+                        "Recorded ACP launch uses the direct event route to the daemon's own \
+                         task-manager socket: the recorder's socket is not the daemon's"
+                    );
+                }
+                RecordedAcpEventRoute::DaemonClient { daemon } => {
+                    // Not `AH_HOME` or `AH_DAEMON_*`: those are scrubbed
+                    // below and stay scrubbed. Only the two coordinates the
+                    // wrapper's discovery needs, in variables the wrapper
+                    // strips before the vendor process
+                    // (`ACP_AGENT_FORBIDDEN_ENV_KEYS`).
+                    for (key, value) in daemon.env_pairs() {
+                        std::env::set_var(key, value);
+                    }
+                    tracing::info!(
+                        socket = ?self.task_manager_socket,
+                        daemon_sockets = ?candidates,
+                        daemon_pid_file = %daemon.pid_file.display(),
+                        "Recorded ACP launch keeps the daemon-client event route: the \
+                         daemon advertises no task-manager socket"
+                    );
+                }
             }
         }
 

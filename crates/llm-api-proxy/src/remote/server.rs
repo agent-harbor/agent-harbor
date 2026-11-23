@@ -1179,7 +1179,25 @@ async fn handle_connection(
     let device = match authenticate(shared.verifier.as_ref(), &head.headers).await {
         Ok(device) => device,
         Err(failure) => {
-            tracing::info!(%peer, reason = failure.describe(), "refused unauthenticated request");
+            if matches!(failure, AuthFailure::Unavailable) {
+                // The verifier could not decide: not the client's fault, and
+                // the verifier's own failure is already logged at WARN.
+                tracing::info!(%peer, reason = failure.code(), "refused a request while the verifier is unavailable");
+            } else {
+                // specs/Fleet-Observability.md § 3.5: the token did not resolve
+                // to a device, so the refusal names a prefix of its digest.
+                let token_sha256 = proxy_credentials(&head.headers)
+                    .ok()
+                    .map(|credentials| credentials.token.sha256_hex());
+                crate::log_events::log_request_refused(
+                    &peer,
+                    failure.code(),
+                    token_sha256.as_deref().map_or(
+                        crate::log_events::RefusedClient::NoCredential,
+                        crate::log_events::RefusedClient::CredentialSha256,
+                    ),
+                );
+            }
             if let AuthFailure::Rejected(rejection) = &failure {
                 // The token is revoked, expired or unknown now: whatever was
                 // issued under it stops (module documentation, "Revocation").

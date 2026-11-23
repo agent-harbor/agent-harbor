@@ -214,9 +214,12 @@ in
   # (Cloud-VM-Bootstrap-Wire.md section 9, step 8). On the hub that daemon is not
   # wanted: the hub's own enrollment over loopback is not designed yet, and the
   # daemon cannot reach its state below the hub's private /var/lib/ah (observed:
-  # started three times, none staying up). The unit is therefore refused a manual
-  # start, so the consumer's best-effort start is a no-op and the unit stays
-  # dormant as the module intends.
+  # started three times, none staying up). The consumer is therefore told not to
+  # trigger it (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`, read by
+  # crates/ah-cli/src/server/bootstrap_from_carrier.rs), which also keeps systemd
+  # from logging a refused start on every boot. The unit is still refused a manual
+  # start, so an operator's `systemctl start` cannot bring up a daemon that is
+  # known not to stay up, and the unit stays dormant as the module intends.
   systemd.services.ah-enrollment-daemon.unitConfig.RefuseManualStart = true;
 
   # The break-glass account the payload names (`creator.ssh_user = "admin"`).
@@ -260,6 +263,8 @@ in
       AH_BOOTSTRAP_JSON_PATH = "${hub.dataVolume.path}/enrollment-daemon/bootstrap.json";
       AH_BOOTSTRAP_ENROLLMENTS_TOML_PATH = "${hub.dataVolume.path}/enrollment-daemon/enrollments.toml";
       HOME = "${hub.dataVolume.path}/enrollment-daemon/bootstrap-runtime";
+      # See the enrollment daemon's RefuseManualStart above.
+      AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER = "1";
     };
     serviceConfig = {
       Type = "oneshot";
@@ -312,6 +317,23 @@ in
     "console=tty0"
   ];
   boot.loader.timeout = lib.mkDefault 1;
+  # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted
+  # without access for other users: systemd-boot's `bootctl` warns that the ESP
+  # and its random seed are world accessible under vfat's default umask.
+  fileSystems."/boot" = lib.mkIf config.image.efiSupport {
+    options = [ "umask=0077" ];
+  };
+  # The EC2 udev rules. On AWS Nitro an EBS volume is `/dev/nvme1n1` to the
+  # kernel and the `/dev/sdf` name the AWS launcher's cloud-init `fs_setup`
+  # formats exists only through these rules (they call `ebsnvme-id`). They match
+  # EBS's identity and are inert on every other provider. nixpkgs wires them in
+  # `virtualisation/amazon-image.nix`, which is not imported here: it brings an
+  # SSM agent, `amazon-init` and EC2-specific networking into every provider's
+  # image.
+  services.udev.packages = [ pkgs.amazon-ec2-utils ];
+  # `cloud-init status --long` and friends for operators; the module only puts
+  # the package on its own units' PATH.
+  environment.systemPackages = [ pkgs.cloud-init ];
   networking.hostName = lib.mkDefault "ah-hub";
   networking.useNetworkd = true;
   networking.useDHCP = false;
