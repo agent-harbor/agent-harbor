@@ -369,16 +369,24 @@ he changed them. They settle what the four points above left open.
    `agent-harbor/infra`, in a rotation group of their own beside
    `apple-release-signing`. They are decrypted only into a temporary
    directory, for `rcodesign sign --pem-source`, and are never imported into
-   a Keychain. ☐ Open: whether the lane is a manual `workflow_dispatch` CI
-   job that skips notarization (the keys then reach it as Actions secrets
-   rendered from those age files) or a command a person runs on a Mac (then
-   PKG-AREQ7 item 2, "no developer machine holds them", needs an exception
-   for development keys). The approval did not choose between them.
+   a Keychain. The lane is a manual `workflow_dispatch` CI job that skips
+   notarization, and the keys reach it as Actions secrets rendered from
+   those age files. It is not a command run on a Mac, so PKG-AREQ7 item 2,
+   "no developer machine holds them", stands unchanged for development keys
+   too. Confirmed by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr,
+   `bpp-answers-2026-11-23.md` Part 3): he approved A4 as presented to him,
+   "the emergency lane's Apple Development keys are age files in
+   agent-harbor/infra, never in a Keychain, used via a manual
+   workflow_dispatch job".
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
    `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp`. The
    fleet bundle stages them as `just build-ai-agents-darwin` does for the
-   DMG. The ad-hoc Nix app keeps leaving them out for Nix hosts, which
+   DMG. This is A5's option (a), not its option (b), an exception that the
+   fleet gets them from `ah-agents`; confirmed by Zahary Karadjov on
+   2026-11-23 (relayed by voice-mgr, `bpp-answers-2026-11-23.md` Part 3):
+   "the fleet bundle includes the bundled AI agents, as the DMG does". The
+   ad-hoc Nix app keeps leaving them out for Nix hosts, which
    install them from `ah-agents`
    ([§ Nix-Built macOS App](#nix-built-macos-app)); the fleet installs the
    signed bundle, not that app.

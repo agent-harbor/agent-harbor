@@ -2679,7 +2679,7 @@
    :depends_on: BPP-M0, BPP-M1
    :complexity: large
    :requires: macos
-   :next_steps: Write the contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output; (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The publish step of (a) and the fetch of (b) wait for the operator's choice of store (R2 per PKG-AREQ9 item 7, or the HMS S3 store per PKG-AREQ8 item 10, or both); the A4 lane runner waits for his choice too (Outstanding Tasks).
+   :next_steps: Write the contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output; (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The publish step of (a) and the fetch of (b) wait for the operator's choice of store (R2 per PKG-AREQ9 item 7, or the HMS S3 store per PKG-AREQ8 item 10, or both); the A4 lane is a manual =workflow_dispatch= job (decided 2026-11-23).
    :END:
 
    Delivers [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 (decided
@@ -2701,11 +2701,15 @@
    PKG-AREQ8 items 5 to 12 (the additions A1 to A8) were approved by Zahary
    Karadjov on 2026-11-23 (bpp-answers-2026-11-23.md): A1 to A5 and A7 as
    proposed, A6 changed to the S3 store on high-mem-server, A8 changed to a
-   loud warning that fails only once a profile has expired. Two points stay
-   open: where the fleet build is stored, because PKG-AREQ9 item 7 (R2,
-   =fleet/macos/<revision>/=) and item 10 (the HMS S3 store) conflict, and
-   who runs the emergency lane (item 8). Both are the operator's to decide
-   (Outstanding Tasks).
+   loud warning that fails only once a profile has expired. Two points the
+   earlier record left open were confirmed by the operator on 2026-11-23
+   (Zahary Karadjov, relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3):
+   A5 is option (a), the fleet bundle includes the bundled AI agents as the
+   DMG does (item 9); and A4's emergency lane is a manual =workflow_dispatch=
+   CI job, not a command run on a Mac, so PKG-AREQ7 item 2 stands unchanged
+   (item 8). One point stays open: where the fleet build is stored, because
+   PKG-AREQ9 item 7 (R2, =fleet/macos/<revision>/=) and item 10 (the HMS S3
+   store) conflict. It is the operator's to decide (Outstanding Tasks).
 
    Why this plan: BPP-M0 made =agent-harbor-macos-app-release= the app the
    dotfiles install on fleet Macs, and BPP-M1 put the Background Process into
@@ -2764,7 +2768,7 @@
       - The bundle also carries the AI agents the DMG ships in =Contents/Resources/cli/= (=codex=, =codex-code-mode-host=, =codex-acp=, =claude-code-acp=), staged as =just build-ai-agents-darwin= stages them (PKG-AREQ8 item 9, A5).
       - The signed zips and =SHA256SUMS= are published immutably, =SHA256SUMS= last, and the run's summary prints the revision and the two hashes the pin records (PKG-AREQ9 items 7 and 8). *Where is pending the operator's decision*: R2 under =fleet/macos/<revision>/= (PKG-AREQ9 item 7) or the HMS S3 store (PKG-AREQ8 item 10: Garage at =s3.metacraft-labs.com=, NetBird-gated, SigV4, a bucket of its own with no expiry, its write key as an age file in =agent-harbor/infra=), or both. Neither upload is built until he decides.
       - Expiry (PKG-AREQ8 item 12, A8): from 30 days before an embedded provisioning profile expires, the job writes a =::warning::= annotation and a job-summary section naming the profile, its expiry date and the days left, and still signs; an expired profile is refused.
-      - The emergency lane signs the same Nix output with Apple Development keys and the development profiles, decrypted from their age files only into a temporary directory and never imported into a Keychain (PKG-AREQ8 item 8, A4). Whether it is a manual =workflow_dispatch= job or a command run on a Mac (=just sign-macos-fleet-app --development=, name to confirm) is pending the operator's decision. It refuses to produce a bundle for a Mac whose provisioning UDID is not in the development profile, and then points at the last CI-signed app.
+      - The emergency lane signs the same Nix output with Apple Development keys and the development profiles, decrypted from their age files only into a temporary directory and never imported into a Keychain (PKG-AREQ8 item 8, A4). It is a manual =workflow_dispatch= job that skips notarization, with the keys as Actions secrets rendered from those age files; no Mac holds them (decided by Zahary Karadjov on 2026-11-23, A4, relayed by voice-mgr). It refuses to produce a bundle for a Mac whose provisioning UDID is not in the development profile, and then points at the last CI-signed app.
     - [ ] (b) The deploy path in the dotfiles (=~/dotfiles=, =modules/home-manager/programs/ai-agents.nix= =installAgentHarborApp=), fixed there through a dotfiles worktree in a later task. Once the CI-signed full app of (a) exists, the agreed replacement (with agent-upgrades, 2026-11-21) replaces the install step with, in order:
       1. fetch the signed, stapled bundle with =fetchurl= by the hash recorded with the pin, from the store the operator chooses (on the HMS S3 store, with a read-scoped key delivered by agenix and never written into the Nix store);
       2. verify it (=codesign=, =spctl=), refusing one whose hash or signature does not verify;
@@ -2786,7 +2790,7 @@
       approval: approved 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades)
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 items 5 to 12)
-      summary: Adds what the four points left open: the bundled ah owns activation and the check (A1); a failed check prints one DEPLOY CHECK FAILED line, home-switch finishes and exits non-zero, and the failure is written to deploy-check.json (A2); a missing consent is reported as pending consent, not failed (A3); the Apple Development keys are age files in their own group, never in a Keychain, with the lane's runner left open (A4); the bundled AI agents are components (A5); the fleet build is stored on high-mem-server's S3 store, with age/agenix keys and fetchurl by hash, its conflict with PKG-AREQ9 item 7 left to the operator (A6 as changed); the hand-held Developer ID copy is removed (A7); profile expiry warns from 30 days out in the workflow, the check and fleet monitoring, and fails only once expired (A8 as changed).
+      summary: Adds what the four points left open: the bundled ah owns activation and the check (A1); a failed check prints one DEPLOY CHECK FAILED line, home-switch finishes and exits non-zero, and the failure is written to deploy-check.json (A2); a missing consent is reported as pending consent, not failed (A3); the Apple Development keys are age files in their own group, never in a Keychain, with the lane's runner left open (A4; confirmed 2026-11-23 as a manual workflow_dispatch job); the bundled AI agents are components (A5); the fleet build is stored on high-mem-server's S3 store, with age/agenix keys and fetchurl by hash, its conflict with PKG-AREQ9 item 7 left to the operator (A6 as changed); the hand-held Developer ID copy is removed (A7); profile expiry warns from 30 days out in the workflow, the check and fleet monitoring, and fails only once expired (A8 as changed).
       commits: 965cb44eba3
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
 
@@ -2834,7 +2838,8 @@
 *** Outstanding Tasks
     - [x] Operator approval of the additions beyond PKG-AREQ8's four points (pkg-areq8-additions.md, relayed through voice-mgr): approved 2026-11-23 by Zahary Karadjov (bpp-answers-2026-11-23.md), A1 to A5 and A7 as proposed, A6 and A8 as he changed them; recorded as PKG-AREQ8 items 5 to 12.
     - [ ] Operator decision: where the fleet build is stored. PKG-AREQ9 item 7 (decided 2026-11-22) says R2, =downloads-agent-harbor= under =fleet/macos/<revision>/=; A6 (decided 2026-11-23) says the S3 store on high-mem-server. HMS only, R2 only, or both? The publish step of (a) and the fetch of (b) are not built until he answers.
-    - [ ] Operator decision: whether the emergency lane (PKG-AREQ8 item 8, A4) is a manual =workflow_dispatch= job or a command run on a Mac; the second needs a PKG-AREQ7 item 2 exception for development keys.
+    - [x] Operator decision: whether the emergency lane (PKG-AREQ8 item 8, A4) is a manual =workflow_dispatch= job or a command run on a Mac. Decided by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3): a manual =workflow_dispatch= CI job; PKG-AREQ7 item 2 stands unchanged.
+    - [x] Confirm A5's option: (a), the fleet bundle includes the bundled AI agents as the DMG does. Confirmed by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3); the approval of A1 to A5 "as proposed" had been read as (a).
     - [ ] Specify with (b) how the fleet Mac's fetch presents the HMS store's SigV4 read key without writing it into the Nix store or a derivation, if the operator chooses that store.
     - [ ] Find which Mac's Keychain holds the Developer ID identity used on 2026-08-27 (deliverable (f)).
     - [x] Agree the replacement of the dotfiles stopgap with agent-upgrades: agreed 2026-11-21 (steps 1 to 6 of deliverable (b); agent-upgrades reviews the change; m4 gets the first signed build).
