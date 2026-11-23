@@ -25,17 +25,18 @@
 //!
 //! The `quickbooks` connector serves its read tools the same way (operator
 //! option 4: the session holds no QuickBooks credential, so every QuickBooks
-//! call is an approved call; `connectors::quickbooks`).
+//! call is an approved call; `connectors::quickbooks`), and the `cms-social`
+//! connector its WordPress.com read (operator option 2: the session holds no
+//! WordPress.com credential; `connectors::cms_social`).
 //!
 //! This is defense in depth, not the consent boundary: the gateway holds every
 //! write a session sends. It protects only as far as the session's own
 //! credential is narrower than the executor's write-scoped
 //! `[[executor_credentials]]` (which only the executor's broker binds): a
 //! process that set the variable itself reaches the provider with the
-//! session's credential. QuickBooks' session has none; WordPress.com's one
-//! scope also writes, so there the marker adds nothing beyond the gateway;
-//! for the other connectors it holds as far as their declared session scopes
-//! are read-only (`specs/Department-SaaS-Connectors.md` § Finance connector
+//! session's credential. QuickBooks' and WordPress.com's sessions have none,
+//! so such a process reaches them with no grant at all; for the other
+//! connectors it holds as far as their declared session scopes are read-only (`specs/Department-SaaS-Connectors.md` § Finance connector
 //! handlers, "Approved execution").
 
 use std::sync::atomic::{AtomicBool, Ordering};
