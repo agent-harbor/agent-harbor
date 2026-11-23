@@ -1544,6 +1544,21 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         )])
     }
 
+    /// The stored request events of every session of `owner`
+    /// (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"), by
+    /// session id: what the periodic merge detector folds into the owner's
+    /// still-open requests (§1 item 5, "Periodic detection";
+    /// [`crate::badge_periodic_merge`]), as a session's finalization folds
+    /// them ([`Self::badge_owner_request_events`]). The default knows no
+    /// owner's sessions and returns none; the database store reads the
+    /// request events alone, never the rest of the sessions' logs.
+    async fn badge_request_events_of_owner(
+        &self,
+        _owner: &crate::telemetry_badges::BadgeOwner,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        Ok(Vec::new())
+    }
+
     /// Publish an already-persisted event to live subscribers without storing
     /// it again. Recording append uses this for remote executor uploads: the
     /// durable source is the uploaded AHR frame, while SSE/WebUI subscribers
@@ -6145,6 +6160,57 @@ impl SessionStore for DatabaseSessionStore {
             session_id.to_string(),
             self.get_session_events(session_id).await?,
         ));
+        Ok(sessions)
+    }
+
+    async fn badge_request_events_of_owner(
+        &self,
+        owner: &crate::telemetry_badges::BadgeOwner,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        use ah_local_db::BadgeLedgerStore;
+        // The hosted plane inspects no session's workspace on the server, and
+        // its request login reads one organization at a time: no periodic
+        // detector runs there (`crate::badge_periodic_merge`).
+        if self.db.has_tenant_transaction_context() {
+            return Ok(Vec::new());
+        }
+        let ledger = BadgeLedgerStore::new(self.db.pool());
+        if !self.event_storage_policy.writes_to_sqlite() {
+            // Events kept in memory alone, as in
+            // `badge_owner_request_events`.
+            let session_ids: Vec<String> = ledger
+                .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
+                .await?
+                .into_iter()
+                .map(|owned| owned.session_id)
+                .collect();
+            let mut events = self.get_session_events_batch(&session_ids).await?;
+            return Ok(session_ids
+                .into_iter()
+                .map(|id| {
+                    let session_events = events.remove(&id).unwrap_or_default();
+                    (id, session_events)
+                })
+                .collect());
+        }
+        // Every session's request events from the durable log, through the
+        // partial index that holds those alone.
+        let rows = ledger
+            .owned_request_event_payloads(&owner.user_id, owner.owns_unattributed_sessions)
+            .await?;
+        let mut sessions: Vec<(String, Vec<SessionEvent>)> = Vec::new();
+        for row in rows {
+            let event: SessionEvent = serde_json::from_str(&row.payload).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to decode a stored request event of session {}: {error}",
+                    row.session_id
+                )
+            })?;
+            match sessions.last_mut() {
+                Some((id, events)) if *id == row.session_id => events.push(event),
+                _ => sessions.push((row.session_id, vec![event])),
+            }
+        }
         Ok(sessions)
     }
 

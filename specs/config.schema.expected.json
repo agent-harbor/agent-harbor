@@ -1869,6 +1869,161 @@
         "null"
       ]
     },
+    "repository-fetcher": {
+      "additionalProperties": false,
+      "description": "Minimal repository fetcher section for schema generation (mirrors `ah_config_types::repository_fetcher::RepositoryFetcherConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "active-window": {
+          "description": "How recently a checkout must have been used for its remotes to be active, a positive duration (default 7d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dormant-interval": {
+          "description": "Round interval of a dormant remote, a positive duration (default 1h).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Background fetching (default on). Off: no rounds; the model keeps its last state, shown as not being refreshed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Remotes (canonical form, e.g. github.com/org/*) or local paths never fetched (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "fetch-timeout": {
+          "description": "Kill a fetch after this, a positive duration (default 10m).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "description": "`repository-fetcher.filter` values (mirrors `ah_config_types::repository_fetcher::FetcherFilter`).",
+              "oneOf": [
+                {
+                  "description": "Commits and trees only; blobs fetched on demand (<https://git-scm.com/docs/partial-clone>).",
+                  "enum": [
+                    "blob:none"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Every object (full mirrors).",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Partial-clone filter of daemon-owned mirrors (default blob:none on the daemon, none on a server)."
+        },
+        "interval": {
+          "description": "Round interval of an active remote, a positive duration (default 5m on the daemon, 1m on a server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-backoff": {
+          "description": "Longest wait after failures, a positive duration (default 1h).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-concurrent": {
+          "description": "Rounds at once, at least 1 (default 4).",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max-per-host": {
+          "description": "Rounds at once against one host, at least 1 (default 2).",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mirror-location": {
+          "anyOf": [
+            {
+              "description": "`repository-fetcher.mirror-location` values (mirrors `ah_config_types::repository_fetcher::FetcherMirrorLocation`).",
+              "oneOf": [
+                {
+                  "description": "Daemon-owned bare mirrors.",
+                  "enum": [
+                    "daemon"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The user's existing Reprobuild clone caches, with daemon-owned mirrors for the remotes that have none. Refused on a multi-tenant server.",
+                  "enum": [
+                    "reprobuild-clones"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where remotes are fetched: daemon-owned bare mirrors, or the user's existing Reprobuild clone caches (default daemon)."
+        },
+        "mirror-retention": {
+          "description": "Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's own refs) whose remote has been out of the set this long. A positive duration (default 30d).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "probe-timeout": {
+          "description": "Kill a probe after this; also the longest wait for a Reprobuild pool's lock. A positive duration (default 60s).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reprobuild-clones-root": {
+          "description": "The absolute path of the .../reprobuild/clones directory for reprobuild-clones (default: Reprobuild's cache-root resolution).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "sandbox-profile": {
       "default": [],
       "items": {

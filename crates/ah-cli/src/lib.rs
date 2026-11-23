@@ -122,6 +122,7 @@ pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;
+pub mod repository_fetcher_config;
 pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;

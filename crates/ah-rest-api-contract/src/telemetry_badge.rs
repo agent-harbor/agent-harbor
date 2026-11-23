@@ -13,12 +13,17 @@
 //!   with their revision and the included-organizations list.
 //! - [`OrgTelemetryBadgeSettings`]: `GET` and `PUT
 //!   /api/v1/org/telemetry-badge-settings`, an organization's badge opt-out.
+//! - [`BadgeObservationsRequest`]: `POST /api/v1/user/badge-observations`
+//!   (§ "HTTP Endpoints & Caching Contract", item 4), the session-less merge
+//!   observations a daemon's periodic detector delivers to the server that
+//!   holds the user's badge ledger ([`BadgeMergeObservation`]).
 //!
 //! **Privacy.** The public shape carries aggregates only: no repository or
 //! project name or fingerprint, commit id, message digest, patch id, session
 //! id or organization id (§ "Privacy & Redaction Rules", items 3 and 4).
 //! Organization ids appear only in the owner's own settings response.
 
+use crate::{BadgeForgeKind, BadgeMergeEvidence};
 use ah_domain_types::telemetry_badge::{BadgeWindow, TelemetryBadgeConfig};
 use serde::{Deserialize, Serialize};
 
@@ -160,4 +165,139 @@ pub struct TelemetryBadgeOrganization {
 pub struct OrgTelemetryBadgeSettings {
     /// None of the organization's sessions feeds any user's badge.
     pub badges_opt_out: bool,
+}
+
+/// The most observations one `POST /api/v1/user/badge-observations` carries
+/// (§ "HTTP Endpoints & Caching Contract", item 4).
+pub const MAX_BADGE_OBSERVATIONS: usize = 256;
+
+/// The largest `POST /api/v1/user/badge-observations` body, in bytes. An
+/// observation serializes to about 230 to 275 bytes (a 40 or 64 character
+/// head, the request number's digits), so 256 of them do not always fit: a
+/// sender splits a list by this limit as well as by
+/// [`MAX_BADGE_OBSERVATIONS`].
+pub const MAX_BADGE_OBSERVATIONS_BODY_BYTES: usize = 64 * 1024;
+
+/// A merge the periodic detector observed in Git, recorded in no session
+/// (`specs/Public-Telemetry-Badges.md` §2 item 2, "Session-less merge
+/// observations"): the fields of `SessionPullRequestMergeObserved` without
+/// `session_id`. Blinded fields only: no URL, repository, branch or remote
+/// name and no patch id. Unknown fields are refused.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BadgeMergeObservation {
+    /// The request's repository fingerprint: 64 lowercase hex characters.
+    pub repo_fingerprint: String,
+    /// The request's forge.
+    pub forge_kind: BadgeForgeKind,
+    /// The request's number (never 0).
+    pub pr_number: u64,
+    /// The head commit checked: 40 or 64 lowercase hex characters.
+    pub head_sha: String,
+    /// Which check showed the merge.
+    pub evidence: BadgeMergeEvidence,
+    /// When the fetch round that showed the merge confirmed it, Unix
+    /// seconds.
+    pub timestamp: u64,
+}
+
+impl BadgeMergeObservation {
+    /// Why this observation is malformed, `None` when it is well formed: a
+    /// fingerprint that is not 64 lowercase hex characters, a head that is
+    /// not 40 or 64, or request number 0.
+    pub fn malformed(&self) -> Option<&'static str> {
+        if !is_lower_hex(&self.repo_fingerprint, &[64]) {
+            return Some("repo_fingerprint must be 64 lowercase hex characters");
+        }
+        if !is_lower_hex(&self.head_sha, &[40, 64]) {
+            return Some("head_sha must be 40 or 64 lowercase hex characters");
+        }
+        if self.pr_number == 0 {
+            return Some("pr_number must not be 0");
+        }
+        None
+    }
+}
+
+/// Whether `value` is lowercase hex of one of `lengths`.
+fn is_lower_hex(value: &str, lengths: &[usize]) -> bool {
+    lengths.contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The body of `POST /api/v1/user/badge-observations`: at most
+/// [`MAX_BADGE_OBSERVATIONS`] observations in at most
+/// [`MAX_BADGE_OBSERVATIONS_BODY_BYTES`]. The answer is `204 No Content`
+/// whether or not any of the caller's rows changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BadgeObservationsRequest {
+    /// The observations.
+    pub observations: Vec<BadgeMergeObservation>,
+}
+
+#[cfg(test)]
+mod badge_observation_tests {
+    use super::*;
+
+    fn observation() -> BadgeMergeObservation {
+        BadgeMergeObservation {
+            repo_fingerprint: "a".repeat(64),
+            forge_kind: BadgeForgeKind::Github,
+            pr_number: 3,
+            head_sha: "b".repeat(40),
+            evidence: BadgeMergeEvidence::CombinedPatchId,
+            timestamp: 1_800_000_000,
+        }
+    }
+
+    #[test]
+    fn observations_are_validated_and_refuse_unknown_fields() {
+        assert_eq!(observation().malformed(), None);
+        let sha256_head = BadgeMergeObservation {
+            head_sha: "c".repeat(64),
+            ..observation()
+        };
+        assert_eq!(sha256_head.malformed(), None);
+        for bad in [
+            BadgeMergeObservation {
+                repo_fingerprint: "A".repeat(64),
+                ..observation()
+            },
+            BadgeMergeObservation {
+                repo_fingerprint: "a".repeat(63),
+                ..observation()
+            },
+            BadgeMergeObservation {
+                head_sha: "b".repeat(41),
+                ..observation()
+            },
+            BadgeMergeObservation {
+                head_sha: "HEAD".into(),
+                ..observation()
+            },
+            BadgeMergeObservation {
+                pr_number: 0,
+                ..observation()
+            },
+        ] {
+            assert!(bad.malformed().is_some(), "{bad:?}");
+        }
+        let json = serde_json::to_value(BadgeObservationsRequest {
+            observations: vec![observation()],
+        })
+        .expect("json");
+        assert_eq!(
+            json["observations"][0]["evidence"], "combined_patch_id",
+            "{json}"
+        );
+        let mut extra = json.clone();
+        extra["observations"][0]["branch"] = "main".into();
+        assert!(serde_json::from_value::<BadgeObservationsRequest>(extra).is_err());
+        let mut outer = json;
+        outer["remote"] = "origin".into();
+        assert!(serde_json::from_value::<BadgeObservationsRequest>(outer).is_err());
+    }
 }

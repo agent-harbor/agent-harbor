@@ -766,6 +766,15 @@ pub struct ServerConfig {
     /// that names one.
     pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
 
+    /// Where the daemon's periodic badge merge detector delivers the
+    /// session-less merge observations of its user (badge milestone M6,
+    /// [`crate::badge_periodic_merge`]): the server the user's sessions
+    /// upload their recordings to, under the user's credential. A shared
+    /// handle, like [`Self::fleet_upstream`], installed by the daemon
+    /// runtime. Empty by default: the observations reach this server's own
+    /// ledger only.
+    pub badge_observation_delivery: crate::badge_periodic_merge::BadgeObservationDeliverySlot,
+
     /// The Manager LLM and schedule the evaluation scheduler runs with
     /// (`specs/Manager-Agent.md` § The evaluation scheduler). A shared
     /// handle, like [`Self::fleet_upstream`], read when the server starts.
@@ -1195,10 +1204,13 @@ pub struct ServerConfig {
 
     /// `[repository-fetcher]`: the repository state fetcher's settings
     /// (`specs/Repository-State-Fetcher.md` § "Configuration";
-    /// [`crate::repository_fetcher::start_repository_fetcher`]). RSF-M1
-    /// stage 2 runs it with the approved defaults
-    /// ([`ah_repository_fetcher::FetcherConfig::daemon`]: on, 5 minutes
-    /// active, hourly dormant); stage 4 reads the section into it.
+    /// [`crate::repository_fetcher::start_repository_fetcher`]). The default
+    /// is a server's ([`ah_repository_fetcher::FetcherConfig::server`]: on,
+    /// one minute active, hourly dormant, full mirrors), with the section of
+    /// the server's TOML file laid over it ([`Self::load_toml_file`]); the
+    /// per-user daemon replaces it with the daemon's defaults
+    /// ([`ah_repository_fetcher::FetcherConfig::daemon`]: 5 minutes active,
+    /// blob-less mirrors) and the section of the user's own configuration.
     pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
 
     /// `[named-starting-points]`: keep the named starting points of enrolled
@@ -1570,6 +1582,7 @@ impl Default for ServerConfig {
             account_limits_sync: Default::default(),
             account_limits_hub: None,
             fleet_upstream: Default::default(),
+            badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
@@ -1651,7 +1664,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
-            repository_fetcher: ah_repository_fetcher::FetcherConfig::daemon(),
+            repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2465,6 +2478,12 @@ pub struct TomlConfig {
     #[serde(default, rename = "workspace-feed")]
     pub workspace_feed: TomlWorkspaceFeedConfig,
 
+    /// `[repository-fetcher]`: the repository state fetcher
+    /// (`specs/Configuration.md` § "`[repository-fetcher]` Section"), the
+    /// section type the daemon's configuration uses too, unknown keys refused.
+    #[serde(default, rename = "repository-fetcher")]
+    pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
     pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
@@ -3127,6 +3146,34 @@ impl ServerConfig {
                     },
                 )?));
         }
+        // `[repository-fetcher]`: a malformed or out-of-range entry stops the
+        // server rather than being skipped (`specs/Configuration.md`), and a
+        // multi-tenant server refuses `reprobuild-clones`.
+        if let Some(section) = &toml_config.repository_fetcher {
+            let invalid =
+                |error: ah_config_types::repository_fetcher::RepositoryFetcherKeyError| {
+                    ConfigError::InvalidValue {
+                        path: path.to_string(),
+                        key: error.key,
+                        message: error.message,
+                    }
+                };
+            let settings = section.validate().map_err(invalid)?;
+            config.repository_fetcher =
+                crate::repository_fetcher::apply_repository_fetcher_settings(
+                    config.repository_fetcher.clone(),
+                    &settings,
+                )
+                .map_err(invalid)?;
+        }
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: path.to_string(),
+            message,
+        })?;
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
         if let Some(entries) = &toml_config.workspace_feed.fetch_allow {
