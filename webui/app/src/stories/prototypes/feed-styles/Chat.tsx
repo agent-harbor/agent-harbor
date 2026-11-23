@@ -251,9 +251,15 @@ function openable(item: FeedItem): boolean {
   return hasOpenContent(item);
 }
 
-/** `openable`, plus a one-line group member's hidden output / diff (FST-B-18). */
+/** Output lines a work row previews at rest (FST-B-24 keeps their gutter). */
+const REST_LINES = 2;
+
+/** `openable`, plus a one-line group member's hidden output / diff (FST-B-18), or a preview cut at REST_LINES. */
 function canOpen(item: FeedItem, ctx: Ctx): boolean {
   if (openable(item)) return true;
+  if ((item.kind === 'tool' || item.kind === 'command') && item.allLines.length > REST_LINES) {
+    return true;
+  }
   return ctx.oneLine === true && (item.allLines.length > 0 || (item.diff?.lines?.length ?? 0) > 0);
 }
 
@@ -459,11 +465,14 @@ function Output(props: {
   more?: number;
 }) {
   const shown = () => shownLines(props.item, props.ctx.expansion);
-  const lines = () => props.lines ?? shown().lines;
-  const stderr = () => props.stderr ?? shown().stderr;
-  const more = () => props.more ?? shown().more;
   const open = () => props.ctx.expansion.isFull(props.item.id);
-  const canCollapse = () => open() && props.item.moreLines > 0;
+  const given = () => props.lines ?? shown().lines;
+  /** At rest a work row previews ≤ REST_LINES lines; the rest is one "… +N lines" away. */
+  const cut = () => (open() ? 0 : Math.max(0, given().length - REST_LINES));
+  const lines = () => (cut() > 0 ? given().slice(0, REST_LINES) : given());
+  const stderr = () => (props.stderr ?? shown().stderr).slice(0, lines().length);
+  const more = () => (props.more ?? shown().more) + cut();
+  const canCollapse = () => open() && props.item.allLines.length > REST_LINES;
   /**
    * FST-B-24: line numbers at rest AND open, the gutter sized for the full
    * content's last number — a read's own `cat -n` numbers, else 1..N.
@@ -488,10 +497,13 @@ function Output(props: {
           stderr={errs()}
           tone={open() ? 'open' : 'rest'}
           class="cr-code"
+          tail={
+            more() > 0 ? <MoreButton item={props.item} ctx={props.ctx} more={more()} /> : undefined
+          }
         />
-        <Show when={more() > 0 || canCollapse()}>
+        <Show when={canCollapse()}>
           <div class="cr-out-more">
-            <MoreButton item={props.item} ctx={props.ctx} more={more()} />
+            <MoreButton item={props.item} ctx={props.ctx} more={0} />
           </div>
         </Show>
       </div>
@@ -888,27 +900,30 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           {command().split('\n').slice(1).join('\n')}
         </pre>
       </Show>
-      <Show
-        when={output().lines.length > 0}
-        fallback={
-          <Show when={noOutputDetail()}>
-            <Output
-              item={item()}
-              ctx={props.ctx}
-              lines={[noOutputDetail()]}
-              stderr={[false]}
-              more={0}
-            />
-          </Show>
-        }
-      >
-        <Output
-          item={item()}
-          ctx={props.ctx}
-          lines={output().lines}
-          stderr={output().stderr}
-          more={output().more}
-        />
+      {/* PIPE: a stage / pipe panel replaces the entry's output preview while open. */}
+      <Show when={!(pipeLine() && pipePanel.panel())}>
+        <Show
+          when={output().lines.length > 0}
+          fallback={
+            <Show when={noOutputDetail()}>
+              <Output
+                item={item()}
+                ctx={props.ctx}
+                lines={[noOutputDetail()]}
+                stderr={[false]}
+                more={0}
+              />
+            </Show>
+          }
+        >
+          <Output
+            item={item()}
+            ctx={props.ctx}
+            lines={output().lines}
+            stderr={output().stderr}
+            more={output().more}
+          />
+        </Show>
       </Show>
       <Ladder item={item()} ctx={props.ctx} pipeline={false} />
     </div>
@@ -1491,6 +1506,25 @@ export function ChatFeed(props: FeedRendererProps) {
     }
     return { marks, starts };
   });
+  /**
+   * FST-B-12 / FEED-46: one row at a time shows its actions — the innermost
+   * row under the pointer or holding focus marks its OWN rail `data-hot`
+   * (CSS cannot tell a row's own rail from a nested row's).
+   */
+  let hotRow: HTMLElement | null = null;
+  let hot: HTMLElement[] = [];
+  const markHot = (target: EventTarget | null) => {
+    const row = target instanceof Element ? target.closest<HTMLElement>('[data-feed-row]') : null;
+    if (row === hotRow) return;
+    hotRow = row;
+    for (const rail of hot) rail.removeAttribute('data-hot');
+    hot = row
+      ? [...row.querySelectorAll<HTMLElement>('.cr-rail')].filter(
+          r => r.closest('[data-feed-row]') === row,
+        )
+      : [];
+    for (const rail of hot) rail.setAttribute('data-hot', '');
+  };
   const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
   const ctx: Ctx = {
     marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
@@ -1517,7 +1551,14 @@ export function ChatFeed(props: FeedRendererProps) {
     actions,
   };
   return (
-    <div class="cr-feed" data-testid="proto-chat-feed" data-gui-style={guiStyle() ?? 'compact'}>
+    <div
+      class="cr-feed"
+      data-testid="proto-chat-feed"
+      data-gui-style={guiStyle() ?? 'compact'}
+      onPointerOver={event => markHot(event.target)}
+      onPointerLeave={() => markHot(null)}
+      onFocusIn={event => markHot(event.target)}
+    >
       <RowList items={rows()} ctx={ctx} />
       <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
       <toast.Toast />

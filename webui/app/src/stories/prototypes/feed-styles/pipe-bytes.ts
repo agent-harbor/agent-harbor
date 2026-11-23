@@ -106,14 +106,24 @@ export const hex2 = (b: number) => b.toString(16).padStart(2, '0');
 /** The ASCII column's character: printable ASCII as is, anything else `.`. */
 export const asciiOf = (b: number) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.');
 
-/** The hex dump's lines of the first `limit` bytes. */
-export function hexLines(bytes: Uint8Array, limit = PIPE_PREVIEW_BYTES): HexLine[] {
+/** Bytes per hex line: 16 (`hexdump -C`), or 8 when the panel is too narrow for 16. */
+export type HexWidth = 16 | 8;
+
+/** Characters a hex line takes: offset, two groups, the ASCII column (78 at 16, 44 at 8). */
+export const hexLineChars = (perLine: HexWidth) => 14 + 4 * perLine;
+
+/** The hex dump's lines of the first `limit` bytes, `perLine` bytes each. */
+export function hexLines(
+  bytes: Uint8Array,
+  limit = PIPE_PREVIEW_BYTES,
+  perLine: HexWidth = 16,
+): HexLine[] {
   const end = Math.min(bytes.length, limit);
   const out: HexLine[] = [];
-  for (let at = 0; at < end; at += 16) {
+  for (let at = 0; at < end; at += perLine) {
     out.push({
       offset: at.toString(16).padStart(8, '0'),
-      bytes: Array.from(bytes.subarray(at, Math.min(at + 16, end))),
+      bytes: Array.from(bytes.subarray(at, Math.min(at + perLine, end))),
     });
   }
   return out;
@@ -121,23 +131,30 @@ export function hexLines(bytes: Uint8Array, limit = PIPE_PREVIEW_BYTES): HexLine
 
 /**
  * One hex line as text, `hexdump -C`'s layout:
- * `00000000  7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|`.
- * A short last line keeps the ASCII column aligned.
+ * `00000000  7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|`;
+ * at 8 bytes a line, two groups of 4. A short last line keeps the ASCII
+ * column aligned.
  */
-export function formatHexLine(line: HexLine): string {
+export function formatHexLine(line: HexLine, perLine: HexWidth = 16): string {
   const cells: string[] = [];
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < perLine; i++) {
     const b = line.bytes[i];
     cells.push(b === undefined ? '  ' : hex2(b));
   }
-  const left = cells.slice(0, 8).join(' ');
-  const right = cells.slice(8).join(' ');
+  const left = cells.slice(0, perLine / 2).join(' ');
+  const right = cells.slice(perLine / 2).join(' ');
   return `${line.offset}  ${left}  ${right}  |${line.bytes.map(asciiOf).join('')}|`;
 }
 
 /** A whole dump as text (Copy, tests). */
-export function hexDump(bytes: Uint8Array, limit = PIPE_PREVIEW_BYTES): string {
-  return hexLines(bytes, limit).map(formatHexLine).join('\n');
+export function hexDump(
+  bytes: Uint8Array,
+  limit = PIPE_PREVIEW_BYTES,
+  perLine: HexWidth = 16,
+): string {
+  return hexLines(bytes, limit, perLine)
+    .map(line => formatHexLine(line, perLine))
+    .join('\n');
 }
 
 /** The text's lines, whole lines up to `limit` raw bytes (at least one line), SGR removed. */
@@ -163,9 +180,13 @@ function textView(bytes: Uint8Array, limit: number): TextView {
 }
 
 /** What a pipe's panel shows (FST-B-22). */
-export function pipeView(bytes: Uint8Array, limit = PIPE_PREVIEW_BYTES): PipeView {
+export function pipeView(
+  bytes: Uint8Array,
+  limit = PIPE_PREVIEW_BYTES,
+  perLine: HexWidth = 16,
+): PipeView {
   if (isTextBytes(bytes)) return textView(bytes, limit);
-  const lines = hexLines(bytes, limit);
+  const lines = hexLines(bytes, limit, perLine);
   return { kind: 'binary', lines, moreBytes: Math.max(0, bytes.length - limit) };
 }
 

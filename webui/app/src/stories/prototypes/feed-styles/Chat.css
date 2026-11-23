@@ -91,6 +91,8 @@
 /* ---- The feed ------------------------------------------------------------ */
 
 .cr-feed {
+  /* The tail of a clipped preview fades into the feed's own surface. */
+  --cl-tail-bg: var(--surface-section);
   display: flex;
   flex-direction: column;
   /*
@@ -255,30 +257,49 @@
   justify-content: center;
 }
 
-/* FST-31 / §6: the ring at ≥ 3:1, so the small tier's dashes read (FEED-15). */
-.cr-mark [data-testid='proto-model-mark'] {
-  border-color: color-mix(
-    in oklch,
-    var(--cr-author, var(--author-agent)) 78%,
-    transparent
-  ) !important;
-}
-.cr-mark [data-testid='proto-model-mark'][data-tier='large'] {
-  box-shadow:
-    0 0 0 1px var(--surface-page),
-    0 0 0 2px color-mix(in oklch, var(--cr-author, var(--author-agent)) 78%, transparent) !important;
-}
-.cr-mark [data-testid='proto-model-mark'][data-tier='small'] {
-  border-width: 1.5px !important;
-}
-
-/* Two initials need 20 px (FST-31). */
+/*
+ * Avatars (FST-31, R4 iteration 2): 20 px, a tinted fill and a 1.5 px ring
+ * in the author colour at full strength (every --author-* is ≥ 4.8:1 on
+ * --surface-page in both themes, so the ring is ≥ 3:1); the model tier
+ * keeps its ring style (double large, solid standard, dashed small).
+ */
+.cr-mark [data-testid='proto-model-mark'],
 .cr-mark [data-testid='proto-person-mark'] {
+  box-sizing: border-box !important;
   width: 20px !important;
   height: 20px !important;
   min-width: 20px !important;
+  border-width: 1.5px !important;
+  border-color: var(--cr-author, var(--author-agent)) !important;
+  background: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 16%,
+    var(--surface-page)
+  ) !important;
+}
+
+.cr-mark [data-testid='proto-model-mark'] {
+  color: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 70%,
+    var(--text-primary)
+  ) !important;
+}
+
+.cr-mark [data-testid='proto-model-mark'] svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cr-mark [data-testid='proto-model-mark'][data-tier='large'] {
+  box-shadow:
+    0 0 0 1.5px var(--surface-page),
+    0 0 0 3px var(--cr-author, var(--author-agent)) !important;
+}
+
+.cr-mark [data-testid='proto-person-mark'] {
   letter-spacing: -0.02em !important;
-  border-color: color-mix(in oklch, var(--cr-author) 55%, transparent) !important;
+  color: var(--cr-author) !important;
 }
 
 /* ---- Prose (agent turns, FST-B-2) ---------------------------------------- */
@@ -1050,35 +1071,47 @@ button.cr-divider-label:hover {
   flex-shrink: 0;
 }
 
-/* ---- Hover / focus actions (FST-B-12, FEED-46): a quiet pill left of the time. */
-
+/*
+ * Hover / focus actions (FST-B-12, FEED-46): they take the TIME SLOT of the
+ * one row under the pointer or holding focus (`data-hot` on that row's own
+ * rail, set by ChatFeed), so they never cover metadata or prose and nothing
+ * moves; the time returns when the row is left (it is also in the RAW LLM
+ * button's tooltip).
+ */
 .cr-actions {
   position: absolute;
-  right: calc(100% + 4px);
+  right: 28px;
   top: 0;
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 0;
+  justify-content: flex-end;
+  width: 48px;
   height: 24px;
-  padding: 0 1px;
-  border-radius: 6px;
-  background: var(--surface-popup);
-  box-shadow: 0 0 0 1px var(--border-popup);
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--fd-fade) ease-out;
 }
 
-[data-feed-row]:hover > * .cr-actions,
-[data-feed-row]:focus-within > * .cr-actions {
+.cr-rail[data-hot] > .cr-actions {
   opacity: 1;
   pointer-events: auto;
 }
 
-[data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .cr-actions {
+/*
+ * Times follow the same one-row rule: shown on the hot row's own rails
+ * (and always on the newest), hidden where the actions take the slot.
+ */
+[data-feed-style='chat'] .cr-feed .fd-time:not([data-newest]) {
   opacity: 0;
-  pointer-events: none;
+}
+
+[data-feed-style='chat'] .cr-feed .cr-rail[data-hot] > .cr-time .fd-time {
+  opacity: 1;
+}
+
+[data-feed-style='chat'] .cr-feed .cr-rail[data-hot]:has(> .cr-actions) > .cr-time .fd-time {
+  opacity: 0;
 }
 
 .cr-action {
@@ -1187,18 +1220,25 @@ button.cr-divider-label:hover {
 
 /* ---- Executive (FST-B-19): the turn summary, then one quiet row ---------- */
 
+/* The summary: its own quiet surface on the agent's rail (FST-B-19). */
 .cr-exec-body {
-  padding: 8px 12px 4px;
-  margin-left: -12px;
-  border-left: 2px solid color-mix(in oklch, var(--brand-primary) 45%, transparent);
-  padding-left: 10px;
-  margin-left: 0;
+  padding: 10px 14px 10px 12px;
+  border-left: 2px solid color-mix(in oklch, var(--author-agent) 70%, transparent);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in oklch, var(--author-agent) 6%, transparent);
+}
+
+/* The avatar on the heading's first line (17 px / 24 px, 10 px in). */
+.cr-exec .cr-rail[data-at='prose'] {
+  margin-top: 10px;
 }
 
 .cr[data-executive] .cr-prose--exec .ah-markdown > h3 {
-  margin-top: 0;
-  font-size: 15px;
-  font-weight: 650;
+  margin: 0 0 4px;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
   color: var(--text-heading);
 }
 
@@ -1206,6 +1246,19 @@ button.cr-divider-label:hover {
   color: var(--brand-primary);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+/* "Open the turn in RAW LLM": a quiet secondary link, underlined on hover. */
+.cr-prose--exec .ah-markdown a[href='#raw-llm'] {
+  font-size: 13px;
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.cr-prose--exec .ah-markdown a[href='#raw-llm']:hover,
+.cr-prose--exec .ah-markdown a[href='#raw-llm']:focus-visible {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .cr-prose--exec .ah-markdown table {
@@ -1299,11 +1352,14 @@ button.cr-divider-label:hover {
   transform: rotate(90deg);
 }
 
+/* The opened turn: indented under a rail, so where it ends is plain. */
 .cr-exec-entries {
   display: flex;
   flex-direction: column;
-  margin-top: 4px;
-  padding-top: 4px;
+  margin: 4px 0 8px 9px;
+  padding: 4px 0 4px 13px;
+  border-left: 2px solid var(--cr-guide);
+  border-bottom-left-radius: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {

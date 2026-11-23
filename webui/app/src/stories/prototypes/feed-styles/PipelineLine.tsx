@@ -44,8 +44,10 @@ import {
   estimateTokens,
   formatPipeBytes,
   hex2,
+  hexLineChars,
   pipeView,
   type HexLine,
+  type HexWidth,
 } from './pipe-bytes';
 import './pipeline-line.css';
 
@@ -110,27 +112,34 @@ function pipeBytesAfter(stages: readonly FeedPipelineStage[], i: number): number
   return stage.stdout ? stage.stdout.length : stage.outputBytes;
 }
 
-/** The overall result in words, on the line (FEED-1, FEED-23); '' when all is well. */
+export type NoteTone = 'fail' | 'muted' | 'running';
+
+/**
+ * The overall result in words, on the line (FEED-1, FEED-23), each part in
+ * its own tone: failures in the error colour (as a group's "1 failed"),
+ * "not run" in muted secondary text, "running" in the accent; [] when all
+ * is well.
+ */
 export function pipelineNote(
   item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
-): { text: string; tone: 'fail' | 'warn' | 'running' } | null {
+): { text: string; tone: NoteTone }[] {
   const pipeline = item.pipeline;
-  if (!pipeline) return null;
-  const parts: string[] = [];
+  if (!pipeline) return [];
+  const parts: { text: string; tone: NoteTone }[] = [];
   const failed = pipeline.stages.flatMap((stage, i) => (stage.status === 'failure' ? [i] : []));
   const skipped = pipeline.stages.flatMap((stage, i) => (stage.status === 'skipped' ? [i] : []));
   const last = pipeline.stages.length - 1;
   const running = item.state === 'running' || pipeline.stages.some(s => s.status === 'running');
   for (const i of failed)
-    if (i !== last || item.exitCode === undefined) parts.push(`stage ${i + 1} failed`);
-  if (skipped.length === 1) parts.push(`stage ${skipped[0]! + 1} not run`);
-  else if (skipped.length > 1) parts.push(`${skipped.length} stages not run`);
-  if (running) parts.push('running');
-  else if (item.exitCode !== undefined && item.exitCode !== 0) parts.push(`exit ${item.exitCode}`);
-  if (!parts.length) return null;
-  const tone =
-    item.exitCode !== undefined && item.exitCode !== 0 ? 'fail' : running ? 'running' : 'warn';
-  return { text: parts.join(' · '), tone };
+    if (i !== last || item.exitCode === undefined)
+      parts.push({ text: `stage ${i + 1} failed`, tone: 'fail' });
+  if (skipped.length === 1) parts.push({ text: `stage ${skipped[0]! + 1} not run`, tone: 'muted' });
+  else if (skipped.length > 1)
+    parts.push({ text: `${skipped.length} stages not run`, tone: 'muted' });
+  if (running) parts.push({ text: 'running', tone: 'running' });
+  else if (item.exitCode !== undefined && item.exitCode !== 0)
+    parts.push({ text: `exit ${item.exitCode}`, tone: 'fail' });
+  return parts;
 }
 
 const formatMs = (ms: number) =>
@@ -219,15 +228,32 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
     const el = root;
     const head = el?.parentElement;
     if (!el || !head || getComputedStyle(head).display !== 'flex') return;
+    /**
+     * Reserve only what the cells after the line SHOW: the right-aligned
+     * detail's own text, not its fixed-width box (pipeline-line.css moves the
+     * disclosure next to the time), so the line keeps to one row whenever it
+     * fits the column minus that meta.
+     */
     const measure = () => {
       const gap = parseFloat(getComputedStyle(head).columnGap) || 0;
-      let reserve = 0;
+      const right = head.getBoundingClientRect().right;
+      let left = right;
       for (let next = el.nextElementSibling; next; next = next.nextElementSibling) {
-        const box = (next as HTMLElement).getBoundingClientRect();
         if (getComputedStyle(next).display === 'none') continue;
-        reserve += box.width + gap;
+        const boxes = next.classList.contains('cr-detail')
+          ? [...next.children].map(child => child.getBoundingClientRect())
+          : [next.getBoundingClientRect()];
+        for (const box of boxes) if (box.width > 0) left = Math.min(left, box.left);
       }
+      const reserve = left < right ? right - left + gap : 0;
       el.style.setProperty('--pl-reserve', `${Math.ceil(reserve)}px`);
+      // The cells' full boxes: how far the line's box runs under them.
+      let overlap = 0;
+      for (let next = el.nextElementSibling; next; next = next.nextElementSibling) {
+        if (getComputedStyle(next).display === 'none') continue;
+        overlap += next.getBoundingClientRect().width + gap;
+      }
+      el.style.setProperty('--pl-overlap', `${Math.ceil(overlap)}px`);
     };
     const observer = new ResizeObserver(measure);
     const watch = () => {
@@ -239,7 +265,7 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
     };
     // The disclosure and the hover actions come and go: re-watch the header's cells.
     const cells = new MutationObserver(watch);
-    cells.observe(head, { childList: true });
+    cells.observe(head, { childList: true, subtree: true, characterData: true });
     watch();
     onCleanup(() => {
       observer.disconnect();
@@ -337,18 +363,27 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
           );
         }}
       </For>
-      <Show when={note()}>
-        {n => (
-          <>
-            {' '}
-            <span class="pl-note" data-tone={n().tone}>
-              <Show when={n().tone === 'running'}>
-                <span class="pl-note-dot" aria-hidden="true" />
-              </Show>
-              {n().text}
-            </span>
-          </>
-        )}
+      <Show when={note().length}>
+        {' '}
+        <span class="pl-note">
+          <For each={note()}>
+            {(part, k) => (
+              <>
+                <Show when={k() > 0}>
+                  <span class="pl-note-sep" aria-hidden="true">
+                    ·
+                  </span>
+                </Show>
+                <span class="pl-note-part" data-tone={part.tone}>
+                  <Show when={part.tone === 'running'}>
+                    <span class="pl-note-dot" aria-hidden="true" />
+                  </Show>
+                  {part.text}
+                </span>
+              </>
+            )}
+          </For>
+        </span>
       </Show>
     </div>
   );
@@ -358,14 +393,14 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
 // Panels
 // =============================================================================
 
-function HexRow(props: { line: HexLine }) {
+function HexRow(props: { line: HexLine; perLine: HexWidth }) {
   const cls = (b: number) =>
     b === 0 ? 'pl-hx-0' : b >= 0x20 && b < 0x7f ? 'pl-hx-p' : b < 0x80 ? 'pl-hx-c' : 'pl-hx-h';
   const cells = () => {
     const out: JSX.Element[] = [];
-    for (let k = 0; k < 16; k++) {
+    for (let k = 0; k < props.perLine; k++) {
       const b = props.line.bytes[k];
-      if (k === 8) out.push(' ');
+      if (k === props.perLine / 2) out.push(' ');
       out.push(k === 0 ? '' : ' ');
       out.push(b === undefined ? '  ' : <span class={cls(b)}>{hex2(b)}</span>);
     }
@@ -389,7 +424,29 @@ function HexRow(props: { line: HexLine }) {
 /** Bytes as text (line numbers) or a hex dump, the first 4 KiB, then "… N more bytes". */
 function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
   const [all, setAll] = createSignal(false);
-  const view = createMemo(() => pipeView(props.bytes, all() ? Infinity : PIPE_PREVIEW_BYTES));
+  /** 16 bytes a line when the panel fits `hexdump -C`'s 78 columns, else 8 (FST-B-22). */
+  const [perLine, setPerLine] = createSignal<HexWidth>(16);
+  let box: HTMLDivElement | undefined;
+  onMount(() => {
+    if (!box) return;
+    const fit = () => {
+      const probe = document.createElement('span');
+      probe.textContent = '0'.repeat(10);
+      probe.className = 'pl-hex-probe';
+      box!.appendChild(probe);
+      const ch = probe.getBoundingClientRect().width / 10 || 7.5;
+      probe.remove();
+      const room = box!.clientWidth - 24; // the scroller's inline padding
+      setPerLine(room >= hexLineChars(16) * ch ? 16 : 8);
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(box);
+    fit();
+    onCleanup(() => observer.disconnect());
+  });
+  const view = createMemo(() =>
+    pipeView(props.bytes, all() ? Infinity : PIPE_PREVIEW_BYTES, perLine()),
+  );
   const errs = () => (props.stderr ? props.stderr.replace(/\n$/, '').split('\n') : []);
   const text = () => {
     const v = view();
@@ -401,7 +458,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
   };
   const lines = () => [...errs(), ...(props.bytes.length ? (text()?.lines ?? []) : [])];
   return (
-    <>
+    <div class="pl-bytes-box" ref={box}>
       <Show when={text() || errs().length}>
         <Show when={lines().length} fallback={<div class="pl-empty">No output.</div>}>
           <CodeLines
@@ -416,7 +473,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
       <Show when={hex().length}>
         <div class="pl-hex" data-hex-dump="" role="group" aria-label="Hex dump">
           <div class="pl-hex-scroll" tabindex={0}>
-            <For each={hex()}>{line => <HexRow line={line} />}</For>
+            <For each={hex()}>{line => <HexRow line={line} perLine={perLine()} />}</For>
           </div>
         </div>
       </Show>
@@ -430,7 +487,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
           </button>
         </div>
       </Show>
-    </>
+    </div>
   );
 }
 
@@ -555,14 +612,6 @@ export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
           <Show when={stage()}>
             <div
               class="pl-panel"
-              ref={el =>
-                onMount(() =>
-                  el.style.setProperty(
-                    '--pl-notch',
-                    `${Math.round(key.x - el.getBoundingClientRect().left)}px`,
-                  ),
-                )
-              }
               data-pipe-panel={key.kind}
               data-index={key.index}
               role="region"

@@ -215,7 +215,8 @@ _Check:_ line says.
   that pipe: as text (with line numbers) when they decode as UTF-8 with no
   control characters other than tab, newline, carriage return and ANSI
   colour sequences; otherwise as a hex dump — offset (8 hex digits), 16
-  bytes per line in two groups of 8, and an ASCII column with `.` for
+  bytes per line in two groups of 8 (8 bytes per line when the panel is
+  narrower than that layout, so nothing scrolls), and an ASCII column with `.` for
   non-printable bytes — in the code font. Long contents show their first
   4 KiB (256 hex lines) and "… N more bytes" with Open full output.
   _Check:_ the `binary` capture shows a hex dump with offsets and the

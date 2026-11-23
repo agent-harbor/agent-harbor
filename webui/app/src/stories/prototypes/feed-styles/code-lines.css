@@ -3,10 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * CodeLines (FST-B-24): a fixed gutter (stderr mark + line number, width
- * from --cl-digits in ch) at rest and open; horizontal scroll inside.
+ * from --cl-digits in ch; a diff sign) at rest and open, beside a text
+ * column that scrolls sideways; a fade on a clipped edge. Every line is
+ * 18 px, so the gutter and the text stay in step.
  */
 
 .cl {
+  position: relative;
+  display: flex;
   min-width: 0;
   max-width: 100%;
   font-family: var(--font-jetbrains-mono);
@@ -15,21 +19,16 @@
   color: var(--text-primary);
 }
 
-.cl-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: thin;
+.cl-gutter {
+  flex-shrink: 0;
+  user-select: none;
 }
 
-.cl-scroll:focus-visible {
-  outline: 2px solid var(--border-focus, var(--accent-primary));
-  outline-offset: 1px;
-}
-
+.cl-g,
 .cl-line {
   display: flex;
-  width: max-content;
-  min-width: 100%;
+  height: 18px;
+  white-space: pre;
 }
 
 .cl-mark {
@@ -38,7 +37,6 @@
   color: var(--status-error);
   font-weight: 700;
   text-align: center;
-  user-select: none;
 }
 
 .cl-ln {
@@ -49,7 +47,31 @@
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
-  user-select: none;
+}
+
+.cl-sign {
+  width: 2ch;
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.cl-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.cl-scroll:focus-visible {
+  outline: 2px solid var(--border-focus, var(--brand-primary));
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.cl-body {
+  width: max-content;
+  min-width: 100%;
 }
 
 .cl-text {
@@ -57,6 +79,26 @@
   tab-size: 4;
 }
 
+/* "More this way": a 32 px fade on a clipped edge (alpha only; no colour). */
+.cl[data-fade-right] .cl-scroll {
+  mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
+}
+
+.cl[data-fade-left] .cl-scroll {
+  mask-image: linear-gradient(to right, transparent, black 32px);
+}
+
+.cl[data-fade-left][data-fade-right] .cl-scroll {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 32px,
+    black calc(100% - 32px),
+    transparent
+  );
+}
+
+.cl-g[data-stderr],
 .cl-line[data-stderr] {
   background: color-mix(in oklch, var(--status-error) 7%, transparent);
 }
@@ -65,19 +107,26 @@
   color: var(--status-error);
 }
 
-.cl-sign {
-  width: 2ch;
-  flex-shrink: 0;
-  text-align: center;
-  user-select: none;
-}
-
+.cl-g[data-type='+'],
 .cl-line[data-type='+'] {
   background: var(--proto-diff-add-bg, color-mix(in oklch, var(--status-success) 10%, transparent));
   color: var(--proto-diff-add-fg, var(--status-success));
 }
 
+.cl-g[data-type='-'],
 .cl-line[data-type='-'] {
   background: var(--proto-diff-del-bg, color-mix(in oklch, var(--status-error) 10%, transparent));
   color: var(--proto-diff-del-fg, var(--status-error));
+}
+
+/* The tail ("… +7 lines") on the last line's right end. */
+.cl-tail {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding-left: 24px;
+  background: linear-gradient(to right, transparent, var(--cl-tail-bg, var(--surface-page)) 20px);
 }

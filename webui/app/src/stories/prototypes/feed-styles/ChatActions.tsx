@@ -81,7 +81,7 @@ export function RowActions(props: { item: FeedItem; api: ChatActionsApi; class?:
             class="cr-action"
             data-fd-raw-llm={id()}
             aria-label={`Open in RAW LLM (exchange ${id()})`}
-            title="Open in RAW LLM"
+            title={`Open in RAW LLM${props.item.timeLabel ? ` · ${props.item.timeLabel}` : ''}`}
             onClick={event => {
               event.stopPropagation();
               props.api.openExchange(id());

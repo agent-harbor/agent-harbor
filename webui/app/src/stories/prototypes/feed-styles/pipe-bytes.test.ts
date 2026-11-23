@@ -48,6 +48,14 @@ describe('hex dump', () => {
     ]);
   });
 
+  it('falls back to 8 bytes a line in two groups of 4, offsets still correct', () => {
+    const bytes = new Uint8Array([...'ABCDEFGHIJ'].map(c => c.charCodeAt(0)));
+    expect(hexDump(bytes, 4096, 8).split('\n')).toEqual([
+      '00000000  41 42 43 44  45 46 47 48  |ABCDEFGH|',
+      '00000008  49 4a                     |IJ|',
+    ]);
+  });
+
   it('shows the first 4 KiB and counts the rest', () => {
     const bytes = new Uint8Array(5000);
     const view = pipeView(bytes);
