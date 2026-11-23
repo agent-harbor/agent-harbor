@@ -2024,6 +2024,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             breakage_reports: breakage_reports.clone(),
             fleet_upstream: fleet_upstream.clone(),
             badge_observation_delivery: badge_observation_delivery.clone(),
+            // RSF-M1 stage 4: the `[repository-fetcher]` section of the user's
+            // own configuration (system, managed and user files only), over
+            // the daemon's defaults on a device daemon (5 minutes active,
+            // blob-less mirrors) and a server's for `ah server start`
+            // (`specs/Repository-State-Fetcher.md` § "Configuration"). The
+            // device daemon is the process that runs the account limits
+            // scheduler, as for the breakage-report outbox above.
+            repository_fetcher: crate::repository_fetcher_config::configured_fetcher_config(
+                if account_limits_scheduler {
+                    ah_repository_fetcher::FetcherConfig::daemon()
+                } else {
+                    ah_repository_fetcher::FetcherConfig::server()
+                },
+            ),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

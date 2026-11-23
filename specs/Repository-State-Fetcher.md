@@ -1,19 +1,20 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-23
 ---
 
 # Repository State Fetcher
 
 <!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO -->
 
-> **Status:** ◐ In progress. RSF-M1 stages 1 to 3 (the fetcher crate,
+> **Status:** ◐ In progress. RSF-M1 stages 1 to 4 (the fetcher crate,
 > daemon-owned mirrors, rounds and the model store; the repository set, the
 > scheduler with its server dependency task and the finalization nudge,
 > interests, retained commits and the consumer API; the Reprobuild
-> clone-cache mode) are implemented; reading the configuration keys and the
-> surfaces are not yet. The design is approved
+> clone-cache mode; the configuration keys and `ah workspace repos`) are
+> implemented, stage 4's tests written but not yet run; RSF-M2 is not. The
+> design is approved
 > 2026-11-19 by operator (relayed by fm-mgr), together with the pluggable
 > mirror location (§ "Where it fetches") and the decisions on the badge merge
 > target, session-less merge observations, the daemon's SSH agent and
@@ -46,8 +47,8 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | ----------------------------------------------------------- | ------ | --------------------------------- |
 | Fetcher crate, daemon-owned mirrors, model store, scheduler | ✓      | RSF-M1 (stages 1, 2)              |
 | Reprobuild clone-cache mirror location                      | ✓      | RSF-M1 (stage 3)                  |
-| `[repository-fetcher]` configuration                        | ☐      | RSF-M1                            |
-| `ah workspace repos` remote state                           | ☐      | RSF-M1                            |
+| `[repository-fetcher]` configuration                        | ✓      | RSF-M1 (stage 4)                  |
+| `ah workspace repos` remote state                           | ✓      | RSF-M1 (stage 4)                  |
 | Workspace feed commit producer as a consumer                | ☐      | RSF-M2                            |
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ☐      | RSF-M2                            |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
@@ -691,11 +692,48 @@ fetching is **on by default**, every **5 minutes** for active remotes and
 **hourly** for dormant ones. On the daemon this fetches the user's private
 repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
-current one minute. Until RSF-M1 stage 4 reads the keys (amended in RSF-M1
-stage 2, pending operator review), the server runs the fetcher with a typed
-configuration holding the daemon's defaults (`FetcherConfig::daemon`; the
-server's are `FetcherConfig::server`, which stage 4 selects); the workspace
-feed's own sweep keeps its one minute until RSF-M2.
+current one minute. The workspace feed's own sweep keeps its one minute until
+RSF-M2.
+
+As implemented (amended in RSF-M1 stage 4, pending operator review):
+
+- **Defaults by process.** A key the section does not set keeps the built-in
+  default of the process that reads it: the daemon's (`FetcherConfig::daemon`:
+  5 minutes, blob-less mirrors) on a device daemon (`ah daemon serve` and the
+  auto-daemonization target, the processes that run the account limits
+  scheduler), a server's (`FetcherConfig::server`: one minute, full mirrors)
+  on `ah-rest-server` and `ah server start`.
+- **Where the daemon reads it.** The daemon reads the section only from the
+  system file, the account's managed file and the user's own file. A value
+  in any other layer (a repository's `.agents/config.toml`, a workspace file
+  even at its enrolled revision, a database layer, the environment, the
+  command line) is ignored and logged with its scope, because the daemon is a
+  machine-wide background job whose configuration would otherwise depend on
+  the directory it happened to be started from. Every key is also a
+  `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
+  reports a repository's (or an un-enrolled workspace file's) value as
+  ignored.
+- **Ranges.** Durations are strings in the configuration duration syntax
+  (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
+  zero interval would fetch at every pass, a zero timeout kill every round, a
+  zero retention delete a mirror as soon as its remote left the set);
+  `max-concurrent` and `max-per-host` are at least 1; every `exclude` entry is
+  a non-empty glob that compiles; `reprobuild-clones-root` is an absolute
+  path, so its meaning does not depend on the daemon's working directory.
+- **A refused value.** The REST server refuses to start, naming the key. The
+  daemon, which serves much more than the fetcher, keeps running with the
+  fetcher off and logs the key: running the fetcher on defaults the user
+  overrode could fetch what they excluded. `ah workspace repos` then shows the
+  model as not being refreshed. As amended in the RSF-M1 stage 4 review
+  (pending operator review): a system, managed or user file that does not
+  load at all (a TOML or schema error anywhere in it, or an unreadable file)
+  is refused the same way, since the loader drops the whole file, its
+  `exclude` with it; and the daemon reads the host configuration (no
+  workspace or repository detected from its working directory), so a pin in
+  a workspace or database layer cannot mask the user's own value.
+- **Rule 9's refusal** (§ "Reprobuild clone-cache mode") is checked when a
+  server's TOML file is loaded and again at boot, so it also covers a
+  configuration that reached the server otherwise (`ah server start`).
 
 ## The published model
 
@@ -817,7 +855,17 @@ when its receiver lags. This keeps the fetcher free of per-consumer cursors.
 
 Surfaces: `ah workspace repos` ([Workspaces.md](Workspaces.md#ah-workspace-repos))
 gains each repository's remote state (default branch and tip, `confirmed_at`,
-state and error); `--format json` carries the same fields.
+state and error); `--format json` carries the same fields. As implemented
+(amended in RSF-M1 stage 4, pending operator review): each remote of the
+report has a `fetcher` object with `state`, `error`, `default_branch`,
+`default_tip`, `confirmed_at`, `last_attempt_at`, `next_due_at`, `tier` and
+`refreshing` (false when the configuration has background fetching off or
+refused), `null` when the fetcher has no model of the remote; the command reads
+the daemon's database read-only and identifies each checkout remote as a round
+does (the canonical form of the URL Git fetches, § "Terms"), so a remote the
+fetcher models through another checkout is shown too, preferring the
+organization whose checkout mapping names this checkout; and every remote URL
+it prints, the existing `url` field included, has its user info removed.
 
 ## Consumers
 
@@ -991,18 +1039,26 @@ touches it.
 
 ## Implementation
 
-◐ In progress (RSF-M1 stages 1 to 3 of 4). Crate `crates/ah-repository-fetcher` (the
+◐ In progress (RSF-M1 stages 1 to 4; RSF-M2 not started). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned
 and Reprobuild-pool (`reprobuild.rs`, stage 3) implementations; `set.rs`,
 `scheduler.rs`, `reader.rs`, `keeps.rs` and `config.rs` of stage 2; the
-typed `mirror-location` choice in `FetcherConfig`, which stage 4 fills from
-the keys), the store in `ah-local-db`
+typed `mirror-location` choice in `FetcherConfig`), the store in `ah-local-db`
 (`repository_fetcher.rs`), wiring in `ah-rest-server`
 (`repository_fetcher.rs`: the set's sources and the start; `server.rs`
 dependency task `REPOSITORY_FETCHER`; the finalization nudge in
-`session_git::record_session`). The canonicalization lives in the
+`session_git::record_session`; stage 4's
+`apply_repository_fetcher_settings` and the multi-tenant refusal
+`check_repository_fetcher_deployment`, used by the TOML loader in
+`config.rs` and at boot in `server.rs`). The configuration (stage 4): the
+section type, its validation and the daemon's reader in
+`ah-config-types/src/repository_fetcher.rs`, the fourteen `TrustedScopesOnly`
+keys in `policy_floor.rs`, the schema in `config-core` (`schema.rs`,
+`build.rs`, `specs/config.schema.expected.json`), and the daemon's use in
+`ah-cli/src/repository_fetcher_config.rs` and `daemon/runtime.rs`; the
+surface in `ah-cli/src/workspace_cmd.rs` (`run_repos`). The canonicalization lives in the
 std-only crate `ah-git-remote-identity` (re-exported by
 `ah-badge-attribution`), and the outbound address policy moved from
 `ah-rest-server` to the std-only crate `ah-outbound-address` (re-exported as

@@ -331,6 +331,14 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // RSF-M1 stage 4: a multi-tenant server refuses to start with
+        // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
+        // the configuration reached it (its TOML file refuses it on load).
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).

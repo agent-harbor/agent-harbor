@@ -19,7 +19,12 @@
 //!   single-tenant server (the per-user daemon included) and binds session
 //!   finalization to it ([`SessionRepositoryNudge`]): when a session ends,
 //!   the remotes of its repositories are nudged, so the model catches the
-//!   push the session just made (§ "Nudges").
+//!   push the session just made (§ "Nudges");
+//! * [`apply_repository_fetcher_settings`], where the `[repository-fetcher]`
+//!   keys reach a [`FetcherConfig`] (from the server's TOML file, and from the
+//!   daemon's own configuration), and
+//!   [`check_repository_fetcher_deployment`], the multi-tenant server's
+//!   refusal of `mirror-location = "reprobuild-clones"` (RSF-M1 stage 4).
 //!
 //! A multi-tenant server does not run it yet: its `NetworkOnly` mode, with
 //! the workspace feed's anonymous, vetted and pinned fetches, is RSF-M2. The
@@ -42,11 +47,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use ah_config_types::repository_fetcher::{
+    FetcherFilter, FetcherMirrorLocation, RepositoryFetcherKeyError, RepositoryFetcherSettings,
+};
 use ah_local_db::{Database, RepositoryFetcherStore};
 use ah_project_materializer::PreparerDirs;
 use ah_repository_fetcher::{
-    CheckoutCandidate, EnrolledRepository, FetcherConfig, FetcherService, RepositoryFetcher,
-    RepositorySetSource, SetInputs,
+    CheckoutCandidate, EnrolledRepository, Exclusions, FetcherConfig, FetcherService, MirrorFilter,
+    MirrorLocationChoice, RepositoryFetcher, RepositorySetSource, SetInputs,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -235,6 +243,125 @@ impl RepositorySetSource for ServerRepositorySet {
                 .unwrap_or_default(),
         )
     }
+}
+
+/// `config` with the `[repository-fetcher]` keys `settings` sets laid over
+/// it (`specs/Configuration.md` § "`[repository-fetcher]` Section"): a key
+/// the section does not set keeps `config`'s value, which is the reader's
+/// built-in default ([`FetcherConfig::daemon`] for the daemon,
+/// [`FetcherConfig::server`] for a server). The one place both the server's
+/// TOML file and the daemon's `ah` configuration reach a [`FetcherConfig`],
+/// so the two cannot read the section differently.
+///
+/// `exclude` patterns are compiled here, as the scheduler compiles them, so
+/// a malformed glob is refused where it is written instead of stopping the
+/// fetcher at start. Every other range is checked by
+/// [`RepositoryFetcherConfig::validate`](ah_config_types::repository_fetcher::RepositoryFetcherConfig::validate),
+/// which produced `settings`.
+pub fn apply_repository_fetcher_settings(
+    mut config: FetcherConfig,
+    settings: &RepositoryFetcherSettings,
+) -> Result<FetcherConfig, RepositoryFetcherKeyError> {
+    if let Some(enabled) = settings.enabled {
+        config.enabled = enabled;
+    }
+    if let Some(interval) = settings.interval {
+        config.interval = interval;
+    }
+    if let Some(dormant_interval) = settings.dormant_interval {
+        config.dormant_interval = dormant_interval;
+    }
+    if let Some(active_window) = settings.active_window {
+        config.active_window = active_window;
+    }
+    if let Some(max_concurrent) = settings.max_concurrent {
+        config.max_concurrent = usize::try_from(max_concurrent).unwrap_or(usize::MAX);
+    }
+    if let Some(max_per_host) = settings.max_per_host {
+        config.max_per_host = usize::try_from(max_per_host).unwrap_or(usize::MAX);
+    }
+    if let Some(probe_timeout) = settings.probe_timeout {
+        config.probe_timeout = probe_timeout;
+    }
+    if let Some(fetch_timeout) = settings.fetch_timeout {
+        config.fetch_timeout = fetch_timeout;
+    }
+    if let Some(max_backoff) = settings.max_backoff {
+        config.max_backoff = max_backoff;
+    }
+    if let Some(filter) = settings.filter {
+        config.filter = match filter {
+            FetcherFilter::BlobNone => MirrorFilter::BlobNone,
+            FetcherFilter::None => MirrorFilter::None,
+        };
+    }
+    if let Some(exclude) = &settings.exclude {
+        // `~/` expands to the daemon's home when the scheduler starts; any
+        // absolute directory stands in for it here, since only the glob
+        // syntax is checked.
+        Exclusions::new(exclude, Some(Path::new("/"))).map_err(|error| {
+            RepositoryFetcherKeyError {
+                key: "repository-fetcher.exclude".to_string(),
+                message: format!("{error:#}"),
+            }
+        })?;
+        config.exclude = exclude.clone();
+    }
+    if let Some(mirror_retention) = settings.mirror_retention {
+        config.mirror_retention = mirror_retention;
+    }
+    // `reprobuild-clones-root` means something only with
+    // `mirror-location = "reprobuild-clones"`; it is kept with the choice so
+    // a later layer that only switches the location finds it.
+    match settings.mirror_location {
+        Some(FetcherMirrorLocation::Daemon) => {
+            config.mirror_location = MirrorLocationChoice::Daemon
+        }
+        Some(FetcherMirrorLocation::ReprobuildClones) => {
+            config.mirror_location = MirrorLocationChoice::ReprobuildClones {
+                root: settings.reprobuild_clones_root.clone(),
+            };
+        }
+        None => {
+            if let (MirrorLocationChoice::ReprobuildClones { root }, Some(configured)) = (
+                &mut config.mirror_location,
+                &settings.reprobuild_clones_root,
+            ) {
+                *root = Some(configured.clone());
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Refuse a fetcher configuration `mode` may not run: a multi-tenant server
+/// with `mirror-location = "reprobuild-clones"`
+/// (`specs/Repository-State-Fetcher.md` § "Reprobuild clone-cache mode",
+/// rule 9). The pools belong to the user the process runs as, and a server
+/// serving many tenants must never write one tenant's fetches into them, so
+/// the server refuses to start rather than ignore the key. Checked when the
+/// server's TOML file is loaded and again at boot, for a server whose
+/// configuration came from elsewhere (`ah server start`'s own
+/// configuration).
+pub fn check_repository_fetcher_deployment(
+    config: &FetcherConfig,
+    mode: DeploymentMode,
+) -> Result<(), String> {
+    if matches!(mode, DeploymentMode::MultiTenant)
+        && matches!(
+            config.mirror_location,
+            MirrorLocationChoice::ReprobuildClones { .. }
+        )
+    {
+        return Err(
+            "repository-fetcher.mirror-location = \"reprobuild-clones\" is refused on a \
+             multi-tenant server: Reprobuild clone caches belong to the user the server runs \
+             as and are never shared with tenants (specs/Repository-State-Fetcher.md, \
+             Reprobuild clone-cache mode, rule 9); use mirror-location = \"daemon\""
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// The state directory the fetcher's mirrors go under (module
