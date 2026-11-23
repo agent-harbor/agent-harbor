@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's pure functions (specs/LLM-Traffic-Visualizer.md
- * § "WebUI redesign: the RAW LLM view", "Observed by"): `turnDelta`,
+ * The LLM view's pure functions (specs/LLM-Traffic-Visualizer.md
+ * § "WebUI redesign: the LLM view", "Observed by"): `turnDelta`,
  * `messageDiff`, `sseEvents`, `visibleTotals`, `promptTokens` and the
  * traffic filter spec, over provider-shaped wire data.
  */

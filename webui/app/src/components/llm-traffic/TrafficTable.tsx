@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's list (specs/LLM-Traffic-Visualizer.md LTV-AREQ2): one
+ * The LLM view's list (specs/LLM-Traffic-Visualizer.md LTV-AREQ2): one
  * 24 px line per exchange, the columns that fit the container (the lane
  * gutter, `#`, time, model and status always), sortable headers, row tints,
  * badges and related-row marks. Virtualized past 200 rows (LTV-AREQ5) with

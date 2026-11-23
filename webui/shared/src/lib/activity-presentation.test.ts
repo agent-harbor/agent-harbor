@@ -388,6 +388,8 @@ describe('afp_areq3b a sub-agent is one row', () => {
     expect(rows[0]!.title).toBe('Agent(Create unit tests)');
     expect(rows[0]!.detail).toBe('Done (4 tool uses · 12.3k tokens · 1m 2s)');
     expect(rows[0]!.text).toBe('Created 5 tests.');
+    // FST-B-44: the prompt it was started with, as the call gave it.
+    expect(rows[0]!.prompt).toBe('Create unit tests for src/utils.rs.');
   });
 
   it('a sub-agent with no report yet is running in a live session', () => {

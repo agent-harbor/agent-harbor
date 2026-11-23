@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
+ * The LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
  * LTV-AREQ8): one filter box in the sidebars' filter language, the two quick
  * chips (`!error`, `kind:other`) that toggle terms of the same query, the
  * live indicator with its Follow toggle, and an overflow menu on the shared

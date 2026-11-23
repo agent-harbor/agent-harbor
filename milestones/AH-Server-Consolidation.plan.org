@@ -398,7 +398,7 @@
         --rest-port 0 --no-acp --no-recording --idle-timeout 30`.
         Assert: (1) PID file appears within the discovery budget,
         (2) the file contains `rest.port != 0` so a free port was
-        allocated, (3) GET /api/v1/health returns 200, (4) the
+        allocated, (3) GET /api/v1/healthz returns 200, (4) the
         process exits cleanly on SIGTERM and the PID file is
         unlinked.
       status: pending

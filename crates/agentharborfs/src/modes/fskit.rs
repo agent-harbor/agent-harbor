@@ -1348,14 +1348,26 @@ mod tests {
         );
     }
 
-    /// `fskit_unavailable_reason()` is `None` exactly when FSKit is usable, and
-    /// on a non-macOS target it is always `None` (FSKit is never auto-selected
-    /// there, so there is no downgrade to report).
+    /// `fskit_unavailable_reason()` reports the FSKit->interpose downgrade, so
+    /// it names a reason exactly when there is one: on macOS, when FSKit is not
+    /// usable (`supports_fskit()` is false). On any other target FSKit is never
+    /// a candidate, so `supports_fskit()` is false and there is no downgrade to
+    /// report: the reason is `None` there too. (The earlier form,
+    /// `is_none() == supports_fskit()`, holds only on macOS and failed on every
+    /// other target, where both sides are "no".)
     #[test]
     fn fskit_unavailable_reason_agrees_with_supports_fskit() {
-        assert_eq!(fskit_unavailable_reason().is_none(), supports_fskit());
-        #[cfg(not(target_os = "macos"))]
-        assert!(fskit_unavailable_reason().is_none());
+        let reason = fskit_unavailable_reason();
+        let supported = supports_fskit();
+        assert_eq!(
+            reason.is_some(),
+            cfg!(target_os = "macos") && !supported,
+            "a downgrade reason must be reported exactly when FSKit is a macOS \
+             candidate that is not usable (supports_fskit() = {supported}, reason = {reason:?})"
+        );
+        if !cfg!(target_os = "macos") {
+            assert!(!supported, "FSKit is macOS-only");
+        }
     }
 
     /// Verifies that FSKitMode reports no ioctl support.

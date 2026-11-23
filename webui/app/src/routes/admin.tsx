@@ -56,7 +56,7 @@ export default function AdminLayout(props: RouteSectionProps) {
             {/* Sidebar */}
             <aside class="relative hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
               {/* Logo/Header */}
-              <div class="flex h-16 items-center border-b border-bdr px-6">
+              <div class="window-titlebar flex h-16 items-center border-b border-bdr px-6 window-inset:pl-[var(--window-controls-inset-start)]">
                 <A href="/" class="flex items-center">
                   <svg
                     class="h-8 w-8 text-brand"
@@ -151,7 +151,7 @@ export default function AdminLayout(props: RouteSectionProps) {
             {/* Main Content */}
             <div class="flex flex-1 flex-col overflow-hidden">
               {/* Top Header (Mobile) */}
-              <header class="flex h-16 items-center justify-between border-b border-bdr bg-surface-overlay px-4 md:hidden">
+              <header class="window-titlebar flex h-16 items-center justify-between border-b border-bdr bg-surface-overlay px-4 md:hidden window-inset:pl-[var(--window-controls-inset-start)]">
                 <A href="/" class="flex items-center">
                   <svg
                     class="h-8 w-8 text-brand"

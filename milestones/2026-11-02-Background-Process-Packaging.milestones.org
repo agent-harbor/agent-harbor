@@ -3053,3 +3053,52 @@
     - [ ] Find which Mac's Keychain holds the Developer ID identity used on 2026-08-27 (deliverable (f)).
     - [x] Agree the replacement of the dotfiles stopgap with agent-upgrades: agreed 2026-11-21 (steps 1 to 6 of deliverable (b); agent-upgrades reviews the change; m4 gets the first signed build).
     - [ ] Confirm with the operator where the original =.p12= and the App Store Connect =.p8= are held; if the =.p8= is lost, a new key is issued and the old one revoked after the first notarized build with it.
+
+** BPP-M5: The macOS app's bundled claude-code-acp runs without Nix (K1)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: BPP-M1
+   :complexity: medium
+   :requires: macos
+   :next_steps: Implemented and verified on Linux; the next release dry run's "Build macOS app" job must pass its "Check bundled claude-code-acp (app)" step, the first run of the launcher with the real Electron executable under the hardened runtime. Then delete the issue file and complete this milestone. The fleet signing job runs the same check on its first dispatch (BPP-M4 (a)).
+   :END:
+
+   Approved: on 2026-11-23 the operator, Zahary Karadjov, decided K1 (a) (=bpp-answers-2026-11-23.md= Part 2, on =bpp-macos-claude-code-acp-question.md=): "bundle claude-code-acp's JS and run it with Electron's own Node (ELECTRON_RUN_AS_NODE=1) through a relative launcher". The bundled AI agents on macOS belong to this campaign: the DMG's =Contents/Resources/cli/= is BPP-M1's release path and the fleet bundle's agents are BPP-M4's (PKG-AREQ8 item 9, A5); no other campaign's milestone or spec names the issue.
+
+   The macOS app shipped =bin/claude-code-acp= from =.#ai-coding-agents=, two Nix shell wrappers around the store's Node.js, JS tree and =claude=, so it could not start on a Mac without Nix (issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org).
+
+*** Deliverables
+    - [x] =scripts/stage-macos-ai-agents.sh= stages =cli/claude-code-acp= as a =/bin/sh= launcher, relative to itself, that execs the app's =Contents/MacOS/<CFBundleExecutable>= with =ELECTRON_RUN_AS_NODE=1= on =claude-code-acp-runtime/launch.mjs=, and stages the adapter's npm tree and the pinned Claude Code (the executable the Nix wrapper's =CLAUDE_CODE_EXECUTABLE= names) in =claude-code-acp-runtime/=. It refuses a tree that still names a store path, an output without the tree or without =CLAUDE_CODE_EXECUTABLE=, and a Claude Code that is only a Nix wrapper.
+    - [x] Both bundles get it: electron-builder.yml ships =claude-code-acp-runtime/= for the DMG; the fleet bundle stages into its =cli/= directly and requires the runtime's files.
+    - [x] Signing: release.yml's "Sign App Bundle" and =scripts/fleet_sign_macos.py= give =claude-code-acp-runtime/claude= =entitlements.mac.claude-code.plist=, the set Anthropic signs Claude Code with; rcodesign signs it with the rest of the bundle, inside out. The main executable runs as Node.js with the host app's existing =allow-jit= and =allow-unsigned-executable-memory=.
+    - [x] =scripts/check-macos-claude-code-acp.sh= checks the signed app under =env -i=; release.yml runs it before the DMG, the fleet job in its verification.
+    - [ ] A macOS release job passes "Check bundled claude-code-acp (app)".
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: macOS App Bundle Structure (the layout and "Bundled AI agents"); Entitlements ("Bundled Claude Code"); PKG-AREQ8 item 9
+      summary: Records K1 (a) and how it is built. Amendments where the decision was silent: the bundle runs the pinned claude-code-default (the executable the Nix wrapper names), not the SDK's own per-platform Claude Code, which is left out; the launcher sets CLAUDE_CODE_EXECUTABLE, DISABLE_AUTOUPDATER and DISABLE_INSTALLATION_CHECKS as the Nix wrappers do; a bootstrap removes ELECTRON_RUN_AS_NODE before the adapter runs; the bundled Claude Code is signed with the five entitlements upstream signs it with; the adapter's terminal-auth _meta methods name the app's executable and would open the app (Agent Harbor does not run them).
+      commits: (this change)
+      approval: K1 (a) approved 2026-11-23 by Zahary Karadjov; the amendments listed above are reported to him for review
+
+*** Verification
+    - test_name: just test-macos-claude-code-acp-contract
+      file: tests/macos_claude_code_acp_contract.py
+      description: Written first, failing on the tree before the change (23 failures). Static: electron-builder ships the runtime for both triples, the entitlements file is upstream's set, release.yml passes the scoped entitlements and runs the check between signing and the DMG, the Justfile and the fleet script fix and require the bundled claude, and the fleet verification runs the check; each with a mutation that must be rejected. Fixture: the staging script writes the layout from an ai-coding-agents-shaped output and refuses four broken shapes; the launcher, run from a fixture app under env -i, starts the app's executable as Node.js, sets CLAUDE_CODE_EXECUTABLE to the bundled claude over the caller's, removes ELECTRON_RUN_AS_NODE, forwards arguments, works through a symlink and fails outside a bundle; the check script passes on that app and fails without the bundled claude, with the wrong version, or with an executable that ignores ELECTRON_RUN_AS_NODE.
+      status: passing (2026-11-23, Linux)
+      falsifying_mutation: Removing the bootstrap's delete of ELECTRON_RUN_AS_NODE, letting the caller's CLAUDE_CODE_EXECUTABLE through, or keeping the SDK's per-platform Claude Code each make the test fail; restored afterwards.
+      allowed_mocks: the fixture output models broken shapes the real flake must not produce; the fixture app's executable is a shell script that refuses to start without ELECTRON_RUN_AS_NODE=1 and then execs a real Node.js (no Electron macOS executable on Linux); the bundled claude is replaced by a version-printing script after its staged bytes are checked. Justified in the file header.
+    - test_name: just test-macos-claude-code-acp-staging
+      file: tests/macos_claude_code_acp_contract.py
+      description: The contract plus --stage-host: builds this host's ai-coding-agents, stages it into a fixture app, and runs the real adapter through the launcher with the host's Node.js standing in for Electron under env -i: --version prints the adapter's version, an ACP initialize request is answered, --cli --help reaches the pinned Claude Code, and the staged claude --version runs.
+      status: passing (2026-11-23, x86_64-linux)
+    - test_name: Check bundled claude-code-acp (app)
+      file: .github/workflows/release.yml
+      description: On the signed app of a macOS release job, scripts/check-macos-claude-code-acp.sh with --expect-claude-version claude-code-default.
+      status: pending (the next release dry run)
+
+*** Key Source Files
+    - scripts/stage-macos-ai-agents.sh - Stages the launcher, the bootstrap, the npm tree and the pinned Claude Code.
+    - scripts/check-macos-claude-code-acp.sh - The check of a signed app.
+    - electron-app/build-resources/entitlements.mac.claude-code.plist - The bundled Claude Code's entitlements.
+    - electron-app/electron-builder.yml, .github/workflows/release.yml, scripts/fleet_sign_macos.py, Justfile (build-ai-agents-darwin) - The wiring.

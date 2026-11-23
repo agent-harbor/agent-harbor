@@ -73,6 +73,20 @@ conversation and the new-conversation page show only the "every page" slots
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
   2.5 px, "a bit bolder", TDP-AREQ5).
+- **TOP-57 Window controls (macOS app).** Under
+  `data-window-controls="macos-inset"` (the desktop app on macOS, where the
+  traffic lights are drawn over the WebUI, WUI-SH-9) the row's first control
+  starts at `--window-controls-inset-start` (80 px: the lights end at about
+  70 px, then a 10 px gap) instead of the 12 px padding, and the lights are
+  centred on the row's axis (`--window-controls-center-y`, 32 px = 10 px
+  edge + half the 44 px row; `trafficLightPosition` `{ x: 16, y: 25 }`).
+  Nothing — a control, the title, a strip tick — is under the lights.
+- **TOP-58 Drag area.** In that mode the bar (`.window-titlebar`) is the
+  window's drag area (`-webkit-app-region: drag`; a double click zooms the
+  window as a title bar does), and every interactive element in it is
+  `no-drag`: buttons, links, inputs, menus and their triggers, the activity
+  strip, and every popup or dialog over the bar. A control that cannot be
+  clicked because the window moves instead is a defect.
 
 ### 2.2 Sidebar toggles
 
@@ -309,6 +323,15 @@ conversation and the new-conversation page show only the "every page" slots
   included — and nothing (an inbox strip, a banner) is stacked inside it.
   The InboxItemStrip and the mock/deployment banners sit below the bar, in
   the page.
+- **TOP-59 Window-controls layout.** The macOS inset (TOP-57) replaces the
+  row's leading padding, it is not added to it, so the bar shows no empty
+  band beyond the lights' own corner. The `Navbar` reserves the same inset
+  and centres its 36 px row on the lights (14 px top padding); the portal
+  and admin sidebars' 64 px brand rows reserve it too. A page frame with no
+  top bar (`AppFrame` without one) draws a blank 54 px drag band so the
+  lights never sit on the page's first row. In full screen macOS hides the
+  lights and the inset is dropped; in a browser and in the Windows and Linux
+  app (native frame) the bar is unchanged.
 
 ## 4. Typography
 
@@ -388,12 +411,31 @@ conversation and the new-conversation page show only the "every page" slots
 - Hard-coded Tailwind colours (`text-cyan-300`, `bg-cyan-500/80`,
   `border-purple-400/30`, `border-white/[0.08]`) where tokens exist.
 - The stand-in story looking different from the page (WHOME-AREQ7).
+- In the macOS app: a control, the title or a strip tick under the traffic
+  lights; a bar control that drags the window instead of responding; an
+  inset added on top of the row padding (a visible empty band after the
+  lights); lights not centred on the row (TOP-57 to TOP-59).
 
 ## 9. Review groups and captures
 
 Groups: `shell` (the bar on every page), `popups` (every bar popup beside
 the others), `components` (pie rings across top bar / sidebar / instruction
 card; icon buttons across bars), `states-top-bar`, `themes`.
+
+**The macOS window-controls overlay** (TOP-57 to TOP-59): the full-page
+stories with the Storybook `windowControls` global set to "macOS traffic
+lights", which applies the production safe area and draws the lights where
+the app puts them. Capture `pages-taskdetails--default`,
+`pages-home--conversation`, `pages-dashboard--default` and
+`pages-settings--default` at 1280 dark with `--window-controls macos` (the
+files end in `-wc-macos`):
+
+```sh
+just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
+  --window-controls macos --story pages-taskdetails--default \
+  --story pages-home--conversation --story pages-dashboard--default \
+  --story pages-settings--default --round <round> --storybook-url <url>
+```
 
 | Group            | Stories (Storybook ids)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Sizes                 | Themes      |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ----------- |

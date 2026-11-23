@@ -80,7 +80,7 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   while retrying the button reads "Sending…" and is disabled
   (`feedback-answer-fails`).
 - **FB-7** The strip stays at the very top of the column above the GUI feed,
-  the TUI terminal and the RAW LLM view alike, and opening, paging or
+  the TUI terminal and the LLM view alike, and opening, paging or
   answering never moves the feed, the terminal or the Instructions Card
   (TDP-AREQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same

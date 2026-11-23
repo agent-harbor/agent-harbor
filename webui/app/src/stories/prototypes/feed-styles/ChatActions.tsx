@@ -5,9 +5,9 @@
  * The chat style's row actions (feed-styles.md FST-B-12, FST-B-27,
  * FEED-47): no hover toolbar — the row's context menu (right click, or the
  * context-menu key / Shift+F10 on a focused entry) on the shared popup
- * surface offers "Open in RAW LLM" (`data-fd-raw-llm` on that item), and
- * the prototype's toast stands in for the jump to RAW LLM ("Would open
- * exchange <id> in RAW LLM").
+ * surface offers "Open in LLM" (`data-fd-raw-llm` on that item), and
+ * the prototype's toast stands in for the jump to LLM ("Would open
+ * exchange <id> in LLM").
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
@@ -136,7 +136,7 @@ export function RowMenu(props: { state: RowMenuState | undefined; onClose: () =>
   );
 }
 
-/** The prototype's stand-in for the jump to RAW LLM: a short-lived toast (no console output). */
+/** The prototype's stand-in for the jump to LLM: a short-lived toast (no console output). */
 export function createToast() {
   const [text, setText] = createSignal('');
   let timer: ReturnType<typeof setTimeout> | undefined;
