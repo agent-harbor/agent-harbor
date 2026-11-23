@@ -2733,7 +2733,7 @@
    - 2026-11-22 (c): Electron is the Agent Harbor nixpkgs fork's current
      44.x (44.11.3 on 2026-11-22), not 44.10.2 (PKG-AREQ9 item 9).
 
-   Downstream: session-migration's MACSB-AREQ3 (a chroot into the FSKit
+   Downstream: session-migration's MACSB-AREQ4 (a chroot into the whole-filesystem FSKit
    overlay) waits for this milestone's signed full app, with its FSKit
    extension, on fleet Macs. When it reaches m3 this campaign tells
    voice-mgr, which tells session-migration (Verification).
@@ -2943,8 +2943,8 @@
     - test_name: fleet bucket agent-harbor-fleet live with a seven-day lifecycle (BPP-M4 (h))
       description: After the infra pull requests of (h) land: get-bucket-lifecycle-configuration shows one rule, Expiration.Days 7; the write key puts and deletes a probe object under a scratch prefix; each fleet Mac's read key reads it and cannot write; an unsigned request is refused.
       status: pending (infra pull requests not opened)
-    - test_name: signed full app with FSKit reaches m3; voice-mgr notified for MACSB-AREQ3 (BPP-M4)
-      description: Once the post-deploy check below passes on m3 with the FSKit extension enabled from the CI-signed bundle, this campaign tells voice-mgr (naming the pinned revision and the check's deploy-check.json), and voice-mgr tells session-migration, whose MACSB-AREQ3 (a chroot into the FSKit overlay) waits for it. The notification is recorded here with its date.
+    - test_name: signed full app with FSKit reaches m3; voice-mgr notified for MACSB-AREQ4 (BPP-M4)
+      description: Once the post-deploy check below passes on m3 with the FSKit extension enabled from the CI-signed bundle, this campaign tells voice-mgr (naming the pinned revision and the check's deploy-check.json), and voice-mgr tells session-migration, whose MACSB-AREQ4 (a chroot into the whole-filesystem FSKit overlay) waits for it. The notification is recorded here with its date.
       status: pending (not reached)
     - test_name: fleet signing job run on agents (BPP-M4)
       description: On the revision proposed as the next pin, the job's bundle passes codesign -dvvv (TeamIdentifier 22N368X833, AgentHarborSourceRevision the pinned revision), spctl --assess --type execute (source=Notarized Developer ID) and xcrun stapler validate, and contains the extension, the login item and the privileged daemon.
