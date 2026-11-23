@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -251,9 +251,8 @@ _Check:_ line says.
 
 - **FST-B-25 `[GUI [E]]`.** In the view switch at the bottom of the
   central column, the GUI choice is drawn as the word "GUI" with a nested,
-  slightly tinted box (a 4–8 % tint of the switch's accent, 1 px edge ≥
-  3:1 against the choice's fill, radius one step smaller than the
-  choice's) holding the current GUI style's initial: **E** Executive,
+  slightly tinted box (frameless since FST-B-43: a slightly different
+  background, radius one step smaller than the choice's) holding the current GUI style's initial: **E** Executive,
   **C** Compact (cross-event coalescing), **D** Detailed, **F** Full.
   Clicking "GUI" switches views as today; clicking the nested box opens
   the style popup (production's verbosity popup, commit 47718ca7e3, on
@@ -556,6 +555,20 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   marks stay circles, which also tells people from models at a glance.
   _Check:_ "ZM", "CC", "WW", "AM" each leave ≥ 2 px between the letters'
   ink and the ring at every avatar size used (18 and 20 px).
+
+- **FST-B-43 The GUI style box: a background, not a frame.** "I think
+  the GUI type button should use a smaller box with a different
+  backgroun instead of a frame. The contrast with the larger GUI button
+  should not be high." The nested box of `[GUI [E]]` is 16 px (was 18),
+  radius 3 px, with NO border: it is told apart only by its fill — the
+  text colour at 9 % over the GUI choice (14 % on hover or while the
+  popup is open; on the shown GUI choice, the accent at 14 %, 22 % on
+  hover) — and its initial in the choice's own ink. The popup's style
+  initials use the same frameless box. This supersedes FST-B-25's "1 px
+  edge ≥ 3:1"; the 24 × 24 px target, the accessible name and the popup
+  are unchanged.
+  _Check:_ the `gui-popup` capture shows `[GUI [C]]` with a frameless box
+  a step darker or lighter than the GUI choice, in both themes.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
