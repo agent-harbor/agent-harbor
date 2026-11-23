@@ -43,10 +43,7 @@
 
 .pl {
   min-width: 0;
-  font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
-  line-height: 22px;
-  /* Arguments follow the header's tone (FST-B-16 dims work rows at rest). */
+  /* Production's size and leading (PipelineCommandDisplay: text-sm, 14 / 20 px). */
   color: inherit;
 }
 
@@ -56,8 +53,9 @@
 }
 
 /*
- * The line breaks between stages first (FST-B-20: at operators): a stage
- * with the operator before it keeps together while it fits; inside a stage
+ * The line breaks between segments only (FST-B-29): a segment is a stage
+ * with the `&&` / `||` / `;` before it and the pipe (and its `|1.2K|`
+ * counter) after it, so a counter never starts a line; inside a stage
  * wider than the column, between tokens only (no break after the hyphen of
  * `-l`), and a token wider than the column still wraps inside.
  */
@@ -70,30 +68,6 @@
 /* The first stage shares its line with the header's meta: it never leaves `$` alone. */
 .cr-line.pl-head .pl [data-pipe-segment='0'] {
   max-width: calc(100% - var(--pl-reserve, 0px));
-}
-
-/*
- * Light theme: production's syntax hues (Tailwind 400s, tuned for dark) are
- * too faint on white; the same hues one step darker, so the line stays
- * production's at ≥ 4.5:1.
- */
-:root.light [data-feed-proto] .pl .text-yellow-400 {
-  color: var(--pl-flag);
-}
-:root.light [data-feed-proto] .pl .text-green-400 {
-  color: var(--pl-string);
-}
-:root.light [data-feed-proto] .pl .text-blue-400 {
-  color: var(--pl-path);
-}
-:root.light [data-feed-proto] .pl :is(.text-orange-400, .text-pink-400) {
-  color: var(--pl-var);
-}
-:root.light [data-feed-proto] .pl .text-purple-400 {
-  color: oklch(0.5 0.17 300);
-}
-:root.light [data-feed-proto] .pl .text-cyan-400 {
-  color: var(--pl-running);
 }
 
 .pl [data-testid='command-display'] [data-token-type]:not([data-token-type='whitespace']) {
@@ -124,8 +98,6 @@
 [data-stage-status='skipped'] .pl-name {
   color: var(--pl-skipped);
   font-weight: 500;
-  text-decoration: line-through;
-  text-decoration-thickness: 1px;
 }
 
 @keyframes pl-pulse {
@@ -371,11 +343,18 @@
   align-items: flex-start;
 }
 
+/* The row's `$` as production's prompt: 14 px mono, muted. */
 .cr-line.pl-head > .cr-verb {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 14px;
+  font-weight: 400;
   line-height: 24px;
+  color: var(--text-muted);
 }
 
+/* 20 px lines; the first centred in the 24 px header. */
 .cr-line.pl-head > .pl {
+  padding-top: 2px;
   flex: 1 1 0;
   margin-right: calc(-1 * var(--pl-overlap, 0px));
 }
@@ -397,43 +376,27 @@
   content: '';
   float: right;
   width: var(--pl-reserve, 0px);
-  height: 22px;
+  height: 20px;
 }
 
-/* The result in the row's meta slot (Chat.tsx Detail parts, pipelineMeta). */
-.pl-meta-fail {
+/* FEED-1's one cue after the line (PipelineLine `cue`): `exit N`, `running`. */
+.pl-cue {
+  margin-left: 8px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pl-cue[data-tone='fail'] {
   color: var(--status-error);
-  font-weight: 600;
 }
 
-.pl-meta-muted {
-  color: var(--text-secondary);
-}
-
-.pl-meta-running {
+.pl-cue[data-tone='running'] {
   color: var(--pl-running);
-  font-weight: 600;
-}
-
-/* Recovered: secondary text (≥ 4.5:1) behind an amber glyph. */
-.pl-meta-recovered {
-  color: var(--text-secondary);
-  font-weight: 600;
-}
-
-.pl-meta-recovered::before {
-  content: '↻ ';
-  color: var(--status-warning);
 }
 
 /* The overall dot of a recovered chain: amber, not green. */
 .cr-dot[data-state='recovered'] {
   background: var(--status-warning);
-}
-
-/* Pipeline rows: the meta slot grows leftwards for the status words (still right-aligned). */
-.cr-line.pl-head > .cr-detail {
-  width: auto;
-  min-width: var(--cr-meta, 132px);
-  max-width: min(45%, 280px);
 }

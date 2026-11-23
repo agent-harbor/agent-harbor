@@ -152,6 +152,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
+/**
+ * A pipe's byte counter label, the TUI PRD's grammar: `213B`, `1.2K`, `3.4M`
+ * (inside doubled pipes: `|1.2K|`).
+ */
+function formatPipeCount(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+}
+
 /** Status → the command name's colour class (the running pulse stops under reduced motion). */
 const STATUS_CLASS: Record<PipelineStageStatus, string> = {
   success: 'text-status-success',
@@ -287,6 +297,8 @@ export interface PipelineCommandDisplayProps {
   prompt?: boolean;
   /** Extra classes on the root. */
   class?: string;
+  /** Inline after the command (and its stop button): e.g. a short status cue. */
+  trailing?: JSX.Element;
 }
 
 /** Shared classes of the line's buttons: a 24 px target that does not grow the line box. */
@@ -340,8 +352,8 @@ export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.
       <button
         type="button"
         class={`${STATUS_CLASS[status]} font-semibold ${LINE_BUTTON} px-0.5 -mx-0.5 hover:bg-surface-hover ${
-          status === 'skipped' ? 'line-through decoration-1' : ''
-        } ${props.expandedStage === i ? 'bg-surface-hover' : ''}`}
+          props.expandedStage === i ? 'bg-surface-hover' : ''
+        }`}
         data-token-type="command"
         data-pipe-stage={i}
         data-stage-status={STATUS_ATTR[status]}
@@ -358,25 +370,22 @@ export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.
     );
   };
 
-  /** `|1.2KB|`: the bytes stage `i` wrote into the pipe, between doubled pipes. */
+  /** `|1.2K|`: the bytes stage `i` wrote into the pipe, between doubled pipes. */
   const counter = (i: number) => {
     const stage = stages()[i]!;
-    const label = formatBytes(stage.outputBytes);
+    const label = formatPipeCount(stage.outputBytes);
     const common = {
       'data-pipe-bytes': i,
       'data-pipe-binary': stage.outputBinary ? '' : undefined,
       title: pipeTooltip(stage),
     };
     return (
-      <span class="whitespace-nowrap">
-        <span class="text-purple-400 font-medium">|</span>
+      <span class="whitespace-nowrap text-purple-400 font-medium">
+        |
         <Show
           when={props.onBytesClick}
           fallback={
-            <span
-              {...common}
-              class="mx-px px-1 rounded-sm text-[11px] text-purple-400 bg-purple-400/10 select-none"
-            >
+            <span {...common} class="text-[11px] font-normal select-none">
               {label}
             </span>
           }
@@ -384,80 +393,101 @@ export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.
           <button
             type="button"
             {...common}
-            class={`group mx-px text-[11px] text-purple-400 ${LINE_BUTTON}`}
+            class={`text-[11px] font-normal hover:underline ${LINE_BUTTON}`}
             aria-label={`Pipe after ${stage.command}: ${pipeTooltip(stage)}. Inspect the bytes`}
             onClick={e => {
               e.stopPropagation();
               props.onBytesClick?.(i);
             }}
           >
-            <span class="px-1 rounded-sm bg-purple-400/10 group-hover:bg-purple-400/25">
-              {label}
-            </span>
+            {label}
           </button>
         </Show>
-        <span class="text-purple-400 font-medium">|</span>
+        |
       </span>
     );
   };
 
-  /**
-   * The text between two stages, split where the line may break: what comes
-   * before the operator (spaces, a `\` newline) and the operator itself (a
-   * `|` becomes the counter) with what follows it, which keeps with its stage.
-   */
-  const gap = (i: number, text: string) => {
+  /** The text between stage `i - 1` and stage `i`: around its operator. */
+  const split = (i: number, text: string) => {
     const op = stages()[i]?.op ?? '|';
     const at = text.indexOf(op);
-    if (at < 0) return { before: text, lead: <></> };
-    const prev = stages()[i - 1];
-    return {
-      before: text.slice(0, at),
-      lead: (
-        <>
-          <Show
-            when={op === '|' && prev?.outputBytes}
-            fallback={<span class="text-purple-400 font-medium">{op}</span>}
-          >
-            {counter(i - 1)}
-          </Show>
-          {text.slice(at + op.length)}
-        </>
-      ),
-    };
+    if (at < 0) return { before: text, op: '', after: '' };
+    return { before: text.slice(0, at), op, after: text.slice(at + op.length) };
   };
 
+  /** A pipe ends the segment before it: its counter if bytes flowed, else a plain `|`. */
+  const pipe = (i: number) =>
+    stages()[i - 1]?.outputBytes ? (
+      counter(i - 1)
+    ) : (
+      <span class="text-purple-400 font-medium">|</span>
+    );
+
   const inline = () => props.variant === 'inline';
+  /** Inline after the command: the quiet stop button (inline variant) and `trailing`. */
+  const inlineExtras = () => (
+    <>
+      <Show when={inline()}>{stopButton()}</Show>
+      {props.trailing}
+    </>
+  );
+  /** In stage mode the extras ride in the last segment, so they never wrap alone. */
+  const extrasInLastSegment = () => {
+    const shape = layout();
+    return (
+      !!shape && !!props.pipelineStages && props.pipelineStages.length > 1 && !shape.tail.trim()
+    );
+  };
   const stopButton = () => (
     <Show when={props.isRunning && props.onStop}>
-      <button
-        onClick={e => {
-          e.stopPropagation();
-          props.onStop?.();
-        }}
-        class={`
-          flex-shrink-0 inline-flex items-center gap-1
-          px-2 py-0.5 rounded
-          text-xs font-medium
-          bg-red-500/20 text-red-400 border border-red-500/30
-          hover:bg-red-500/30 hover:border-red-500/50
-          transition-colors duration-200
-          ${inline() ? 'ml-2 -my-1 align-middle whitespace-nowrap' : ''}
-        `}
-        title="Stop command"
-        aria-label="Stop running command"
-        data-testid="stop-button"
+      <Show
+        when={inline()}
+        fallback={
+          <button
+            onClick={e => {
+              e.stopPropagation();
+              props.onStop?.();
+            }}
+            class={`
+              flex-shrink-0 inline-flex items-center gap-1
+              px-2 py-0.5 rounded
+              text-xs font-medium
+              bg-red-500/20 text-red-400 border border-red-500/30
+              hover:bg-red-500/30 hover:border-red-500/50
+              transition-colors duration-200
+            `}
+            title="Stop command"
+            aria-label="Stop running command"
+            data-testid="stop-button"
+          >
+            <span>⏹</span>
+            <span>Stop</span>
+          </button>
+        }
       >
-        <span>⏹</span>
-        <span>Stop</span>
-      </button>
+        {/* The TUI PRD's quiet ■: dim error at rest, error on hover. */}
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            props.onStop?.();
+          }}
+          class={`ml-1.5 px-1 text-red-400/60 hover:text-red-500 transition-colors duration-200 ${LINE_BUTTON}`}
+          title="Stop command"
+          aria-label="Stop running command"
+          data-testid="stop-button"
+        >
+          ■
+        </button>
+      </Show>
     </Show>
   );
   return (
     <div
       class={`font-mono ${
         inline()
-          ? 'min-w-0 flex items-start gap-2'
+          ? 'text-sm min-w-0 flex items-start gap-2'
           : 'text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2'
       } ${props.class ?? ''}`}
       data-testid="command-display"
@@ -536,21 +566,42 @@ export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.
               <>
                 <For each={stages()}>
                   {(stage, i) => {
-                    const g =
-                      i() === 0
-                        ? { before: shape().gaps[0], lead: <></> }
-                        : gap(i(), shape().gaps[i()] ?? '');
+                    // The line breaks only between segments: a pipe (and its
+                    // counter) ends the segment before it; `&&`, `||` and `;`
+                    // start the segment after them.
+                    const here = i() === 0 ? null : split(i(), shape().gaps[i()] ?? '');
+                    const next = () => {
+                      const k = i() + 1;
+                      return k < stages().length ? split(k, shape().gaps[k] ?? '') : null;
+                    };
+                    const leadsOp = here !== null && here.op !== '' && here.op !== '|';
                     return (
                       <>
-                        {g.before}
-                        {/* One stage with its operator: the line breaks between segments first. */}
+                        {here === null
+                          ? shape().gaps[0]
+                          : here.op === '|' || here.op === ''
+                            ? here.op === ''
+                              ? here.before
+                              : here.after
+                            : here.before}
                         <span data-pipe-segment={i()}>
-                          {g.lead}
+                          <Show when={leadsOp}>
+                            <span class="text-purple-400 font-medium">{here!.op}</span>
+                            {here!.after}
+                          </Show>
                           {renderSegmentTokens(
                             tokenizeCommand(stage.command),
                             STATUS_CLASS[stageStatus(stage)],
                             nameButton(i()),
                           )}
+                          <Show when={next()?.op === '|'}>
+                            {next()!.before}
+                            {pipe(i() + 1)}
+                          </Show>
+                          {/* The stop button and the cue keep with the last stage. */}
+                          <Show when={i() === stages().length - 1 && !shape().tail.trim()}>
+                            {inlineExtras()}
+                          </Show>
                         </span>
                       </>
                     );
@@ -561,7 +612,7 @@ export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.
             )}
           </Show>
         </Show>
-        <Show when={inline()}>{stopButton()}</Show>
+        <Show when={!extrasInLastSegment()}>{inlineExtras()}</Show>
       </div>
 
       {/* Inline stop button (card: at the line's end; inline: after the command) */}

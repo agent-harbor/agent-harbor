@@ -5,9 +5,12 @@
  * FST-B-30: the human message in effect, stuck to the top of the chat
  * feed's scroll area (ChatSticky.tsx). A zero-height sticky anchor holds an
  * absolutely placed 32 px band: an opaque strip of the feed's surface with
- * the collapsed bubble inside (28 px, inset like the question rows above,
- * its author's 8 % tint and 32 % edge over the surface), aligned with the
- * feed's text column. Tokens only.
+ * the collapsed bubble inside (28 px, its author's 8 % tint and 32 % edge
+ * over the surface) on the bubbles' geometry: left at the feed's text
+ * start (12 px in), right at the text edge (--ch-text-right in from the
+ * feed column), the avatar in the avatar column at the x of every avatar.
+ * A 12 px fade below the band softens the row scrolling under it. Tokens
+ * only.
  */
 
 .cs-anchor {
@@ -28,7 +31,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 2px 20px;
+  /* The bubble's padding (12) inside its edges (12 left; the text edge right). */
+  padding: 2px calc(24px + var(--ch-text-right, 34px)) 2px 24px;
   border: 0;
   background: var(--surface-section);
   color: var(--text-primary);
@@ -43,12 +47,25 @@
 .cs-bar::before {
   content: '';
   position: absolute;
-  inset: 2px 12px;
-  border-radius: 8px;
+  inset: 2px calc(12px + var(--ch-text-right, 34px)) 2px 12px;
+  /* As the bubbles: the corner nearest the avatar is the small one. */
+  border-radius: 12px 4px 12px 12px;
   background: color-mix(in oklch, var(--cr-author) 8%, var(--surface-section));
   border: 1px solid color-mix(in oklch, var(--cr-author) 32%, transparent);
   box-shadow: 0 2px 6px -2px color-mix(in oklch, var(--surface-page) 70%, transparent);
   transition: background-color var(--fd-fade, 120ms) ease-out;
+}
+
+/* The row scrolling under the band fades out instead of peeking as a half line. */
+.cs-bar::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
+  background: linear-gradient(var(--surface-section), transparent);
+  pointer-events: none;
 }
 
 .cs-bar:hover::before {
@@ -73,10 +90,11 @@
   animation: cs-out var(--fd-fade, 120ms) ease-out forwards;
 }
 
-.cs-mark {
-  display: inline-flex;
-  flex: none;
-  margin-left: 2px;
+/* The avatar column: the feed's 12 px padding in from the right, 24 px wide. */
+.cs-bar > .cs-mark {
+  position: absolute;
+  top: 4px;
+  right: 12px;
 }
 
 .cs-name {
@@ -101,7 +119,6 @@
 
 .cs-time {
   flex: none;
-  margin-right: 2px;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);

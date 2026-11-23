@@ -43,7 +43,13 @@ import {
 } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 import { CodeLines, digitsOf } from './CodeLines';
-import { exactBytes, type FeedItem, type FeedPipeline, type FeedPipelineStage } from './model';
+import {
+  exactBytes,
+  formatBytes,
+  type FeedItem,
+  type FeedPipeline,
+  type FeedPipelineStage,
+} from './model';
 import './pipeline-line.css';
 
 /** The open stage panel of an entry (FST-B-21). */
@@ -107,8 +113,7 @@ export type NoteTone = 'fail' | 'muted' | 'running' | 'recovered';
  * part in its own tone: `running` (accent), `exit N` (error), `recovered`
  * (exit 0 although a stage failed: secondary text, an amber glyph), then the
  * failed stages (error, as a group's "1 failed") and the stages not run
- * (muted). [] when all is well. The chat row shows it in its right-hand
- * meta slot (`pipelineMeta`).
+ * (muted). [] when all is well.
  */
 export function pipelineNote(
   item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
@@ -143,13 +148,6 @@ export function pipelineRecovered(
   item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
 ): boolean {
   return pipelineNote(item).some(part => part.tone === 'recovered');
-}
-
-/** `pipelineNote` as the chat row's meta parts (`{ text, cls }`; pipeline-line.css tones). */
-export function pipelineMeta(
-  item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
-): { text: string; cls: string }[] {
-  return pipelineNote(item).map(part => ({ text: part.text, cls: `pl-meta pl-meta-${part.tone}` }));
 }
 
 const formatMs = (ms: number) =>
@@ -321,6 +319,16 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
       cells.disconnect();
     });
   });
+  /**
+   * FEED-1's one cue after the line, as production would read: nothing on
+   * success (nor for a recovered chain: its dot and red command name say
+   * it), `exit N` on failure, `running` while running.
+   */
+  const cue = (): { text: string; tone: 'fail' | 'running' } | null => {
+    if (running()) return { text: 'running', tone: 'running' };
+    const exit = props.item.exitCode;
+    return exit !== undefined && exit !== 0 ? { text: `exit ${exit}`, tone: 'fail' } : null;
+  };
   const open = () => {
     const p = pipe();
     const pipeline = props.item.pipeline;
@@ -348,6 +356,15 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
         expandedStage={props.panel.panel()?.index ?? null}
         onCommandClick={i => props.panel.toggle(i)}
         onBytesClick={i => setPipe({ index: i })}
+        trailing={
+          <Show when={cue()}>
+            {c => (
+              <span class="pl-cue" data-tone={c().tone}>
+                {c().text}
+              </span>
+            )}
+          </Show>
+        }
       />
       <Portal>
         <Show when={open()}>
@@ -356,6 +373,7 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
               isOpen
               onClose={() => setPipe(null)}
               command={`${o().stage.command} | ${o().next?.command ?? ''}`.trim()}
+              title={`after \`${o().stage.command}\` · ${formatBytes(o().display.outputBytes)}`}
               lines={
                 o().stage.stdout
                   ? []

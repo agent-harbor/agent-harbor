@@ -133,7 +133,7 @@ describe('PipelineCommandDisplay (additive props)', () => {
       />
     ));
     const line = screen.getByTestId('command-display');
-    expect(line.textContent).toContain('tar -cf - src |10.0KB| wc -c && echo done');
+    expect(line.textContent).toContain('tar -cf - src |10.0K| wc -c && echo done');
     const counter = line.querySelector<HTMLButtonElement>('button[data-pipe-bytes="0"]')!;
     expect(counter.hasAttribute('data-pipe-binary')).toBe(true);
     expect(counter.title).toContain('10,240 bytes');

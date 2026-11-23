@@ -194,7 +194,8 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const commandDisplay = screen.getByTestId('command-display');
       // Byte count should appear in the command display
-      expect(commandDisplay.textContent).toContain('2.0KB');
+      // Between doubled pipes, the TUI PRD's grammar (`|2.0K|`)
+      expect(commandDisplay.textContent).toContain('|2.0K|');
     });
 
     it('renders simple command without pipeline stages', () => {

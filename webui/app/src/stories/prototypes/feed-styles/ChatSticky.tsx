@@ -6,8 +6,9 @@
  * feed's scroll area. The latest human row (`[data-row-kind=user]`, self or
  * another operator) whose top has reached the top of the visible feed
  * (within the scroller's `scroll-padding-top`, the 32 px band + 4) is
- * shown collapsed: the author's mark and colour (its bubble's tint and
- * edge), its name, one ellipsized line, its time; 32 px in all. While any
+ * shown collapsed: the bubble's geometry (its left and right edges, the
+ * avatar on the right in the avatar column), tint and edge, the name, one
+ * ellipsized line, its time; 32 px in all, a soft fade below it. While any
  * part of the message itself is still visible below the band no copy is
  * shown; the next human message reaching the top replaces it (sticky
  * section headers). A click or Enter scrolls to the message (smooth unless
@@ -190,9 +191,6 @@ export function ChatSticky(props: ChatStickyProps) {
                   style={{ '--cr-author': authorColor(item().author) }}
                   onClick={() => jump(item().id)}
                 >
-                  <span class="cs-mark" data-avatar>
-                    <PersonMark author={item().author} />
-                  </span>
                   <span class="cs-name">{self() ? 'You' : item().author.name}</span>
                   <span class="cs-text">{line()}</span>
                   <Show when={item().timeLabel}>
@@ -201,9 +199,14 @@ export function ChatSticky(props: ChatStickyProps) {
                       dateTime={new Date(item().startMs).toISOString()}
                       title={item().timeTitle}
                     >
-                      {item().timeLabel}
+                      {/* HH:MM as the rows' times (FST-B-28); seconds in the tooltip. */}
+                      {item().timeLabel.replace(/^(\d+:\d\d):\d\d$/, '$1')}
                     </time>
                   </Show>
+                  {/* In the avatar column, at the x of every avatar (FST-B-13). */}
+                  <span class="cs-mark cr-mark" data-avatar>
+                    <PersonMark author={item().author} />
+                  </span>
                 </button>
               );
             }}

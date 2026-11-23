@@ -52,7 +52,6 @@ import {
   PipelinePanel,
   ShellLine,
   createPipelinePanel,
-  pipelineMeta,
   pipelineRecovered,
 } from './PipelineLine';
 import { PipelineView } from './PipelineView';
@@ -891,13 +890,17 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
         }
         right={
           <Detail
-            parts={[
-              // PIPE (FST-B-20): the result in words, overall first, in the fixed meta slot.
-              ...(pipeLine() ? pipelineMeta(item()) : status()),
-              { text: size().lines },
-              { text: size().bytes },
-              { text: formatDuration(item().durationMs) },
-            ]}
+            parts={
+              // PIPE (FST-B-29): a pipeline says its result on the line, as production; no meta here.
+              pipeLine()
+                ? []
+                : [
+                    ...status(),
+                    { text: size().lines },
+                    { text: size().bytes },
+                    { text: formatDuration(item().durationMs) },
+                  ]
+            }
           />
         }
       >
@@ -1409,16 +1412,7 @@ function ExecutiveSummary(props: {
   return (
     <div class="cr-exec">
       <div class="cr-grid">
-        <div
-          class="cr-main cr-exec-body"
-          onClick={event => {
-            const link = (event.target as HTMLElement).closest('a');
-            if (!link) return;
-            event.preventDefault();
-            const id = props.ctx.actions.exchangeOf(props.item);
-            if (link.getAttribute('href') === '#raw-llm' && id) props.ctx.actions.openExchange(id);
-          }}
-        >
+        <div class="cr-main cr-exec-body">
           <Prose source={props.turn.markdown} variant="exec" />
         </div>
         <Rail item={props.item} ctx={props.ctx} at="prose" />

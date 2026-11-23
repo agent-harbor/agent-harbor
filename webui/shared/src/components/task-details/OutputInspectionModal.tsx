@@ -62,6 +62,8 @@ export interface OutputInspectionModalProps {
    * themselves. Optional: without it the modal shows `lines` as before.
    */
   bytes?: Uint8Array;
+  /** The header's text instead of `$ command` (e.g. which pipe the bytes flowed through). */
+  title?: string;
 }
 
 /** The hex view of `bytes` shows at most this much (the footer says what is left). */
@@ -259,7 +261,17 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
  */
 function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
   const rows = createMemo(() => hexLines(props.bytes, HEX_VIEW_LIMIT, 16));
-  const cell = (b: number | undefined) => (b === undefined ? '  ' : hex2(b).toUpperCase());
+  /** One byte: text colour, `00` muted; a missing byte keeps the column. */
+  const cell = (b: number | undefined, k: number) => (
+    <>
+      {k === 0 ? '' : k === 8 ? '  ' : ' '}
+      {b === undefined ? (
+        '  '
+      ) : (
+        <span class={b === 0 ? 'text-muted' : undefined}>{hex2(b).toUpperCase()}</span>
+      )}
+    </>
+  );
   return (
     <div
       class="font-mono text-sm overflow-auto max-h-[60vh] py-1"
@@ -276,10 +288,8 @@ function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
               {row.offset.toUpperCase()}
             </div>
             <Show when={!row.repeat} fallback={<div class="px-2 py-0.5 text-muted">*</div>}>
-              <div class="flex-shrink-0 px-2 py-0.5 text-brand-primary" data-testid="hex-bytes">
-                {Array.from({ length: 8 }, (_, k) => cell(row.bytes[k])).join(' ')}
-                {'  '}
-                {Array.from({ length: 8 }, (_, k) => cell(row.bytes[k + 8])).join(' ')}
+              <div class="flex-shrink-0 px-2 py-0.5 text-primary" data-testid="hex-bytes">
+                {Array.from({ length: 16 }, (_, k) => cell(row.bytes[k], k))}
               </div>
               <div class="w-px bg-default mx-2" />
               <div class="flex-1 px-2 py-0.5 text-primary" data-testid="hex-ascii">
@@ -419,8 +429,12 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
                 {props.exitCode === 0 ? 'SUCCESS' : `EXIT ${props.exitCode}`}
               </div>
             </Show>
-            <code class="text-sm text-primary font-mono truncate max-w-md" title={props.command}>
-              $ {props.command}
+            <code
+              class="text-sm text-primary font-mono truncate max-w-md"
+              title={props.command}
+              data-testid="output-inspection-title"
+            >
+              {props.title ?? `$ ${props.command}`}
             </code>
           </div>
 

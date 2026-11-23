@@ -50,11 +50,11 @@
   /*
    * The conversation's geometry (FST-B-13/14/28): the rail is the avatar
    * column (24) at the column's right edge, the only right-hand reserve;
-   * prose, bubbles and work lines run to 12 px from it. Times take no width
-   * (an overlay in that 36 px zone, below).
+   * prose, bubbles and work lines run to 10 px from it (12 px from the
+   * 20 px avatar inside it). Times take no width (an overlay, below).
    */
   --cr-rail: 24px;
-  --cr-rail-gap: 12px;
+  --cr-rail-gap: 10px;
   /* Work-line metadata: one right-aligned tabular column. */
   --cr-meta: 132px;
 
@@ -250,7 +250,7 @@
 /*
  * FST-B-28: the time reserves no width. `HH:MM` (the TUI Control Box's
  * format; seconds and the date in its tooltip), 11 px, ~29 px wide, is
- * centred on the avatar column, so it overhangs the 12 px gap by ~3 px and
+ * centred on the avatar column, so it overhangs the 10 px gap by ~2 px and
  * covers no text and no work-line metadata: on the first line when the row
  * has no avatar, under the avatar when it has one, times and avatars on one
  * axis. Revealing it is an opacity change only (0 px shift).
@@ -274,10 +274,47 @@
   line-height: 24px;
 }
 
+/*
+ * Which times show (FST-21/22, FST-B-28): the newest top-level entry's, and
+ * the entry's OWN time only — the innermost row under the pointer, or the
+ * innermost row holding KEYBOARD focus (:focus-visible; a mouse click on a
+ * disclosure leaves focus behind and must not pin the time). A hot row never
+ * reveals the times of the rows nested in it (group members, an executive
+ * turn's entries, open panels). This overrides feed-detail.css's generic
+ * descendant reveal.
+ */
+[data-feed-style='chat'] .cr-feed .fd-time:not([data-newest]) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-feed-style='chat']
+  .cr-feed
+  [data-feed-row]:is(
+    :hover:not(:has([data-feed-row]:hover)),
+    :focus-visible,
+    :has(:focus-visible):not(:has([data-feed-row]:focus-visible, [data-feed-row] :focus-visible))
+  )
+  .fd-time {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+[data-feed-style='chat']
+  .cr-feed
+  [data-feed-row]:is(
+    :hover:not(:has([data-feed-row]:hover)),
+    :focus-visible,
+    :has(:focus-visible):not(:has([data-feed-row]:focus-visible, [data-feed-row] :focus-visible))
+  )
+  [data-feed-row]
+  .fd-time:not([data-newest]) {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* The tooltip (full date and time) only while the time is shown. */
-.cr-time .fd-time[data-newest],
-[data-feed-row]:hover .cr-time .fd-time,
-[data-feed-row]:focus-within .cr-time .fd-time {
+.cr-time .fd-time[data-newest] {
   pointer-events: auto;
 }
 
@@ -681,7 +718,8 @@
 
 .cr-verb {
   flex-shrink: 0;
-  font-weight: 560;
+  /* One weight for every work-row title (verbs, tools, groups): dimming reads evenly. */
+  font-weight: 500;
   color: inherit;
 }
 
@@ -1118,7 +1156,6 @@ button.cr-divider-label:hover {
   padding: 3px 0;
   line-height: 18px;
   white-space: normal;
-  font-weight: 520;
 }
 
 .cr-line:has(> .cr-verb--group) > .cr-detail {
@@ -1231,23 +1268,6 @@ button.cr-divider-label:hover {
 
 .cr-prose--exec .ah-markdown a {
   color: var(--brand-primary);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-/* "Open the turn in RAW LLM": a quiet secondary link, underlined on hover. */
-.cr-prose--exec .ah-markdown a[href='#raw-llm'] {
-  font-size: 13px;
-  color: var(--brand-primary);
-  text-decoration: none;
-}
-
-.cr-prose--exec .ah-markdown a[href='#raw-llm']::after {
-  content: ' →';
-}
-
-.cr-prose--exec .ah-markdown a[href='#raw-llm']:hover,
-.cr-prose--exec .ah-markdown a[href='#raw-llm']:focus-visible {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
