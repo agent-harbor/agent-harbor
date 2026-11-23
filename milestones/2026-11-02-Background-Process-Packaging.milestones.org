@@ -2868,7 +2868,7 @@
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 item 2)
       summary: Corrects how the FSKit extension is enabled: with ah system enable-extensions, which writes the per-user enabled-modules setting (enabledModules.plist) and reloads fskit_agent, checked with pluginkit; the earlier text said it was enabled with pluginkit, which just deploy-fskit-extension never did. Deliverable (b) step 4 and deliverable (i) follow it. P8-2, verbatim: "I think `ah system enable-extensions` is the right way."
-      commits: (the commit adding this entry)
+      commits: 06d8df322f7
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 item 10; PKG-AREQ9 heading and items 1, 3, 7 and 8; the R2 mentions of the fleet build in PKG-AREQ7 and § Nix-Built macOS App)
