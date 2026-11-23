@@ -9993,6 +9993,163 @@ export interface WorkspaceOrgChartResponse {
 }
 
 // =============================================================================
+// Workspace index (`specs/Workspace-Index.md`, WSIX-AREQ5..7)
+// =============================================================================
+
+/**
+ * An issue file's status (WSIX-AREQ5): the first token of its `:status:`
+ * property when it is in the Issue-Files vocabulary, else `nonconforming`.
+ */
+export type WorkspaceIssueStatus =
+  | 'filed'
+  | 'provisional'
+  | 'open'
+  | 'in_progress'
+  | 'nonconforming';
+
+/** The statuses the selector counts as live issues, in lifecycle order. */
+export const LIVE_ISSUE_STATUSES: readonly WorkspaceIssueStatus[] = [
+  'filed',
+  'provisional',
+  'open',
+  'in_progress',
+];
+
+/**
+ * An AREQ card's status as one checkout can compute it (WSIX-AREQ6): the AREQ
+ * ledger's stage names (FM-AREQ42) up to `implemented`, and the terminal ones.
+ */
+export type WorkspaceAreqStatus =
+  | 'proposed'
+  | 'approved'
+  | 'planned'
+  | 'implemented'
+  | 'rejected'
+  | 'superseded'
+  | 'withdrawn';
+
+/** The statuses the selector counts as outstanding AREQs. */
+export const OUTSTANDING_AREQ_STATUSES: readonly WorkspaceAreqStatus[] = [
+  'proposed',
+  'approved',
+  'planned',
+];
+
+/** `GET /api/v1/workspaces/{id}/index`. */
+export interface WorkspaceIndexSummary {
+  workspaceId: string;
+  /** The checkout fingerprint's digest; changes whenever any count may. */
+  revision: string;
+  computedAt: string;
+  issues: {
+    /** filed + provisional + open + in_progress. */
+    live: number;
+    /** Every `issues/*.org` file. */
+    total: number;
+    byStatus: Record<WorkspaceIssueStatus, number>;
+    /** `issues/*.md` files from before the org migration; not listed. */
+    legacyMarkdown: number;
+  };
+  areqs: {
+    /** proposed + approved + planned. */
+    outstanding: number;
+    total: number;
+    byStatus: Record<WorkspaceAreqStatus, number>;
+    /** Outstanding AREQs that code or tests already cite. */
+    citedOutstanding: number;
+    /** Headings naming an AREQ at a level other than `###` (not cards). */
+    uncarded: number;
+    /** False when the evidence scan hit its time limit. */
+    evidenceComplete: boolean;
+  };
+}
+
+/** One `issues/*.org` file. */
+export interface WorkspaceIssue {
+  /** The file stem, used in URLs. */
+  name: string;
+  /** `issues/<name>.org`. */
+  path: string;
+  title: string;
+  status: WorkspaceIssueStatus;
+  /** The `:status:` property as written; `null` when absent. */
+  statusText: string | null;
+  area: string | null;
+  /** `YYYY-MM-DD`. */
+  recorded: string | null;
+  observedIn: string | null;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues`. */
+export interface WorkspaceIssueList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceIssue[];
+  truncated: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues/{name}`. */
+export interface WorkspaceIssueDetail extends WorkspaceIssue {
+  /** The file's org source; the client renders it. */
+  text: string;
+  truncated: boolean;
+}
+
+/** A milestone that cites an AREQ. */
+export interface WorkspaceAreqMilestone {
+  file: string;
+  id: string;
+  title: string;
+  /** The milestone's `:status:` as written. */
+  status: string;
+}
+
+/** A file outside the specs that cites an AREQ id (WSIX-AREQ6 "Evidence"). */
+export interface WorkspaceAreqEvidence {
+  path: string;
+  kind: 'test' | 'implementation';
+}
+
+/** One AREQ card. */
+export interface WorkspaceAreq {
+  id: string;
+  namespace: string;
+  number: number;
+  title: string;
+  specPath: string;
+  /** 1-based line of the card's heading. */
+  line: number;
+  status: WorkspaceAreqStatus;
+  /** The heading's `[status:…]` tag as written, or `null`. */
+  statusTag: string | null;
+  outstanding: boolean;
+  milestones: WorkspaceAreqMilestone[];
+  evidence: WorkspaceAreqEvidence[];
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs`. */
+export interface WorkspaceAreqList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceAreq[];
+  truncated: boolean;
+  evidenceComplete: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs/{areqId}`. */
+export interface WorkspaceAreqDetail extends WorkspaceAreq {
+  /** The card body, Markdown, without its heading line. */
+  text: string;
+  /** The spec section around the card. */
+  section: {
+    heading: string;
+    startLine: number;
+    text: string;
+    truncated: boolean;
+  };
+}
+
+// =============================================================================
 // Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
 // =============================================================================
 
