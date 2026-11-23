@@ -39,7 +39,14 @@
 #      nginx, the token unit and the hub follow the selection but are not
 #      gated on a TLS marker, the internal CA's directory and `acme/` are not
 #      created by the boot-time rules (the operator's certificate creates
-#      neither), and no ACME unit exists.
+#      neither), and no ACME unit exists. Stage 4a makes PostgreSQL a runtime
+#      choice: with selection on, the PostgreSQL units (data directory unit,
+#      the service and its setup unit) exist whatever the build-time
+#      `database.backend` says and are gated on `db-postgresql`, the SQLite
+#      snapshot units on `db-sqlite`, the hub follows both databases (it is
+#      gated on neither marker) and requires the PostgreSQL units, takes
+#      `AH_HUB_POSTGRES_URL` from the selector's `hub.env` only, and the
+#      boot-time rules create no `postgresql/` directory.
 #
 # Stub justification: `package` is a shell script named `ah`; nothing is built
 # or run. What is under test is the module's rendering. The binary's own
@@ -121,6 +128,15 @@ let
   selectionConfig = evaluate (set {
     dataVolume.enable = true;
     tls.enable = true;
+    runtimeSelection.enable = true;
+  });
+
+  # Runtime selection next to a build-time PostgreSQL backend: the document
+  # chooses, so the option is ignored and must not be refused (stage 4a).
+  selectionPostgresBackendConfig = evaluate (set {
+    dataVolume.enable = true;
+    tls.enable = true;
+    database.backend = "postgresql";
     runtimeSelection.enable = true;
   });
 
@@ -494,7 +510,61 @@ let
     # a TLS marker; the hub is gated on the database it runs on only.
     ++ withSelection "nginx" (services selectionConfig).nginx [ ]
     ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [ ]
-    ++ withSelection "the hub" (hub selectionConfig) [ "db-sqlite" ]
+    # Stage 4a: the hub runs on either database, so it follows the selection
+    # and is gated on no database marker (a ConditionPathExists list is a
+    # conjunction, there is no "either"); the selection unit's post-check
+    # guarantees that one of the two exists.
+    ++ withSelection "the hub" (hub selectionConfig) [ ]
+    ++ check "selection: the hub is still gated on a database marker" (
+      !(lib.any (lib.hasPrefix "${selectionDir}/db-") (conditions (hub selectionConfig)))
+    )
+    ++
+      withSelection "the PostgreSQL data directory unit" (services selectionConfig).ah-hub-postgres-dir
+        [ "db-postgresql" ]
+    ++ withSelection "postgresql" (services selectionConfig).postgresql [ "db-postgresql" ]
+    ++ withSelection "postgresql-setup" (services selectionConfig).postgresql-setup [ "db-postgresql" ]
+    ++ check "postgresql: services.agent-harbor.postgresql is not provisioned by runtime selection" (
+      selectionConfig.services.agent-harbor.postgresql.enable
+      && selectionConfig.services.postgresql.dataDir == "/run/ah-postgresql/16"
+      && lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (services selectionConfig)
+      .postgresql.serviceConfig.BindPaths
+    )
+    ++ check "postgresql: the database and the hub's role are not set up for the choice" (
+      selectionConfig.services.postgresql.ensureDatabases == [ "ah" ]
+      && (lib.head selectionConfig.services.postgresql.ensureUsers).name == "ah"
+      && (lib.head selectionConfig.services.postgresql.ensureUsers).ensureDBOwnership
+    )
+    ++ check "postgresql: the data directory unit does not run before PostgreSQL after the mount" (
+      lib.elem "postgresql.service" (services selectionConfig).ah-hub-postgres-dir.before
+      && lib.elem "/var/lib/ah" (mountsFor (services selectionConfig).ah-hub-postgres-dir)
+      && lib.elem "ah-hub-postgres-dir.service" (services selectionConfig).postgresql.requires
+    )
+    ++ check "postgresql: the hub does not require and follow PostgreSQL and its setup" (
+      lib.all (u: lib.elem u (hub selectionConfig).requires && lib.elem u (hub selectionConfig).after) [
+        "postgresql.service"
+        "postgresql-setup.service"
+      ]
+    )
+    ++ check "postgresql: AH_HUB_POSTGRES_URL is in the hub's unit (only hub.env may carry it)" (
+      !((hub selectionConfig).environment ? AH_HUB_POSTGRES_URL)
+    )
+    ++ check "postgresql: a boot-time rule creates postgresql/ (sqlite must leave it absent)" (
+      !(hasAny selectionConfig "d /var/lib/ah/postgresql")
+    )
+    ++ check "postgresql: the build-time backend is not ignored (the sqlite snapshot is gone)" (
+      (services selectionPostgresBackendConfig) ? ah-hub-sqlite-backup
+      &&
+        (services selectionPostgresBackendConfig).postgresql.unitConfig.ConditionPathExists or ""
+        == "${selectionDir}/db-postgresql"
+    )
+    ++ check "postgresql (off): a unit became conditional on a database marker" (
+      !(lib.any (lib.hasPrefix "${selectionDir}/db-") (
+        conditions (services postgresConfig).postgresql
+        ++ conditions (services postgresConfig).ah-hub-postgres-dir
+        ++ conditions (hub postgresConfig)
+      ))
+      && !(followsSelection (services postgresConfig).postgresql)
+    )
     ++
       lib.concatMap
         (
@@ -607,7 +677,7 @@ let
     )
     # The image realises the internal CA, the operator's certificate and SQLite;
     # a build-time choice next to runtime selection, or another database, is
-    # refused at evaluation (stage 4 and 5 lift the database and ACME ones).
+    # refused at evaluation (stage 4a lifted the database one; stage 5 lifts ACME).
     ++ expectFailure "runtime selection without the data volume" (set {
       runtimeSelection.enable = true;
     }) "runtimeSelection"
@@ -615,12 +685,10 @@ let
       dataVolume.enable = true;
       runtimeSelection.enable = true;
     }) "runtimeSelection"
-    ++ expectFailure "runtime selection with a build-time PostgreSQL profile" (set {
-      dataVolume.enable = true;
-      tls.enable = true;
-      database.backend = "postgresql";
-      runtimeSelection.enable = true;
-    }) "runtimeSelection"
+    ++
+      check
+        "refusal: runtime selection beside a build-time PostgreSQL backend is refused (the document chooses; it must be accepted)"
+        (failedAssertions selectionPostgresBackendConfig == [ ])
     ++ expectFailure "runtime selection with a build-time public domain" (set {
       dataVolume.enable = true;
       tls.enable = true;

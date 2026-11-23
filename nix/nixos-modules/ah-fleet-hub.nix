@@ -72,7 +72,11 @@
 # certificate from the TLS slot (`ah-hub-tls-slot.service`): the internal CA's
 # chain or the operator's own files, whichever was selected. The operator's
 # certificate (`custom`) creates no CA and no ACME state, and the first-boot
-# token then carries no `_fp_` pin.
+# token then carries no `_fp_` pin. The database is chosen the same way:
+# PostgreSQL's units (`ah-hub-postgres-dir.service`, `postgresql.service` and
+# its setup unit) exist in the one configuration and run only with the
+# selection's `db-postgresql` marker, the SQLite snapshot only with
+# `db-sqlite`, and `postgresql/` is created on the volume only for PostgreSQL.
 #
 # Removing an entry from `apiKeyFiles` restarts the hub without that key,
 # which revokes that client and the sessions it exchanged the key for. The
@@ -191,6 +195,12 @@ let
   # (specs/CLI/server.md, ENVIRONMENT (hub database)).
   pgCfg = config.services.agent-harbor.postgresql;
   postgresView = "/run/ah-postgresql";
+  # Gate of an optional PostgreSQL unit under runtime selection.
+  pgGate = {
+    unitConfig = gateConditions [ ] [ "db-postgresql" ];
+    requires = gateUnits;
+    after = gateUnits;
+  };
   hubPostgresUrl = "postgresql:///${pgCfg.database.name}?host=/run/postgresql&port=${toString pgCfg.database.port}&user=${pgCfg.database.user}";
 
   # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
@@ -327,6 +337,14 @@ let
   # whatever the choice, and conditions are evaluated when the start job runs,
   # that is after the selection unit finished (https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Conditions%20and%20Asserts).
   rt = cfg.runtimeSelection.enable;
+  # Which databases' units the configuration carries. A build-time
+  # configuration has the one `database.backend` names. With runtime selection
+  # the launcher document chooses (spec section 2), so the image carries both
+  # and the option is ignored: each database's units are gated on their marker
+  # (`db-sqlite`, `db-postgresql`) and a database that was not selected runs
+  # nothing and creates no directory.
+  withSqlite = rt || cfg.database.backend == "sqlite";
+  withPostgres = rt || cfg.database.backend == "postgresql";
   selectionUnit = "ah-hub-selection.service";
   selectionRunDirName = "ah-hub";
   selectionDir = "/run/${selectionRunDirName}/selection";
@@ -364,7 +382,8 @@ let
   '';
 
   # The selector knows every choice of the spec, the units realise some of
-  # them (so far the internal CA, the operator's certificate and SQLite). A
+  # them (so far the internal CA, the operator's certificate, SQLite and
+  # PostgreSQL). A
   # selection that succeeds for a choice that is not realised yet must not
   # start a hub that would serve it wrongly, so the unit fails closed here,
   # after the selector and with the same message shape. Each later stage
@@ -378,9 +397,10 @@ let
       echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca, custom) (use AH_TLS_MODE=internal-ca or custom, or leave it to auto with no domain)" >&2
       status=1
     fi
-    if [ ! -e "$dir/db-sqlite" ]; then
-      chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^db-' || true)
-      echo "Error: ah-hub-selection refused: AH_DATABASE_BACKEND: this image does not realise ''${chosen:-the selected database} yet (supported: sqlite) (leave AH_DATABASE_BACKEND unset or set it to sqlite)" >&2
+    # Both databases are realised (stage 4a); the selector always leaves
+    # exactly one marker, so none means the selection did not do its job.
+    if [ ! -e "$dir/db-sqlite" ] && [ ! -e "$dir/db-postgresql" ]; then
+      echo "Error: ah-hub-selection refused: AH_DATABASE_BACKEND: the selection chose no database (supported: sqlite, postgresql)" >&2
       status=1
     fi
     exit $status
@@ -651,7 +671,7 @@ in
     };
 
     runtimeSelection.enable = lib.mkEnableOption ''
-      the runtime selection of the TLS mode and the database (stages 2 and 3
+      the runtime selection of the TLS mode and the database (stages 2 to 4a
       of the selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
       Selection of TLS Mode and Database): `ah-hub-selection.service` reads
       `/etc/ah/hub-launcher.env` once per boot (or the record of an earlier
@@ -660,14 +680,20 @@ in
       is the build-time configuration its other options describe. This is
       the OSS Hub appliance's switch (nix/ah-oss-hub-appliance.nix); a hub
       configured directly by an operator leaves it off. The units realise the
-      internal CA, the operator's certificate (`custom`) and SQLite so far, so
-      it requires `tls.enable`, `database.backend = "sqlite"`,
+      internal CA, the operator's certificate (`custom`), SQLite and
+      PostgreSQL so far (stages 2 to 4a), so it requires `tls.enable`,
       `dataVolume.enable` and `bootstrap.enable`, and none of `tls.mode`,
       `tls.publicDomain`, `tls.acmeEmail` and `tls.custom` (the launcher
       document chooses at boot; the load balancer then runs in its `runtime`
       mode and reads the certificate from the TLS slot,
-      `ah-hub-tls-slot.service`). A launcher document that selects another
-      mode or database makes the selection unit fail, and nothing listens
+      `ah-hub-tls-slot.service`). `database.backend` is ignored while it is
+      on, for the same reason: the units of both databases exist, each gated
+      on the selection's marker for its database (PostgreSQL's cluster, its
+      setup unit and `ah-hub-postgres-dir.service` on `db-postgresql`, the
+      SQLite snapshot on `db-sqlite`), and the hub takes
+      `AH_HUB_POSTGRES_URL` from the selector's `hub.env`. A launcher
+      document that selects a mode this image does not realise yet (ACME)
+      makes the selection unit fail, and nothing listens
     '';
 
     bootstrap.enable = lib.mkOption {
@@ -1009,10 +1035,9 @@ in
             && tlsCfg.acmeEmail == null
             && tlsCfg.custom.certificateFile == null
             && tlsCfg.custom.keyFile == null
-            && cfg.database.backend == "sqlite"
             && cfg.bootstrap.enable
           );
-        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate and SQLite so far, so it needs dataVolume.enable, tls.enable, bootstrap.enable, none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot) and database.backend = \"sqlite\"";
+        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate, SQLite and PostgreSQL so far, so it needs dataVolume.enable, tls.enable, bootstrap.enable and none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot; database.backend is ignored for the same reason)";
       }
       {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
@@ -1066,14 +1091,17 @@ in
     ]
     ++ lib.optionals volume (
       map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+      # Not with runtime selection: the rule runs before the mount and would
+      # land on the root file system, and `postgresql/` must not exist on the
+      # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
       ++ lib.optional (
-        cfg.database.backend == "postgresql"
+        !rt && cfg.database.backend == "postgresql"
       ) "d ${postgresParent} 0700 postgres postgres -"
     );
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.
-    services.agent-harbor.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
+    services.agent-harbor.postgresql = lib.mkIf withPostgres {
       enable = true;
       # The appliance's PostgreSQL is reachable only over its local socket (the
       # hub and PgBouncer run beside it and ah-postgresql.nix does not enable
@@ -1097,12 +1125,43 @@ in
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
     };
-    systemd.services.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
-      requires = [ "ah-hub-postgres-dir.service" ];
-      after = [ "ah-hub-postgres-dir.service" ];
+    #
+    # With runtime selection every PostgreSQL unit below exists in the one
+    # image and runs only when the selection chose PostgreSQL: it requires and
+    # follows the selection unit and carries a condition on `db-postgresql`
+    # (a condition-skipped unit counts as started for `Requires=`/`After=`,
+    # systemd.unit(5)), the way the SQLite snapshot units are gated on
+    # `db-sqlite`. The target the NixOS module declares for them is gated too.
+    systemd.services.postgresql = lib.mkIf withPostgres {
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "db-postgresql" ];
+      requires = [ "ah-hub-postgres-dir.service" ] ++ gateUnits;
+      after = [ "ah-hub-postgres-dir.service" ] ++ gateUnits;
       serviceConfig.BindPaths = [ "${postgresParent}:${postgresView}" ];
     };
+    # Creates the cluster's database and the hub's role once PostgreSQL runs.
+    systemd.services.postgresql-setup = lib.mkIf (withPostgres && rt) {
+      unitConfig = gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
+    };
+    systemd.targets.postgresql = lib.mkIf (withPostgres && rt) {
+      unitConfig = gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
+    };
+    # The optional PostgreSQL tier of ah-postgresql.nix (not enabled by the
+    # hub, but an operator's configuration may): gated like the cluster.
+    systemd.services.pgbouncer = lib.mkIf (rt && pgCfg.pgbouncer.enable) pgGate;
+    systemd.services.pgbackrest-stanza-create = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
 
     # systemd-tmpfiles runs before the data volume is mounted (a volume that
     # attaches later, as a cloud block device does), so the directories its
@@ -1111,9 +1170,18 @@ in
     # even set up its mount namespace when that directory is missing, so,
     # as the hub's own pre-start script does for the hub's hierarchy, the
     # directories are asserted here, after the mount and before PostgreSQL.
-    systemd.services.ah-hub-postgres-dir = lib.mkIf (cfg.database.backend == "postgresql") {
+    #
+    # With runtime selection this is also where `postgresql/` comes into being,
+    # and only when PostgreSQL was selected (the shared directory table does
+    # not carry it, so a SQLite hub leaves the volume without it).
+    systemd.services.ah-hub-postgres-dir = lib.mkIf withPostgres {
       description = "Agent Harbor hub: PostgreSQL data directory on the volume";
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
       before = [ "postgresql.service" ];
       serviceConfig = {
         Type = "oneshot";
@@ -1303,46 +1371,42 @@ in
     };
 
     # Hourly zstd snapshots of the SQLite database.
-    systemd.services.ah-hub-sqlite-backup =
-      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
-        {
-          description = "Agent Harbor hub SQLite snapshot";
-          after = gateUnits;
-          requires = gateUnits;
-          unitConfig = {
-            RequiresMountsFor = [ cfg.stateDir ];
-          }
-          # Nothing to snapshot before the hub has created its database.
-          // gateConditions [ dbPath ] [ "db-sqlite" ];
-          serviceConfig = {
-            Type = "oneshot";
-            User = cfg.user;
-            Group = cfg.group;
-            ExecStart = sqliteBackupScript;
-            UMask = "0077";
-            NoNewPrivileges = true;
-            PrivateTmp = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            ReadWritePaths = [ backupsDir ];
-            ReadOnlyPaths = [ dbDir ];
-            SyslogIdentifier = "ah-hub-sqlite-backup";
-          };
-        };
-    systemd.timers.ah-hub-sqlite-backup =
-      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
-        {
-          description = "Hourly Agent Harbor hub SQLite snapshot";
-          wantedBy = [ "timers.target" ];
-          after = gateUnits;
-          requires = gateUnits;
-          unitConfig = gateConditions [ ] [ "db-sqlite" ];
-          timerConfig = {
-            OnCalendar = "hourly";
-            # A hub that was down at the top of the hour snapshots on boot.
-            Persistent = true;
-          };
-        };
+    systemd.services.ah-hub-sqlite-backup = lib.mkIf (withSqlite && cfg.database.sqlite.backup.enable) {
+      description = "Agent Harbor hub SQLite snapshot";
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      # Nothing to snapshot before the hub has created its database.
+      // gateConditions [ dbPath ] [ "db-sqlite" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = cfg.group;
+        ExecStart = sqliteBackupScript;
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ backupsDir ];
+        ReadOnlyPaths = [ dbDir ];
+        SyslogIdentifier = "ah-hub-sqlite-backup";
+      };
+    };
+    systemd.timers.ah-hub-sqlite-backup = lib.mkIf (withSqlite && cfg.database.sqlite.backup.enable) {
+      description = "Hourly Agent Harbor hub SQLite snapshot";
+      wantedBy = [ "timers.target" ];
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "db-sqlite" ];
+      timerConfig = {
+        OnCalendar = "hourly";
+        # A hub that was down at the top of the hour snapshots on boot.
+        Persistent = true;
+      };
+    };
 
     # The selection unit (see `rt` above). Root, because it reads root-only
     # operator files (stage 3's certificate and key) and hands the record to
@@ -1465,23 +1529,35 @@ in
       ]
       ++ gateUnits
       ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
-      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      ++ lib.optional withPostgres "postgresql.service"
+      # The role and the database exist only once the setup unit has run.
+      ++ lib.optional rt "postgresql-setup.service";
+      # A build-time PostgreSQL hub only wants PostgreSQL; a runtime-selected
+      # one requires it (below), so a PostgreSQL that failed stops it.
       wants = [
         "network-online.target"
       ]
-      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      ++ lib.optional (withPostgres && !rt) "postgresql.service";
       # A hub that cannot create its bootstrap token would come up claimable by
-      # nobody; refuse to start instead.
-      requires = gateUnits ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service";
+      # nobody; refuse to start instead. With runtime selection the hub also
+      # requires the PostgreSQL units: when the choice is SQLite they are
+      # skipped by their condition, which satisfies `Requires=`; when it is
+      # PostgreSQL the hub does not start without them.
+      requires =
+        gateUnits
+        ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
+        ++ lib.optionals rt [
+          "postgresql.service"
+          "postgresql-setup.service"
+        ];
       # Order after the data volume's mount and fail without it
       # (specs/One-Click-Cloud-Launchers.md): not a soft dependency, because a
       # hub that started on the root volume would create a second, empty
       # identity and database there.
-      unitConfig =
-        lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; }
-        # The hub starts only for the database the image realises (SQLite so
-        # far); it runs in every TLS mode.
-        // gateConditions [ ] [ "db-sqlite" ];
+      # The hub runs in every TLS mode and on either database, so it carries no
+      # marker condition (a condition list is a conjunction), and the selection
+      # unit's post-check guarantees that one database marker exists.
+      unitConfig = lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; };
 
       # The server reads its API keys only at start (Self-Hosted-Fleet.md §3.3).
       # The start script names every key and LoadCredential= lists every key
@@ -1504,7 +1580,9 @@ in
         RUST_LOG = lib.mkDefault "info";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; }
-      // lib.optionalAttrs (cfg.database.backend == "postgresql") {
+      # With runtime selection the URL comes from the selector's `hub.env`
+      # (EnvironmentFile below), and only for the PostgreSQL choice.
+      // lib.optionalAttrs (!rt && cfg.database.backend == "postgresql") {
         AH_HUB_POSTGRES_URL = hubPostgresUrl;
       }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment

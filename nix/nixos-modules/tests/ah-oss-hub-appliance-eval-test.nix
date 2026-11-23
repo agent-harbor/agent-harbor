@@ -22,8 +22,10 @@
 #      (nginx), the data-volume discovery unit and the four cloud-init units
 #      exist, and every Agent Harbor unit that touches the volume requires its
 #      mount;
-#   5. the sqlite profile keeps PostgreSQL off and the postgresql profile
-#      enables it, with the hub ordered after it;
+#   5. the build-time postgresql profile enables PostgreSQL with the hub
+#      ordered after it; the appliance (runtime selection) provisions the
+#      same units in its one configuration, gated at boot on the selection's
+#      `db-postgresql` marker (item 13), whatever the build-time backend;
 #   6. the firewall opens 22/tcp, 80/tcp, 443/tcp and 9443/udp and nothing
 #      else, sshd refuses passwords, and the boot loader is systemd-boot;
 #   7. the public address the launcher writes to /etc/ah/hub-tls.env reaches
@@ -59,6 +61,14 @@
 #      CA's unit and before nginx) and redirects port 80 through a generated
 #      fragment; the boot-time rules create neither `identity/tls-internal/`
 #      nor `acme/`, and no ACME unit exists.
+#  13. runtime database (stage 4a of the selector): PostgreSQL is a runtime
+#      choice of the one image. Its units (the data-directory unit, the
+#      service, its setup unit) exist in the appliance configuration, require
+#      and follow the selection and run only with the `db-postgresql` marker,
+#      the SQLite snapshot units only with `db-sqlite`; the hub runs on either
+#      (no database marker condition), requires the PostgreSQL units and gets
+#      `AH_HUB_POSTGRES_URL` from the selection's `hub.env` alone; no boot-time
+#      rule creates `postgresql/`.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -222,17 +232,19 @@ let
       ++ check (p "cloud-init is not enabled") config.services.cloud-init.enable
       # -- 5: database profile
       ++ check (p "the database backend is not ${profile}") (hubCfg.database.backend == profile)
-      ++ check (p "postgresql is ${if pg then "off" else "on"}") (
-        config.services.agent-harbor.postgresql.enable == pg
+      # PostgreSQL is provisioned by the build-time profile and, in the
+      # appliance, by runtime selection (gated at boot, item 13).
+      ++ check (p "postgresql is not provisioned") (
+        config.services.agent-harbor.postgresql.enable == (pg || hubCfg.runtimeSelection.enable)
       )
       ++ check (p "the hub is not ordered after postgresql") (
-        pg == lib.elem "postgresql.service" hubAfter
+        (pg || hubCfg.runtimeSelection.enable) == lib.elem "postgresql.service" hubAfter
       )
       # The cluster lives at /var/lib/ah/postgresql/16; PostgreSQL's own unit
       # sees it through a bind mount (the volume's root is not traversable by
       # the postgres account).
       ++ check (p "the postgresql data directory is not the volume's postgresql/ directory") (
-        !pg
+        !(pg || hubCfg.runtimeSelection.enable)
         || (
           lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (
             services.postgresql.serviceConfig.BindPaths or [ ]
@@ -318,11 +330,55 @@ let
             "ah-hub-first-boot"
             "ah-hub-tls-internal"
             "ah-hub-sqlite-backup"
+            "ah-hub-postgres-dir"
+            "postgresql"
+            "postgresql-setup"
             "nginx"
             "ah-bootstrap-from-carrier"
             "ah-enrollment-daemon"
             "ah-hub-gateway-env"
           ]
+        # -- 13: the database is a runtime choice
+        ++
+          lib.concatMap
+            (
+              unit:
+              check (p "${unit} is not gated on the db-postgresql marker") (
+                lib.toList (services.${unit}.unitConfig.ConditionPathExists or [ ]) == [
+                  "/run/ah-hub/selection/db-postgresql"
+                ]
+              )
+            )
+            [
+              "ah-hub-postgres-dir"
+              "postgresql"
+              "postgresql-setup"
+            ]
+        ++ check (p "the SQLite snapshot is not gated on db-sqlite") (
+          lib.elem "/run/ah-hub/selection/db-sqlite" (
+            lib.toList (services.ah-hub-sqlite-backup.unitConfig.ConditionPathExists or [ ])
+          )
+          && lib.elem "/run/ah-hub/selection/db-sqlite" (
+            lib.toList (config.systemd.timers.ah-hub-sqlite-backup.unitConfig.ConditionPathExists or [ ])
+          )
+        )
+        ++ check (p "the hub is gated on a database marker (it must run on either database)") (
+          !(lib.any (lib.hasPrefix "/run/ah-hub/selection/db-") (
+            lib.toList (services.ah-fleet-hub.unitConfig.ConditionPathExists or [ ])
+          ))
+        )
+        ++ check (p "the hub does not require and follow PostgreSQL and its setup unit") (
+          lib.all (u: lib.elem u services.ah-fleet-hub.requires && lib.elem u services.ah-fleet-hub.after) [
+            "postgresql.service"
+            "postgresql-setup.service"
+          ]
+        )
+        ++ check (p "the hub's unit carries AH_HUB_POSTGRES_URL (only hub.env may)") (
+          !(services.ah-fleet-hub.environment ? AH_HUB_POSTGRES_URL)
+        )
+        ++ check (p "a boot-time rule creates postgresql/ on the volume (sqlite must leave it absent)") (
+          !(lib.any (lib.hasInfix "/var/lib/ah/postgresql") config.systemd.tmpfiles.rules)
+        )
         ++ check (p "the selection does not run after the volume mount and the config stage") (
           lib.all (u: lib.elem u services.ah-hub-selection.after) [
             "ah-hub-volume-mount.service"
