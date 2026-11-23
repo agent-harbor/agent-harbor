@@ -758,6 +758,15 @@ pub struct ServerConfig {
     /// that names one.
     pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
 
+    /// Where the daemon's periodic badge merge detector delivers the
+    /// session-less merge observations of its user (badge milestone M6,
+    /// [`crate::badge_periodic_merge`]): the server the user's sessions
+    /// upload their recordings to, under the user's credential. A shared
+    /// handle, like [`Self::fleet_upstream`], installed by the daemon
+    /// runtime. Empty by default: the observations reach this server's own
+    /// ledger only.
+    pub badge_observation_delivery: crate::badge_periodic_merge::BadgeObservationDeliverySlot,
+
     /// The Manager LLM and schedule the evaluation scheduler runs with
     /// (`specs/Manager-Agent.md` § The evaluation scheduler). A shared
     /// handle, like [`Self::fleet_upstream`], read when the server starts.
@@ -1561,6 +1570,7 @@ impl Default for ServerConfig {
             account_limits_sync: Default::default(),
             account_limits_hub: None,
             fleet_upstream: Default::default(),
+            badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),

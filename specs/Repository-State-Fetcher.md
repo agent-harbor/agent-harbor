@@ -857,17 +857,64 @@ single-tenant server, the same binary):
    interest in its remote and `keep`s `H` (from the session's checkout when the
    remote lacks it, e.g. a branch pushed only to a fork, or since deleted), so
    the check still works after the head branch is deleted on merge. Both are
-   released when the request is observed merged or ages out.
+   released when the request is observed merged or ages out. As implemented
+   (amended in badge M6, pending operator review): the checkout `H` is copied
+   from is a checkout this machine maps to the remote
+   (`repository_checkout_remotes`), the first that gives it, since the fold
+   does not say which session's checkout saw the head; the interest's
+   time-to-live is the time left until the request is 90 days old (at least
+   an hour); the interest and keep keys are a digest of the candidate's
+   owner, fingerprint, forge and number, so the fetcher's tables hold neither
+   in the clear; and both are also released when the request leaves the
+   candidates otherwise (a session merged or observed it, its session was
+   deleted). Each full pass also releases every interest and keep of the
+   `badges` consumer that no watched candidate holds, so those of a request
+   that left the candidates while the consumer was not running (it
+   remembers what it registered in its process alone) are released after a
+   restart. A candidate whose latest head changes has its keep moved to the
+   new head.
 4. **Trigger**: a `RemoteChanged` whose branch changes include the deciding
    branch of one of its candidates, plus a reconciliation pass at start and
-   when a candidate is added.
+   when a candidate is added. As implemented (amended in badge M6, pending
+   operator review): a `RemoteChanged` of a remote with a candidate starts a
+   judgment of that remote's candidates, and a full pass (the candidates
+   folded again, so a request a session just opened is added) runs at start,
+   every minute, and when the receiver lagged; a candidate is judged again
+   only when its deciding commit `D`, read from the model, differs from the
+   one it was last judged against, which is the same as its deciding branch
+   having moved; also when its latest head or recorded base changed, and
+   when its last judgment could not be made (its head was in neither the
+   mirror nor the checkout, or a check failed, a `merge-base` that found no
+   common history excepted), which is never taken as "not merged". The
+   consumer keeps that memory in the process alone: after a restart every
+   candidate is judged once more.
 5. **Judge** each candidate of that remote against the new `D`. Blinded patch
    ids of the deciding branch's commits are cached per `(remote, commit)` so
-   each commit is diffed once over the life of the mirror.
+   each commit is diffed once over the life of the mirror. As implemented
+   (amended in badge M6, pending operator review): over the life of the
+   daemon process, a remote's cache cleared past 200,000 commits; the checks
+   read the mirror with a checkout mapped to the remote as the transient
+   alternate whenever one exists (not only when `H` is missing), so the
+   blobs a blob-less mirror lacks are read from the checkout first; and the
+   patch id reads (the only ones that need blobs) allow the reader's lazy
+   fetch of missing objects (`MirrorReader::fetching_missing_objects`, under
+   the mirror's lock), every other read never reaching the network. A
+   commit's patch is read with `git log` given `--no-walk=unsorted`, `-p`,
+   `-r`, `-M`, `--root`, `--src-prefix=a/`, `--dst-prefix=b/`,
+   `--no-relative`, `--diff-algorithm=myers`, `--unified=3`,
+   `--inter-hunk-context=0` and `--ignore-submodules=all` (a reader
+   pipes no input to `diff-tree --stdin`), which gives the patch id
+   `diff-tree -p -r -M --root` gives whatever the user's diff settings (the
+   porcelain `log` reads `diff.algorithm`, `diff.context` and
+   `diff.interHunkContext`, which the plumbing ignores, so each is named at
+   its default).
 6. **Emit** a merge observation for each request judged merged, with the
    fields `SessionPullRequestMergeObserved` carries except the session:
    `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
-   `timestamp` (when the round that showed the merge confirmed it).
+   `timestamp` (when the round that showed the merge confirmed it). As
+   implemented (amended in badge M6, pending operator review): `timestamp` is
+   the remote's `confirmed_at` when the judgment ran; a remote no round has
+   confirmed decides nothing.
 
 **Where a session-less observation is recorded** (approved 2026-11-19 by
 operator, relayed by fm-mgr: option (a)): it is not a session event. The daemon
