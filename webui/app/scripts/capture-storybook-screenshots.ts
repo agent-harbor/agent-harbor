@@ -21,6 +21,23 @@
  *   --themes <a,b>      Override the themes (dark,light)
  *   --wait-for <css>    Also wait for this selector to be visible before each shot
  *   --max-png-kb <n>    PNGs above this also get a JPEG review copy (default 400)
+ *   --window-controls <none|macos>
+ *                       Render with the Storybook `windowControls` global: `macos`
+ *                       draws the macOS app's traffic lights over full-page stories
+ *                       with the production safe area applied (WUI-SH-9). Its
+ *                       screenshots end in -wc-macos; the manifest records it.
+ *   --no-reuse          Re-shoot everything. By default a (story, size, theme,
+ *                       window controls) already captured in this round, by this
+ *                       run or an earlier one (manifest.json), is not shot again:
+ *                       its PNG (and JPEG) is hard-linked into the other group's
+ *                       directory and its manifest row copied. A shot whose play
+ *                       function failed is always re-shot.
+ *   --chunk <i>/<n>     Capture only the i-th (1-based) of n equal slices of the
+ *                       deduplicated shot list, so one run stays under ~150 s (the
+ *                       tool runner kills runs over ~180 s). The slices do not
+ *                       depend on what the round already holds, so the n chunks can
+ *                       run one after another or at the same time into one round;
+ *                       each merges its rows into manifest.json under a lock file.
  *
  * View groups (the original mode; Storybook title prefixes):
  *   --view <name>       Capture only this view group
@@ -44,7 +61,19 @@
 import { chromium, type Browser, type Page } from 'playwright';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'fs';
 import { homedir } from 'os';
 import { resolve, join, dirname, relative } from 'path';
 import { fileURLToPath } from 'url';
@@ -106,7 +135,15 @@ interface Options {
   themes: string[];
   waitFor?: string;
   maxPngKb: number;
+  /** The `windowControls` Storybook global (`none` | `macos`); unset leaves Storybook's default. */
+  windowControls?: string;
+  reuse: boolean;
+  /** `--chunk i/n`: the 1-based slice index and the slice count. */
+  chunk?: { index: number; count: number };
 }
+
+/** The values of the Storybook `windowControls` global (.storybook/window-controls.tsx). */
+const WINDOW_CONTROLS = ['none', 'macos'];
 
 /** One screenshot to take. */
 interface Shot {
@@ -115,6 +152,8 @@ interface Shot {
   title: string;
   sizeName: string;
   theme: string | null;
+  /** The `windowControls` global, when the run sets it. */
+  windowControls: string | null;
   waitFor?: string;
 }
 
@@ -127,6 +166,8 @@ interface ManifestEntry {
   width: number;
   height: number;
   theme: string | null;
+  /** The Storybook `windowControls` global it was taken with (null: not set, Storybook's `none`). */
+  windowControls?: string | null;
   file: string;
   sha256: string;
   bytes: number;
@@ -162,6 +203,7 @@ function parseArgs(argv: string[]): Options {
     dryRun: false,
     themes: [],
     maxPngKb: 400,
+    reuse: true,
   };
 
   /** The value after a flag ('' when missing). */
@@ -215,6 +257,24 @@ function parseArgs(argv: string[]): Options {
       case '--max-png-kb':
         opts.maxPngKb = Number(args[++i] ?? opts.maxPngKb);
         break;
+      case '--window-controls':
+        opts.windowControls = next(++i);
+        break;
+      case '--no-reuse':
+        opts.reuse = false;
+        break;
+      case '--chunk': {
+        const value = next(++i);
+        const match = /^(\d+)\/(\d+)$/.exec(value);
+        const index = Number(match?.[1]);
+        const count = Number(match?.[2]);
+        if (!match || count < 1 || index < 1 || index > count) {
+          console.error(`Bad --chunk "${value}": expected <i>/<n> with 1 <= i <= n`);
+          process.exit(1);
+        }
+        opts.chunk = { index, count };
+        break;
+      }
       default:
         console.warn(`Unknown argument: ${args[i]}`);
     }
@@ -225,6 +285,12 @@ function parseArgs(argv: string[]): Options {
       console.error(`Unknown theme "${t}". Available: ${THEMES.join(', ')}, both`);
       process.exit(1);
     }
+  }
+  if (opts.windowControls !== undefined && !WINDOW_CONTROLS.includes(opts.windowControls)) {
+    console.error(
+      `Unknown --window-controls "${opts.windowControls}". Available: ${WINDOW_CONTROLS.join(', ')}`,
+    );
+    process.exit(1);
   }
   if (opts.size) opts.sizes = [opts.size];
   for (const size of opts.sizes) {
@@ -353,6 +419,7 @@ function groupShots(groupId: string, index: StorybookIndex, opts: Options): Shot
           title: story.title,
           sizeName,
           theme,
+          windowControls: opts.windowControls ?? null,
           ...(waitFor ? { waitFor } : {}),
         });
       }
@@ -418,8 +485,13 @@ async function openStory(
   shot: Shot,
   size: { width: number; height: number },
 ): Promise<string | null> {
-  // Storybook reads story globals from the iframe URL (`globals=<name>:<value>`).
-  const globals = shot.theme ? `&globals=theme:${shot.theme}` : '';
+  // Storybook reads story globals from the iframe URL
+  // (`globals=<name>:<value>;<name>:<value>`).
+  const globalEntries = [
+    ...(shot.theme ? [`theme:${shot.theme}`] : []),
+    ...(shot.windowControls ? [`windowControls:${shot.windowControls}`] : []),
+  ];
+  const globals = globalEntries.length > 0 ? `&globals=${globalEntries.join(';')}` : '';
   const url = `${storybookUrl}/iframe.html?id=${encodeURIComponent(shot.storyId)}&viewMode=story${globals}`;
   try {
     await page.setViewportSize(size);
@@ -527,109 +599,261 @@ function listGroups(index: StorybookIndex): void {
   );
 }
 
+/** The file-name suffix of a `windowControls` global ('' when unset or `none`). */
+function windowControlsSuffix(windowControls: string | null): string {
+  return windowControls && windowControls !== 'none' ? `-wc-${windowControls}` : '';
+}
+
+/** What makes two screenshots the same picture: the story, size, theme and window controls. */
+function shotKey(shot: {
+  storyId: string;
+  sizeName?: string;
+  size?: string;
+  theme: string | null;
+  windowControls?: string | null;
+}): string {
+  return [
+    shot.storyId,
+    shot.sizeName ?? shot.size,
+    shot.theme ?? 'default',
+    shot.windowControls ?? 'none',
+  ].join('|');
+}
+
+/** The 1-based `index`-th of `count` near-equal contiguous slices of `items`. */
+function chunkOf<T>(items: T[], index: number, count: number): T[] {
+  const from = Math.floor(((index - 1) * items.length) / count);
+  const to = Math.floor((index * items.length) / count);
+  return items.slice(from, to);
+}
+
+interface Manifest {
+  round?: string;
+  storybookUrl?: string;
+  runs?: unknown[];
+  entries?: ManifestEntry[];
+}
+
+function readManifest(path: string): Manifest {
+  return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Manifest) : {};
+}
+
+/**
+ * Run `update` on the round's manifest under a lock file, so chunks capturing
+ * into one round at the same time do not lose each other's rows. A lock older
+ * than a minute is a crashed run's and is broken.
+ */
+async function withManifestLock(manifestPath: string, update: () => void): Promise<void> {
+  const lockPath = `${manifestPath}.lock`;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      closeSync(openSync(lockPath, 'wx'));
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 60_000) rmSync(lockPath, { force: true });
+      } catch {
+        // The holder released it meanwhile.
+      }
+      if (attempt > 600) throw new Error(`Timed out waiting for ${lockPath}`);
+      await new Promise(done => setTimeout(done, 100));
+    }
+  }
+  try {
+    update();
+  } finally {
+    rmSync(lockPath, { force: true });
+  }
+}
+
+/** Hard-link `from` to `to` (replacing `to`); a copy where a link cannot be made. */
+function linkInto(from: string, to: string): void {
+  if (resolve(from) === resolve(to)) return;
+  mkdirSync(dirname(to), { recursive: true });
+  rmSync(to, { force: true });
+  try {
+    linkSync(from, to);
+  } catch {
+    copyFileSync(from, to);
+  }
+}
+
+/** The screenshot's path in the round without its extension: <group>/<story>-<size>-<theme>[-wc-<v>]. */
+function shotBase(outputDir: string, shot: Shot): string {
+  const safeId = shot.storyId.replace(/[^a-zA-Z0-9-]/g, '_');
+  return join(
+    outputDir,
+    shot.group,
+    `${safeId}-${shot.sizeName}-${shot.theme ?? 'default'}${windowControlsSuffix(shot.windowControls)}`,
+  );
+}
+
 /** Capture review groups into the round's directory and merge the manifest. */
 async function captureGroups(opts: Options, index: StorybookIndex): Promise<void> {
-  const shots = opts.groups.flatMap(group => groupShots(group, index, opts));
+  const allShots = opts.groups.flatMap(group => groupShots(group, index, opts));
+  // The deduplicated list: one picture per key; the other groups' shots of it
+  // are hard links. Chunks slice this list, which depends only on the
+  // arguments, never on what the round holds, so concurrent chunks agree.
+  const byKey = new Map<string, Shot[]>();
+  for (const shot of allShots) {
+    const key = opts.reuse ? shotKey(shot) : `${shotKey(shot)}|${shot.group}`;
+    byKey.set(key, [...(byKey.get(key) ?? []), shot]);
+  }
+  let keys = [...byKey.keys()];
+  if (opts.chunk) keys = chunkOf(keys, opts.chunk.index, opts.chunk.count);
+  const shots = keys.flatMap(key => byKey.get(key)!);
   if (opts.dryRun) {
     printMatrix(shots);
+    console.log(
+      `${keys.length} distinct pictures${opts.chunk ? ` (chunk ${opts.chunk.index}/${opts.chunk.count} of ${byKey.size})` : ''}`,
+    );
     return;
   }
   const round = opts.round ?? defaultRound();
   const outputDir = opts.outputDir ?? join(homedir(), '.cache/ah/design-captures', round);
   mkdirSync(outputDir, { recursive: true });
+  const manifestPath = join(outputDir, 'manifest.json');
   const head = gitHead();
 
-  const browser = await launchBrowser();
-  const page = await (await browser.newContext()).newPage();
+  // What the round already holds (earlier runs, finished chunks): reusable
+  // rows whose files are still there and whose play function did not fail.
+  const existing = new Map<string, ManifestEntry>();
+  if (opts.reuse) {
+    for (const entry of readManifest(manifestPath).entries ?? []) {
+      if (entry.phase === 'errored' || !existsSync(join(outputDir, entry.file))) continue;
+      if (entry.review && !existsSync(join(outputDir, entry.review.file))) continue;
+      existing.set(shotKey(entry), entry);
+    }
+  }
+
+  /** The row of `shot` made from an already-taken `source`: its files hard-linked into the shot's path. */
+  const reuseRow = (shot: Shot, source: ManifestEntry): ManifestEntry => {
+    const base = shotBase(outputDir, shot);
+    linkInto(join(outputDir, source.file), `${base}.png`);
+    const row: ManifestEntry = {
+      ...source,
+      group: shot.group,
+      title: shot.title,
+      file: relative(outputDir, `${base}.png`),
+    };
+    if (source.review) {
+      linkInto(join(outputDir, source.review.file), `${base}.jpg`);
+      row.review = { ...source.review, file: relative(outputDir, `${base}.jpg`) };
+    } else {
+      rmSync(`${base}.jpg`, { force: true });
+    }
+    return row;
+  };
+
   const taken: ManifestEntry[] = [];
   let skipped = 0;
-  console.log(`Capturing ${shots.length} screenshots into ${outputDir}...\n`);
+  let reused = 0;
+  const toShoot = keys.filter(key => !existing.has(key));
+  console.log(
+    `Capturing ${toShoot.length} pictures (${shots.length} screenshots, ` +
+      `${shots.length - toShoot.length} from earlier runs of the round) into ${outputDir}...\n`,
+  );
 
-  for (const shot of shots) {
-    const size = SIZES[shot.sizeName]!;
-    const phase = await openStory(page, opts.storybookUrl, shot, size);
-    if (phase === null) {
-      skipped++;
-      continue;
-    }
-    const safeId = shot.storyId.replace(/[^a-zA-Z0-9-]/g, '_');
-    const base = join(
-      outputDir,
-      shot.group,
-      `${safeId}-${shot.sizeName}-${shot.theme ?? 'default'}`,
-    );
-    mkdirSync(dirname(base), { recursive: true });
-    const png = await page.screenshot({ path: `${base}.png`, fullPage: true });
-    const entry: ManifestEntry = {
-      group: shot.group,
-      storyId: shot.storyId,
-      title: shot.title,
-      size: shot.sizeName,
-      width: size.width,
-      height: size.height,
-      theme: shot.theme,
-      file: relative(outputDir, `${base}.png`),
-      sha256: sha256(png),
-      bytes: png.length,
-      phase,
-      timestamp: new Date().toISOString(),
-      gitHead: head,
-    };
-    // Reviewers get images up to ~400 KB: a larger PNG also gets a JPEG copy.
-    if (png.length > opts.maxPngKb * 1024) {
-      const jpeg = await page.screenshot({
-        path: `${base}.jpg`,
-        fullPage: true,
-        type: 'jpeg',
-        quality: 80,
-      });
-      entry.review = {
-        file: relative(outputDir, `${base}.jpg`),
-        sha256: sha256(jpeg),
-        bytes: jpeg.length,
-      };
-    } else if (existsSync(`${base}.jpg`)) {
-      rmSync(`${base}.jpg`);
-    }
-    taken.push(entry);
-    process.stdout.write(
-      `  ${taken.length}/${shots.length} ${shot.storyId} @ ${shot.sizeName} ${shot.theme}\r`,
-    );
-  }
-  await browser.close();
-
-  // One manifest per round: this run's rows replace earlier rows for the same files.
-  const manifestPath = join(outputDir, 'manifest.json');
-  const previous: { entries?: ManifestEntry[]; runs?: unknown[] } = existsSync(manifestPath)
-    ? (JSON.parse(readFileSync(manifestPath, 'utf8')) as {
-        entries?: ManifestEntry[];
-        runs?: unknown[];
-      })
-    : {};
-  const files = new Set(taken.map(e => e.file));
-  const manifest = {
-    round,
-    storybookUrl: opts.storybookUrl,
-    runs: [
-      ...(previous.runs ?? []),
-      {
+  const browser = toShoot.length > 0 ? await launchBrowser() : null;
+  const page = browser ? await (await browser.newContext()).newPage() : null;
+  for (const key of keys) {
+    const [first, ...others] = byKey.get(key)!;
+    let source = existing.get(key);
+    let firstRow: ManifestEntry | undefined;
+    if (source) {
+      firstRow = reuseRow(first!, source);
+      reused++;
+    } else {
+      const shot = first!;
+      const size = SIZES[shot.sizeName]!;
+      const phase = await openStory(page!, opts.storybookUrl, shot, size);
+      if (phase === null) {
+        skipped += 1 + others.length;
+        continue;
+      }
+      const base = shotBase(outputDir, shot);
+      mkdirSync(dirname(base), { recursive: true });
+      const png = await page!.screenshot({ path: `${base}.png`, fullPage: true });
+      firstRow = {
+        group: shot.group,
+        storyId: shot.storyId,
+        title: shot.title,
+        size: shot.sizeName,
+        width: size.width,
+        height: size.height,
+        theme: shot.theme,
+        windowControls: shot.windowControls,
+        file: relative(outputDir, `${base}.png`),
+        sha256: sha256(png),
+        bytes: png.length,
+        phase,
         timestamp: new Date().toISOString(),
         gitHead: head,
-        groups: opts.groups,
-        args: process.argv.slice(2),
-        captured: taken.length,
-        skipped,
-      },
-    ],
-    entries: [...(previous.entries ?? []).filter(e => !files.has(e.file)), ...taken],
-  };
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      };
+      // Reviewers get images up to ~400 KB: a larger PNG also gets a JPEG copy.
+      if (png.length > opts.maxPngKb * 1024) {
+        const jpeg = await page!.screenshot({
+          path: `${base}.jpg`,
+          fullPage: true,
+          type: 'jpeg',
+          quality: 80,
+        });
+        firstRow.review = {
+          file: relative(outputDir, `${base}.jpg`),
+          sha256: sha256(jpeg),
+          bytes: jpeg.length,
+        };
+      } else if (existsSync(`${base}.jpg`)) {
+        rmSync(`${base}.jpg`);
+      }
+      source = firstRow;
+    }
+    taken.push(firstRow);
+    for (const other of others) {
+      taken.push(reuseRow(other, source));
+      reused++;
+    }
+    process.stdout.write(
+      `  ${taken.length}/${shots.length} ${first!.storyId} @ ${first!.sizeName} ${first!.theme}\r`,
+    );
+  }
+  await browser?.close();
+
+  // One manifest per round: this run's rows replace earlier rows for the same
+  // files. Merged under the lock, re-reading what concurrent chunks wrote.
+  await withManifestLock(manifestPath, () => {
+    const previous = readManifest(manifestPath);
+    const files = new Set(taken.map(e => e.file));
+    const manifest: Manifest = {
+      round,
+      storybookUrl: opts.storybookUrl,
+      runs: [
+        ...(previous.runs ?? []),
+        {
+          timestamp: new Date().toISOString(),
+          gitHead: head,
+          groups: opts.groups,
+          args: process.argv.slice(2),
+          ...(opts.windowControls ? { windowControls: opts.windowControls } : {}),
+          ...(opts.chunk ? { chunk: `${opts.chunk.index}/${opts.chunk.count}` } : {}),
+          captured: taken.length - reused,
+          reused,
+          skipped,
+        },
+      ],
+      entries: [...(previous.entries ?? []).filter(e => !files.has(e.file)), ...taken],
+    };
+    const temporary = `${manifestPath}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`);
+    renameSync(temporary, manifestPath);
+  });
 
   const failedPlays = taken.filter(e => e.phase === 'errored').length;
   const bytes = taken.reduce((sum, e) => sum + statSync(join(outputDir, e.file)).size, 0);
   console.log(
-    `\n\nDone. Captured: ${taken.length}, Skipped: ${skipped}, Play failures: ${failedPlays}, ` +
-      `${(bytes / 1024 / 1024).toFixed(1)} MB of PNG`,
+    `\n\nDone. Captured: ${taken.length - reused}, Reused: ${reused}, Skipped: ${skipped}, ` +
+      `Play failures: ${failedPlays}, ${(bytes / 1024 / 1024).toFixed(1)} MB of PNG`,
   );
   console.log(`Screenshots saved to: ${outputDir}`);
   console.log(`Manifest: ${manifestPath}`);
@@ -720,6 +944,7 @@ async function main(): Promise<void> {
               title: titles.get(storyId) ?? '',
               sizeName,
               theme,
+              windowControls: opts.windowControls ?? null,
             })),
           ),
         ),
@@ -765,7 +990,14 @@ async function main(): Promise<void> {
     for (const storyId of group.storyIds) {
       for (const sizeName of sizeNames) {
         for (const theme of targetThemes) {
-          const shot: Shot = { group: groupName, storyId, title: '', sizeName, theme };
+          const shot: Shot = {
+            group: groupName,
+            storyId,
+            title: '',
+            sizeName,
+            theme,
+            windowControls: opts.windowControls ?? null,
+          };
           const phase = await openStory(page, opts.storybookUrl, shot, SIZES[sizeName]!);
           if (phase === null) {
             skipped++;
@@ -773,7 +1005,7 @@ async function main(): Promise<void> {
           }
           // Sanitize story ID for use as filename (replace -- and special chars)
           const safeId = storyId.replace(/[^a-zA-Z0-9-]/g, '_');
-          const filename = `${safeId}-${sizeName}${theme ? `-${theme}` : ''}.png`;
+          const filename = `${safeId}-${sizeName}${theme ? `-${theme}` : ''}${windowControlsSuffix(shot.windowControls)}.png`;
           await page.screenshot({ path: join(outputDir, filename), fullPage: true });
           captured++;
           process.stdout.write(`  ${captured}/${totalScreenshots} ${storyId} @ ${sizeName}\r`);

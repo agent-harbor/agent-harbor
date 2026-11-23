@@ -321,7 +321,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   `prefers-reduced-motion: reduce` the width changes without animation.
 - **RSB-47** **Hidden / collapsed** (`pages-taskdetails--right-collapsed`):
   no remnant strip, no orphan border; the centre takes the room.
-- **RSB-48** Switching the centre view (GUI/TUI/RAW LLM) leaves the sidebar's
+- **RSB-48** Switching the centre view (GUI/TUI/LLM) leaves the sidebar's
   tab, scroll, width, pinned state and open file unchanged (TDP-AREQ16); a
   capture before and after a switch is pixel-identical within the sidebar.
 - **RSB-49** **Opened read-only file** (a file link clicked in the feed):

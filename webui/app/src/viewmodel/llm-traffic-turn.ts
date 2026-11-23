@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's detail (specs/LLM-Traffic-Visualizer.md LTV-AREQ4):
+ * The LLM view's detail (specs/LLM-Traffic-Visualizer.md LTV-AREQ4):
  * what a turn added to the prompt (`turnDelta`), a structural diff of two
  * requests (`messageDiff`, with a line diff inside a changed block), and a
  * streamed response's events (`sseEvents`, with runs of deltas collapsed).

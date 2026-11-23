@@ -55,7 +55,7 @@ export default function PortalLayout(props: RouteSectionProps) {
                 distinguishes the tenant portal from the admin plane. A sweep to
                 the shared `text-brand` token had erased that distinction, which
                 the portal e2e specs assert on. */}
-            <div class="flex h-16 items-center border-b border-bdr px-6">
+            <div class="window-titlebar flex h-16 items-center border-b border-bdr px-6 window-inset:pl-[var(--window-controls-inset-start)]">
               <A href="/portal" class="flex items-center">
                 <svg
                   class="h-8 w-8 text-teal-600"
@@ -150,7 +150,7 @@ export default function PortalLayout(props: RouteSectionProps) {
           {/* Main Content */}
           <div class="flex flex-1 flex-col overflow-hidden">
             {/* Top Header (Mobile) */}
-            <header class="flex h-16 items-center justify-between border-b border-bdr bg-surface-overlay px-4 md:hidden">
+            <header class="window-titlebar flex h-16 items-center justify-between border-b border-bdr bg-surface-overlay px-4 md:hidden window-inset:pl-[var(--window-controls-inset-start)]">
               <A href="/portal" class="flex items-center">
                 <svg
                   class="h-8 w-8 text-brand"

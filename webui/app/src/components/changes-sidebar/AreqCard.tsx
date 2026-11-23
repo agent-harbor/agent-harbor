@@ -263,7 +263,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
+                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -276,7 +276,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
+              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -296,7 +296,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               el.style.height = `${el.scrollHeight + 2}px`;
             }, 0)
           }
-          class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-xs leading-relaxed text-heading focus:outline-none"
+          class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}

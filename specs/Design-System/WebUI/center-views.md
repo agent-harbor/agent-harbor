@@ -1,9 +1,9 @@
 <!-- cspell:words AREQ AREQs Codex keyframe letterbox letterboxes scrollback xterm ux-home Wireshark desktopsessionviewer lightbox llmrequestdetailmodal llmtraffic neighbours rawllmview taskdetails -->
 
-# The centre views: TUI and RAW LLM (and the desktop session viewer) — design brief
+# The centre views: TUI and LLM (and the desktop session viewer) — design brief
 
 **Prefix:** `VIEW` · **Surface:** the central column's two non-GUI views
-(the campaign plan's "RAW LLM, the TUI view in the page") and the desktop
+(the campaign plan's "LLM, the TUI view in the page") and the desktop
 session viewer component · **Inherits:**
 [WebUI-Design-Brief.md](../WebUI-Design-Brief.md),
 [Design-System.md](../Design-System.md),
@@ -31,8 +31,8 @@ views is [instruction-card.md](instruction-card.md); the GUI view is
   the seek preview of
   [TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)
   (the terminal at a moment, "Back to live").
-- RAW LLM:
-  [LLM-Traffic-Visualizer.md → WebUI redesign: the RAW LLM view](../../LLM-Traffic-Visualizer.md#webui-redesign-the-raw-llm-view-2026-11-19)
+- LLM:
+  [LLM-Traffic-Visualizer.md → WebUI redesign: the LLM view](../../LLM-Traffic-Visualizer.md#webui-redesign-the-llm-view-2026-11-19)
   (LTV-AREQ1..9), [WebUI-PRD.md → LLM Request Viewer](../../WebUI-PRD.md#llm-request-viewer),
   [LLM-Traffic-Sources.md](../../LLM-Traffic-Sources.md) (no traffic, why).
 - Desktop session viewer: the computer-use viewer (`computer-use-vm.ts`),
@@ -44,7 +44,7 @@ views is [instruction-card.md](instruction-card.md); the GUI view is
 read-only reason strip `bg-amber-950/40 text-amber-200`, the Links… button,
 the local-echo toggle, the link tooltip), `TerminalSeekPreview.tsx`,
 `TerminalLinksMenu.tsx`, `lib/terminal-layout.ts` (grid from pixels,
-letterbox/scroll), the page's `center-view-terminal` host. RAW LLM —
+letterbox/scroll), the page's `center-view-terminal` host. LLM —
 `webui/app/src/components/llm-traffic/` (`LlmTrafficView.tsx`,
 `TrafficToolbar.tsx`, `TrafficTable.tsx`, `ExchangeDetail.tsx`,
 `ChatBlocks.tsx`, `BodyViewer.tsx`, `TimingTab.tsx`, `DiffTab.tsx`,
@@ -54,7 +54,7 @@ Desktop — `webui/shared/src/components/task-details/DesktopSessionViewer.tsx`.
 **Measured today** (dark, both sidebars open): the centre column is 352 px
 at 900, 492 at 1280, 652 at 1600, 812 at 1920; the terminal pane fills it
 above the 43 px bottom row (a 492 × ~870 px pane at 1280 holds about 60 ×
-50 cells at 13 px). In RAW LLM at 1280 the list is on top and the detail
+50 cells at 13 px). In LLM at 1280 the list is on top and the detail
 below (LTV-AREQ1 narrow layout); list rows are 24 px; the column headers
 and most labels are 10–11 px; the filter box is 32 px.
 
@@ -68,10 +68,10 @@ expects it to feel native: crisp, instant, exact.
 2. Follow a file path, session handle or URL printed in the terminal
    (sidebar, session switch, new tab).
 3. See the terminal as it was at a moment (seek from the timeline strip or
-   from RAW LLM's TUI button) and go back to live.
+   from LLM's TUI button) and go back to live.
 4. Watch without typing (Watch only).
 
-**RAW LLM** is the session's LLM traffic, for debugging the agent loop, in
+**LLM** is the session's LLM traffic, for debugging the agent loop, in
 the tradition of browser DevTools' Network panel, Wireshark and Postman.
 
 1. Scan the exchanges: who (thread, model), when, how big, how long, how
@@ -149,14 +149,14 @@ with highlighted elements and the accessibility tree.
   "Connecting to the terminal…" in the pane, no spinner larger than 16 px.
   Disconnected: the strip of VIEW-8 in the error tokens with Reconnect.
   Ended with no recording: a centred message saying so and offering GUI and
-  RAW LLM.
+  LLM.
 - **VIEW-13** No infinite animation on the page while the TUI is shown
   (TDP-AREQ15); the local-echo toggle and any terminal chrome are static.
 - **VIEW-14** Under the terminal the card is only its bottom row, with
   Watch only in the composer slot (CARD-25); nothing else of the page
   overlaps the pane.
 
-### 2.2 RAW LLM view
+### 2.2 LLM view
 
 - **VIEW-20 Layout by container width** (LTV-AREQ1): under ~900 px of
   column (every size with both sidebars open) the list is on top and the
@@ -231,7 +231,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
   the filter and offers "Clear filter" (`--empty-after-filter`); a load
   error shows the reason and Retry (`--load-error`); a live session shows
   `● live`, a Follow toggle and an "N new" pill (`--live-session`).
-- **VIEW-34** The RAW LLM tab is disabled with its reason when the session
+- **VIEW-34** The LLM tab is disabled with its reason when the session
   has no traffic (CARD-7), never an empty view without explanation.
 
 ### 2.3 Desktop session viewer
@@ -262,10 +262,10 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
   top edges sit under the question rows (TDP-AREQ22) and their bottom edges
   on the bottom row's top border; switching views moves nothing else
   (TDP-AREQ16, CARD-9).
-- **VIEW-46** RAW LLM at 1280 (492 px) shows at least 12 list rows and a
+- **VIEW-46** LLM at 1280 (492 px) shows at least 12 list rows and a
   detail of at least 300 px height by default; the splitter position
   persists per user.
-- **VIEW-47** RAW LLM column alignment: the toolbar's filter box aligns
+- **VIEW-47** LLM column alignment: the toolbar's filter box aligns
   with the left and right sidebars' filter boxes (same top y ± 1 px, same
   height) at 1280, 1600 and 1920 (the `sidebars` group checks this across
   columns).
@@ -274,7 +274,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 
 ## 4. Typography
 
-- **VIEW-49** Terminal: 13 px mono, fixed (VIEW-2). RAW LLM: list rows
+- **VIEW-49** Terminal: 13 px mono, fixed (VIEW-2). LLM: list rows
   12–13 px (mono for figures and ids, UI sans for model names and
   previews); column headers ≥ 11 px (today 10 px uppercase); detail body
   13–14 px prose and 12–13 px code; chips and badges ≥ 11 px (today 10 px
@@ -297,7 +297,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 
 ## 6. Interaction states
 
-- **VIEW-54** RAW LLM keyboard (LTV-AREQ6): `j`/`k`, `J`/`K`, `n`/`N`,
+- **VIEW-54** LLM keyboard (LTV-AREQ6): `j`/`k`, `J`/`K`, `n`/`N`,
   Enter/Esc, `1`–`6`, `/`, `e`/`a`/`t`, `f`, `g`/`T`, `c`, `z`, listed in
   All shortcuts and as contextual hints in the status bar while the view
   is shown (TDP-AREQ21); a focused list row is visibly focused (2 px ring or
@@ -312,12 +312,12 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 
 ## 7. Themes
 
-- **VIEW-58** RAW LLM and the desktop viewer pass §5 in dark and light,
+- **VIEW-58** LLM and the desktop viewer pass §5 in dark and light,
   with the shell's one background. The TUI's light-theme look is a
   documented decision (a light ANSI palette, or a dark terminal panel
   inside the light shell framed as `--surface-inset`); either way VIEW-4
   and VIEW-5 hold.
-- **VIEW-59** JSON and code colours in RAW LLM use the same syntax tokens
+- **VIEW-59** JSON and code colours in LLM use the same syntax tokens
   as the diff viewer and the feed's code blocks in each theme.
 
 ## 8. Anti-patterns that fail the review
@@ -329,7 +329,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 - A blinking cursor; any infinite animation on the page while the TUI is
   shown.
 - Read-only or ended states with no words; a strip that covers the grid.
-- RAW LLM with native selects, checkboxes or underlined text links as
+- LLM with native selects, checkboxes or underlined text links as
   buttons; 10 px headers and chips; a filter box that does not look like
   the sidebars' filter boxes.
 - A detail whose Turn tab is empty on the reference recordings.
@@ -349,7 +349,7 @@ At 900, 1280, 1600, 1920 × dark, light:
   `pages-taskdetails--recorded-feed-coverage-tui`,
   `pages-taskdetails--recorded-feed-runs-tui`,
   `pages-taskdetails--terminal-view`;
-- RAW LLM: `pages-taskdetails--recorded-codex-raw-llm`,
+- LLM: `pages-taskdetails--recorded-codex-raw-llm`,
   `pages-taskdetails--recorded-claude-code-raw-llm`,
   `pages-taskdetails--recorded-feed-coverage-raw-llm`,
   `pages-taskdetails--recorded-feed-runs-raw-llm`.
@@ -363,12 +363,12 @@ At their own story widths × dark, light:
 
 ### `instruction-card`
 
-The TUI and RAW LLM captures above also serve the card's bottom row in its
+The TUI and LLM captures above also serve the card's bottom row in its
 collapsed form (CARD-4, CARD-9, CARD-25).
 
 ### `sidebars` and `shell`
 
-RAW LLM at 1280/1600 with both sidebars, to check the filter-box alignment
+LLM at 1280/1600 with both sidebars, to check the filter-box alignment
 across the three columns (VIEW-47) and the one background.
 
 ### Missing stories (needed for this brief)
@@ -388,7 +388,7 @@ across the three columns (VIEW-47) and the one background.
   over a fixture that carries the parsed conversation, VIEW-25..31.
 - `components-llmtraffic-rawllmview--overflow-menu-open` (play: click `⋮`),
   VIEW-21.
-- `pages-taskdetails--raw-llm-unavailable` (the disabled RAW LLM segment
+- `pages-taskdetails--raw-llm-unavailable` (the disabled LLM segment
   with its reason), VIEW-34, CARD-7.
 - `task-details-desktopsessionviewer--narrow` and `--lightbox-open`,
   VIEW-41, VIEW-44.
@@ -403,7 +403,7 @@ across the three columns (VIEW-47) and the one background.
 - **Exit** when the rating is ≥ 8 with only minor or subjective notes and
   every state in §2 has a capture in both themes.
 - **Escalate** to the operator after 4 rounds or when a fix would change a
-  spec decision (the terminal's light-theme look, the RAW LLM column set,
+  spec decision (the terminal's light-theme look, the LLM column set,
   the narrow layout's stacking).
 - Findings are fixed in `TerminalPanel.tsx` (its theme from tokens), the
   `llm-traffic/` components and the shared chip, tab, filter-box and popup

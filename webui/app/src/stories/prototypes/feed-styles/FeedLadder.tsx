@@ -23,6 +23,8 @@ export function hasOpenContent(item: FeedItem): boolean {
     item.children.length > 0 ||
     (item.diff?.lines?.length ?? 0) > 0 ||
     (item.command ?? '').includes('\n') ||
+    // FST-B-44: a sub-agent opens to its prompt and its whole response.
+    (item.subagentPrompt ?? '') !== '' ||
     item.kind === 'question'
   );
 }

@@ -115,10 +115,10 @@ export interface FeedRendererProps {
   /** The feed's expand/collapse state (one per rendered feed). */
   expansion: Expansion;
   source: FeedSource;
-  /** Open the RAW LLM view at a moment (the details panel's action; the page passes its own). */
+  /** Open the LLM view at a moment (the details panel's action; the page passes its own). */
   onOpenInRawLlm?: ((atMs: number) => void) | undefined;
   /**
-   * Round 4 (FST-B-12, chat): open the RAW LLM view at the exchange that
+   * Round 4 (FST-B-12, chat): open the LLM view at the exchange that
    * produced an entry. Optional; the chat style stubs it with a toast.
    */
   onOpenExchange?: ((exchangeId: string) => void) | undefined;

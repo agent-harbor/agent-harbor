@@ -131,6 +131,7 @@ describe('afp_areq3b a recorded sub-agent is one row', () => {
       await waitFor(() =>
         expect(container.querySelector('[data-testid="activity-subagent-row"]')).toBeTruthy(),
       );
+      let prompts = 0;
       for (const row of container.querySelectorAll<HTMLElement>(
         '[data-testid="activity-subagent-row"]',
       )) {
@@ -139,7 +140,21 @@ describe('afp_areq3b a recorded sub-agent is one row', () => {
           /^Done \(/,
         );
         expect(row.querySelector('[data-testid="activity-subagent-report"]')).toBeTruthy();
+        // FST-B-44: opened, the prompt it was started with, then its response.
+        const open = row.querySelector<HTMLButtonElement>('[data-testid="activity-subagent-open"]');
+        if (open) {
+          open.click();
+          await waitFor(() =>
+            expect(
+              row.querySelector('[data-testid="activity-subagent-prompt"]')?.textContent?.trim(),
+            ).toBeTruthy(),
+          );
+          expect(row.textContent).toMatch(/Prompt[\s\S]*Response/);
+          prompts++;
+        }
       }
+      // Every recorded sub-agent here was started with a prompt.
+      expect(prompts).toBeGreaterThan(0);
       const text = container.textContent ?? '';
       expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
       expect(text).not.toMatch(/Sub-agent \S+ completed|task-notification|agentId/);

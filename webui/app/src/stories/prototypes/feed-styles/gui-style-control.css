@@ -2,11 +2,12 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The `[GUI [E]]` control (feed-styles.md FST-B-25). The nested box: a 6 %
- * tint of the switch's accent, a 1 px edge of at least 3:1 against the
- * choice's fill (the accent pulled towards the text colour, so it holds in
- * both themes), a 2 px radius (one step under the choice's 4 px), an 18 px
- * box centred in a 24 x 24 px target.
+ * The `[GUI [E]]` control (feed-styles.md FST-B-25, FST-B-43). The nested
+ * box: no frame — a smaller (16 px) box told apart from the GUI choice by
+ * a slightly different background only (the text colour at 9 % over the
+ * choice's fill, 14 % on hover / open), a 3 px radius, its initial in the
+ * choice's own ink: low contrast against the larger GUI button, centred in
+ * a 24 x 24 px target.
  */
 
 .gsc-button {
@@ -30,29 +31,38 @@
 }
 
 .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--text-primary) 9%, transparent);
   display: inline-flex;
   font-family: var(--font-jetbrains-mono);
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--gsc-ink);
-  border-radius: 2px;
-  background: color-mix(in oklab, var(--brand-primary) 6%, transparent);
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--gsc-fill);
   color: var(--gsc-ink);
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease;
+  transition: background-color 120ms ease;
+}
+
+/* On the shown GUI choice (its own tinted fill), the box is a step of the accent. */
+.gsc-button.gsc-shown .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 14%, transparent);
 }
 
 .gsc-button:hover .gsc-box,
 .gsc-button[aria-expanded='true'] .gsc-box {
-  background: color-mix(in oklab, var(--brand-primary) 16%, transparent);
+  --gsc-fill: color-mix(in oklab, var(--text-primary) 14%, transparent);
+}
+
+.gsc-button.gsc-shown:hover .gsc-box,
+.gsc-button.gsc-shown[aria-expanded='true'] .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 22%, transparent);
 }
 
 .gsc-button:hover {
@@ -76,7 +86,7 @@
 
 .gsc-item[aria-checked='true'] .gsc-item-box {
   --gsc-ink: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
-  background: color-mix(in oklab, var(--brand-primary) 12%, transparent);
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 14%, transparent);
 }
 
 .gsc-check {

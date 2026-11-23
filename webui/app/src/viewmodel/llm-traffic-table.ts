@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's list (specs/LLM-Traffic-Visualizer.md § "WebUI redesign:
- * the RAW LLM view", LTV-AREQ2 and LTV-AREQ3): the prompt-token arithmetic,
+ * The LLM view's list (specs/LLM-Traffic-Visualizer.md § "WebUI redesign:
+ * the LLM view", LTV-AREQ2 and LTV-AREQ3): the prompt-token arithmetic,
  * the columns and the order they drop in, sorting, the totals of the visible
  * rows, the per-row badges and related rows, and the filter box's language
  * (the sidebars' `filter-language.ts` over the traffic's keys). Pure.

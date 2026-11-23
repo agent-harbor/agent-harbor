@@ -405,7 +405,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         within(tabs)
           .getAllByRole('tab')
           .map(tab => tab.textContent?.trim()),
-      ).toEqual(['GUI', 'TUI', 'RAW LLM']),
+      ).toEqual(['GUI', 'TUI', 'LLM']),
     );
     const center = within(row).getByTestId('instructions-center');
     // The TUI session viewer's order: model · spend · context · halts
@@ -1064,7 +1064,7 @@ describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
   });
 });
 
-describe('the RAW LLM view (TDP-AREQ24)', () => {
+describe('the LLM view (TDP-AREQ24)', () => {
   it('shows the session traffic in the centre column and collapses the card', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
     const tab = await screen.findByTestId('center-view-tab-raw-llm');
