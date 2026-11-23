@@ -171,7 +171,10 @@ def test_the_verdict_rules(testlog, t4_export):
                "load_after": {**fast[0]["load_after"], "loadavg": [100, 100, 100], "ncpu": 16},
                "utterances": [{**u, "wall_ms": [500.0] * 5, "cpu_ms": [5.0] * 5} for u in fast[0]["utterances"]]}]
     assert bench.verdict("t4", s, loaded, None)["verdict"] == "NOT DECIDED"
-    assert bench.verdict("t4", s, loaded + fast, None)["decisive_run"] == 1  # the lower-load run decides
+    quiet = [{**fast[0], "load_before": {**fast[0]["load_before"], "loadavg": [10, 10, 10], "ncpu": 16},
+              "load_after": {**fast[0]["load_after"], "loadavg": [10, 10, 10], "ncpu": 16}}]
+    assert bench.verdict("t4", s, loaded + quiet, None)["decisive_run"] == 1  # the lower-load run decides
+    assert bench.verdict("t4", s, loaded + quiet, None)["verdict"] == "KEEP"
     assert bench.verdict("t5", s, fast, 1)["verdict"] == "DROP"  # one addition fails T5
 
 
