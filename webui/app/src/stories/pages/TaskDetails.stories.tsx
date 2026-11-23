@@ -19,6 +19,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, screen, userEvent, waitFor } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { AppFrame } from '../../components/layout/AppFrame';
@@ -32,6 +33,11 @@ import {
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
 } from './task-details-mock-services';
+import {
+  defaultStandInAccount,
+  withStandInAccount,
+  type StandInAccountFixture,
+} from './task-details-account';
 import { recordedTaskDetailsFixture } from './recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
@@ -466,4 +472,101 @@ export const RecordedFeedRunsRawLlm: RecordedStory = {
       {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
     </RecordedScenario>
   ),
+};
+
+/**
+ * A task whose session has an account (its `llm_usage` record names it): the account
+ * services answer the runway chip, the popup and Switch Account (WPAR-AREQ3, WPAR-AREQ4).
+ */
+const accountPage = (account: StandInAccountFixture = defaultStandInAccount()) =>
+  page(withStandInAccount(defaultTaskDetailsFixture(), account));
+
+/** Waits for the runway chip, then opens the account popup from it. */
+async function openAccountPopup() {
+  await userEvent.click(await screen.findByTestId('status-chip-runway'));
+  await expect(await screen.findByTestId('account-popup')).toBeVisible();
+}
+
+/** Opens the account popup's picker and chooses the option `id` (`account:<name>` or `strategy:<name>`). */
+async function openPickerAndChoose(id: string) {
+  await openAccountPopup();
+  await userEvent.click(await screen.findByTestId('account-switch-button'));
+  const option = await waitFor(() => {
+    const found = document.querySelector(
+      `[data-testid="account-picker-option"][data-option-id="${id}"]`,
+    );
+    if (!found) throw new Error(`no picker option ${id}`);
+    return found as HTMLElement;
+  });
+  await userEvent.click(option);
+}
+
+/**
+ * The runway chip in the centre group of the instructions card, naming the time until the
+ * session's account rotates (SVSB-AREQ7). The chip is drawn from the account limits the
+ * stand-in serves, and nothing else.
+ */
+export const RunwayChip: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await expect(await screen.findByTestId('status-chip-runway')).toBeVisible();
+  },
+};
+
+/** The account popup open from the runway chip: the account's windows, runway and alternates. */
+export const AccountPopup: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: openAccountPopup,
+};
+
+/**
+ * Switch Account chosen in the popup, then an alternate account picked: the confirmation
+ * names the target and the cost of the switch, and nothing is sent until Confirm.
+ */
+export const AccountSwitchConfirm: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await expect(await screen.findByTestId('account-picker-confirm')).toBeVisible();
+    await expect(await screen.findByTestId('account-picker-confirm-item')).toHaveTextContent(
+      'backup',
+    );
+  },
+};
+
+/**
+ * A session launched with a named account: Switch Account is disabled and says why
+ * (`pinned`); the popup lists no alternate.
+ */
+export const AccountPinned: Story = {
+  tags: ['account'],
+  render: () =>
+    accountPage(
+      defaultStandInAccount({ picker: { ...defaultStandInAccount().picker, pinned: true } }),
+    ),
+  play: async () => {
+    await openAccountPopup();
+    const button = await screen.findByTestId('account-switch-button');
+    await expect(button).toHaveAttribute('aria-disabled', 'true');
+    await expect(await screen.findByTestId('account-switch-reason')).toHaveTextContent('pinned');
+  },
+};
+
+/**
+ * A switch the hub refuses (`no_alternate`): the popup says so in words and the session
+ * stays on its account.
+ */
+export const AccountSwitchRefused: Story = {
+  tags: ['account'],
+  render: () => accountPage(defaultStandInAccount({ refuse: 'no_alternate' })),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await userEvent.click(await screen.findByTestId('account-picker-confirm-accept'));
+    await expect(await screen.findByTestId('account-switch-notes')).toHaveTextContent(
+      'Not switched',
+    );
+  },
 };

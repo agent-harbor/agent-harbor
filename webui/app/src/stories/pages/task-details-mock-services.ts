@@ -27,6 +27,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import { createStandInAccountServices, type StandInAccountFixture } from './task-details-account';
 import {
   createBranchSessionFixture,
   createMockChangesApi,
@@ -86,6 +87,11 @@ import {
 
 /** Everything a story varies: the task, its sessions, its events and its neighbours. */
 export interface TaskDetailsFixture {
+  /**
+   * The account services' answers (the runway chip, the account popup, Switch Account).
+   * Absent (the default): the page has no account service and shows no runway chip.
+   */
+  account?: StandInAccountFixture;
   /** The route's id (a task or a session). */
   taskId: string;
   /** The session the page focuses. */
@@ -1285,6 +1291,8 @@ export function createMockTaskDetailsServices(
       : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    // The runway chip's and the account popup's stand-in, only for a fixture that has accounts.
+    ...(fixture.account ? { account: createStandInAccountServices(fixture.account) } : {}),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
     // (approve, reword, reject and comments change what later reads return).
     changes: createMockChangesApi({
