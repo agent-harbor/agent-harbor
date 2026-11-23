@@ -1964,6 +1964,54 @@ mod tests {
         }
     }
 
+    /// RSF-M1 stage 4: the `fetcher` object `ah workspace repos` builds from
+    /// the fetcher's store carries Git's reason through
+    /// [`redact_user_info_in_text`], so a password in a URL spelling the
+    /// fetcher's own redaction did not catch never reaches either output
+    /// form. The record is built here rather than by a round, because a
+    /// round stores the error already redacted (`ah_repository_fetcher`);
+    /// this is the second line of defence the command adds on top.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fetcher_state_shows_its_error_without_user_info() {
+        use ah_local_db::{MirrorKind, RemoteRecord, RemoteState, RemoteTier};
+
+        let record = RemoteRecord {
+            org_id: "org-a".to_string(),
+            remote_id: "0".repeat(32),
+            canonical_remote: Some("example.com/r".to_string()),
+            display_url: "https://example.com/r.git".to_string(),
+            fetch_urls: vec!["https://example.com/r.git".to_string()],
+            last_fetch_url: None,
+            mirror_kind: MirrorKind::Daemon,
+            default_branch: None,
+            default_tip: None,
+            generation: 1,
+            state: RemoteState::Unreachable,
+            last_error: Some(
+                "fatal: unable to access 'https://owner:s3cret-token@example.com/r.git/': 403"
+                    .to_string(),
+            ),
+            last_attempt_at: None,
+            confirmed_at: None,
+            changed_at: None,
+            consecutive_failures: 1,
+            next_due_at: None,
+            tier: RemoteTier::Active,
+        };
+        let report = RemoteStateReport::from_record(&record, true);
+        let error = report.error.as_deref().expect("the error is shown");
+        assert_eq!(
+            error,
+            "fatal: unable to access 'https://example.com/r.git/': 403"
+        );
+        let json = serde_json::to_string(&report).expect("serialize the report");
+        for output in [json, report.render()] {
+            assert!(!output.contains("s3cret-token"), "{output}");
+            assert!(!output.contains("owner"), "{output}");
+        }
+    }
+
     /// `ah workspace import-legacy-config` refuses to move a value a pin bound
     /// below the workspace-file scope covers — a whole imported table under a
     /// pinned key, a `[general]` key by its loaded name — naming each pin, and
