@@ -297,6 +297,27 @@ struct DetectorState {
     pending: Vec<BadgeMergeObservation>,
 }
 
+/// The next delivery request of the non-empty `pending` queue: its first
+/// observations, at most [`MAX_BADGE_OBSERVATIONS`] and no more than fit the
+/// route's body limit ([`MAX_BADGE_OBSERVATIONS_BODY_BYTES`]), the count
+/// halved until they do, and never fewer than one. 256 observations of
+/// SHA-256 heads with long numbers do not fit, and a body the server
+/// refuses would block the queue for good.
+fn next_delivery(pending: &[BadgeMergeObservation]) -> BadgeObservationsRequest {
+    let mut count = pending.len().min(MAX_BADGE_OBSERVATIONS);
+    loop {
+        let request = BadgeObservationsRequest {
+            observations: pending[..count].to_vec(),
+        };
+        let fits = serde_json::to_vec(&request)
+            .is_ok_and(|body| body.len() <= MAX_BADGE_OBSERVATIONS_BODY_BYTES);
+        if fits || count <= 1 {
+            return request;
+        }
+        count /= 2;
+    }
+}
+
 /// The periodic merge detector (module documentation).
 pub struct PeriodicMergeDetector {
     db: Arc<Database>,
@@ -928,21 +949,8 @@ impl PeriodicMergeDetector {
             return;
         };
         while !state.pending.is_empty() {
-            // At most 256 observations, and no more than fit the route's
-            // body limit: 256 of SHA-256 heads with long numbers do not, and
-            // a body the server refuses would block the queue for good.
-            let mut count = state.pending.len().min(MAX_BADGE_OBSERVATIONS);
-            let request = loop {
-                let request = BadgeObservationsRequest {
-                    observations: state.pending[..count].to_vec(),
-                };
-                let fits = serde_json::to_vec(&request)
-                    .is_ok_and(|body| body.len() <= MAX_BADGE_OBSERVATIONS_BODY_BYTES);
-                if fits || count == 1 {
-                    break request;
-                }
-                count /= 2;
-            };
+            let request = next_delivery(&state.pending);
+            let count = request.observations.len();
             match tokio::time::timeout(DELIVERY_TIMEOUT, delivery.deliver(&request)).await {
                 Ok(Ok(())) => {
                     state.pending.drain(..count);
@@ -1235,6 +1243,55 @@ mod tests {
         ] {
             assert_ne!(fetcher_key(&other), digest, "{other:?}");
         }
+    }
+
+    /// 256 observations of SHA-256 heads with the longest numbers do not fit
+    /// the route's 64 KiB body, so a delivery halves the batch until it
+    /// does (a body the server refuses would block the queue for good);
+    /// 256 of the usual size are sent at once, and one is always sent.
+    #[test]
+    fn a_delivery_batch_is_halved_until_it_fits_the_route_limit() {
+        use ah_rest_api_contract::{BadgeForgeKind, BadgeMergeEvidence};
+        let wide = BadgeMergeObservation {
+            repo_fingerprint: "a".repeat(64),
+            forge_kind: BadgeForgeKind::Github,
+            pr_number: u64::MAX,
+            head_sha: "b".repeat(64),
+            evidence: BadgeMergeEvidence::CombinedPatchId,
+            timestamp: u64::MAX,
+        };
+        let pending = vec![wide.clone(); MAX_BADGE_OBSERVATIONS + 10];
+        let whole = BadgeObservationsRequest {
+            observations: pending[..MAX_BADGE_OBSERVATIONS].to_vec(),
+        };
+        assert!(
+            serde_json::to_vec(&whole).expect("json").len() > MAX_BADGE_OBSERVATIONS_BODY_BYTES,
+            "256 wide observations exceed the route's limit"
+        );
+        let batch = next_delivery(&pending);
+        assert!(
+            serde_json::to_vec(&batch).expect("json").len() <= MAX_BADGE_OBSERVATIONS_BODY_BYTES
+        );
+        assert_eq!(batch.observations.len(), MAX_BADGE_OBSERVATIONS / 2);
+        assert_eq!(
+            batch.observations[..],
+            pending[..MAX_BADGE_OBSERVATIONS / 2]
+        );
+
+        let narrow = BadgeMergeObservation {
+            pr_number: 7,
+            head_sha: "b".repeat(40),
+            evidence: BadgeMergeEvidence::Ancestor,
+            timestamp: 1_795_341_600,
+            ..wide
+        };
+        assert_eq!(
+            next_delivery(&vec![narrow.clone(); MAX_BADGE_OBSERVATIONS + 1])
+                .observations
+                .len(),
+            MAX_BADGE_OBSERVATIONS
+        );
+        assert_eq!(next_delivery(&[narrow]).observations.len(), 1);
     }
 
     #[test]
