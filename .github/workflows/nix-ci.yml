@@ -233,6 +233,18 @@ jobs:
     # in nothing, and the draw that has to repeat the work spends the same
     # runner hours a second time.
     timeout-minutes: 420
+    # The darwin leg shares a concurrency group with `ci.yml`'s
+    # `Rust tests | aarch64-darwin`, so the two heavy darwin jobs of one PR no
+    # longer run side by side on m3. The reasoning, the four measurements and
+    # the reason this is a workaround rather than a fix are recorded at that
+    # job; concurrency groups are repository-wide, which is what lets two
+    # workflows share one. The x86_64-linux leg keeps a group of its own.
+    concurrency:
+      group: >-
+        ${{ matrix.system == 'aarch64-darwin'
+        && format('ah-heavy-darwin-{0}', github.event.pull_request.number || github.ref)
+        || format('ah-build-package-{0}-{1}', matrix.system, github.run_id) }}
+      cancel-in-progress: false
 
     steps:
       # Persistent macOS workspaces can retain read-only generated Nix output

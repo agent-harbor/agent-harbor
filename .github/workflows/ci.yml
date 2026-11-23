@@ -433,6 +433,36 @@ jobs:
     # progress spends the runner time twice, once on the work thrown away and
     # again on the draw that has to repeat it.
     timeout-minutes: 420
+    # The darwin leg does not run beside this PR's own darwin package build
+    # any more. Four draws in a row lost that leg to the pair sharing m3, and
+    # the measurement is the same every time: `Run complete plugin-host
+    # package tests` takes 16.0 minutes on that host alone and 15.5 on the
+    # Linux runner, and took over 190 minutes (run 44907997394, 44 of 150
+    # cells failed), 170 minutes (44948279554, exit 100) and over 140 minutes
+    # (44990955947) while `Build package | aarch64-darwin` held the sibling
+    # runner for 4h29m, 4h50m, 3h47m and 3h+ respectively. The package embeds
+    # the commit, so no draw can cache that build away.
+    #
+    # `nix-ci.yml`'s `build-package` job carries the same group for its
+    # `aarch64-darwin` leg, and concurrency groups are repository-wide, so one
+    # of the two waits for the other instead of fighting it. `MACOS_SHARDS=1`
+    # above, so that group has exactly two members and GitHub's `single` queue
+    # behaviour -- a newly queued job cancels an older PENDING one -- cannot
+    # bite; a second darwin shard would need `queue: max` here.
+    #
+    # Every other leg gets a group of its own, including `github.run_id`, so
+    # nothing else ever queues: the Linux legs run on a pool of six machines
+    # and serialising them would only make a draw longer.
+    #
+    # This is a workaround for a pool-scheduling problem (operator item (24)),
+    # not a fix for one, and it can go when m3 stops co-scheduling two heavy
+    # jobs of the same PR.
+    concurrency:
+      group: >-
+        ${{ matrix.name == 'aarch64-darwin'
+        && format('ah-heavy-darwin-{0}', github.event.pull_request.number || github.ref)
+        || format('ah-rust-tests-{0}-{1}-{2}', matrix.name, matrix.shard, github.run_id) }}
+      cancel-in-progress: false
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.

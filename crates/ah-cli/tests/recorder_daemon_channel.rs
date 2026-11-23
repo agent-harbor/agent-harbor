@@ -461,6 +461,41 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Run `command` for at most `within`, discarding its output, and kill it if
+/// it outstays that. `true` when it exited on its own.
+///
+/// For the teardown `ah session prompt <id> QUIT` calls, where the answer is
+/// discarded anyway and `Command::output()` is unbounded in two ways: it
+/// waits for the child AND reads its pipes to EOF, so a child that has
+/// already exited still blocks while anything else holds its stdout open.
+/// That is what cost `tmux_areq2_view_first_content_under_1s_private_tmux`
+/// its cell in run 45064123773 (job 137352720854), the first draw of this
+/// promotion whose Linux shard reached this suite at all: the measurement
+/// this test exists for had already been taken -- the viewer painted and the
+/// warm and measured views are both bounded at 30 s -- and the cell was then
+/// lost to `TIMEOUT [ 600.006s]` in the lines after it, with nextest's
+/// capture holding no reason at all because a timeout is not a panic. The
+/// daemon log in that run's artifact shows the daemon idling through it,
+/// one reconcile pass a minute from 23:47:17Z until a SIGTERM at 00:04:47Z.
+fn run_bounded(command: &mut Command, within: Duration) -> bool {
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                kill(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
@@ -967,11 +1002,13 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
         Duration::from_secs(15),
     );
 
-    // End the agent through the same route, then the daemon.
-    let _ = fixture
-        .ah(&fixture.work)
-        .args(["session", "prompt", &session_id, "QUIT"])
-        .output();
+    // End the agent through the same route, then the daemon. Bounded: the
+    // `wait_for_received` below is this step's real assertion, and an
+    // unbounded wait here reports a bare nextest timeout instead of it.
+    run_bounded(
+        fixture.ah(&fixture.work).args(["session", "prompt", &session_id, "QUIT"]),
+        Duration::from_secs(30),
+    );
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     // The detached child settles its session (row, report) after the agent
     // exits and removes its run's owner marker last; stopping before that
@@ -1159,7 +1196,10 @@ time.sleep(8)
         Duration::from_secs(15),
     );
 
-    let _ = fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]).output();
+    run_bounded(
+        fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]),
+        Duration::from_secs(30),
+    );
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     std::thread::sleep(Duration::from_secs(2));
     fixture.stop_daemon();
@@ -1551,13 +1591,13 @@ fn tmux_areq2_view_first_content_under_1s_private_tmux() {
         screen.contains(&last_marker)
     });
     drop(tmux);
-    let _ = fixture
-        .ah(&fixture.elsewhere)
-        .args(["session", "prompt", &session_id, "QUIT"])
-        .output();
-    kill(&mut launch);
-    fixture.stop_daemon();
 
+    // The verdict is read here, BEFORE the teardown, because the teardown is
+    // where this cell was lost in run 45064123773: everything this test
+    // measures was already measured, and the timeout came out of the lines
+    // below. A panic says what went wrong; `TIMEOUT [ 600.006s]` says
+    // nothing. The teardown is bounded too (see `run_bounded`), so a daemon
+    // that will not go quietly costs a message rather than the cell.
     assert!(
         streaming.contains(&last_marker),
         "precondition: the daemon must stream the session's terminal; log: {}",
@@ -1575,9 +1615,23 @@ fn tmux_areq2_view_first_content_under_1s_private_tmux() {
         format!("first content after {took:?}\n"),
     )
     .ok();
+    let under_a_second = took < Duration::from_secs(1);
+
+    let quit = run_bounded(
+        fixture.ah(&fixture.elsewhere).args(["session", "prompt", &session_id, "QUIT"]),
+        Duration::from_secs(30),
+    );
+    kill(&mut launch);
+    fixture.stop_daemon();
+
     assert!(
-        took < Duration::from_secs(1),
+        under_a_second,
         "the view's first content took {took:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        quit,
+        "the teardown's `session prompt QUIT` did not return within 30 s; log: {}",
         fixture.log_ref()
     );
 }

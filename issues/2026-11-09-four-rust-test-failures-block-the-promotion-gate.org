@@ -3074,6 +3074,155 @@ itself proof that the config parses and the filterset compiles.
    =timeout-minutes: 4=; whatever it has copied when the clock runs out is
    what the upload gets, because the upload is the part that has to fit.
 
+* Draw 24 (=454f853e9a=): 22142 of 22142, and the one cell was lost after its own measurement
+
+  =lint= came back green at 161 minutes -- the contract assertion restated,
+  which was draw 23's only self-inflicted red -- and the Linux shard did
+  something no draw of this promotion had done before: it ran the whole suite
+  to the end.
+
+** The linux shard, step by step, in three hours flat
+
+   | step | elapsed | result |
+   |---+---+---|
+   | 1-22 (setup, package suites, compile checks, binaries) | 99.7 min | success |
+   | 23 =Run library-unit tests (shard 1/1)= | 40.0 min | *22142 tests run: 22142 passed (1 slow), 89 skipped* |
+   | 24 =Run session inspection HTTP regressions= | 9.1 min | 7 passed |
+   | 25 =Run Linux ah-cli integration suites= | 31.3 min | 75 tests: 74 passed, *1 timed out* |
+   | 27-28 collect and upload the per-test logs | 9 s + 5 s | success |
+
+   Total 3 h 00 min 32 s, inside the old 240 as well as the new 420.
+
+   The second row is the campaign's answer to its own question. Draw 20 failed
+   that step with seven cells, draw 21 with four, draw 23 with three and 12
+   slow markers; here it is *every one of the 22142 passing, with a single
+   slow marker*, in 40 minutes rather than 23.6. Every fix of draws 20, 22 and
+   24 held at once, and nothing this repository asserts was wrong.
+
+   The last row matters too: the log collection took *9 seconds* for the same
+   roots that took 2 h 25 min in draw 23. That draw's walk was the saturated
+   disk of a job being killed, not the cost of the step, and the 150-second
+   deadline added this draw is nowhere near binding on a healthy host.
+
+** The one cell: a timeout in the lines AFTER the measurement
+
+   =ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux=,
+   =TIMEOUT [ 600.006s]=. This is the cell operator item (1) is about, and the
+   first time this campaign has been able to read its log: the daemon log is
+   in the artifact, where the =CARGO_TARGET_TMPDIR= collection of draw 21 and
+   the cancellation condition of draw 23 were supposed to put it.
+
+   It says the daemon was fine. One reconcile pass a minute, from 23:47:17Z to
+   a SIGTERM at 00:04:47Z, and before that the session registered, the
+   recorder's control link established, =120x40= taken as the terminal size.
+   Nothing in the daemon was stuck.
+
+   What the test does is bounded up to the point it measures: =read_pty= at
+   60 s, a warm view at 30 s, the measured view at 30 s. 120 seconds, and the
+   cell died at 600. After the measurement come three unbounded lines --
+   =ah session prompt <id> QUIT= through =Command::output()=, =kill=, and
+   =stop_daemon()= (itself bounded at 10 s) -- and =output()= is unbounded
+   twice over: it waits for the child *and* reads its pipes to EOF, so a child
+   that has already exited still blocks while anything else holds its stdout
+   open. The session's status change at 23:57:17Z, ten minutes after the
+   launch, is the agent ending on its own; the test was already past
+   everything it exists to measure.
+
+   So this cell was not a failure of what it asserts. It was a teardown that
+   never returned, reported as =TIMEOUT= -- and a timeout is not a panic, so
+   nextest's capture carried no reason at all, which is why three earlier
+   draws could say nothing about it.
+
+   The three teardown =QUIT= prompts in that suite now go through a
+   =run_bounded= helper (30 s, then kill), and this test reads its verdict
+   *before* the teardown rather than after. A daemon that will not go quietly
+   now costs a message instead of the cell.
+
+** The darwin shard: 60 cells, every one of them a clock
+
+   It ran to the end this time, and the end is worth reading.
+
+   | step | elapsed | result |
+   |---+---+---|
+   | 12 =Run complete plugin-host package tests= | 3 h 19 min | 150 tests: 125 passed (*48 slow*), 24 failed, 1 timed out |
+   | 23 =Run library-unit tests (shard 1/1)= | 2 h 47 min | 21194 tests, about 36 failed |
+   | 27 collect the per-test logs | 2 min 32 s | success -- *808 log files*, stopped by the new 150 s deadline |
+   | 28 upload | 4 s | success |
+
+   The collection and the upload are the campaign's log work finally paying
+   in full: 808 per-test logs from the shard that has never yielded one. So
+   for the first time the darwin failures can be grouped by their own words,
+   and the grouping is the whole finding:
+
+   #+begin_example
+   6  timed out: the reaper was reaped
+   4  timed out: 2 descendants of <pid>
+   3  test did not finish within 420s
+   3  the reaper stand-in failed: Some(ExitStatus(unix_wait_status(25856)))   # exit 101: it panicked on its own bound
+   2  timed out: reaper exited
+   2  retirement not confirmed: []
+   1  survivors.is_empty() -- round 0: [95692, 95749] still ran when drop returned
+   1  the stop returned before the root 80766 was reaped
+   1  Err(DeadlineExceeded { written: true })
+   1  the reaper outlived its dropped owner handle
+   1  the kill at the owner's drop reported unconfirmed true
+   1  timed out waiting for: A crash-loop transition
+   #+end_example
+
+   Twenty-four failures, twelve phrasings, and *every one of them is a
+   bounded wait expiring or a per-test cap expiring* -- not one is a wrong
+   answer. The library-unit step reads the same: =..._is_retired_at_its_timeout=,
+   =a_hung_tool_probe_is_bounded_and_unavailable=,
+   =..._killed_at_the_deadline=, =run_command_with_optional_timeout_*= (three
+   of them), =test_command_output_with_timeout_kills_hung_process=,
+   =..._time_out_without_hanging=. The names are the diagnosis.
+
+   And the same 21194 tests passed 22142 of 22142 on the Linux shard of this
+   very commit.
+
+*** The number that ends the argument about where this lives
+
+    =Run library-unit tests (shard 1/1)=, same step, same host, same 21194
+    tests:
+
+    | draw | elapsed | failures |
+    |---+---+---|
+    | 21 | 22 min | 5 + 1 timed out |
+    | 24 | 2 h 47 min | about 36 |
+
+    *7.6 times slower*, and in draw 24 it ran from 00:50:17Z to 03:37:24Z --
+    which is *after* =Build package | aarch64-darwin= finished at 00:36:37Z.
+    So this shard was not starved by its own sibling at all: it was starved by
+    whatever else m3's fourteen runners were doing. The serialisation below is
+    still right, and it is still not enough, and this table is why item (24)
+    is now stated as a host-capacity question rather than a co-scheduling one.
+
+*** The serialisation, landed anyway
+
+    =Build package | aarch64-darwin= held the sibling runner from 20:49:15Z to
+    00:36:37Z while the plugin-host step ran under it, exactly as in draws 21,
+    22 and 23, so the pair still has to stop sharing the host.
+
+   Four draws, one cause, and item (24) has had its measurements for three of
+   them. So this draw also carries the repository-side workaround: the darwin
+   leg of =Rust tests= and the darwin leg of =Build package= now share a
+   concurrency group (=ah-heavy-darwin-<pr>=, =cancel-in-progress: false=),
+   which is repository-wide and therefore works across the two workflows. One
+   waits for the other instead of fighting it. Every other leg keeps a group
+   of its own keyed by =github.run_id=, because the Linux legs run on a pool
+   of six machines and serialising those would only lengthen a draw.
+
+   Three things were checked rather than assumed: job-level =concurrency= is
+   documented syntax; =MACOS_SHARDS=1=, so the shared group has exactly two
+   members and GitHub's =single= queue behaviour (a newly queued job cancels
+   an older *pending* one) cannot bite; and both the =CI= and =Nix CI= runs of
+   this branch are created by the =pull_request= event, so
+   =github.event.pull_request.number= resolves to 663 in both and the two
+   group expressions really do match.
+
+   It is a workaround for a pool-scheduling problem, not a fix for one, and
+   the comment at both jobs says so.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3102,7 +3251,7 @@ itself proof that the config parses and the filterset compiles.
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
-  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes. Three draws, three times this cause, and the build is not cacheable between draws because the package carries the commit. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
+  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes; draw 24 the same again at 3 h 19 min. Four draws, four times. The build is not cacheable between draws because the package carries the commit. *Draw 24 also settled what this item is really about*: the darwin library-unit step took 22 minutes in draw 21 and 2 h 47 min in draw 24 for the same 21194 tests -- and draw 24's ran entirely AFTER the sibling build had finished, so the starvation came from m3's other thirteen runners, not from this PR. A repository-side concurrency group now stops the pair sharing the host (landed in draw 25), and it cannot be enough. The ask is host capacity: this shard needs m3 not to be running a dozen other jobs while it measures timeouts. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput |
   | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |
