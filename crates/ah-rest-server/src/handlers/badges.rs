@@ -799,7 +799,15 @@ mod tests {
             "the count decides"
         );
         assert!(validated_observations(&too_many, 100).is_err());
-        let oversized = vec![b' '; MAX_BADGE_OBSERVATIONS_BODY_BYTES + 1];
+        let mut oversized = body(vec![observation_json(&fingerprint, &head, 1)]);
+        oversized.splice(
+            1..1,
+            std::iter::repeat_n(b' ', MAX_BADGE_OBSERVATIONS_BODY_BYTES),
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&oversized).is_ok(),
+            "a valid body, refused for its size alone"
+        );
         assert!(validated_observations(&oversized, 100).is_err());
         for bad in [
             body(vec![observation_json("A", &head, 1)]),

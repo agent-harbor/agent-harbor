@@ -20,6 +20,14 @@
 //! ledger rows are written with the real `BadgeLedgerStore`, as recording
 //! ingest writes them. Nothing is mocked.
 //!
+//! The handler's own refusal of the two tokens is also checked by calling
+//! `post_badge_observations` directly, with the credential the tenant
+//! middleware attaches for each (the recording token's claims validated by
+//! the server's own signer): the middleware refuses both on this path
+//! first, so over HTTP the handler's check is never reached, and only a
+//! direct call shows that it holds should a middleware change let one
+//! through.
+//!
 //! The real-hosted plane (the write on the badge service pool, under forced
 //! row-level security) is `hosted_badge_observations_change_only_the_callers_rows`
 //! in `tests/hosted_rls_boot.rs`, which needs the ephemeral PostgreSQL of
@@ -33,10 +41,16 @@ use ah_local_db::{
     MaterializedBadgeRollup, TaskId, TaskStore, TenantContext, TenantId,
 };
 use ah_rest_server::Server;
+use ah_rest_server::ServerError;
 use ah_rest_server::config::{DeploymentMode, ServerConfig};
 use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::handlers::badges::post_badge_observations;
+use ah_rest_server::middleware::tenant::AuthenticatedTenantPrincipal;
+use ah_rest_server::recording_upload_auth::RecordingUploadAuthorization;
 use ah_rest_server::recording_upload_auth::{RecordingUploadTokens, SessionImportGrant};
+use ah_rest_server::sdk_auth::SdkAuthContext;
 use ah_rest_server::state::AppState;
+use axum::extract::{Extension, State};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -319,6 +333,44 @@ async fn badge_observations_route_changes_only_the_callers_rows() {
     assert_eq!(status, 403, "an SDK token is refused; {}", log.hint());
     let (status, _) = h.post("Bearer not-a-token", valid.clone()).await;
     assert_eq!(status, 401, "no credential, no write");
+    // The handler refuses both by itself too (module documentation).
+    let alice = AuthenticatedTenantPrincipal {
+        user_id: Some(ALICE.to_string()),
+        role: None,
+    };
+    let sdk_context = SdkAuthContext {
+        task_id: task.clone(),
+        org_id: Some(h.org.clone()),
+        active_team_id: None,
+        subject: ALICE.to_string(),
+        role: "manager".to_string(),
+        origin: None,
+        session_id: None,
+    };
+    let claims = tokens.validate(&import).expect("the session-import token's claims");
+    for (what, sdk, recording) in [
+        ("an SDK token", Some(Extension(sdk_context)), None),
+        (
+            "a recording token",
+            None,
+            Some(Extension(RecordingUploadAuthorization(claims))),
+        ),
+    ] {
+        let answer = post_badge_observations(
+            State(h.state.clone()),
+            Extension(alice.clone()),
+            sdk,
+            recording,
+            axum::body::Body::from(valid.clone()),
+        )
+        .await;
+        log.line(format!("{what}, handler called directly: {answer:?}"));
+        assert!(
+            matches!(answer, Err(ServerError::Forbidden(_))),
+            "the handler refuses {what}; {}",
+            log.hint()
+        );
+    }
     assert!(
         h.rows(ALICE).await.iter().all(|row| row.1 == BadgePullRequestStatus::Opened),
         "nothing written by a refused caller; {}",
@@ -354,6 +406,17 @@ async fn badge_observations_route_changes_only_the_callers_rows() {
         log.line(format!("{what}: {status}"));
         assert_eq!(status, 400, "{what}; {}", log.hint());
     }
+    // A body past 64 KiB is refused for its size alone: a valid one,
+    // padded with whitespace, which the route would otherwise apply.
+    let mut padded = valid.clone();
+    padded.splice(1..1, std::iter::repeat_n(b' ', 64 * 1024));
+    assert!(
+        serde_json::from_slice::<Value>(&padded).is_ok(),
+        "still valid JSON"
+    );
+    let (status, _) = h.post(&format!("Bearer {}", token(ALICE, &h.org)), padded).await;
+    log.line(format!("a valid body past the limit: {status}"));
+    assert_eq!(status, 400, "a valid body past the limit; {}", log.hint());
     let (status, _) = h
         .post(
             &format!("Bearer {}", token(ALICE, &h.org)),
