@@ -63,6 +63,17 @@
 # and the bootstrap token carries the root's SHA-256 SPKI fingerprint
 # (`bootstrap_v1_<secret>_fp_<sha256>`), which `ah login` verifies and pins.
 #
+# Runtime selection (`runtimeSelection.enable`, the OSS Hub appliance;
+# specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and
+# Database): instead of the build-time `tls.mode` and `database.backend`, one
+# oneshot (`ah-hub-selection.service`) reads the launcher document at boot and
+# every unit that depends on the choice requires it and is gated on a tmpfs
+# marker. nginx then runs in the load balancer's `runtime` mode, reading its
+# certificate from the TLS slot (`ah-hub-tls-slot.service`): the internal CA's
+# chain or the operator's own files, whichever was selected. The operator's
+# certificate (`custom`) creates no CA and no ACME state, and the first-boot
+# token then carries no `_fp_` pin.
+#
 # Removing an entry from `apiKeyFiles` restarts the hub without that key,
 # which revokes that client and the sessions it exchanged the key for. The
 # server reads its keys only at start; replacing a key file's content at an
@@ -104,7 +115,7 @@ let
   # § Directory Hierarchy). One table drives both the boot-time tmpfiles rules
   # and the per-start enforcement script, so they cannot disagree. `acme/` is
   # owned by the hub's account here; the TLS milestone hands it to the proxy.
-  layout = [
+  allLayout = [
     {
       dir = "config";
       mode = "0700";
@@ -151,6 +162,23 @@ let
     }
   ];
 
+  # With runtime selection the directory of a TLS mode exists only when that
+  # mode was selected (specs/One-Click-Cloud-Launchers.md § Runtime Selection,
+  # section 2: "`internal-ca` creates and renews `identity/tls-internal/`;
+  # `acme` populates `acme/`; `custom` creates neither"). So the boot-time rules
+  # and the per-start enforcement leave them out, and the unit that realises
+  # the mode creates its own (`tlsInternalDirectory`; stage 5 does the same for
+  # `acme/`). A build-time configuration keeps the full table.
+  runtimeOwnedDirectories = [
+    "identity/tls-internal"
+    "acme"
+  ];
+  layout = lib.filter (entry: !(rt && lib.elem entry.dir runtimeOwnedDirectories)) allLayout;
+  tlsInternalDirectory = {
+    dir = "identity/tls-internal";
+    mode = "0700";
+  };
+
   layoutPath = entry: "${cfg.stateDir}/${entry.dir}";
 
   # PostgreSQL's data lives beside the hub's, owned by `postgres`
@@ -168,26 +196,31 @@ let
   # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
   # refuses a data volume that is not mounted. Idempotent, so a volume attached
   # after boot, a restored backup or a hand-made directory is brought back to
-  # the specified owners and modes.
-  layoutScript = pkgs.writeShellScript "ah-hub-enforce-layout" ''
-    set -euo pipefail
-    ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
-      # Ask PID 1's mount table, not this process's: the unit's sandbox
-      # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
-      # <stateDir> onto itself inside the unit's own mount namespace, which
-      # `mountpoint` run here would then report as a mountpoint even when the
-      # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
-      if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
-        echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
-        exit 1
-      fi
-    ''}
-    install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.stateDir}
-    ${lib.concatMapStringsSep "
+  # the specified owners and modes. `extra` names directories of the one
+  # choice a unit realises, which the shared layout leaves out under runtime
+  # selection (see `layout`).
+  layoutScriptWith =
+    extra:
+    pkgs.writeShellScript "ah-hub-enforce-layout" ''
+      set -euo pipefail
+      ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
+        # Ask PID 1's mount table, not this process's: the unit's sandbox
+        # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
+        # <stateDir> onto itself inside the unit's own mount namespace, which
+        # `mountpoint` run here would then report as a mountpoint even when the
+        # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
+        if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
+          echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
+          exit 1
+        fi
+      ''}
+      install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.stateDir}
+      ${lib.concatMapStringsSep "
 " (entry: ''
-      install -d -m ${entry.mode} -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg (layoutPath entry)}
-    '') layout}
-  '';
+        install -d -m ${entry.mode} -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg (layoutPath entry)}
+      '') (layout ++ extra)}
+    '';
+  layoutScript = layoutScriptWith [ ];
 
   # The first-boot unit (`ah server bootstrap-token --init`) and the hub unit
   # share these: where the state is, and where the plaintext token is staged.
@@ -330,19 +363,19 @@ let
     install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg "${cfg.stateDir}/config"}
   '';
 
-  # Stage 2 of the selector realises one choice, the one the build-time units
-  # already are: the internal CA and SQLite. A selection that succeeds for
-  # another choice (the selector knows all of them) must not start a hub that
-  # would serve it wrongly, so the unit fails closed here, after the selector
-  # and with the same message shape. Later stages remove each branch as they
-  # realise the mode.
+  # The selector knows every choice of the spec, the units realise some of
+  # them (so far the internal CA, the operator's certificate and SQLite). A
+  # selection that succeeds for a choice that is not realised yet must not
+  # start a hub that would serve it wrongly, so the unit fails closed here,
+  # after the selector and with the same message shape. Each later stage
+  # removes its branch as it realises the mode.
   selectionSupportScript = pkgs.writeShellScript "ah-hub-selection-support" ''
     set -u
     dir=${lib.escapeShellArg selectionDir}
     status=0
-    if [ ! -e "$dir/tls-internal-ca" ]; then
+    if [ ! -e "$dir/tls-internal-ca" ] && [ ! -e "$dir/tls-custom" ]; then
       chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^tls-' || true)
-      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca) (use AH_TLS_MODE=internal-ca or leave it to auto with no domain and no certificate)" >&2
+      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca, custom) (use AH_TLS_MODE=internal-ca or custom, or leave it to auto with no domain)" >&2
       status=1
     fi
     if [ ! -e "$dir/db-sqlite" ]; then
@@ -351,6 +384,85 @@ let
       status=1
     fi
     exit $status
+  '';
+
+  # ---- The TLS slot (stage 3) ---------------------------------------------------
+  #
+  # nginx's runtime mode reads one fixed pair of paths whatever mode was
+  # selected. `ah-hub-tls-slot.service` makes them: `fullchain.pem` and
+  # `key.pem` are symbolic links to the files of the selected mode, so a file
+  # the operator replaces is read at the next nginx start (systemd loads
+  # nginx's credentials, as root, when the unit starts), and `redirect.conf`
+  # is the port-80 statement, which depends on the domain.
+  tlsSlotDir = "/run/${selectionRunDirName}/tls";
+  tlsSlotUnit = "ah-hub-tls-slot.service";
+  tlsSlotScript = pkgs.writeShellScript "ah-hub-tls-slot" ''
+    set -euo pipefail
+    umask 0022
+    slot=${lib.escapeShellArg tlsSlotDir}
+    mode="''${AH_SELECTED_TLS_MODE:-}"
+
+    fail() {
+      echo "Error: ah-hub-tls-slot: $1" >&2
+      exit 1
+    }
+
+    case "$mode" in
+      internal-ca)
+        cert=${lib.escapeShellArg "${tlsDir}/server-chain.crt"}
+        key=${lib.escapeShellArg "${tlsDir}/server.key"}
+        ;;
+      custom)
+        cert="''${AH_SELECTED_CUSTOM_CERT_FILE:-}"
+        key="''${AH_SELECTED_CUSTOM_KEY_FILE:-}"
+        ;;
+      *)
+        fail "no certificate source for the selected TLS mode '$mode' in this image"
+        ;;
+    esac
+    # The selector checked both (absolute, a certificate chain and the key of
+    # its first certificate) when it recorded the choice. A file that has gone
+    # since, a boot later, is the operator's to put back: say so and keep
+    # nginx from starting on a dangling link.
+    for file in "$cert" "$key"; do
+      case "$file" in
+        /*) ;;
+        *) fail "the certificate path '$file' is not absolute" ;;
+      esac
+      [ -s "$file" ] || fail "$file is missing or empty (the $mode certificate and key must exist before nginx starts)"
+    done
+
+    install -d -m 0755 "$slot"
+    ln -sfn -- "$cert" "$slot/fullchain.pem.new"
+    mv -T -- "$slot/fullchain.pem.new" "$slot/fullchain.pem"
+    ln -sfn -- "$key" "$slot/key.pem.new"
+    mv -T -- "$slot/key.pem.new" "$slot/key.pem"
+
+    # Port 80 redirects to HTTPS with 308 (a POST keeps its method and body).
+    # With a domain the target is that name (the selector restricted it to
+    # ASCII letters, digits, '.' and '-', checked again because it lands in an
+    # nginx statement), otherwise the name the request used.
+    domain="''${AH_SELECTED_DOMAIN:-}"
+    case "$domain" in
+      *[!A-Za-z0-9.-]*) fail "the domain '$domain' has characters outside letters, digits, '.' and '-'" ;;
+      "") target='https://$host$request_uri' ;;
+      *) target="https://$domain"'$request_uri' ;;
+    esac
+    printf 'return 308 %s;\n' "$target" > "$slot/redirect.conf.new"
+    mv -T -- "$slot/redirect.conf.new" "$slot/redirect.conf"
+  '';
+
+  # The first-boot token is pinned to the internal CA's root when that is the
+  # selected mode (the `_fp_` suffix) and carries no pin in the others (spec
+  # section 3: `custom` and `acme` tokens have none), so the argument depends
+  # on the marker the selector wrote, which only a script can read at boot.
+  firstBootScript = pkgs.writeShellScript "ah-hub-first-boot" ''
+    set -euo pipefail
+    args=()
+    if [ -e ${lib.escapeShellArg "${selectionDir}/tls-internal-ca"} ]; then
+      args+=(--tls-ca-cert-file ${lib.escapeShellArg "${tlsDir}/root-ca.crt"})
+    fi
+    exec ${cfg.package}/bin/ah server bootstrap-token --init "''${args[@]}"
   '';
 
   fleetPort =
@@ -539,19 +651,23 @@ in
     };
 
     runtimeSelection.enable = lib.mkEnableOption ''
-      the runtime selection of the TLS mode and the database (stage 2 of the
-      selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
+      the runtime selection of the TLS mode and the database (stages 2 and 3
+      of the selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
       Selection of TLS Mode and Database): `ah-hub-selection.service` reads
       `/etc/ah/hub-launcher.env` once per boot (or the record of an earlier
       choice on the data volume) and the units that depend on the choice
       require it and run only for the choice that was made. Off, the module
       is the build-time configuration its other options describe. This is
       the OSS Hub appliance's switch (nix/ah-oss-hub-appliance.nix); a hub
-      configured directly by an operator leaves it off. Stage 2 realises the
-      internal CA and SQLite only, so it requires `tls.enable` with the
-      internal CA, `database.backend = "sqlite"`, `dataVolume.enable` and
-      `bootstrap.enable`; a launcher document that selects another mode makes
-      the selection unit fail, and nothing listens
+      configured directly by an operator leaves it off. The units realise the
+      internal CA, the operator's certificate (`custom`) and SQLite so far, so
+      it requires `tls.enable`, `database.backend = "sqlite"`,
+      `dataVolume.enable` and `bootstrap.enable`, and none of `tls.mode`,
+      `tls.publicDomain`, `tls.acmeEmail` and `tls.custom` (the launcher
+      document chooses at boot; the load balancer then runs in its `runtime`
+      mode and reads the certificate from the TLS slot,
+      `ah-hub-tls-slot.service`). A launcher document that selects another
+      mode or database makes the selection unit fail, and nothing listens
     '';
 
     bootstrap.enable = lib.mkOption {
@@ -888,11 +1004,15 @@ in
           || (
             volume
             && tlsCfg.enable
-            && tlsMode == "internal-ca"
+            && tlsCfg.mode == null
+            && tlsCfg.publicDomain == null
+            && tlsCfg.acmeEmail == null
+            && tlsCfg.custom.certificateFile == null
+            && tlsCfg.custom.keyFile == null
             && cfg.database.backend == "sqlite"
             && cfg.bootstrap.enable
           );
-        message = "services.agent-harbor.fleet-hub.runtimeSelection: stage 2 of the selector realises the internal CA and SQLite only, so it needs dataVolume.enable, tls.enable, bootstrap.enable, no tls.publicDomain or tls.custom (the internal CA) and database.backend = \"sqlite\"";
+        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate and SQLite so far, so it needs dataVolume.enable, tls.enable, bootstrap.enable, none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot) and database.backend = \"sqlite\"";
       }
       {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
@@ -1026,9 +1146,10 @@ in
       # `--init` refuses a claimed hub (its token is spent), and the hub
       # requires this unit: without the condition every boot after the claim
       # would fail here and keep the hub from starting. A skipped unit
-      # satisfies `requires`. The marker: the token's `--tls-ca-cert-file` is
-      # the internal CA's, which is the only choice stage 2 realises.
-      // gateConditions [ "!${cfg.stateDir}/bootstrap/redeemed.marker" ] [ "tls-internal-ca" ];
+      # satisfies `requires`. No TLS marker: the token is minted in every mode,
+      # and `firstBootScript` adds the internal CA's pin only when that is the
+      # selected one.
+      // gateConditions [ "!${cfg.stateDir}/bootstrap/redeemed.marker" ] [ ];
       environment = bootstrapEnvironment;
       serviceConfig = {
         Type = "oneshot";
@@ -1038,18 +1159,22 @@ in
         # Root: refuse an unmounted volume and fix the hierarchy before the
         # unprivileged `--init` writes into it.
         ExecStartPre = "+${layoutScript}";
-        ExecStart = lib.escapeShellArgs (
-          [
-            "${cfg.package}/bin/ah"
-            "server"
-            "bootstrap-token"
-            "--init"
-          ]
-          ++ lib.optionals internalCa [
-            "--tls-ca-cert-file"
-            "${tlsDir}/root-ca.crt"
-          ]
-        );
+        ExecStart =
+          if rt then
+            firstBootScript
+          else
+            lib.escapeShellArgs (
+              [
+                "${cfg.package}/bin/ah"
+                "server"
+                "bootstrap-token"
+                "--init"
+              ]
+              ++ lib.optionals internalCa [
+                "--tls-ca-cert-file"
+                "${tlsDir}/root-ca.crt"
+              ]
+            );
         RuntimeDirectory = bootstrapRuntimeDirName;
         RuntimeDirectoryMode = "0700";
         # The plaintext must outlive this oneshot: the hub deletes it at
@@ -1078,8 +1203,15 @@ in
       ];
       tls = {
         enable = true;
-        mode = tlsMode;
+        # With runtime selection neither the mode nor the domain nor the
+        # certificate is known here: nginx reads the TLS slot.
+        mode = if rt then "runtime" else tlsMode;
         acmeEmail = tlsCfg.acmeEmail;
+        runtime = lib.mkIf rt {
+          slotDirectory = tlsSlotDir;
+          provisionUnit = tlsSlotUnit;
+          requiresMountsFor = [ cfg.stateDir ];
+        };
         custom = {
           inherit (tlsCfg.custom) certificateFile keyFile;
         };
@@ -1120,8 +1252,9 @@ in
         RemainAfterExit = true;
         User = cfg.user;
         Group = cfg.group;
-        # Root: refuse an unmounted volume and fix the hierarchy first.
-        ExecStartPre = "+${layoutScript}";
+        # Root: refuse an unmounted volume and fix the hierarchy first, with
+        # this mode's own directory when the shared layout leaves it out.
+        ExecStartPre = "+${layoutScriptWith (lib.optional rt tlsInternalDirectory)}";
         ExecStart = lib.escapeShellArgs tlsInternalArgs;
         EnvironmentFile = lib.optional (
           tlsCfg.internalCa.environmentFile != null
@@ -1266,7 +1399,10 @@ in
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # Read-only, not hidden: the operator's certificate and key (stage 3)
+        # may be named under /root or /home, and the unit must read them to
+        # check them at selection.
+        ProtectHome = "read-only";
         ReadWritePaths = [
           # `-`: the directory is created by the unit's own root pre-step, and
           # systemd sets up the mount namespace of that step too (observed:
@@ -1277,12 +1413,42 @@ in
       };
     };
 
-    # nginx serves the build-time (internal CA) front end, so it is gated like
-    # the unit that makes its certificate.
+    # nginx serves every mode the image realises (the internal CA's chain, the
+    # operator's, later the ACME certificate), so it follows the selection
+    # without a marker of its own, and reads the slot the next unit fills.
     systemd.services.nginx = lib.mkIf (rt && tlsCfg.enable) {
       after = gateUnits;
       requires = gateUnits;
-      unitConfig = gateConditions [ ] [ "tls-internal-ca" ];
+    };
+
+    # The slot nginx reads its certificate from (see `tlsSlotScript`): runs
+    # for every mode, after the unit that makes the selected mode's files
+    # (skipped by its condition in the modes it does not belong to, which a
+    # `Requires=` and an `After=` accept) and before nginx.
+    systemd.services.ah-hub-tls-slot = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub TLS slot (the certificate nginx serves, by selected mode)";
+      requires = gateUnits ++ [ "ah-hub-tls-internal.service" ];
+      after = gateUnits ++ [ "ah-hub-tls-internal.service" ];
+      before = [ "nginx.service" ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        # Root: the operator's files may be readable by root only, and the
+        # internal CA's are the hub account's.
+        EnvironmentFile = "${selectionDir}/selection.env";
+        ExecStart = tlsSlotScript;
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+        SyslogIdentifier = "ah-hub-tls-slot";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        # Read-only, not hidden: an operator's certificate may sit under /root
+        # or /home, as the selection unit reads it there.
+        ProtectHome = "read-only";
+        ReadWritePaths = [ "/run/${selectionRunDirName}" ];
+      };
     };
 
     networking.firewall = lib.mkIf cfg.openFirewall {
@@ -1313,14 +1479,9 @@ in
       # identity and database there.
       unitConfig =
         lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; }
-        # The hub starts only for the choice stage 2 realises.
-        //
-          gateConditions
-            [ ]
-            [
-              "tls-internal-ca"
-              "db-sqlite"
-            ];
+        # The hub starts only for the database the image realises (SQLite so
+        # far); it runs in every TLS mode.
+        // gateConditions [ ] [ "db-sqlite" ];
 
       # The server reads its API keys only at start (Self-Hosted-Fleet.md §3.3).
       # The start script names every key and LoadCredential= lists every key

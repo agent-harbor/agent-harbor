@@ -33,7 +33,13 @@
 #      untouched; on, the selection oneshot exists, is ordered after the
 #      volume mount and cloud-init's config stage, and every unit that depends
 #      on the choice requires it, is ordered after it and is gated on its
-#      tmpfs marker, so a refused selection stops them.
+#      tmpfs marker, so a refused selection stops them. Stage 3 adds the
+#      runtime load balancer mode and `ah-hub-tls-slot.service` (the stable
+#      place nginx reads its certificate from whatever mode was selected):
+#      nginx, the token unit and the hub follow the selection but are not
+#      gated on a TLS marker, the internal CA's directory and `acme/` are not
+#      created by the boot-time rules (the operator's certificate creates
+#      neither), and no ACME unit exists.
 #
 # Stub justification: `package` is a shell script named `ah`; nothing is built
 # or run. What is under test is the module's rendering. The binary's own
@@ -380,6 +386,7 @@ let
     name: unit: markers:
     check "selection: ${name} is not gated on ${toString markers}" (gatedOn markers unit);
   selection = (services selectionConfig).ah-hub-selection or { };
+  slot = (services selectionConfig).ah-hub-tls-slot or { };
   selectionExec = selection.serviceConfig.ExecStart or "";
 
   selectionProblems =
@@ -482,14 +489,38 @@ let
     ++ withSelection "the SQLite snapshot timer" selectionConfig.systemd.timers.ah-hub-sqlite-backup [
       "db-sqlite"
     ]
-    ++ withSelection "nginx" (services selectionConfig).nginx [ "tls-internal-ca" ]
-    ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [
-      "tls-internal-ca"
-    ]
-    ++ withSelection "the hub" (hub selectionConfig) [
-      "tls-internal-ca"
-      "db-sqlite"
-    ]
+    # Stage 3: nginx and the first-boot token serve and follow EVERY realised
+    # TLS mode (internal CA and operator certificate), so neither is gated on
+    # a TLS marker; the hub is gated on the database it runs on only.
+    ++ withSelection "nginx" (services selectionConfig).nginx [ ]
+    ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [ ]
+    ++ withSelection "the hub" (hub selectionConfig) [ "db-sqlite" ]
+    ++
+      lib.concatMap
+        (
+          pair:
+          check "selection: ${pair.name} is still gated on a TLS marker (it must run in every mode)" (
+            !(lib.any (lib.hasPrefix "${selectionDir}/tls-") (conditions pair.unit))
+          )
+        )
+        [
+          {
+            name = "nginx";
+            unit = (services selectionConfig).nginx;
+          }
+          {
+            name = "the first-boot token";
+            unit = (services selectionConfig).ah-hub-first-boot;
+          }
+          {
+            name = "the hub";
+            unit = hub selectionConfig;
+          }
+          {
+            name = "the TLS slot";
+            unit = (services selectionConfig).ah-hub-tls-slot or { };
+          }
+        ]
     ++ check "selection: the SQLite snapshot no longer waits for the database file" (
       lib.elem "/var/lib/ah/db/daemon.sqlite" (conditions (services selectionConfig).ah-hub-sqlite-backup)
     )
@@ -505,8 +536,78 @@ let
     ++ check "selection: the hub does not read the selection's environment file" (
       lib.elem "-${selectionDir}/hub.env" (hub selectionConfig).serviceConfig.EnvironmentFile
     )
-    # The stage-2 image realises only what the module builds: the other
-    # choices are refused at evaluation until later stages lift these.
+    # -- Stage 3: the TLS slot, the runtime load balancer, custom mode --------
+    ++ check "slot: the TLS slot unit does not exist" ((services selectionConfig) ? ah-hub-tls-slot)
+    ++ check "slot (off): the TLS slot unit exists without runtime selection" (
+      !((services tlsBuildConfig) ? ah-hub-tls-slot)
+    )
+    ++ check "slot: not a root oneshot that stays active" (
+      slot.serviceConfig.Type == "oneshot"
+      && slot.serviceConfig.RemainAfterExit
+      && !(slot.serviceConfig ? User)
+    )
+    ++ check "slot: does not require and follow the selection" (followsSelection slot)
+    ++ check "slot: does not follow the internal CA unit (the certificate must exist first)" (
+      lib.elem "ah-hub-tls-internal.service" slot.after
+      && lib.elem "ah-hub-tls-internal.service" slot.requires
+    )
+    ++
+      check "slot: nginx does not require and follow the slot, so it never starts without a certificate"
+        (
+          lib.elem "ah-hub-tls-slot.service" (services selectionConfig).nginx.requires
+          && lib.elem "ah-hub-tls-slot.service" (services selectionConfig).nginx.after
+        )
+    ++ check "slot: not ordered before nginx" (lib.elem "nginx.service" slot.before)
+    ++ check "slot: does not read the selection's environment file" (
+      lib.elem "${selectionDir}/selection.env" (lib.toList (slot.serviceConfig.EnvironmentFile or [ ]))
+    )
+    ++ check "slot: may write outside /run/ah-hub" (
+      slot.serviceConfig.ProtectSystem == "strict"
+      && slot.serviceConfig.ReadWritePaths == [ "/run/ah-hub" ]
+    )
+    ++ check "slot: does not require the /var/lib/ah mount" (lib.elem "/var/lib/ah" (mountsFor slot))
+    ++ check "lb: the load balancer is not in the runtime mode" (
+      selectionConfig.services.agent-harbor.load-balancer.tls.mode == "runtime"
+      &&
+        selectionConfig.services.agent-harbor.load-balancer.tls.runtime.provisionUnit
+        == "ah-hub-tls-slot.service"
+    )
+    ++ check "lb (off): the build-time front end changed mode" (
+      tlsBuildConfig.services.agent-harbor.load-balancer.tls.mode == "internal-ca"
+    )
+    # Custom creates neither the internal CA's directory nor `acme/`
+    # (spec section 2): the boot-time rules and the unit that runs per start
+    # create them for a build-time configuration only. The internal CA's own
+    # unit creates its directory when it is selected.
+    ++ check "directories: a boot-time rule creates identity/tls-internal under runtime selection" (
+      !(hasAny selectionConfig "d /var/lib/ah/identity/tls-internal")
+    )
+    ++ check "directories: a boot-time rule creates acme/ under runtime selection" (
+      !(hasAny selectionConfig "d /var/lib/ah/acme")
+    )
+    ++ check "directories (off): the build-time hierarchy lost identity/tls-internal or acme" (
+      hasAny tlsBuildConfig "d /var/lib/ah/identity/tls-internal"
+      && hasAny tlsBuildConfig "d /var/lib/ah/acme"
+    )
+    ++ check "directories: identity/ itself was dropped" (
+      hasAny selectionConfig "d /var/lib/ah/identity 0700"
+    )
+    # The ACME units are never wanted in this stage: NixOS's `security.acme`
+    # is not used on the image (the appliance's ACME client is a later stage).
+    ++ check "acme: a certificate is requested from NixOS's ACME module" (
+      selectionConfig.security.acme.certs == { }
+    )
+    ++ check "acme: an ACME unit exists or is wanted" (
+      lib.all (name: !(lib.hasPrefix "acme-" name || lib.hasPrefix "ah-hub-acme" name)) (
+        lib.attrNames (services selectionConfig)
+      )
+      && lib.all (name: !(lib.hasPrefix "acme-" name || lib.hasPrefix "ah-hub-acme" name)) (
+        lib.attrNames selectionConfig.systemd.timers
+      )
+    )
+    # The image realises the internal CA, the operator's certificate and SQLite;
+    # a build-time choice next to runtime selection, or another database, is
+    # refused at evaluation (stage 4 and 5 lift the database and ACME ones).
     ++ expectFailure "runtime selection without the data volume" (set {
       runtimeSelection.enable = true;
     }) "runtimeSelection"

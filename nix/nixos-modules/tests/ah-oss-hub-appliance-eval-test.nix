@@ -52,6 +52,13 @@
 #      payload consumer and the gateway-environment unit require it and start
 #      after it; the PostgreSQL-profile configuration (retired by a later stage)
 #      keeps the build-time path and has no selection unit.
+#  12. runtime TLS (stage 3 of the selector): nginx is the load balancer's
+#      `runtime` mode (no domain, no certificate and no ACME certificate known
+#      at build time), reads its certificate from the TLS slot
+#      (`ah-hub-tls-slot.service`, ordered after the selection and the internal
+#      CA's unit and before nginx) and redirects port 80 through a generated
+#      fragment; the boot-time rules create neither `identity/tls-internal/`
+#      nor `acme/`, and no ACME unit exists.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -328,9 +335,54 @@ let
             services.ah-fleet-hub.serviceConfig.EnvironmentFile or [ ]
           )
         )
-        ++ check (p "nginx is not conditional on the internal-ca marker") (
-          lib.elem "/run/ah-hub/selection/tls-internal-ca" (
+        # Stage 3: nginx serves every realised TLS mode, so it is not gated on
+        # a TLS marker, and it reads its certificate from the TLS slot, which
+        # follows the selection and the internal CA's unit.
+        ++ check (p "nginx is conditional on a TLS marker") (
+          !(lib.any (lib.hasPrefix "/run/ah-hub/selection/tls-") (
             lib.toList (services.nginx.unitConfig.ConditionPathExists or [ ])
+          ))
+        )
+        ++ check (p "the TLS slot unit does not require and follow the selection and the internal CA") (
+          follows services.ah-hub-tls-slot
+          && lib.elem "ah-hub-tls-internal.service" services.ah-hub-tls-slot.after
+          && lib.elem "ah-hub-tls-internal.service" services.ah-hub-tls-slot.requires
+        )
+        ++ check (p "nginx does not require and follow the TLS slot") (
+          lib.elem "ah-hub-tls-slot.service" services.nginx.requires
+          && lib.elem "ah-hub-tls-slot.service" services.nginx.after
+        )
+        ++
+          check
+            (p "the load balancer is not in the runtime mode (domain and certificate unknown at build time)")
+            (
+              config.services.agent-harbor.load-balancer.tls.mode == "runtime"
+              && config.security.acme.certs == { }
+              && config.services.agent-harbor.load-balancer.domain == ""
+            )
+        ++ check (p "nginx does not read its certificate and key from the TLS slot as credentials") (
+          lib.sort lib.lessThan services.nginx.serviceConfig.LoadCredential == [
+            "tls.crt:/run/ah-hub/tls/fullchain.pem"
+            "tls.key:/run/ah-hub/tls/key.pem"
+          ]
+        )
+        ++ check (p "port 80 does not redirect through the generated fragment") (
+          let
+            http = config.services.nginx.virtualHosts."ah-load-balancer-http";
+          in
+          lib.hasInfix "include /run/ah-hub/tls/redirect.conf;" http.locations."/".extraConfig
+        )
+        ++
+          check (p "the build-time boot rules create identity/tls-internal or acme/ (custom creates neither)")
+            (
+              !(lib.any (
+                rule: lib.hasInfix "identity/tls-internal" rule || lib.hasInfix "/acme " rule
+              ) config.systemd.tmpfiles.rules)
+            )
+        ++ check (p "an ACME unit exists (the appliance's ACME client is a later stage)") (
+          lib.all (n: !(lib.hasPrefix "acme-" n || lib.hasPrefix "ah-hub-acme" n)) (lib.attrNames services)
+          && lib.all (n: !(lib.hasPrefix "acme-" n || lib.hasPrefix "ah-hub-acme" n)) (
+            lib.attrNames config.systemd.timers
           )
         )
       )

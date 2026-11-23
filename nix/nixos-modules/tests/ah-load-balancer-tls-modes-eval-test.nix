@@ -30,6 +30,17 @@
 #      after the claim still starts the hub;
 #   7. without `tls.enable` the hub's units and the load balancer are as before.
 #
+# Runtime mode (`tls.mode = "runtime"`, milestone M6 stage 3: the OSS Hub
+# appliance, whose domain and certificate are known only at boot):
+#
+#   8. the virtual host is the catch-all default server, serves TLS only
+#      (`onlySSL`), requests no ACME certificate, takes its certificate and key
+#      as credentials from a fixed slot directory that a provisioning unit
+#      fills, and nginx requires and follows that unit; port 80 is a second
+#      virtual host whose root location includes a generated fragment (the
+#      308 target depends on the domain, known at boot), and the mode is
+#      refused without the provisioning unit.
+#
 # What this cannot show, and what covers it:
 #   * that nginx accepts the rendered configuration and serves a certificate
 #     over TLS: `ah-load-balancer-test` boots nginx with a certificate
@@ -118,6 +129,12 @@ let
     };
   };
 
+  runtime = lb {
+    tls.mode = "runtime";
+    tls.runtime.provisionUnit = "ah-hub-tls-slot.service";
+    tls.runtime.requiresMountsFor = [ "/var/lib/ah" ];
+  };
+
   vhost = config: name: config.services.nginx.virtualHosts.${name};
   nginxUnit = config: config.systemd.services.nginx;
   credentials = config: (nginxUnit config).serviceConfig.LoadCredential or [ ];
@@ -191,6 +208,59 @@ let
       !(lib.elem "ah-hub-tls-internal.service" ((nginxUnit custom).requires or [ ]))
     );
 
+  runtimeProblems =
+    check "runtime: the host is not the catch-all `_`" (runtime.services.nginx.virtualHosts ? "_")
+    ++ check "runtime: the host is not nginx's default server" (vhost runtime "_").default
+    ++ check "runtime: the host does not serve TLS only (port 80 is its own host)" (
+      (vhost runtime "_").onlySSL && !(vhost runtime "_").forceSSL
+    )
+    ++ check "runtime: an ACME certificate is requested" (
+      runtime.security.acme.certs == { } && !(vhost runtime "_").enableACME
+    )
+    ++ check "runtime: the certificate is not a credential" (
+      (vhost runtime "_").sslCertificate == "/run/credentials/nginx.service/tls.crt"
+      && (vhost runtime "_").sslCertificateKey == "/run/credentials/nginx.service/tls.key"
+    )
+    ++ check "runtime: nginx does not load the slot's chain and key" (
+      lib.sort (a: b: a < b) (credentials runtime) == [
+        "tls.crt:/run/ah-hub/tls/fullchain.pem"
+        "tls.key:/run/ah-hub/tls/key.pem"
+      ]
+    )
+    ++ check "runtime: nginx does not wait for the slot unit" (
+      lib.elem "ah-hub-tls-slot.service" (nginxUnit runtime).after
+      && lib.elem "ah-hub-tls-slot.service" (nginxUnit runtime).requires
+    )
+    ++ check "runtime: nginx does not wait for the data volume" (
+      lib.elem "/var/lib/ah" ((nginxUnit runtime).unitConfig.RequiresMountsFor or [ ])
+    )
+    ++ check "runtime: OCSP stapling is not switched off (no OCSP responder is promised)" (
+      lib.hasInfix "ssl_stapling off;" (vhost runtime "_").extraConfig
+    )
+    ++ check "runtime: the HTTP host does not exist" (
+      runtime.services.nginx.virtualHosts ? "ah-load-balancer-http"
+    )
+    ++ check "runtime: port 80 does not answer through the generated fragment" (
+      let
+        http = vhost runtime "ah-load-balancer-http";
+      in
+      lib.hasInfix "include /run/ah-hub/tls/redirect.conf;" http.locations."/".extraConfig
+      && http.serverName == "_"
+      && http.default
+      && !http.enableACME
+      && http.addSSL == false
+      && http.forceSSL == false
+    )
+    ++ check "runtime: ports 80 and 443 are not open" (
+      lib.elem 80 runtime.networking.firewall.allowedTCPPorts
+      && lib.elem 443 runtime.networking.firewall.allowedTCPPorts
+    )
+    # The other modes still have no second host.
+    ++ check "runtime: another mode grew the HTTP host" (
+      !(internal.services.nginx.virtualHosts ? "ah-load-balancer-http")
+      && !(acme.services.nginx.virtualHosts ? "ah-load-balancer-http")
+    );
+
   expectFailure =
     name: modules: needle:
     let
@@ -225,7 +295,10 @@ let
       domain = "ah.example.com";
       tls.mode = "custom";
     }) "tls.custom.certificateFile"
-    ++ expectFailure "plain HTTP without a domain" (lbModule { tls.enable = false; }) "plain-HTTP";
+    ++ expectFailure "plain HTTP without a domain" (lbModule { tls.enable = false; }) "plain-HTTP"
+    ++ expectFailure "runtime mode without its provisioning unit" (lbModule {
+      tls.mode = "runtime";
+    }) "tls.runtime.provisionUnit";
 
   # -- The fleet hub selects the mode ---------------------------------------------
 
@@ -405,7 +478,13 @@ let
     ] "enable dataVolume as well";
 
   evalProblems =
-    acmeProblems ++ internalProblems ++ customProblems ++ lbRefusals ++ hubProblems ++ hubRefusals;
+    acmeProblems
+    ++ internalProblems
+    ++ customProblems
+    ++ runtimeProblems
+    ++ lbRefusals
+    ++ hubProblems
+    ++ hubRefusals;
 in
 pkgs.runCommand "ah-load-balancer-tls-modes-eval-test"
   {
