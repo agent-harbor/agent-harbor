@@ -324,10 +324,13 @@ jobs:
       # the Arch and apk upgrade hooks that activate the new version (G2), and
       # an `ah` that reports the release channel; BPP-M2p: no path in two
       # packages, the Electron app in agent-harbor, no other package name.
+      # --electron-libraries: every library the shipped Electron executable
+      # links (its ELF NEEDED entries) is a hard dependency of agent-harbor in
+      # the .deb, .rpm and Arch package (BPP-M2p), read from the real binary.
       # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
       # tests/check_nfpm_packages_test.py checks each refusal.
       - name: Check the nFPM packages agree across formats and activate on upgrade
-        run: just check-nfpm-packages dist --ah-channel=release
+        run: just check-nfpm-packages dist --ah-channel=release --electron-libraries
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL

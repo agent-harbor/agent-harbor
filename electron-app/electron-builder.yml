@@ -3,6 +3,15 @@
 
 appId: com.agentharbor.AgentHarbor
 productName: Agent Harbor
+# The Chromium locale files the app keeps (locales/*.pak on Linux and Windows,
+# *.lproj on macOS). The UI is English only, so the other 54 of Electron's
+# locales (about 14 MB of each Linux tree, carried by every package) are left
+# out (BPP-M2p size follow-ups, approved by Zahary Karadjov, 2026-11-21).
+# Chromium falls back to en-US for any other system locale.
+# scripts/check_nfpm_packages.py refuses an agent-harbor package whose
+# Electron tree carries another locale.
+electronLanguages:
+  - en-US
 copyright: Copyright © 2025 Schelling Point Labs Inc
 directories:
   output: release/${version}

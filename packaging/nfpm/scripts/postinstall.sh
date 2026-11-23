@@ -110,7 +110,18 @@ activate_installed_version() {
     mkdir -p "${activation_store}/versions" "$staging_parent"
     rm -rf "$staging_dir"
     mkdir -p "$staging_dir"
-    cp -a "${source_dir}/." "$staging_dir/"
+    # A reflink (copy-on-write clone) where the filesystem supports it
+    # (Btrfs, XFS, bcachefs; cp(1) --reflink=auto), else an ordinary copy:
+    # the activated version is independent of the package files either way,
+    # but a clone of the ~1 GB payload takes no space until either changes
+    # (BPP-M2p size follow-up). busybox cp (Alpine) has no --reflink, so it is
+    # probed first.
+    if cp --reflink=auto /dev/null "${staging_parent}/.reflink-probe.$$" 2>/dev/null; then
+      rm -f "${staging_parent}/.reflink-probe.$$"
+      cp -a --reflink=auto "${source_dir}/." "$staging_dir/"
+    else
+      cp -a "${source_dir}/." "$staging_dir/"
+    fi
     mv "$staging_dir" "$version_dir"
   else
     merge_missing_package_files "$source_dir" "$version_dir"

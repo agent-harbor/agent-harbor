@@ -27,20 +27,30 @@ dist/), this refuses:
   .post-upgrade: pacman and apk run only those on an upgrade, so the new
   version would never be activated (G2);
 - with --ah-channel, an `ah` payload whose `--version` does not report that
-  build channel (specs/Local-State-Channels.md § Build channels).
+  build channel (specs/Local-State-Channels.md § Build channels);
+- with --electron-libraries, an `agent-harbor` .deb, .rpm or Arch package
+  whose Electron executable links a library (an ELF NEEDED entry) that the
+  package does not depend on, or that ELECTRON_LIBRARIES does not name
+  (BPP-M2p, specs/Packaging.md § System Dependencies): the release reads the
+  executable it ships, so an Electron upgrade that links a new library fails
+  here;
+- an `agent-harbor` package whose Electron tree carries a locale
+  (locales/<locale>.pak) that electron-builder.yml's electronLanguages does
+  not keep (BPP-M2p size follow-up).
 
 Packages are read the way each package manager reads them: dpkg-deb for the
 .deb, rpm and rpm2cpio for the .rpm, bsdtar for the Arch package and the
 .apk. Usable as a library: tests/lib/nfpm_packages.py reads packages with the
 functions below.
 
-Usage: check_nfpm_packages.py [--root <repo>] [--ah-channel release|dev] <dist>
+Usage: check_nfpm_packages.py [--root <repo>] [--ah-channel release|dev] [--electron-libraries] <dist>
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -263,8 +273,167 @@ def channel_problems(packager: str, package: Path, payload: str, channel: str) -
     return ah_channel_problems(member(packager, package, payload), f"{package.name}: {payload}", channel)
 
 
-def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[str]:
+# The libraries the bundled Electron executable links (its ELF NEEDED entries),
+# each with the Debian package and the Arch package that ship it; the RPM
+# declares the soname capability itself. glibc's own libraries and libgcc_s,
+# which every glibc host has, and the libraries Electron bundles beside itself
+# (libffmpeg.so, ...) are not dependencies. The release check reads the real
+# executable's NEEDED list and refuses one this table does not name, so an
+# Electron upgrade that links a new library fails the release instead of
+# shipping a package whose app cannot start (BPP-M2p; specs/Packaging.md
+# § System Dependencies). Recorded from v0.6.17's agent-harbor-gui.bin
+# (`readelf -d`), Electron 44.
+ELECTRON_LIBRARIES = {
+    "libglib-2.0.so.0": ("libglib2.0-0", "glib2"), "libgobject-2.0.so.0": ("libglib2.0-0", "glib2"),
+    "libgio-2.0.so.0": ("libglib2.0-0", "glib2"), "libnss3.so": ("libnss3", "nss"),
+    "libnssutil3.so": ("libnss3", "nss"), "libsmime3.so": ("libnss3", "nss"), "libnspr4.so": ("libnspr4", "nspr"),
+    "libdbus-1.so.3": ("libdbus-1-3", "dbus"), "libatk-1.0.so.0": ("libatk1.0-0", "at-spi2-core"),
+    "libatk-bridge-2.0.so.0": ("libatk-bridge2.0-0", "at-spi2-core"),
+    "libatspi.so.0": ("libatspi2.0-0", "at-spi2-core"), "libcups.so.2": ("libcups2", "libcups"),
+    "libdrm.so.2": ("libdrm2", "libdrm"), "libgbm.so.1": ("libgbm1", "mesa"),
+    "libgtk-3.so.0": ("libgtk-3-0", "gtk3"), "libpango-1.0.so.0": ("libpango-1.0-0", "pango"),
+    "libcairo.so.2": ("libcairo2", "cairo"), "libX11.so.6": ("libx11-6", "libx11"),
+    "libXcomposite.so.1": ("libxcomposite1", "libxcomposite"), "libXdamage.so.1": ("libxdamage1", "libxdamage"),
+    "libXext.so.6": ("libxext6", "libxext"), "libXfixes.so.3": ("libxfixes3", "libxfixes"),
+    "libXrandr.so.2": ("libxrandr2", "libxrandr"), "libxcb.so.1": ("libxcb1", "libxcb"),
+    "libxkbcommon.so.0": ("libxkbcommon0", "libxkbcommon"), "libexpat.so.1": ("libexpat1", "expat"),
+    "libudev.so.1": ("libudev1", "systemd-libs"), "libasound.so.2": ("libasound2", "alsa-lib"),
+}
+# glibc's libraries and the GCC runtime: on every glibc host, never declared.
+SYSTEM_LIBRARIES = re.compile(r"^(libc|libm|libdl|libpthread|librt|libresolv|libutil|libgcc_s)\.so\.\d+$"
+                              r"|^ld-linux[-a-z0-9_]*\.so\.\d+$")
+
+
+def elf_needed(data: bytes) -> list[str]:
+    """The DT_NEEDED entries of an ELF executable, in order.
+
+    Reads the program headers (ELF specification, "Program Header" and
+    "Dynamic Section": https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html):
+    the PT_DYNAMIC segment's DT_NEEDED and DT_STRTAB entries, with the string
+    table's address mapped to a file offset through the PT_LOAD that holds it.
+    Raises ValueError for data that is not a dynamically linked ELF file.
+    """
+    if data[:4] != b"\x7fELF":
+        raise ValueError("not an ELF file")
+    wide, order = {1: False, 2: True}.get(data[4]), {1: "<", 2: ">"}.get(data[5])
+    if wide is None or order is None:
+        raise ValueError("unknown ELF class or data encoding")
+    if wide:
+        phoff, = struct.unpack_from(order + "Q", data, 0x20)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 0x36)
+        header, dyn = order + "IIQQQQQQ", order + "qQ"
+    else:
+        phoff, = struct.unpack_from(order + "I", data, 0x1C)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 0x2A)
+        header, dyn = order + "IIIIIIII", order + "iI"
+    loads, dynamic = [], None
+    for index in range(phnum):
+        fields = struct.unpack_from(header, data, phoff + index * phentsize)
+        if wide:
+            p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz = fields[:6]
+        else:
+            p_type, p_offset, p_vaddr, _paddr, p_filesz = fields[:5]
+        if p_type == 1:
+            loads.append((p_vaddr, p_offset, p_filesz))
+        elif p_type == 2:
+            dynamic = (p_offset, p_filesz)
+    if dynamic is None:
+        raise ValueError("no dynamic section (a static executable)")
+    needed, strtab, entry = [], None, struct.calcsize(dyn)
+    for offset in range(dynamic[0], dynamic[0] + dynamic[1], entry):
+        tag, value = struct.unpack_from(dyn, data, offset)
+        if tag == 0:
+            break
+        if tag == 1:
+            needed.append(value)
+        elif tag == 5:
+            strtab = value
+    if strtab is None:
+        raise ValueError("no DT_STRTAB")
+    base = next((offset + strtab - vaddr for vaddr, offset, size in loads if vaddr <= strtab < vaddr + size), None)
+    if base is None:
+        raise ValueError("DT_STRTAB is outside every loaded segment")
+    return [data[base + name:data.index(b"\0", base + name)].decode() for name in needed]
+
+
+ELECTRON_LOCALE = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/locales/(?P<locale>[^/]+)\.pak$")
+ELECTRON_LANGUAGES = re.compile(r"^electronLanguages:\n((?:  - .*\n)+)", re.M)
+
+
+def electron_languages(root: Path) -> set[str]:
+    """The locales electron-builder.yml's electronLanguages keeps (BPP-M2p size follow-up)."""
+    config = root / "electron-app/electron-builder.yml"
+    match = ELECTRON_LANGUAGES.search(config.read_text()) if config.is_file() else None
+    if not match:
+        return set()
+    return {line.split("- ", 1)[1].strip().strip("'\"") for line in match.group(1).splitlines()}
+
+
+def locale_problems(package: Path, listing: dict[str, str], languages: set[str]) -> list[str]:
+    """An Electron tree with a locale electronLanguages does not keep (each is about 250 KB)."""
+    locales = {match.group("locale") for path in listing if (match := ELECTRON_LOCALE.match(path))}
+    extra = sorted(locales - languages)
+    if locales and extra:
+        return [f"{package.name}: the Electron tree carries locales electron-builder.yml's electronLanguages does "
+                f"not keep: {', '.join(extra)}"]
+    return []
+
+
+ELECTRON_DIR = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/")
+ELECTRON_EXECUTABLE = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/agent-harbor-gui(\.bin)?$")
+
+
+def declared_depends(packager: str, package: Path) -> set[str]:
+    """The package names (deb: every alternative; rpm: the capabilities) a package hard-depends on."""
+    if packager == "deb":
+        value = run("dpkg-deb", "-f", str(package), "Depends")
+        return {re.split(r"[\s(]", alternative.strip(), maxsplit=1)[0]
+                for item in value.split(",") for alternative in item.split("|") if alternative.strip()}
+    if packager == "rpm":
+        return {line.split()[0] for line in run("rpm", "-qp", "--requires", str(package)).splitlines() if line.strip()}
+    return {re.split(r"[<>=]", value, maxsplit=1)[0] for key, value in pkginfo(package) if key == "depend"}
+
+
+def electron_library_problems(packager: str, package: Path, listing: dict[str, str]) -> list[str]:
+    """The Electron executable's NEEDED libraries that the package does not depend on (BPP-M2p).
+
+    The .apk is not checked: it declares no GUI library, because the glibc
+    Electron cannot run on musl (specs/Packaging.md § System Dependencies).
+    """
+    if packager == "apk":
+        return []
+    executables = sorted(path for path in listing if ELECTRON_EXECUTABLE.match(path))
+    if not executables:
+        return [f"{package.name}: no Electron executable to read"]
+    # The dispatcher (agent-harbor-gui) is a shell script; the ELF is .bin.
+    executable = executables[-1]
+    try:
+        needed = elf_needed(member(packager, package, executable))
+    except ValueError as error:
+        return [f"{package.name}: {executable}: {error}"]
+    bundled = {path.rsplit("/", 1)[1] for path in listing if ELECTRON_DIR.match(path)}
+    depends = declared_depends(packager, package)
+    problems = []
+    for soname in needed:
+        if SYSTEM_LIBRARIES.match(soname) or soname in bundled:
+            continue
+        if soname not in ELECTRON_LIBRARIES:
+            problems.append(f"{package.name}: the Electron executable links {soname}, which ELECTRON_LIBRARIES does "
+                            "not name: add it there and to packaging/nfpm/agent-harbor.yaml's dependencies")
+            continue
+        deb_name, arch_name = ELECTRON_LIBRARIES[soname]
+        wanted = {"deb": (deb_name, f"{deb_name}t64"), "rpm": (f"{soname}()(64bit)",),
+                  "archlinux": (arch_name,)}[packager]
+        if not depends & set(wanted):
+            problems.append(f"{package.name}: the Electron executable links {soname}, but the package does not "
+                            f"depend on {' or '.join(wanted)}")
+    return problems
+
+
+def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
+          electron_libraries: bool = False) -> list[str]:
     """Every problem with the nFPM packages in `dist`; empty when they pass."""
+    languages = electron_languages(root)
     found, problems = find_packages(dist)
     owners: dict[tuple[str, str], list[str]] = {}
     for name, packages in found.items():
@@ -291,6 +460,10 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[
                     if f"usr/bin/{required}" not in listing or required not in payloads:
                         problems.append(f"{name} {packager}: no usr/bin/{required} with its payload")
             problems += upgrade_hook_problems(packager, packages[packager])
+            if name == "agent-harbor":
+                problems += locale_problems(packages[packager], listing, languages)
+            if electron_libraries and name == "agent-harbor":
+                problems += electron_library_problems(packager, packages[packager], listing)
             if ah_channel and name in CLI_PACKAGES and packager == "deb" and "ah" in payloads:
                 problems += channel_problems(packager, packages[packager], payloads["ah"], ah_channel)
     # No path has two owners: each format's package manager would refuse the
@@ -307,15 +480,19 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="the repository (for packaging/nfpm)")
     parser.add_argument("--ah-channel", choices=("dev", "release"),
                         help="require the `ah` payload to report this build channel")
+    parser.add_argument("--electron-libraries", action="store_true",
+                        help="read the Electron executable's NEEDED libraries and require a dependency for each"
+                             " (the release's packages; the tests' stand-ins are not ELF files)")
     arguments = parser.parse_args(argv)
-    problems = check(arguments.dist, arguments.root, arguments.ah_channel)
+    problems = check(arguments.dist, arguments.root, arguments.ah_channel, arguments.electron_libraries)
     for problem in problems:
         print(f"nFPM package check: {problem}", file=sys.stderr)
     if problems:
         return 1
     print(f"nFPM packages in {arguments.dist}: four formats each, identical files, no shared path, the Electron app,"
           " oq on PATH, upgrade hooks"
-          + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else ""))
+          + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else "")
+          + (", the Electron libraries declared" if arguments.electron_libraries else ""))
     return 0
 
 
