@@ -7875,31 +7875,77 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   holding a pooled connection. Every read of one session's launch parameters
   is an index search (`idx_task_launch_params_session`), never a scan.
 
-  **Re-posts.** The proxy posts a batch again when it got no answer (a
-  timeout, a refused or reset connection) or a transient one (`408`, `429`,
-  `5xx`): the same batch, at most five posts in all, 1, 2, 4 and 8 s apart.
-  Any other answer is final. It cannot tell whether the hub took a post it got
-  no answer for, so the hub takes a re-post idempotently, by the record's
-  `requestId`: a record whose request id the session's backlog already holds
-  is counted in `accepted` and neither queued nor forwarded again. Each
-  record is therefore forwarded once whether or not the hub took the first
-  post, or took part of it (the server drops a handler whose client went
-  away, and the items it attached stay). A record no longer in the backlog
-  (dropped off its front by the bounds, or lost with a restart) is not
-  recognized; readers still count each request id once. No field carries
-  this: every proxy sends a `requestId` and the hub has always required one,
-  so a proxy and a hub of either version work together, and against a hub
-  that does not de-duplicate a re-posted record is forwarded twice and
-  counted once.
+  **The proxy's backlog.** The proxy holds every item it has not delivered
+  in a backlog, in the order it produced them, and each post carries the
+  oldest of them: at most 500 items and 1 MiB of their JSON (one item
+  alone may be larger). A post that got no answer (a timeout, a refused or
+  reset connection) or a transient one (`408`, `429`, `5xx`) leaves its
+  items at the front of the backlog, and the proxy posts the front again
+  after a wait of 1 s, doubling after each failed post to at most 30 s. Once
+  the hub takes a post, the wait is over: the next items go at once. The
+  proxy gives up on no item for its number of posts or its age, so an outage
+  of any length loses only what the backlog has no room for. Any other answer
+  is final: a refusal (`401`, `403`) or another status drops the post's
+  items. While it waits, and while a post is in flight, the proxy keeps
+  moving items from its request-side queue (4096 items; a full queue drops
+  and counts an item, never delaying a request) into the backlog.
+
+  The backlog holds at most 32,768 items and 32 MiB (each item counted at its
+  JSON size). That is eight times the queue, and at one proxy's rate during
+  the outage of 2026-11-22 (395 records in under six minutes) about seven
+  hours of records; the byte bound caps its memory, and its file below, even
+  when records are at their 32 KiB bound. An item that does not fit drops the
+  oldest items not in a post in flight first; they are counted and logged.
+
+  **Kept across a restart.** While the hub does not take its posts, the
+  proxy keeps the backlog in `usage-backlog.json` in `serve-remote
+  --state-dir`, the directory `serve-remote` already requires: from the first
+  failed post until the backlog is empty again it rewrites the file at most
+  every 5 seconds when the backlog changed, and removes it once the backlog
+  is empty. The file is `{"format": "ah-usage-backlog/v1", "items": [...]}`,
+  the items as posted, oldest first, written atomically (a fresh temporary
+  file at mode `0600`, synced and renamed over the old one). A proxy that
+  starts with the file posts its items before any new one. A file that
+  cannot be read safely (a symlink, a file of another owner or with a group
+  or other permission bit, one larger than 64 MiB), that does not parse or
+  that has another format is logged and removed, and a malformed item in it is
+  dropped and counted; neither stops the proxy from starting. The file adds
+  no item to the bounds: what it lists beyond them drops its oldest items, as
+  above. A crash during an outage loses at most the items of its last 5
+  seconds.
+
+  **Re-posts.** The proxy cannot tell whether the hub took a post it got no
+  answer for, and a proxy that restarts re-posts what its file lists even
+  when a post took some of it before the restart; so the hub takes a re-post
+  idempotently, by the record's `requestId`: a record
+  whose request id the session's backlog on the hub already holds is counted
+  in `accepted` and neither queued nor forwarded again. Each record is
+  therefore forwarded once whether or not the hub took the first post, or
+  took part of it (the server drops a handler whose client went away, and the
+  items it attached stay). A record no longer in the session's backlog on the
+  hub (dropped off its front by the bounds, or lost with a hub restart) is not
+  recognized; readers still count each request id once. A post that the hub
+  refused at connect time never reached it, so its re-post is a first
+  delivery. The proxy posts its backlog in order, so a session's notice and
+  records reach the hub in the order it produced them, however long the
+  outage. No field carries this: every proxy sends a `requestId` and the hub
+  has always required one, so a proxy and a hub of either version work
+  together, and against a hub that does not de-duplicate a re-posted record
+  is forwarded twice and counted once.
 
   **Diagnostics.** The proxy logs every post that got no answer with its
-  whole error chain (whether it timed out, was refused or was reset), every
-  transient answer with its status, and a batch it gives up on with its
-  record and notice counts, its last error and up to eight of its sessions.
-  The hub logs at warn level every post that fails (with its error), that
-  takes 2 seconds or longer (a fifth of the proxy's limit), or that it drops
-  unanswered because the client went away, each with its latency in
-  milliseconds and its item count; other posts at debug level.
+  whole error chain (whether it timed out, was refused or was reset) and the
+  number of failed posts in a row, every transient answer with its status,
+  the hub's first final answer after failed posts (how many failed, and how
+  many items the backlog holds), the first refusal (naming the scope the
+  token needs), a post another final answer drops with its record and notice
+  counts, the answer and up to eight of its sessions, and the items the
+  backlog drops for room with the same counts, at most once per post. A
+  backlog file it cannot write is logged at warn level once, until a write
+  succeeds again. The hub logs at warn level every post that fails (with its
+  error), that takes 2 seconds or longer (a fifth of the proxy's limit), or
+  that it drops unanswered because the client went away, each with its
+  latency in milliseconds and its item count; other posts at debug level.
 
 - `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
   service token with the `llm-usage:write` scope**; tenant-exempt, the handler
