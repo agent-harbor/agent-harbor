@@ -1,0 +1,534 @@
+#+TITLE: Kimi Code Integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Human approval of the M0 spec (specs/3rd-Party-Agents/Kimi-Code.md), the native-adapter decision, and the Account-Onboarding.md amendment; no implementation before approval
+  :last_updated: 2026-11-23
+  :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md at origin/agents 375e67e7ad0
+  :current_milestone: M0
+  :manager: @subs-mgr
+  :executive_summary: Moonshot's Kimi Code (`kimi`) as a native tier-1 AgentSoftware (ACP-first), plus repairing the OpenCode Kimi-membership provider mapping (kimi-code → models.dev kimi-code-plan-*). M0 spec drafted, awaiting human approval.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Achieve full Kimi Code (`kimi`, @moonshot-ai/kimi-code) support at parity with the tier-1 agents (Claude Code, Codex, Gemini, Cursor) on every Agent Harbor surface — adapter, launchers, ACP, session pipeline, question automation and capability model, MITM/AHR fusion, credentials (membership key and device-code OAuth, both regions), matrices, catalog, Nix rolling window — and make a Kimi Code membership account launchable through OpenCode.
+  :related_specs: [[file:../specs/3rd-Party-Agents/Kimi-Code.md][Kimi Code Agent Spec]], [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../specs/Account-Onboarding.md][Account Onboarding]], [[file:../specs/Subscription-Model.md][Subscription Model]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/3rd-Party-Agents/Credential-Switching.md][Credential Switching]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:Grok-Build-Integration.milestones.org][Grok Build Integration (reference campaign)]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :END:
+
+  Kimi Code is Moonshot AI's first-party terminal coding agent (=kimi=, MIT,
+  TypeScript/Node, v2.5.3 locally and 2.6.3 upstream), the successor of the
+  Python =kimi-cli=. It provides:
+
+  - an *interactive TUI* (the default) and a *headless* mode (=-p=, =--output-format text|stream-json=)
+  - *ACP over stdio* via =kimi acp= (protocol 1; =loadSession=; session list/resume/fork; terminal-auth =--login=), the primary integration path
+  - *sessions* under =$KIMI_CODE_HOME/sessions/<workspaceId>/<sessionId>/= (=wire.jsonl=, =context.jsonl=)
+  - *credentials*: device-code OAuth (=kimi login --region mainland-cn|global=) in =$KIMI_CODE_HOME/credentials/*.json=, or API-key providers in =config.toml=
+  - *Claude-shaped hooks* (=[[hooks]]=, PreToolUse/PostToolUse/…), *MCP* (stdio/http/sse), and a genuine *=AskUserQuestion=* tool
+  - *permission modes* (manual, =-y= yolo, =--auto=) and =--plan=
+
+  The decision (spec § "Integration Path Decision") is a *native*
+  =AgentSoftware::KimiCode= adapter. It is complemented by *M22*, the repair
+  of the OpenCode provider mapping for the Kimi Code membership: today it
+  projects the non-models.dev member =kimi-code= and OpenCode cannot resolve it,
+  while models.dev now lists =kimi-code-plan-global= / =kimi-code-plan-cn=.
+
+** Integration Surface Map (parity checklist)
+
+   | Surface | Reference implementation | Kimi Code target |
+   |---------|--------------------------|------------------|
+   | Agent spec document | specs/3rd-Party-Agents/Grok-Build.md | specs/3rd-Party-Agents/Kimi-Code.md |
+   | AgentExecutor trait | crates/ah-agents/src/grok.rs | crates/ah-agents/src/kimi_code.rs |
+   | Feature flag + registry | ah-agents/Cargo.toml, lib.rs | =kimi-code= feature |
+   | AgentSoftware enum | ah-domain-types/src/agent.rs | =AgentSoftware::KimiCode= (cli =kimi-code=, alias =kimi=) |
+   | =ah agent start --agent kimi-code= | ah-cli/src/agent/start.rs | all integration points |
+   | Direct launcher =ah kimi= | ah-cli/src/agent_launchers.rs | =KimiCodeArgs= + define_agent_launcher! |
+   | ACP binary launch | =grok agent stdio= | =kimi acp= |
+   | Test AgentType | acp-client-runs-scenario/src/agent_types.rs | =AgentType::KimiCode= |
+   | Output matcher | output_matchers/grok.rs | output_matchers/kimi_code.rs |
+   | Session watcher | session_watchers/grok.rs | session_watchers/kimi_code.rs (=wire.jsonl=) |
+   | Session writer | grok_session/ | kimi_code_session/ (forking) |
+   | Observed-events AgentType | ah-core/src/observed_events.rs | =AgentType::KimiCode= |
+   | Question automation | agent_question/{capabilities,modes,tui}.rs | =QuestionAgent::KimiCode=, =AskUserQuestion=, modes default/yolo/auto/plan |
+   | ACP matrix tests | matrix_simple.rs, matrix_tools.rs, … | Kimi Code in agent vectors |
+   | Native TUI matrices | native_tui_harness.rs, matrix_native_tui.rs | Kimi Code verdict + scenario |
+   | Scenario tool profiles | llm-api-proxy scenario/tool_profiles.rs | Kimi tool names (Bash/Read/Write/Edit/Glob/Grep/FetchURL/Agent/AskUserQuestion) |
+   | supports_credentials() + CredentialAcquirer | Codex/Claude/Cursor/Gemini/Grok | membership key + device-code OAuth, both regions |
+   | AH-managed home projection | start.rs proxy-session prep | =kimi= account → synthetic =$KIMI_CODE_HOME= (config.toml provider / credentials file + region) |
+   | Credential-switch probe | scripts/probe_agent_credential_switch.py | kimi-code profile + records per pinned version |
+   | MITM default routes | request_capture_default_routes | api.kimi.{com,ai}; auth.kimi.* untouched |
+   | test_mitm_agent.py | AGENT_SPECS | =just test-mitm-kimi-code= |
+   | Health probe | health/agents/grok.rs | health/agents/kimi_code.rs |
+   | =ah agent models= | agent/models.rs | membership =/models= catalog or config aliases |
+   | Nix + rolling window | agent-versions.nix, agent_versions_common.py | npm channel =@moonshot-ai/kimi-code= |
+   | TUI picker / REST OpenAPI / WebUI | agents_selector_model.rs, rest models.rs | kimi-code variant |
+   | OpenCode provider mapping | onboarding.rs opencode_member, opencode.rs | =kimi-code= → models.dev =kimi-code-plan-{global,cn}= at projection (M22) |
+   | Docs | architecture tables, CLI.md, AGENTS.md, Configuration.md | Kimi Code rows |
+
+* Milestones
+
+** M0: Research and Agent Specification
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+   Research Kimi Code from the shipped 2.5.3 bundle, the docs and models.dev,
+   and write the agent spec from the template, including the integration-path
+   decision and the capability-model obligations.
+
+*** Spec Changes
+    - spec: specs/3rd-Party-Agents/Kimi-Code.md
+      sections: all
+      summary: New agent spec (draft, awaiting human approval).
+    - spec: specs/Account-Onboarding.md
+      sections: Kimi, Z.ai and MiniMax are providers, not agents
+      summary: Proposed amendment — models.dev lists the membership as kimi-code-plan-{global,cn}; a vendor's first-party agent binary is an AgentSoftware even though its provider is not. Drafted in Kimi-Code.md, applied only after approval.
+
+*** Deliverables
+    - [X] Identify the first-party agent (Kimi Code, =kimi=, @moonshot-ai/kimi-code) and separate it from the Kimi API Platform, the membership and the retired =kimi-cli=
+    - [X] Create =specs/3rd-Party-Agents/Kimi-Code.md= from the template with all sections addressed or marked /measure in M1/
+    - [X] Integration path decision: native =AgentSoftware= adapter, ACP-first; OpenCode mapping repaired separately (M22)
+    - [X] Refine the =kimi-code= provider-block gap: models.dev lists =kimi-code-plan-global= / =kimi-code-plan-cn=
+    - [ ] Human approval of the spec and the Account-Onboarding.md amendment
+    - [ ] Add Kimi Code to the template's agent list in =3rd-Party-Agent-Description-Template.md= (after approval)
+
+*** Verification
+    - test_name: verify_kimi_code_spec_exists
+      description: specs/3rd-Party-Agents/Kimi-Code.md exists with every template section addressed and the obligations section filled
+      status: pending
+
+** M1: PoC Experimentation with LLM API Proxy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Clone =MoonshotAI/kimi-code= at the pinned tag into =third-party/kimi-code=.
+   Run =kimi= (TUI, =-p … --output-format stream-json=, =kimi acp=) against the
+   LLM API proxy through the env-only provider (=KIMI_MODEL_*=), in both
+   Anthropic and OpenAI shapes. Resolve every /measure in M1/ item in the spec.
+
+*** Deliverables
+    - [ ] Proxy run in each provider shape; captured request with the tool list (=AskUserQuestion= schema, kinds, limits)
+    - [ ] Hook stdin payload and exit-code semantics; =PostToolUse= fires per tool
+    - [ ] Session files captured; =workspaceId= derivation; tool-call id field
+    - [ ] Mode entry mechanisms (slash command / key chord / ACP =session/set_mode=)
+    - [ ] Membership key: Bearer on =/coding/v1= and x-api-key on =/coding= both accepted (live key, operator-run)
+    - [ ] Spec updated; every /measure/ marker resolved or carried forward explicitly
+
+*** Verification
+    - test_name: kimi_code_poc_proxy_roundtrip
+      description: kimi -p against the LLM API proxy completes a scripted tool-use turn in both provider shapes
+      status: pending
+
+** M2: Onboarding Bypass and Minimal Synthetic HOME
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Enumerate the first-launch dialogs (region, login, trust, what's-new,
+   update) and the settings that suppress each, then build the minimal
+   synthetic =$KIMI_CODE_HOME= recipe.
+
+*** Deliverables
+    - [ ] Dialog matrix with suppressing env/config per dialog
+    - [ ] Synthetic HOME recipe (=KIMI_CODE_HOME=, =KIMI_CODE_NO_AUTO_UPDATE=1=, =KIMI_DISABLE_TELEMETRY=1=, trust, config.toml, region, catalog refresh off)
+
+*** Verification
+    - test_name: kimi_code_starts_without_prompts
+      description: kimi starts in a synthetic home and accepts a prompt with no interactive onboarding
+      status: pending
+    - test_name: kimi_code_uses_custom_api_endpoint
+      description: kimi routes model calls to the configured proxy base URL and nowhere else
+      status: pending
+
+** M3: Credential Discovery and Adapter Plumbing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Pin down the credential files (OAuth JSON per region/host, =config.toml=
+   providers, keyring mode), refresh and rotation behaviour, and how a stored
+   =kimi= / =kimi-platform= account projects into a Kimi Code home.
+
+*** Deliverables
+    - [ ] Credential file formats and region file documented with real examples
+    - [ ] Refresh-token rotation measured (rotating vs reusable)
+    - [ ] Projection choice for a console key (=type="openai"= vs =type="anthropic"=) decided by measurement
+
+*** Verification
+    - test_name: test_kimi_code_credential_paths
+      description: credential_paths lists credentials/*.json and config.toml under the resolved KIMI_CODE_HOME
+      status: pending
+      file: crates/ah-agents/src/kimi_code.rs
+
+** M4: Session File Format Documentation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Document =wire.jsonl= / =context.jsonl= / =session_index.jsonl= with
+   annotated examples, the =protocol_version= field and trim feasibility.
+
+*** Deliverables
+    - [ ] Path pattern, schemas, 3–5 annotated entries per file
+    - [ ] Tool-call id for =EventFusionBuffer= correlation
+    - [ ] Surgical trim tested with =kimi -S=
+
+*** Verification
+    - test_name: kimi_code_session_format_documented
+      description: Spec section has real examples and a trim result for the pinned version
+      status: pending
+
+** M5: Core AgentExecutor Implementation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3
+   :END:
+
+   Implement =crates/ah-agents/src/kimi_code.rs= and add
+   =AgentSoftware::KimiCode= with every helper match arm.
+
+*** Deliverables
+    - [ ] =name()= ="kimi-code"=, =detect_version()=, =config_dir()= =.kimi-code= (honouring =KIMI_CODE_HOME=)
+    - [ ] =prepare_launch()= output-format/non-interactive/model/mode mapping; ACP =kimi acp=; =KIMI_CODE_NO_AUTO_UPDATE=1= always
+    - [ ] =kimi-code= feature flag, registry wiring, =AgentType::KimiCode= in observed_events
+    - [ ] =AgentSoftware::KimiCode= helpers: has_direct_launcher, supports_acp, supports_resume, proxy_agent_type, from_str_flexible(kimi-code, kimi), display_name, acp_binary_name/acp_args
+
+*** Verification
+    - test_name: test_kimi_code_parse_version
+      description: Version parsing handles `kimi --version` (bare semver) output
+      status: pending
+      file: crates/ah-agents/src/kimi_code.rs
+    - test_name: test_kimi_code_prepare_launch_headless
+      description: prepare_launch maps non-interactive stream-json to -p --output-format stream-json
+      status: pending
+      file: crates/ah-agents/src/kimi_code.rs
+
+** M6: CLI Integration and Direct Launcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Wire =ah agent start --agent kimi-code= and the =ah kimi= direct launcher
+   with sandbox, recording, MCP, =--llm-api= and monitoring parity.
+
+*** Deliverables
+    - [ ] start.rs integration points; =KimiCodeArgs= launcher; =--kimi-model=
+    - [ ] =SessionFileAgent::KimiCode=, =recording_env_vars_for_agent=, monitoring wrap
+    - [ ] =tool_profiles.rs= Kimi tool mapping
+    - [ ] AGENTS.md and CLI.md command index
+
+*** Verification
+    - test_name: test_all_agent_launchers_exist
+      description: ah kimi --help succeeds alongside the existing launchers
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+
+** M7: ACP Mode Test Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   =AgentType::KimiCode= in acp-client-runs-scenario; handshake and simple
+   prompt E2E over =kimi acp= against the scenario proxy.
+
+*** Deliverables
+    - [ ] agent_types.rs / agent_launcher.rs spawn with synthetic home + proxy env
+    - [ ] =kimi_code_integration.rs= handshake + simple prompt
+
+*** Verification
+    - test_name: e2e_kimi_code_acp_handshake
+      description: initialize + session/new + one prompt over kimi acp succeed against the scenario proxy
+      status: pending
+
+** M8: Session File Watcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M5
+   :END:
+
+   =session_watchers/kimi_code.rs= over =wire.jsonl= with tool ids for
+   fusion; =infer_agent_type_from_path=; =message_detector= wiring.
+
+*** Deliverables
+    - [ ] Watcher with =tool_id=; path inference; matcher wiring
+
+*** Verification
+    - test_name: test_kimi_code_session_watcher_parses_fixture
+      description: Watcher emits messages and tool events with ids from a captured wire.jsonl
+      status: pending
+
+** M9: Output Matcher (Native TUI Mode)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M5
+   :END:
+
+   =output_matchers/kimi_code.rs= from captured TUI output.
+
+*** Deliverables
+    - [ ] Matcher methods with ANSI handling; unit tests from M1 captures
+
+*** Verification
+    - test_name: test_kimi_code_is_agent_message
+      description: Identifies Kimi Code message lines vs other TUI output
+      status: pending
+
+** M10: Session Writer and Forking Support
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M8
+   :END:
+
+   Session writer for Agent Time Travel, =register_writer=, and the research
+   doc =docs/research/Kimi-Code-Session-File-Format.md=.
+
+*** Deliverables
+    - [ ] =kimi_code_session/= writer; =SessionForker::register_writer(AgentType::KimiCode, …)=
+    - [ ] Research doc
+
+*** Verification
+    - test_name: kimi_code_session_trim_resumes
+      description: A writer-trimmed session resumes with kimi -S at the trim point
+      status: pending
+
+** M11: ACP Matrix Test Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
+
+   Kimi Code in =matrix_simple=, =matrix_tools= and the other ACP vectors it
+   qualifies for.
+
+*** Deliverables
+    - [ ] Agent vectors updated; inapplicable cells marked with the reason
+
+*** Verification
+    - test_name: matrix_simple_kimi_code
+      description: ACP simple-matrix cell passes for kimi-code
+      status: pending
+
+** M12: Native TUI Harness and Question-Automation Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8 M9
+   :END:
+
+   Satisfy the template's capability-model obligations: =QuestionAgent::KimiCode=,
+   REGISTRY entries, mode descriptors, the recognizer verdict (expected
+   StructuredChoice) with a golden screen, fixtures, and the native-TUI
+   question matrix on both the human and the Manager path.
+
+*** Deliverables
+    - [ ] capabilities.rs / modes.rs / tui.rs entries; =known_tool_names=; =question_agent_of=; =question_agent_for=
+    - [ ] =agent-requests/kimi-code/<version>/tools.json=; golden screen + README
+    - [ ] =matrix_native_tui.rs= verdict + =tests/scenarios/e2e/kimi-code-native-tui-question.yaml=
+
+*** Verification
+    - test_name: test_native_tui_recognizer_per_supported_agent
+      description: The verdict table includes kimi-code
+      status: pending
+      file: crates/ah-scenario-format/src/agent_question/tui.rs
+    - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
+      description: Registry agrees with the captured kimi-code fixtures
+      status: pending
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+
+** M13: Launcher, Recording, and Sandbox Matrix Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :END:
+
+   Recording, sandbox-mode and harness-parity matrices include Kimi Code.
+
+*** Deliverables
+    - [ ] launcher_recording, sandbox-modes, agent_session_capture vectors
+
+*** Verification
+    - test_name: kimi_code_sandbox_modes
+      description: Sandbox-mode matrix passes for kimi-code
+      status: pending
+
+** M14: Resume, Anti-Halting, and Fault-Injection Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M11
+   :END:
+
+   Resume-from-AHR, anti-halting and credential fault-injection cells.
+
+*** Deliverables
+    - [ ] resume_from_ahr_matrix, stuck-commands, fault-injection rows
+
+*** Verification
+    - test_name: resume_from_ahr_kimi_code
+      description: Resume-from-AHR cell passes for kimi-code
+      status: pending
+
+** M15: Nix Packaging, Health, Catalog, and UI Surfaces
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   Devshell binary, health probe, =ah agent models=, catalog, TUI picker,
+   REST/OpenAPI, Configuration.md.
+
+*** Deliverables
+    - [ ] =nix/package-sets/tools.nix= kimi-code package with =KIMI_CODE_NO_AUTO_UPDATE=1=
+    - [ ] =health/agents/kimi_code.rs=; models CLI; agent_catalog; PRIORITY; OpenAPI
+
+*** Verification
+    - test_name: kimi_code_health_probe
+      description: ah health reports kimi-code version and auth state from a synthetic home
+      status: pending
+
+** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6 M8
+   :END:
+
+   Default routes for =api.kimi.{com,ai}= (auth hosts untouched), Node CA
+   trust, the inference parser for both protocol shapes, fusion correlation,
+   =just test-mitm-kimi-code=, and transparent/secret-shield matrix shapes.
+
+*** Deliverables
+    - [ ] Routes, parser, fusion, smoke harness, matrix shapes; policy for search/fetch/telemetry/update hosts
+
+*** Verification
+    - test_name: transparent_capture_ahr_kimi_code
+      description: Transparent capture fuses kimi-code LlmRequests with session tool events
+      status: pending
+
+** M18: Full Credentials Management Parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M5 M6 M17
+   :END:
+
+   =ah credentials add/import/reauth= for Kimi Code: the membership console
+   key (existing =kimi= provider) and a new =oauth_device= method (device-code,
+   both regions); home projection; the credential-switch probe and records for
+   every pinned version; the spec's Credential switching section.
+
+*** Deliverables
+    - [ ] =CredentialAcquirer=; import from =~/.kimi-code/credentials=; reauth
+    - [ ] probe profile; =agent-credential-switching/kimi-code.jsonl=; Credential-Switching.md row
+
+*** Verification
+    - test_name: check-agent-credential-switch-coverage
+      description: Every pinned kimi-code version has credential-switch records
+      status: pending
+
+** M19: REST, Task Executor, and Production Wiring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M7 M10
+   :END:
+
+   REST launch, ACP bridge, =ah task= / =ah implement= accept kimi-code.
+
+*** Deliverables
+    - [ ] Handlers, acp_bridge, task-executor-integration
+
+*** Verification
+    - test_name: rest_launch_kimi_code
+      description: A REST task launch with agent kimi-code starts the agent
+      status: pending
+
+** M20: Extended E2E Matrix and Live-Test Policy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12 M13 M14
+   :END:
+
+   Audit remaining agent vectors; scenario files; optional live smoke with an
+   operator-provided membership account.
+
+*** Deliverables
+    - [ ] Every agent vector includes kimi-code or records why not
+
+*** Verification
+    - test_name: kimi_code_vector_audit
+      description: No agent vector silently omits kimi-code
+      status: pending
+
+** M21: Rolling-Window Release Tracking and Per-Version Matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :END:
+
+   =TOOLS= entry (npm channel, =@moonshot-ai/kimi-code=), =nix/agent-versions.nix=
+   list and checksums, =mkNpmVersions "kimi-code"=, =agentVersionMatrix=, and
+   discovery tests.
+
+*** Deliverables
+    - [ ] TOOLS entry; agent-versions.nix; tools.nix builder; discovery test fixture
+
+*** Verification
+    - test_name: test_kimi_code_new_release_proposed
+      description: Discovery proposes a new in-window kimi-code release (hermetic fixture)
+      status: pending
+      file: scripts/test_discover_agent_versions.py
+
+** M22: OpenCode Provider Mapping for the Kimi Code Membership
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Fix the issue
+   =2026-11-22-a-launched-opencode-kimi-code-membership-account-has-no-provider-opencode-can-resolve=.
+   The sealed member stays =kimi-code=. At OpenCode projection it maps to
+   models.dev =kimi-code-plan-global= (default) or =kimi-code-plan-cn= (a
+   =region= companion), pins =<id>/kimi-for-coding=, and adds =KIMI_API_KEY= to
+   =provider_env_keys=. If a pinned OpenCode's catalogue lacks the id, it
+   synthesises the equivalent provider block. Independent of the native adapter.
+
+*** Deliverables
+    - [ ] Projection table =kimi-code= → =kimi-code-plan-{global,cn}= in one place (opencode.rs)
+    - [ ] =opencode_policy_model_for_provider= and =provider_env_keys= entries
+    - [ ] Optional =region= companion on the =kimi= onboarding recipe
+    - [ ] Catalogue check per pinned OpenCode version; synthesised-block fallback
+    - [ ] Regression test reproducing "Provider not found" (fails before the fix)
+
+*** Verification
+    - test_name: opencode_launch_projects_kimi_membership_as_models_dev_provider
+      description: An OpenCode launch of a kimi account writes auth.json under kimi-code-plan-global and pins kimi-code-plan-global/kimi-for-coding
+      status: pending
+      file: crates/ah-agents/src/opencode.rs
+
+** M16: Documentation, Architecture Tables, and Campaign Completion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12 M13 M14 M15 M17 M18 M19 M20 M21 M22
+   :END:
+
+   Final docs, every Integration Surface Map row closed, lint/test gates.
+
+*** Deliverables
+    - [ ] Architecture tables, AHR-Event-Fusion agent table, spec finalized
+    - [ ] =just lint-rust=, =prek run=, =ah lint= on this file clean
+
+*** Verification
+    - test_name: kimi_code_parity_signoff
+      description: Every Integration Surface Map row is complete with evidence
+      status: pending
+
+* References
+
+  - [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]]
+  - [[file:Grok-Build-Integration.milestones.org][Grok Build Integration]] — reference full-parity campaign copied here
+  - [[file:../specs/Account-Onboarding.md][Account Onboarding]] — OB7, AL32; the Kimi providers
+  - Issue (on =origin/issues/credcampaign-20261122=): =issues/2026-11-22-a-launched-opencode-kimi-code-membership-account-has-no-provider-opencode-can-resolve.org=
