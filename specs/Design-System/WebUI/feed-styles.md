@@ -455,6 +455,23 @@ FST-B-29:
   boxes are identical before and during hover; the chip's box intersects
   no button of the entry.
 
+- **FST-B-38 Time/avatar variants to choose from.** The operator
+  (2026-11-23, verbatim): "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues". The chat prototype offers four
+  treatments behind the story arg `timeVariant`, on the same In Page
+  stories (multi-author, Codex, Claude Code), all with no reserved column,
+  avatars only where the author or model changes (FST-B-36), drawn
+  avatars at one x, sub-agent marks and the sticky user message:
+  - **T1 hover chip + run header** (FST-B-37, the operator's earlier pick);
+  - **T2 Slack-style avatar slot:** continuation entries keep a narrow
+    (≈ 40 px) right margin where the time appears on hover;
+  - **T3 time dividers + tooltip:** a centred quiet divider when more
+    than 5 minutes pass between entries, exact times in tooltips;
+  - **T4 inline:** the time dim at the end of the first line (after the
+    author label for human bubbles), always visible.
+    Each is captured at rest and hovered (1280, 1600, both themes) with a
+    composite, its usable text width is measured, and a reviewer rates it;
+    the operator chooses.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
@@ -764,6 +781,8 @@ arg:
 document are promising directions"). Kept for the record; FST-A-\* no
 longer bind, and the prototype no longer renders it.
 
+**Removed 2026-11-23** with the document style (the operator: "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues"); the text stays as a record.
+
 A dense, single-column log in the spirit of Claude Code's TUI and a CI log,
 for the power user who scans: one line per fact, a left author rail, marks
 at the right.
@@ -842,6 +861,8 @@ in bubbles, the agent answers in open blocks, its work folded into a quiet
   line numbers (FEED-24: a gutter only when expanded past the clamp).
 
 ## 4. Style C — "Document"
+
+**Removed 2026-11-23** (the operator: "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues"): the prototype, its stories and styles are deleted; the requirements below stay as a record and no longer bind.
 
 A prose-first document in the spirit of Linear's issue activity and a
 well-set changelog: the agent's reasoning reads as paragraphs, tool work
