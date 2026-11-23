@@ -766,6 +766,22 @@ session id, prompt, model or path.
   snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
   `five_hour_state="absent"`.
 
+#### Usage metrics
+
+The tokens, list-price dollars and coverage of the traffic the proxy relays are
+specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
+(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+  which also counts, as `absent`, each fault answer the proxy replays or detours,
+  under the account that attempt was sent on.
+
+`agent` and `account` are written as every `account_*` family writes them, and
+`model` is an id of the price table's section of the exchange's provider, else
+`other` (RUM-AREQ5).
+
 ## Decisions
 
 Every decision taken for this specification, with the section that holds its

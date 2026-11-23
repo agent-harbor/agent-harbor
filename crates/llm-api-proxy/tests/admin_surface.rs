@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 41] = [
+const SERVE_REMOTE_FAMILIES: [&str; 44] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -285,6 +285,10 @@ const SERVE_REMOTE_FAMILIES: [&str; 41] = [
     "account_over_cap_bindings_total",
     "account_limit_events_total",
     "account_weekly_limit_interrupted_sessions_total",
+    // RUM-AREQ1, RUM-AREQ2 (EWS12 S1): the usage metrics.
+    "usage_tokens_total",
+    "usage_reasoning_tokens_total",
+    "usage_exchanges_total",
     // MAS-AREQ7 (EWS5): new bindings by decision reason and days to the weekly reset.
     "account_bindings_total",
     // RLP-AREQ7: an account its organization refuses and the re-checks of it.

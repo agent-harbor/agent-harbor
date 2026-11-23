@@ -70,6 +70,7 @@ pub mod token_answers;
 pub mod traffic_report;
 pub mod transient;
 pub mod usage_feed;
+pub mod usage_metrics;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,

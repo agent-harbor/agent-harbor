@@ -457,6 +457,18 @@ pub struct UsageBreakdown {
     pub output: u64,
 }
 
+/// Whether a usage object carries each category of [`UsageBreakdown`]
+/// ([`UsageBreakdown::carried`]); the fields are named alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarriedCategories {
+    pub uncached_input: bool,
+    pub cache_read: bool,
+    pub cache_write_5m: bool,
+    pub cache_write_1h: bool,
+    pub cache_write_default: bool,
+    pub output: bool,
+}
+
 impl From<UsageBreakdown> for ah_domain_types::spend::SpendTurnUsage {
     /// The same six categories, as the spend ledger stores a turn
     /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules").
@@ -514,6 +526,37 @@ impl UsageBreakdown {
                     output,
                 }
             }
+        }
+    }
+
+    /// Which categories `usage` carries on the wire, field by field (a field
+    /// reported as 0 is carried; one absent is not), read with the same
+    /// input semantics as [`Self::from_usage`]. For a consumer that must not
+    /// turn an absent count into a 0 (the remote proxy's usage metrics,
+    /// `specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ1).
+    pub fn carried(usage: &TokenUsage) -> CarriedCategories {
+        let input = usage.input_tokens.is_some();
+        let output = usage.output_tokens.is_some() || usage.output_thoughts_tokens.is_some();
+        match input_semantics(usage) {
+            InputSemantics::Exclusive => CarriedCategories {
+                uncached_input: input,
+                cache_read: usage.cache_read_input_tokens.is_some(),
+                // An untiered total lands in the 5-minute tier (see above).
+                cache_write_5m: usage.cache_creation_ephemeral_5m_input_tokens.is_some()
+                    || usage.cache_creation_input_tokens.is_some(),
+                cache_write_1h: usage.cache_creation_ephemeral_1h_input_tokens.is_some(),
+                cache_write_default: false,
+                output,
+            },
+            InputSemantics::Inclusive => CarriedCategories {
+                uncached_input: input,
+                cache_read: usage.input_cached_tokens.is_some()
+                    || usage.cached_content_tokens.is_some(),
+                cache_write_5m: false,
+                cache_write_1h: false,
+                cache_write_default: usage.cache_write_tokens.is_some(),
+                output,
+            },
         }
     }
 

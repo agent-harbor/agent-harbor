@@ -260,6 +260,10 @@ pub struct RemoteStatus {
     /// of the status document, only of the metrics exposition.
     #[serde(skip)]
     pub loss: super::loss_metrics::LossStatus,
+    /// The usage metrics (EWS12, `super::usage_metrics`); not part of the
+    /// status document, only of the metrics exposition.
+    #[serde(skip)]
+    pub usage: super::usage_metrics::UsageSnapshot,
     /// The selection and admission counters (OBS-AREQ17, milestone EWS11);
     /// only of the metrics exposition, never of the status document.
     #[serde(skip)]
@@ -715,6 +719,7 @@ impl RemoteStatus {
             verifier: sources.verifier.clone(),
             cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
+            usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {
                 caps,
                 ..accounts.selection_counters.snapshot()
@@ -1323,6 +1328,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
     render_cold_cache_loss(&mut text, &status.cold_cache_loss);
+    super::usage_metrics::render_usage(&mut text, &status.usage);
     render_selection_counters(&mut text, &status.selection);
 
     let account_labels = |account: &AccountStatus| {
@@ -1642,6 +1648,7 @@ mod tests {
             },
             generated_at_ms: 1,
             cold_cache_loss: ColdCacheLossSnapshot::default(),
+            usage: Default::default(),
             ca: CaStatus {
                 sha256: "ab".repeat(32),
                 not_after,

@@ -1,0 +1,776 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The usage metrics of `serve-remote` (milestone EWS12 of
+//! `milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`;
+//! RUM-T-1, RUM-T-2, RUM-T-5, RUM-T-6 and RUM-T-7 of
+//! `specs/Remote-LLM-Proxy-Usage-Metrics.md`).
+//!
+//! The per-dialect tests drive the production reading
+//! ([`UsageCounters`], which calls `ah_llm_cost`'s normalization) and the
+//! production Prometheus writer over recorded-shape usage objects; the
+//! end-to-end test runs the real `serve-remote` binary.
+//!
+//! # Mocks
+//!
+//! - **The provider.** The end-to-end test talks to the loopback provider
+//!   simulator of `tests/support/remote_proxy.rs`, never to a real provider:
+//!   the test needs exact usage objects, a scripted `401` and a malformed
+//!   body on cue, which no real provider gives.
+//! - **The usage objects** are written by hand in each provider's documented
+//!   shape (Anthropic Messages, OpenAI Chat Completions and Responses, Gemini
+//!   `usageMetadata`); their numbers are invented.
+//!
+//! Every account name and key here is synthetic.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use llm_api_proxy::admin::PrometheusText;
+use llm_api_proxy::remote::usage_metrics::{
+    OTHER_MODEL, UsageCounters, UsageExchange, render_usage,
+};
+
+#[path = "support/remote_proxy.rs"]
+mod support;
+use support::*;
+
+const TOKENS: &str = "ah_llm_proxy_usage_tokens_total";
+const REASONING: &str = "ah_llm_proxy_usage_reasoning_tokens_total";
+const EXCHANGES: &str = "ah_llm_proxy_usage_exchanges_total";
+
+/// The samples of `family` in an exposition, with their labels.
+fn samples(text: &str, family: &str) -> Vec<(BTreeMap<String, String>, f64)> {
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix(family)?;
+            let (labels, value) = match rest.strip_prefix('{') {
+                Some(rest) => rest.split_once("} ")?,
+                None => ("", rest.strip_prefix(' ')?),
+            };
+            let labels = labels
+                .split(',')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| {
+                    let (name, value) = pair.split_once('=').expect("label pair");
+                    (name.to_string(), value.trim_matches('"').to_string())
+                })
+                .collect();
+            Some((labels, value.parse().expect("sample value")))
+        })
+        .collect()
+}
+
+/// The sum of the samples of `family` whose labels include every pair of `with`.
+fn total(text: &str, family: &str, with: &[(&str, &str)]) -> f64 {
+    samples(text, family)
+        .into_iter()
+        .filter(|(labels, _)| {
+            with.iter()
+                .all(|(name, value)| labels.get(*name).map(String::as_str) == Some(*value))
+        })
+        .map(|(_, value)| value)
+        .sum()
+}
+
+/// The `type` → count map of the token family for `account`.
+fn tokens_of(text: &str, account: &str) -> BTreeMap<String, f64> {
+    samples(text, TOKENS)
+        .into_iter()
+        .filter(|(labels, _)| labels["account"] == account)
+        .map(|(labels, value)| (labels["type"].clone(), value))
+        .collect()
+}
+
+fn render(counters: &UsageCounters) -> String {
+    let mut text = PrometheusText::new();
+    render_usage(&mut text, &counters.snapshot());
+    text.finish()
+}
+
+/// One recorded exchange of `account` on `host`/`path` answered `status`.
+fn exchange<'a>(
+    account: &'a str,
+    host: &'a str,
+    path: &'a str,
+    status: u16,
+    request: &'a [u8],
+    response: &'a [u8],
+) -> UsageExchange<'a> {
+    UsageExchange {
+        agent: "claude",
+        account,
+        origin_host: host,
+        path,
+        status,
+        request_body: request,
+        response_body: response,
+    }
+}
+
+/// The dialects of RUM-T-1: account, host, path, request, response.
+fn dialect_fixtures() -> Vec<(&'static str, &'static str, &'static str, String, String)> {
+    vec![
+        (
+            "account-A",
+            "api.anthropic.com",
+            "/v1/messages",
+            r#"{"model":"claude-sonnet-4-5-20250929"}"#.to_string(),
+            serde_json::json!({"usage": {
+                "input_tokens": 100, "cache_read_input_tokens": 2000,
+                "cache_creation_input_tokens": 300,
+                "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 100},
+                "output_tokens": 50}})
+            .to_string(),
+        ),
+        (
+            "account-B",
+            "api.openai.com",
+            "/v1/chat/completions",
+            r#"{"model":"gpt-5"}"#.to_string(),
+            serde_json::json!({"usage": {
+                "prompt_tokens": 1500,
+                "prompt_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 200},
+                "completion_tokens": 80,
+                "completion_tokens_details": {"reasoning_tokens": 30}}})
+            .to_string(),
+        ),
+        (
+            "account-C",
+            "chatgpt.com",
+            "/backend-api/codex/responses",
+            r#"{"model":"gpt-5.3-codex"}"#.to_string(),
+            serde_json::json!({"type": "response.completed", "response": {"usage": {
+                "input_tokens": 900,
+                "input_tokens_details": {"cached_tokens": 600},
+                "output_tokens": 120,
+                "output_tokens_details": {"reasoning_tokens": 70}}}})
+            .to_string(),
+        ),
+        (
+            "account-D",
+            "cloudcode-pa.googleapis.com",
+            "/v1internal:generateContent",
+            r#"{"model":"gemini-2.5-pro"}"#.to_string(),
+            serde_json::json!({"response": {"usageMetadata": {
+                "promptTokenCount": 700, "cachedContentTokenCount": 400,
+                "candidatesTokenCount": 60, "thoughtsTokenCount": 40}}})
+            .to_string(),
+        ),
+    ]
+}
+
+/// RUM-T-1: one exchange per dialect gives the spec's table; types a
+/// response does not carry are not exported; reasoning is apart from output.
+#[test]
+fn test_usage_tokens_by_type_per_dialect() {
+    let mut log = TestLog::new("test_usage_tokens_by_type_per_dialect");
+    let counters = UsageCounters::default();
+    for (account, host, path, request, response) in dialect_fixtures() {
+        counters.record(&exchange(
+            account,
+            host,
+            path,
+            200,
+            request.as_bytes(),
+            response.as_bytes(),
+        ));
+    }
+    let text = render(&counters);
+    log.line(&text);
+    let expect = |pairs: &[(&str, f64)]| -> BTreeMap<String, f64> {
+        pairs.iter().map(|(kind, count)| (kind.to_string(), *count)).collect()
+    };
+    let cases = [
+        (
+            "account-A",
+            expect(&[
+                ("input", 100.0),
+                ("cache_read", 2000.0),
+                ("cache_write_5m", 200.0),
+                ("cache_write_1h", 100.0),
+                ("output", 50.0),
+            ]),
+        ),
+        (
+            "account-B",
+            expect(&[
+                ("input", 300.0),
+                ("cache_read", 1000.0),
+                ("cache_write", 200.0),
+                ("output", 80.0),
+            ]),
+        ),
+        (
+            "account-C",
+            expect(&[("input", 300.0), ("cache_read", 600.0), ("output", 120.0)]),
+        ),
+        (
+            "account-D",
+            expect(&[("input", 300.0), ("cache_read", 400.0), ("output", 100.0)]),
+        ),
+    ];
+    for (account, expected) in &cases {
+        let found = tokens_of(&text, account);
+        log.check(
+            &found == expected,
+            format!("{account}: {found:?} == {expected:?}"),
+        );
+    }
+    // Vacuity guard: every type is non-zero somewhere, cache_read for both
+    // Anthropic and OpenAI.
+    for kind in [
+        "input",
+        "cache_read",
+        "cache_write_5m",
+        "cache_write_1h",
+        "cache_write",
+        "output",
+    ] {
+        log.check(
+            total(&text, TOKENS, &[("type", kind)]) > 0.0,
+            format!("{kind} is exercised"),
+        );
+    }
+    let labels = samples(&text, TOKENS);
+    let models: BTreeMap<String, String> = labels
+        .iter()
+        .map(|(labels, _)| {
+            (
+                labels["account"].clone(),
+                format!("{}/{}", labels["provider"], labels["model"]),
+            )
+        })
+        .collect();
+    log.check(
+        models["account-A"] == "anthropic/claude-sonnet-4-5"
+            && models["account-B"] == "openai/gpt-5"
+            && models["account-C"] == "openai/gpt-5.3-codex"
+            && models["account-D"] == "gemini/gemini-2.5-pro",
+        format!("provider and model labels: {models:?}"),
+    );
+    // Reasoning: OpenAI's details and Gemini's thoughts, never added to output.
+    let reasoning: BTreeMap<String, f64> = samples(&text, REASONING)
+        .into_iter()
+        .map(|(labels, value)| (labels["account"].clone(), value))
+        .collect();
+    log.check(
+        reasoning
+            == BTreeMap::from([
+                ("account-B".to_string(), 30.0),
+                ("account-C".to_string(), 70.0),
+                ("account-D".to_string(), 40.0),
+            ]),
+        format!("reasoning: {reasoning:?}"),
+    );
+
+    // The same underlying request (100 new tokens, 2000 read from the cache)
+    // in Anthropic and OpenAI form has the same input.
+    let same = UsageCounters::default();
+    same.record(&exchange(
+        "account-A",
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        br#"{"model":"claude-sonnet-4-5"}"#,
+        br#"{"usage":{"input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":5}}"#,
+    ));
+    same.record(&exchange(
+        "account-B",
+        "api.openai.com",
+        "/v1/chat/completions",
+        200,
+        br#"{"model":"gpt-5"}"#,
+        br#"{"usage":{"prompt_tokens":2100,"prompt_tokens_details":{"cached_tokens":2000},"completion_tokens":5}}"#,
+    ));
+    let text = render(&same);
+    log.check(
+        tokens_of(&text, "account-A") == tokens_of(&text, "account-B"),
+        format!(
+            "{:?} == {:?}",
+            tokens_of(&text, "account-A"),
+            tokens_of(&text, "account-B")
+        ),
+    );
+}
+
+/// A streamed Anthropic response: `message_start` with `start_output`, a text
+/// delta of `streamed` characters, and the final `message_delta` when `ends`.
+fn anthropic_stream(start_output: u64, streamed: usize, ends: bool) -> String {
+    let mut events = vec![
+        serde_json::json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 40, "cache_read_input_tokens": 500, "output_tokens": start_output}}}),
+        serde_json::json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x".repeat(streamed)}}),
+    ];
+    if ends {
+        events.push(serde_json::json!({"type": "message_delta", "usage": {"output_tokens": 700}}));
+    }
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// RUM-T-2: a complete stream is reported, a cut one estimated with only its
+/// wire counts; a 429 and a body with no usage are absent with no tokens.
+#[test]
+fn test_usage_coverage_reported_estimated_absent() {
+    let mut log = TestLog::new("test_usage_coverage_reported_estimated_absent");
+    let request = br#"{"model":"claude-sonnet-4-5"}"#;
+    let host = "api.anthropic.com";
+    let path = "/v1/messages";
+    // Vacuity guard: the cut stream's text estimate is non-zero and larger
+    // than message_start's output.
+    let cut = anthropic_stream(1, 4000, false);
+    let (estimated, flagged) =
+        ah_llm_cost::live_usage::stream_usage(cut.as_bytes()).expect("a stream");
+    log.check(
+        flagged && estimated["output_tokens"].as_u64().unwrap_or(0) > 1,
+        format!("the cut stream carries an estimate: {estimated}"),
+    );
+
+    let counters = UsageCounters::default();
+    let complete = anthropic_stream(1, 40, true);
+    counters.record(&exchange(
+        "account-A",
+        host,
+        path,
+        200,
+        request,
+        complete.as_bytes(),
+    ));
+    counters.record(&exchange(
+        "account-B",
+        host,
+        path,
+        200,
+        request,
+        cut.as_bytes(),
+    ));
+    counters.record(&exchange(
+        "account-C",
+        host,
+        path,
+        429,
+        request,
+        br#"{"type":"error","error":{"type":"rate_limit_error"}}"#,
+    ));
+    counters.record(&exchange(
+        "account-D",
+        host,
+        path,
+        200,
+        request,
+        br#"{"id":"msg_1","content":[]}"#,
+    ));
+    let text = render(&counters);
+    log.line(&text);
+    let coverage = |account: &str| -> Vec<(String, f64)> {
+        samples(&text, EXCHANGES)
+            .into_iter()
+            .filter(|(labels, _)| labels["account"] == account)
+            .map(|(labels, value)| (labels["usage"].clone(), value))
+            .collect()
+    };
+    log.check(
+        coverage("account-A") == [("reported".to_string(), 1.0)],
+        format!("complete: {:?}", coverage("account-A")),
+    );
+    log.check(
+        coverage("account-B") == [("estimated".to_string(), 1.0)],
+        format!("cut: {:?}", coverage("account-B")),
+    );
+    log.check(
+        coverage("account-C") == [("absent".to_string(), 1.0)],
+        format!("429: {:?}", coverage("account-C")),
+    );
+    log.check(
+        coverage("account-D") == [("absent".to_string(), 1.0)],
+        format!("no usage: {:?}", coverage("account-D")),
+    );
+    log.check(
+        tokens_of(&text, "account-A")["output"] == 700.0,
+        format!(
+            "the complete stream's output is the final usage: {:?}",
+            tokens_of(&text, "account-A")
+        ),
+    );
+    log.check(
+        tokens_of(&text, "account-B")
+            == BTreeMap::from([
+                ("input".to_string(), 40.0),
+                ("cache_read".to_string(), 500.0),
+                ("output".to_string(), 1.0),
+            ]),
+        format!(
+            "the cut stream adds its wire counts only: {:?}",
+            tokens_of(&text, "account-B")
+        ),
+    );
+    log.check(
+        tokens_of(&text, "account-C").is_empty() && tokens_of(&text, "account-D").is_empty(),
+        "absent exchanges add no token",
+    );
+}
+
+/// RUM-T-5: a thousand model strings outside the allow-list add one `other`
+/// series per family; an allow-listed model keeps its own; an id of another
+/// provider is `other`; no label is a session, request or device id.
+#[test]
+fn test_usage_model_label_is_bounded_and_account_joins() {
+    let mut log = TestLog::new("test_usage_model_label_is_bounded_and_account_joins");
+    let counters = UsageCounters::default();
+    let response = br#"{"usage":{"input_tokens":1,"output_tokens":1}}"#;
+    for index in 0..1000 {
+        let request = format!(
+            r#"{{"model":"client-chosen-{index}","metadata":{{"user_id":"session-{index}"}}}}"#
+        );
+        counters.record(&exchange(
+            "account-A",
+            "api.anthropic.com",
+            "/v1/messages",
+            200,
+            request.as_bytes(),
+            response,
+        ));
+    }
+    counters.record(&exchange(
+        "account-A",
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        br#"{"model":"claude-opus-4-1"}"#,
+        response,
+    ));
+    // An OpenAI id served on a Claude account is not one of its models.
+    counters.record(&exchange(
+        "account-A",
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        br#"{"model":"gpt-5"}"#,
+        response,
+    ));
+    let text = render(&counters);
+    let models: Vec<String> = samples(&text, EXCHANGES)
+        .into_iter()
+        .map(|(labels, _)| labels["model"].clone())
+        .collect();
+    log.check(
+        models == [OTHER_MODEL.to_string(), "claude-opus-4-1".to_string()]
+            || models == ["claude-opus-4-1".to_string(), OTHER_MODEL.to_string()],
+        format!("one series per model: {models:?}"),
+    );
+    log.check(
+        total(&text, EXCHANGES, &[("model", OTHER_MODEL)]) == 1001.0,
+        "the thousand strings and the other provider's id are other",
+    );
+    for family in [TOKENS, EXCHANGES] {
+        for (labels, _) in samples(&text, family) {
+            let names: Vec<&str> = labels.keys().map(String::as_str).collect();
+            log.check(
+                names.iter().all(|name| {
+                    ["agent", "provider", "account", "model", "type", "usage"].contains(name)
+                }),
+                format!("{family} labels: {names:?}"),
+            );
+            log.check(
+                labels
+                    .values()
+                    .all(|value| !value.contains("session-") && !value.contains("client-chosen")),
+                format!("no client string in {family}: {labels:?}"),
+            );
+        }
+    }
+}
+
+/// RUM-T-7: the real `promtool check metrics` accepts the exposition, empty
+/// and filled. Fails, never skips, without promtool: the dev shell carries it
+/// (`nix/package-sets/tools.nix`, `metricsValidators`).
+#[cfg(unix)]
+#[test]
+fn test_usage_exposition_passes_promtool() {
+    let mut log = TestLog::new("test_usage_exposition_passes_promtool");
+    let check = |log: &mut TestLog, what: &str, text: &str| {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("promtool")
+            .args(["check", "metrics"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("promtool runs (it is in the dev shell)");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(text.as_bytes())
+            .expect("write exposition");
+        let output = ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output(child)
+            .expect("promtool output");
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        log.line(format!("{what}: {report}"));
+        // promtool exits 3 for lint findings only (it then names each); a
+        // malformed exposition is exit 1. The usage families must produce no
+        // finding at all.
+        log.check(
+            output.status.success(),
+            format!("{what}: promtool accepts it: {report}"),
+        );
+    };
+    let empty = render(&UsageCounters::default());
+    let counters = UsageCounters::default();
+    for (account, host, path, request, response) in dialect_fixtures() {
+        counters.record(&exchange(
+            account,
+            host,
+            path,
+            200,
+            request.as_bytes(),
+            response.as_bytes(),
+        ));
+    }
+    let filled = render(&counters);
+    for text in [&empty, &filled] {
+        for family in [TOKENS, REASONING, EXCHANGES] {
+            log.check(
+                text.contains(&format!("# TYPE {family} counter")),
+                format!("{family} is described"),
+            );
+        }
+    }
+    check(&mut log, "empty", &empty);
+    check(&mut log, "filled", &filled);
+}
+
+// ---------------------------------------------------------------------------
+// End to end (RUM-T-6, and RUM-T-5's account join)
+// ---------------------------------------------------------------------------
+
+/// A throwaway admin token (listed by digest in the hashes file).
+const ADMIN_TOKEN: &str = "ahadm_test_admin_token_usage_metrics";
+
+fn key_of(account: &str) -> String {
+    format!("sk-ant-api03-fake-{account}-usage-key")
+}
+
+/// The provider's answer to each key: `401` while the key's count lasts,
+/// else the body the test set for it.
+type Script = Arc<Mutex<HashMap<String, (u32, Vec<u8>)>>>;
+
+fn scripted_provider_responder(script: Script) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = request.header_values("x-api-key").concat();
+        let mut script = script.lock().expect("script");
+        match script.get_mut(&key) {
+            Some((failures, _)) if *failures > 0 => {
+                *failures -= 1;
+                SimResponse {
+                    status: 401,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: br#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.to_vec(),
+                }
+            }
+            Some((_, body)) => SimResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: body.clone(),
+            },
+            None => SimResponse::ok(),
+        }
+    })
+}
+
+async fn scrape(proxy: &ProxyProcess, ca_pem: &str) -> String {
+    let admin = bearer(ADMIN_TOKEN);
+    let request = format!(
+        "GET /.well-known/agent-harbor/metrics HTTP/1.1\r\nHost: proxy\r\nAuthorization: {admin}\r\nConnection: close\r\n\r\n"
+    );
+    let response = fetch(proxy.addr(), ca_pem, &request).await;
+    assert_eq!(response.status, 200, "metrics: {}", response.body_text());
+    response.body_text()
+}
+
+/// RUM-T-6 (and the account join of RUM-T-5), through the real binary: a
+/// malformed body is relayed unchanged and counts absent; a well-formed one
+/// is relayed unchanged and counts reported with its tokens; a `401` the
+/// proxy detours is one absent exchange of the account it was sent on.
+#[tokio::test]
+async fn test_usage_counting_never_changes_the_relayed_response() {
+    let mut log = TestLog::new("test_usage_counting_never_changes_the_relayed_response");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script: Script = Arc::default();
+    let provider =
+        ProviderSim::start_with(work.path(), scripted_provider_responder(script.clone())).await;
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    for name in ["account-A", "account-B"] {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": key_of(name) }),
+            )
+            .await;
+    }
+    setup.set_default_account("claude", "account-A");
+    let hashes = work.path().join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "usage-metrics-e2e").await;
+    let ca_pem = setup.ca_pem();
+
+    let malformed = b"{\"usage\": {\"input_tokens\": 12, ".to_vec();
+    let usage = br#"{"id":"msg_1","usage":{"input_tokens":12,"cache_read_input_tokens":300,"output_tokens":7}}"#.to_vec();
+    script
+        .lock()
+        .expect("script")
+        .insert(key_of("account-A"), (0, malformed.clone()));
+
+    let empty = scrape(&proxy, &ca_pem).await;
+    for family in [TOKENS, REASONING, EXCHANGES] {
+        log.check(
+            empty.contains(&format!("# TYPE {family} counter")),
+            format!("{family} described before any exchange"),
+        );
+    }
+
+    let opened = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": "usage-e2e", "agent": "claude" }),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "{}", opened.body_text());
+    let session = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let send = || async {
+        fetch(
+            proxy.addr(),
+            &ca_pem,
+            &post(
+                &format!("/p/{PROVIDER_HOST}/v1/messages"),
+                Some(&session),
+                r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        )
+        .await
+    };
+
+    let answer = send().await;
+    log.check(
+        answer.status == 200 && answer.body == malformed,
+        format!(
+            "the malformed body is relayed byte for byte: {} {:?}",
+            answer.status,
+            answer.body_text()
+        ),
+    );
+    script.lock().expect("script").insert(key_of("account-A"), (0, usage.clone()));
+    let answer = send().await;
+    log.check(
+        answer.status == 200 && answer.body == usage,
+        format!(
+            "the usage body is relayed unchanged: {}",
+            answer.body_text()
+        ),
+    );
+    // One 401 on account-A: the proxy detours the request to account-B.
+    script.lock().expect("script").insert(key_of("account-A"), (1, usage.clone()));
+    script.lock().expect("script").insert(key_of("account-B"), (0, usage.clone()));
+    let answer = send().await;
+    log.check(
+        answer.status == 200,
+        format!("the detour answers 200: {}", answer.body_text()),
+    );
+
+    // The counters are updated after the relay: wait for them.
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = scrape(&proxy, &ca_pem).await;
+        if total(&text, EXCHANGES, &[]) >= 4.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    log.line(&text);
+    let a = [
+        ("account", "account-A"),
+        ("agent", "claude"),
+        ("provider", "anthropic"),
+        ("model", "claude-sonnet-4-5"),
+    ];
+    let with = |extra: (&'static str, &'static str), base: &[(&'static str, &'static str)]| {
+        let mut all = base.to_vec();
+        all.push(extra);
+        all
+    };
+    log.check(
+        total(&text, EXCHANGES, &with(("usage", "absent"), &a)) == 2.0,
+        format!(
+            "account-A: the malformed body and the detoured 401 are absent: {:?}",
+            samples(&text, EXCHANGES)
+        ),
+    );
+    log.check(
+        total(&text, EXCHANGES, &with(("usage", "reported"), &a)) == 1.0,
+        "account-A: the well-formed body is reported",
+    );
+    log.check(
+        total(
+            &text,
+            EXCHANGES,
+            &[("account", "account-B"), ("usage", "reported")],
+        ) == 1.0,
+        "account-B: the detoured attempt is reported under the account it was sent on",
+    );
+    log.check(
+        total(&text, TOKENS, &with(("type", "cache_read"), &a)) == 300.0
+            && total(
+                &text,
+                TOKENS,
+                &[("account", "account-B"), ("type", "output")],
+            ) == 7.0,
+        "the reported tokens are counted on each account",
+    );
+    // RUM-T-5: every account value on the usage series is one the account_*
+    // series carry, byte-equal (the cap gauge has one series per account).
+    let known: Vec<String> = samples(&text, "ah_llm_proxy_account_max_concurrent_sessions")
+        .into_iter()
+        .filter(|(labels, _)| labels["agent"] == "claude")
+        .map(|(labels, _)| labels["account"].clone())
+        .collect();
+    log.check(
+        known.len() == 2,
+        format!("the cap gauge lists both accounts: {known:?}"),
+    );
+    for family in [TOKENS, EXCHANGES] {
+        for (labels, _) in samples(&text, family) {
+            log.check(
+                known.contains(&labels["account"]),
+                format!(
+                    "{family} account {} is an account_healthy account {known:?}",
+                    labels["account"]
+                ),
+            );
+        }
+    }
+}

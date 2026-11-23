@@ -1761,6 +1761,22 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         _detour: Option<&str>,
     ) {
     }
+
+    /// Observe one fault answer that [`UpstreamRequestHooks::replay_decision`]
+    /// replayed or detoured, so never reached the agent: an upstream response
+    /// all the same, counted by the usage metrics under the account it was
+    /// sent on (`specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ2). `detour`
+    /// is that attempt's account when it was itself a detour. Must not block.
+    /// The default records nothing.
+    fn record_replayed_fault(
+        &self,
+        _origin_host: &str,
+        _path: &str,
+        _status: u16,
+        _request_body: &[u8],
+        _detour: Option<&str>,
+    ) {
+    }
 }
 
 /// What one request's attempts so far did, for
@@ -2076,6 +2092,15 @@ async fn send_upstream_with_replays(
             }
         };
         drop(response);
+        // The attempt that was answered with the fault, before the next one
+        // is aimed: `history.detour` still names its account.
+        hooks.record_replayed_fault(
+            origin_host,
+            upstream_url.path(),
+            status,
+            request_body,
+            history.detour.as_deref(),
+        );
         tokio::time::sleep(after).await;
         history.held = history.held.saturating_add(after);
         history.replays = history.replays.saturating_add(1);

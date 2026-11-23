@@ -268,4 +268,6 @@ Each is seen failing against a deliberate break, then passing.
 - **RUM-Q2.** Does any entry point other than `serve-remote` carry fleet traffic (see
   [Where it is produced](#rum-code))?
 - **RUM-Q3.** `stream_usage` merges an estimated output into the usage it returns; RUM-AREQ2 needs it to say which
-  fields were estimated.
+  fields were estimated. _Answered (EWS12 S1):_ no change to `stream_usage` is needed. The counts come from
+  `response_usage`, which merges only the usage pieces on the wire, and `stream_usage` is read only for its flag
+  saying the stream was cut.

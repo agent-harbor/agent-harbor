@@ -822,6 +822,7 @@ impl RemoteProxyServer {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: open_cold_cache_feed(&capture_root),
+            usage_metrics: Default::default(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by

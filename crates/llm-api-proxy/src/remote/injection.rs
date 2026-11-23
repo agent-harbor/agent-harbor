@@ -3062,6 +3062,9 @@ pub(crate) struct RemoteAccounts {
     /// of every capture session is recorded in it; `serve-remote` opens it on
     /// a file in its state directory so a restart rebuilds the counters.
     pub(crate) cold_cache: Arc<crate::cold_cache_loss::ColdCacheFeed>,
+    /// The usage metrics of every upstream response relayed or replayed
+    /// (`super::usage_metrics`, EWS12).
+    pub(crate) usage_metrics: super::usage_metrics::UsageCounters,
 }
 
 impl RemoteAccounts {
@@ -3698,6 +3701,29 @@ impl ConnectionInjection {
         if let Err(error) = self.accounts.cold_cache.record(exchange) {
             tracing::warn!(%error, "cannot record the exchange in the account cache ledger");
         }
+    }
+
+    /// Count one upstream response in the usage metrics (EWS12), under the
+    /// account its attempt was presented as, like the cold-cache ledger.
+    fn record_usage_metrics(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        response_body: &[u8],
+        detour: Option<&str>,
+    ) {
+        let credential = self.attempt_credential(detour);
+        self.accounts.usage_metrics.record(&super::usage_metrics::UsageExchange {
+            agent: credential.agent().cli_arg(),
+            account: credential.account_name(),
+            origin_host,
+            path: path.split(['?', '#']).next().unwrap_or(""),
+            status,
+            request_body,
+            response_body,
+        });
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -4816,6 +4842,20 @@ impl UpstreamRequestHooks for ConnectionInjection {
         Box::pin(self.decide_replay(status, headers, body, history))
     }
 
+    /// A replayed or detoured fault answer is an upstream response of the
+    /// account it was sent on (RUM-AREQ2); it carries no usage, so it counts
+    /// one `absent` exchange there and no token.
+    fn record_replayed_fault(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        detour: Option<&str>,
+    ) {
+        self.record_usage_metrics(origin_host, path, status, request_body, &[], detour);
+    }
+
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
@@ -4835,6 +4875,14 @@ impl UpstreamRequestHooks for ConnectionInjection {
         detour: Option<&str>,
     ) {
         self.record_cold_cache(capture, request_body, response_body, detour);
+        self.record_usage_metrics(
+            capture.origin_host.as_str(),
+            &capture.path,
+            capture.status,
+            request_body,
+            response_body,
+            detour,
+        );
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
         if sink.is_none() && holder.is_none() {
@@ -5786,6 +5834,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -6204,6 +6253,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         };
         (session, accounts)
     }
