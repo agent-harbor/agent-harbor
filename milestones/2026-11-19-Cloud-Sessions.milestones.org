@@ -5,7 +5,7 @@
   :last_updated: 2026-11-23
   :current_milestone: CLD-M1
   :manager: @cloud-mgr
-  :next_steps: CLD-M2: registry store and hub routes, then ah cloud list/status/log/send; replace the hand-made fixtures with scrubbed captures once cloud-mgr names the read-only account.
+  :next_steps: CLD-M2: client, state mapping, registry and ah cloud list/status/log/send are built and their tests pass; the live checks (approval answer, HTTP create, archive, multi-repo attach, watch) wait for the operator-cleared canary account.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -58,8 +58,8 @@
    :END:
 
 *** Deliverables
-    - [ ] A Rust client crate for the verified endpoints (list, get, events with cursor, post events), recorded against hermetic fixtures captured from real, scrubbed responses.
-    - [ ] The state mapping function of CLD-AREQ2 and the registry store (hub store plus local fallback).
+    - [X] A Rust client crate for the verified endpoints (list, get, events with cursor, post events), recorded against hermetic fixtures captured from real, scrubbed responses.
+    - [X] The state mapping function of CLD-AREQ2 and the registry store (hub store plus local fallback).
     - [X] =ah cloud list|status|log|send= with =--json=.
     - [ ] Live-verify, on a canary session of an account the operator has cleared: answering a =can_use_tool= =control_request=; creating a session over HTTP; archive or delete; multi-repo attach; =GET /sessions/watch=. Update the "verified surface" table with each result.
 
@@ -87,12 +87,12 @@
       status: passing
     - test_name: registry_merge_rules
       description: launch facts are set once, observed facts follow (last_event_seq, observed_at_ms), branches are unioned; the hub and the local store apply the same rule
-      status: pending
+      status: passing
     - test_name: registry_falls_back_to_local_when_hub_unreachable
       description: list --registry answers from the local table marked view local, and the unshared record is sent at the next contact
-      status: pending
+      status: passing
     - test_name: cloud_cli_json_outputs
-      description: the real ah binary against the fixture server (scrubbed live captures where they fit) prints the documented JSON for list, list --registry (local view, no hub), status, log (ascending pages, --since, NDJSON, --follow ending at an archived session) and send; send to an archived session exits 7 with nothing posted; a malformed id exits 2, a missing or expired login 3, an unknown session 4, a conflicting --account 5; every read is recorded locally and the token appears in no output or file
+      description: the real ah binary against the fixture server (scrubbed live captures where they fit) prints the documented JSON for list, list --registry (local view, no hub), status, log (ascending pages, --since, NDJSON, --follow ending at an archived session) and send; send to an archived session exits 7 with nothing posted; a malformed id exits 2, a missing or expired login 3, an unknown session 4, an explicit --account that differs from the label already recorded 5 (a read without --account keeps the recorded label); every read is recorded locally and the token appears in no output or file
       status: passing
 
 ** CLD-M3: Preflight, launcher, depletion policy
