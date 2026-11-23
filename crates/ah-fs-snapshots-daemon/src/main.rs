@@ -27,7 +27,8 @@ use tracing::{debug, error, info};
 
 #[cfg(unix)]
 mod fuse_manager;
-#[cfg(target_os = "macos")]
+// Compiled on every Unix so its tests run on Linux; only macOS calls it.
+#[cfg(unix)]
 mod install;
 #[cfg(unix)]
 mod interpose_manager;

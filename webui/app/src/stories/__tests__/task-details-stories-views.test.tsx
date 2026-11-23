@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * WTA-AREQ13, amendment of 2026-11-19 (specs/WebUI-Testing-Architecture.md):
- * every story of the task page (the page with the GUI/TUI/RAW LLM switch)
+ * every story of the task page (the page with the GUI/TUI/LLM switch)
  * serves a recording in all three views, the default story included, so
  * switching views in any story shows real content: the feed has cards, the
- * terminal has text, and RAW LLM lists at least one exchange.
+ * terminal has text, and LLM lists at least one exchange.
  */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
@@ -55,7 +55,7 @@ function renderStory(story: StoryLike) {
 
 const TIMEOUT = { timeout: 20_000 };
 
-describe('wta_areq13 every task page story serves a recording in GUI, TUI and RAW LLM', () => {
+describe('wta_areq13 every task page story serves a recording in GUI, TUI and LLM', () => {
   it('has stories to check', () => {
     expect(pageStories.length).toBeGreaterThan(20);
   });
@@ -78,7 +78,7 @@ describe('wta_areq13 every task page story serves a recording in GUI, TUI and RA
         () => expect(document.querySelector('.xterm-rows')?.textContent?.trim() ?? '').not.toBe(''),
         TIMEOUT,
       );
-      // RAW LLM: the recorded exchanges.
+      // LLM: the recorded exchanges.
       fireEvent.click(screen.getByTestId('center-view-tab-raw-llm'));
       await waitFor(
         () => expect(document.querySelectorAll('[data-exchange-id]').length).toBeGreaterThan(0),

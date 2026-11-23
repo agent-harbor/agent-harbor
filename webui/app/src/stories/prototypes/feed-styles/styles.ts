@@ -115,10 +115,10 @@ export interface FeedRendererProps {
   /** The feed's expand/collapse state (one per rendered feed). */
   expansion: Expansion;
   source: FeedSource;
-  /** Open the RAW LLM view at a moment (the details panel's action; the page passes its own). */
+  /** Open the LLM view at a moment (the details panel's action; the page passes its own). */
   onOpenInRawLlm?: ((atMs: number) => void) | undefined;
   /**
-   * Round 4 (FST-B-12, chat): open the RAW LLM view at the exchange that
+   * Round 4 (FST-B-12, chat): open the LLM view at the exchange that
    * produced an entry. Optional; the chat style stubs it with a toast.
    */
   onOpenExchange?: ((exchangeId: string) => void) | undefined;
@@ -136,7 +136,16 @@ export interface FeedRendererProps {
    * slot, `t3` time dividers + tooltips, `t4` inline. Undefined = `t1`.
    */
   timeVariant?: TimeVariant | undefined;
+  /**
+   * FST-B-52 (chat): the current GUI style's spacing, a personal per-style
+   * setting (`ui.activity.styles.<style>.spacing`). Undefined = `comfortable`.
+   */
+  spacing?: FeedSpacing | undefined;
 }
+
+/** The chat feed's spacing knob (FST-B-52): line height, paragraph and row gaps. */
+export const FEED_SPACINGS = ['tight', 'comfortable', 'relaxed'] as const;
+export type FeedSpacing = (typeof FEED_SPACINGS)[number];
 
 /** The chat style's time / avatar treatments (FST-B-36/37). */
 export const TIME_VARIANTS = ['t1', 't2', 't3', 't4'] as const;

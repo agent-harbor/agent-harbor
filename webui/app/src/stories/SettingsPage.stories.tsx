@@ -26,7 +26,10 @@ const AppPageLayout = (props: { children: any }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
-        <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
+        {/* A stand-in for the Navbar, with its window-controls safe area: in
+            the macOS app it starts after the traffic lights and centres its
+            32 px row on them (16 + 16 = --window-controls-center-y). */}
+        <header class="window-titlebar border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md window-inset:py-4 window-inset:pl-[var(--window-controls-inset-start)]">
           <div class="flex items-center">
             <div class="flex items-center space-x-3">
               <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">

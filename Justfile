@@ -4333,9 +4333,16 @@ webui-storybook: webui-build-libs
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
-# stories are captured after their play function. Examples:
+# stories are captured after their play function. A picture already in the
+# round (same story, size, theme, window controls) is hard-linked, not shot
+# again (--no-reuse re-shoots); --chunk <i>/<n> takes one of n slices so a run
+# stays under ~150 s, and chunks may run concurrently into one round;
+# --window-controls macos draws the macOS app's traffic lights over full-page
+# stories with the production safe area (WUI-SH-9). Examples:
 #   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
 #   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --round r1 --chunk 2/3 --storybook-url ...
+#   just webui-screenshot-stories --group themes --window-controls macos --round r1 --storybook-url ...
 #   just webui-screenshot-stories --group shell --dry-run
 #   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
@@ -5280,6 +5287,17 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# The macOS app's claude-code-acp runs from the bundle with Electron as
+# Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
+# wiring and the release check script, against fixtures; runs anywhere.
+test-macos-claude-code-acp-contract:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py"
+
+# The same, plus: build this host's ai-coding-agents, stage it and run the real
+# adapter through the launcher, with the host's Node.js standing in for Electron.
+test-macos-claude-code-acp-staging:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py" --stage-host
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
@@ -5291,6 +5309,17 @@ test-macos-release-codex-contract:
 # a dispatched run on a macOS runner.
 test-macos-fleet-signing-contract:
     @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
+
+# The post-deploy check `ah system check-macos-install` (specs/Packaging.md
+# PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
+# installer against a temporary root (it stages the daemon out of the bundle
+# and never writes inside it). Runs anywhere; the real run is the check on a
+# fleet Mac after a deploy.
+test-macos-fleet-activation:
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-macos-install-check
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon -E 'test(/^install::/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-cli --lib -E 'test(/check_macos_install/)'
+    cd "{{root-dir}}/electron-app" && yarn exec playwright test --project=unit src/main/__tests__/daemon-binary.test.ts
 
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix
@@ -8943,7 +8972,11 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
+# claude-code-acp is a launcher that runs the adapter's JS with the app's
+# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
+# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+#
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8974,13 +9007,13 @@ build-ai-agents-darwin:
     TARGET_DIR="target/$TRIPLE/release"; \
     ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp-runtime/claude; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" "$TARGET_DIR/claude-code-acp-runtime/claude" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains

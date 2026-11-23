@@ -29,7 +29,7 @@ function eventMs(event: SessionEvent | undefined): number {
 /**
  * The task page fixture of a recorded session, opening on `centerView`. The
  * event bus replays the wire events and then the run's end (`completed`), as
- * the server's stream of a session that has just finished. The TUI and RAW
+ * the server's stream of a session that has just finished. The TUI and
  * LLM views open on the run once it has ended, its terminal replayed from
  * `/pty`, its LLM traffic read from the recording.
  */

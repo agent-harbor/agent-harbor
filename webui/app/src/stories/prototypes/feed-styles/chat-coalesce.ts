@@ -6,8 +6,11 @@
  * over the items `toFeedItems` built at Default:
  *
  *  - `compact`: consecutive work entries of one author between two prose
- *    entries coalesce into ONE cross-type group ("Read 3 files, ran 5
- *    commands, edited 2 files"; `groupKindsOf` → `data-group-kinds`). A
+ *    entries coalesce into ONE group row (`groupKindsOf` → `data-group-kinds`)
+ *    — every run, a run of one kind and a run of ONE call included, so a
+ *    lone read looks exactly like three (FST-B-39). Its visible title is
+ *    the most detailed of `groupTitleLadder` (group-title.ts) that fits
+ *    ("Read utils.rs" … "Read 3 files", FST-B-48); `title` keeps the counts. A
  *    production group is flattened into its members first, so the new
  *    group's members are the calls themselves, in order.
  *  - `detailed`: one row per call (production's per-kind groups flattened).
@@ -94,7 +97,9 @@ function callsOf(item: FeedItem): FeedItem[] | undefined {
 
 const authorKey = (item: FeedItem) => `${item.author.role}:${item.author.id ?? item.author.name}`;
 
-/** A synthetic cross-type group over calls (in order). */
+const baseName = (path: string) => path.split('/').pop() || path;
+
+/** A synthetic group over calls (in order): a run's one collapsed row (FST-B-18/39). */
 function crossGroup(members: FeedItem[]): FeedItem {
   const first = members[0]!;
   const last = members[members.length - 1]!;
@@ -111,6 +116,7 @@ function crossGroup(members: FeedItem[]): FeedItem {
     title,
     rawTitle: title,
     verb: title,
+    // The visible title is the width-fitted ladder (group-title.ts, FST-B-48); `title` the counts.
     subject: '',
     detail: '',
     outputLines: [],
@@ -141,19 +147,17 @@ function crossGroup(members: FeedItem[]): FeedItem {
 }
 
 /**
- * Compact (FST-B-18): runs of work rows of one author coalesce into one
- * cross-type group when the run holds two calls or more of more than one
- * kind; a run of one kind stays as production groups it.
+ * Compact (FST-B-18, FST-B-39): every run of work rows of one author
+ * between two prose rows becomes one collapsed group row — a run of
+ * several kinds, a run of one kind and a run of a single call alike — so a
+ * lone read ("Read 1 file") looks exactly like three ("Read 3 files").
  */
 export function coalesceCompact(items: readonly FeedItem[]): FeedItem[] {
   const out: FeedItem[] = [];
   let run: FeedItem[] = [];
   const flush = () => {
     if (run.length === 0) return;
-    const calls = run.flatMap(row => callsOf(row)!);
-    const kinds = new Set(calls.map(workKindOf));
-    if (calls.length > 1 && kinds.size > 1) out.push(crossGroup(calls));
-    else out.push(...run);
+    out.push(crossGroup(run.flatMap(row => callsOf(row)!)));
     run = [];
   };
   for (const item of items) {
@@ -226,8 +230,6 @@ function seconds(ms: number): string {
 const commandOf = (item: FeedItem) =>
   (item.command ?? item.subject ?? item.title).split('\n')[0]!.trim();
 
-const basename = (path: string) => path.split('/').pop() || path;
-
 const listOf = (names: string[]) =>
   names.length <= 1
     ? (names[0] ?? '')
@@ -242,7 +244,7 @@ const shortCommand = (item: FeedItem, max = 48) => {
 /**
  * The placeholder summary (FST-B-19): a short heading, one or two sentences
  * of outcome, a compact table of what changed and what ran (two rows or
- * more). RAW LLM is in the entry's context menu (FST-B-27). Facts only — it never quotes
+ * more). LLM is in the entry's context menu (FST-B-27). Facts only — it never quotes
  * the agent's own prose.
  */
 function summarize(entries: readonly FeedItem[]): string {
@@ -262,7 +264,7 @@ function summarize(entries: readonly FeedItem[]): string {
   }
   const reads = [
     ...new Set(
-      calls.filter(c => workKindOf(c) === 'read').map(c => basename(c.fullPath ?? c.subject)),
+      calls.filter(c => workKindOf(c) === 'read').map(c => baseName(c.fullPath ?? c.subject)),
     ),
   ].filter(Boolean);
   const searched = calls.filter(c => workKindOf(c) === 'search').length;
@@ -272,7 +274,7 @@ function summarize(entries: readonly FeedItem[]): string {
   const questions = entries.filter(e => e.kind === 'question' && e.question?.answered);
   const lastCommand = commands[commands.length - 1];
   const lastFailed = lastCommand !== undefined && callFailed(lastCommand);
-  const names = [...files.keys()].map(basename);
+  const names = [...files.keys()].map(baseName);
 
   const heading =
     names.length > 0
@@ -322,7 +324,7 @@ function summarize(entries: readonly FeedItem[]): string {
   }
   const lines = [`### ${heading}`, '', paragraph, ''];
   if (rows.length >= 2) lines.push('| Change | Result |', '| --- | --: |', ...rows.slice(0, 6));
-  // FST-B-27: RAW LLM is in the entry's context menu, not a link in the summary.
+  // FST-B-27: LLM is in the entry's context menu, not a link in the summary.
   return lines.join('\n').trimEnd();
 }
 

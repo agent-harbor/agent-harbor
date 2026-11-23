@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's keys (specs/LLM-Traffic-Visualizer.md LTV-AREQ6),
+ * The LLM view's keys (specs/LLM-Traffic-Visualizer.md LTV-AREQ6),
  * shared with the terminal view's: one table the view's key handler reads and
  * All shortcuts lists, so the two never disagree.
  */

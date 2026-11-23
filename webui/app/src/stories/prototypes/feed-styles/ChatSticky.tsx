@@ -191,7 +191,7 @@ export function ChatSticky(props: ChatStickyProps) {
                   style={{ '--cr-author': authorColor(item().author) }}
                   onClick={() => jump(item().id)}
                 >
-                  <span class="cs-name">{self() ? 'You' : item().author.name}</span>
+                  {/* FST-B-40: no name; the avatar names the author. */}
                   <span class="cs-text">{line()}</span>
                   <Show when={item().timeLabel}>
                     <time

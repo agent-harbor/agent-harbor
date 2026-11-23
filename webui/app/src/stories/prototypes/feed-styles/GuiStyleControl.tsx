@@ -5,7 +5,7 @@
  * PROTOTYPE-ONLY: the `[GUI [E]]` control of feed-styles.md FST-B-25. The In
  * Page chat stories put it in `GuiChoiceTriggerOverrideContext`, so the view
  * switch's GUI choice reads "GUI" (`[data-gui-switch]`, which still switches
- * views) followed by a nested, slightly tinted box (`[data-gui-style-button]`)
+ * views) followed by a nested, smaller frameless box on a slightly different background (`[data-gui-style-button]`)
  * holding the GUI style's initial: E Executive, C Compact, D Detailed, F Full.
  * The box opens the style popup on production's popup surface (`PopupMenu`,
  * the verbosity menu of commit 47718ca7e3 in its look): the styles as radio

@@ -574,11 +574,14 @@ class HelperTests(unittest.TestCase):
                 "Contents/Extensions/AgentHarborFSKitExtension.appex": str(
                     ROOT / "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements"
                 ),
+                "Contents/Resources/cli/claude-code-acp-runtime/claude": str(
+                    ROOT / "electron-app/build-resources/entitlements.mac.claude-code.plist"
+                ),
             },
         )
         # release.yml applies the same files to the DMG's app.
         sign = RELEASE.read_text()
-        for rel in (fsm.MAIN_ENTITLEMENTS, fsm.LOGIN_ITEM_ENTITLEMENTS, fsm.EXTENSION_ENTITLEMENTS):
+        for rel in (fsm.MAIN_ENTITLEMENTS, fsm.LOGIN_ITEM_ENTITLEMENTS, fsm.EXTENSION_ENTITLEMENTS, fsm.CLAUDE_CODE_ENTITLEMENTS):
             self.assertIn(rel, sign)
         with self.assertRaisesRegex(fsm.FleetSignError, "missing at the pinned revision"):
             fsm.app_entitlement_args(self.tmp)

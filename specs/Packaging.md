@@ -358,7 +358,14 @@ he changed them. They settle what the four points above left open.
    script under `Contents/Resources/cli/`. The dotfiles'
    `installAgentHarborApp`, and later the nix-darwin module, call them and
    do not restate them, so the end user's first launch and the fleet deploy
-   share one implementation.
+   share one implementation. The check is `ah system check-macos-install`
+   (BPP-M4 (c), `crates/ah-macos-install-check`): it exits 1 when a
+   component failed and 0 otherwise, also with warnings or pending consents,
+   and writes its components as JSON
+   (`agent-harbor.check-macos-install.v1`, each component as
+   `{status, component, message}`, as in `deploy-check.json`) to
+   `~/.local/state/agent-harbor/check-macos-install.json`, and to stdout
+   with `--json`, for the deploy to merge into `deploy-check.json`.
 6. **What "loud" means (A2).** A failed check exits non-zero and prints the
    failing component on one line that starts with
    `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
@@ -392,9 +399,11 @@ he changed them. They settle what the four points above left open.
    workflow_dispatch job".
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
-   `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp`. The
+   `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp` with
+   the `claude-code-acp-runtime/` it runs (K1 (a), "Bundled AI agents"). The
    fleet bundle stages them as `just build-ai-agents-darwin` does for the
-   DMG. This is A5's option (a), not its option (b), an exception that the
+   DMG, signs the bundled Claude Code with its own entitlements and runs
+   `scripts/check-macos-claude-code-acp.sh` on the signed app. This is A5's option (a), not its option (b), an exception that the
    fleet gets them from `ah-agents`; confirmed by Zahary Karadjov on
    2026-11-23 (relayed by voice-mgr, `bpp-answers-2026-11-23.md` Part 3):
    "the fleet bundle includes the bundled AI agents, as the DMG does". The
@@ -464,7 +473,9 @@ he changed them. They settle what the four points above left open.
     - fleet monitoring alerts: the check writes the expiry as a metric to
       the node-exporter textfile directory of the fleet Mac
       (`/private/var/lib/prometheus-node-exporter/textfile`, where
-      `metacraft-labs/infra`'s Darwin collectors write theirs), and an alert
+      `metacraft-labs/infra`'s Darwin collectors write theirs) as the gauge
+      `agent_harbor_provisioning_profile_expiry_timestamp_seconds{app,profile,path}`
+      (Unix time) in `agent_harbor_provisioning_profiles.prom`, and an alert
       rule in `metacraft-labs/infra` `services/monitoring/rules/`, with its
       rule test under `services/monitoring/rule-tests/`, warns from 30 days
       before the expiry.
@@ -2188,7 +2199,11 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
         codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
-        claude-code-acp              # AI coding agent (ACP variant)
+        claude-code-acp              # /bin/sh launcher: the app's executable runs the adapter as Node.js (see below)
+        claude-code-acp-runtime/
+          launch.mjs                 # Bootstrap: removes ELECTRON_RUN_AS_NODE, imports the adapter
+          package/                   # The claude-agent-acp npm tree (dist/, node_modules/)
+          claude                     # The pinned Claude Code (claude-code-default) the adapter runs
         activate-system-extension    # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
@@ -2213,10 +2228,64 @@ user's `PATH`, as upstream's standalone binary does. The staging script
 refuses a `codex` or `codex-code-mode-host` that contains any `/nix/store`
 string, and a `codex-acp` that is a Nix wrapper; `codex-acp`'s remaining store
 references are dylib load commands, which `scripts/fix-macos-nix-refs.sh`
-rewrites or refuses. `claude-code-acp` is still a Nix shell wrapper around a
-Node.js program and does not run without Nix (open issue
-`issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org`);
-the staging script warns about it.
+rewrites or refuses.
+
+`claude-code-acp` (the `claude-agent-acp` adapter) is a Node.js program, and
+in the Nix output it is two shell wrappers around the store's Node.js, the
+store's JS tree and the store's `claude`. The app ships no Node.js of its own
+but Electron's, so the bundle runs the adapter with the app's own executable
+as Node.js (operator decision K1 (a), Zahary Karadjov, 2026-11-23; the
+alternatives were a single-file executable or not bundling it). The staging
+script writes:
+
+- `cli/claude-code-acp`, a `/bin/sh` launcher. It derives every path from its
+  own location (following symlinks), finds the app's executable as
+  `Contents/MacOS/<CFBundleExecutable>` and execs it on
+  `claude-code-acp-runtime/launch.mjs` with
+  [`ELECTRON_RUN_AS_NODE=1`](https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node).
+  It sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude`, overriding the
+  caller's as the Nix wrapper's `--set` does, and `DISABLE_AUTOUPDATER=1` and
+  `DISABLE_INSTALLATION_CHECKS=1`, as the Nix package of the pinned Claude
+  Code does. Outside an app bundle it exits 127 and says so.
+- `cli/claude-code-acp-runtime/launch.mjs`, which deletes
+  `ELECTRON_RUN_AS_NODE` from the environment and imports the adapter.
+  Electron reads the variable only at start-up; without the deletion,
+  everything the adapter starts (Claude Code, and the commands Claude Code
+  runs) would inherit it, and an Electron application started from such a
+  command would run as Node.js instead of opening.
+- `cli/claude-code-acp-runtime/package/`, the adapter's npm package copied
+  from the Nix output, without `node_modules/.bin` and without the Claude
+  Agent SDK's per-platform native Claude Code (an optional dependency, about
+  200 MB, which the adapter uses only when `CLAUDE_CODE_EXECUTABLE` is
+  unset). Store shebangs (`patchShebangs`) are restored to
+  `#!/usr/bin/env <interpreter>`; any other `/nix/store/<hash>-` path in the
+  tree or the launcher fails the staging.
+- `cli/claude-code-acp-runtime/claude`, the executable the Nix wrapper's
+  `CLAUDE_CODE_EXECUTABLE` names (its `.claude-wrapped`, upstream's release
+  binary). The bundle therefore runs the same pinned `claude-code-default` as
+  every other packaged adapter (the `claude-agent-acp-pinned-claude-code`
+  check). It is signed with its own entitlements
+  ([Entitlements](#entitlements)).
+
+The main executable runs as Node.js under the hardened runtime with the host
+app's entitlements: V8 needs only `allow-jit` and
+`allow-unsigned-executable-memory`, which the host app already has, and the
+adapter loads no native module. The adapter's `_meta.terminal-auth` login
+methods name `process.execPath`, which is the app's executable; started
+without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
+run those methods (it selects a credential headlessly), so this matters only
+to another ACP client pointed at the bundled launcher.
+
+`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`:
+`claude-code-acp --version` prints the bundled adapter's version,
+`claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
+bundled `claude --version` reports `claude-code-default`. The release job runs
+it after "Sign App Bundle", and the fleet signing job in its verification.
+`tests/macos_claude_code_acp_contract.py` (`just
+test-macos-claude-code-acp-contract`, in CI) holds the staging, the launcher,
+the signing arguments and the check to this text; `just
+test-macos-claude-code-acp-staging` also stages the host's real adapter and
+runs it through the launcher.
 
 **Background Process bundle:** The GUI starts the Tier-1 Background Process from
 `Contents/Library/LoginItems/Agent Harbor Background Process.app`
@@ -2795,6 +2864,16 @@ ah-fs-snapshots-daemon start
    /Library/Application Support/Agent Harbor/privileged/versions/<version>/
    ```
    The directory is root-owned and not removed by app-bundle replacement.
+   The daemon is copied from the bundle's `cli/ah-fs-snapshots-daemon`, the
+   one binary both macOS bundles ship (each bundle is one architecture, so
+   there is no arch-suffixed copy), to `bin/ah-fs-snapshots-daemon`, with the
+   bundle's loader-relative dylib closure `cli/lib`, when there is one, as
+   `bin/lib`. `install` never writes inside the app bundle: the bundle is
+   signed, and a changed file in it makes `codesign --verify --deep --strict`
+   reject it (PKG-AREQ7 item 3, PKG-AREQ8). <!-- Amended 2026-11-23 with the
+   fix of issues/2026-11-23-the-privileged-daemons-macos-installer-needs-an-arch-suffixed-binary-no-bundle-ships-and-rewrites-the-signed-bundle.org:
+   the installer replaced the bundle's daemon with a symlink to an
+   arch-suffixed file no bundle ships. -->
 3. Atomically update the privileged `current` pointer.
 4. Copy plist from app bundle to system location. The plist `ProgramArguments`
    point at the privileged stable launcher or current pointer, not directly at
@@ -2814,8 +2893,15 @@ ah-fs-snapshots-daemon start
    ```bash
    launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
-   Falls back to legacy `launchctl load` on older macOS versions.
-7. Wait for daemon socket to appear (verify successful start)
+   Falls back to legacy `launchctl load` on older macOS versions. A daemon
+   that is already loaded is booted out first
+   (`launchctl bootout system/com.agentharbor.daemon`, waiting until launchd
+   has dropped it), so a reinstall runs the newly staged version and plist;
+   `bootstrap` of a loaded service only answers "already loaded".
+7. Wait until launchd runs the daemon and its socket exists (verify
+   successful start); a daemon that does not run within 30 seconds fails
+   the install. Then remove the other versions under
+   `privileged/versions/`, which nothing runs any more.
 8. Exit with code 0 on success, non-zero on failure with descriptive stderr
 
 **2. Electron App Detection and Installation**
@@ -2936,7 +3022,8 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 - Installation only works when app is in `/Applications/` (prevent malicious copies)
 - Daemon binary verifies its own path before installing
-- LaunchDaemon plist has hardcoded path to app bundle (can't be hijacked)
+- LaunchDaemon plist has a hardcoded path to the root-owned staged copy
+  (`privileged/current/bin/ah-fs-snapshots-daemon`), which a user cannot replace
 - osascript shows standard macOS authentication dialog (user sees what's being run)
 
 **Daemon safety:**
@@ -4236,6 +4323,21 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 | Entitlement                             | Purpose                                                                         |
 | --------------------------------------- | ------------------------------------------------------------------------------- |
 | `com.apple.security.device.audio-input` | Hold-to-talk records in process; the hardened runtime denies the mic without it |
+
+**Bundled Claude Code** (`electron-app/build-resources/entitlements.mac.claude-code.plist`,
+scoped to `Contents/Resources/cli/claude-code-acp-runtime/claude`; see "Bundled
+AI agents" under [macOS App Bundle Structure](#macos-app-bundle-structure)).
+Signing the app replaces Anthropic's signature on that executable, so it gets
+the set Anthropic signs it with (read from the darwin-arm64 Claude Code
+2.1.322's code signature):
+
+| Entitlement                                              | Purpose                                                   |
+| -------------------------------------------------------- | --------------------------------------------------------- |
+| `com.apple.security.cs.allow-jit`                        | JavaScriptCore's JIT (Claude Code is a Bun executable)    |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | JavaScriptCore's executable memory                        |
+| `com.apple.security.cs.disable-library-validation`       | Loading native modules that our team did not sign         |
+| `com.apple.security.device.audio-input`                  | Claude Code's voice input; the hardened runtime denies it |
+| `com.apple.security.automation.apple-events`             | Claude Code's AppleScript automation                      |
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.

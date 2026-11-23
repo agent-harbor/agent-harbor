@@ -33,7 +33,7 @@ import { ITEMS_VERBOSITY_FOR_STYLE, VERBOSITY_FOR_STYLE, type GuiStyle } from '.
 import { MarkVariantContext, type MarkVariant } from './marks';
 import { toFeedItems } from './model';
 import { RECORDINGS, type RecordingId } from './recordings';
-import { FEED_STYLES, type FeedStyleId, type TimeVariant } from './styles';
+import { FEED_STYLES, type FeedSpacing, type FeedStyleId, type TimeVariant } from './styles';
 import './tokens.css';
 import { createExpansion } from './useExpansion';
 
@@ -51,6 +51,8 @@ export interface InPageFeedProps {
   guiStyle?: GuiStyle | undefined;
   /** The chat style's time / avatar treatment (FST-B-36/37); undefined = `t1`. */
   timeVariant?: TimeVariant | undefined;
+  /** The current GUI style's spacing (FST-B-52); undefined = `comfortable`. */
+  spacing?: FeedSpacing | undefined;
 }
 
 /** How close to the bottom still counts as "at the newest entry". */
@@ -75,7 +77,7 @@ function PrototypeFeed(props: InPageFeedProps) {
     key();
     return createExpansion();
   });
-  // Open in RAW LLM (FST-B-12): the page's own jump (its view switch and
+  // Open in LLM (FST-B-12): the page's own jump (its view switch and
   // exchange selection). A synthetic exchange id may not be among the page
   // fixture's exchanges, so the call is also recorded on the scroller
   // (`data-opened-exchange`) for the captures' checks.
@@ -154,6 +156,7 @@ function PrototypeFeed(props: InPageFeedProps) {
                   onOpenExchange={openExchange}
                   guiStyle={props.guiStyle}
                   timeVariant={props.timeVariant}
+                  spacing={props.spacing}
                 />
               );
             }}

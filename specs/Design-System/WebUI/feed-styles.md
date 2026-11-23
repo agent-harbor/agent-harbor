@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -69,7 +69,7 @@ shown (FST-B-19). Consequences: the chat style (§3) is the direction; the
 document style (§4) and the compact log (§2) stay as they are, for
 reference. The requirements below bind the chat style and supersede, for
 it, FST-24's steps 3–4 (details, raw), FST-25's "reachable from the entry"
-for the facts listed there (they are reachable through RAW LLM instead),
+for the facts listed there (they are reachable through LLM instead),
 FST-B-9's details/raw nesting, FST-B-10's "no line numbers at Default",
 FEED-24's "gutter only when expanded" and the TUI PRD's "clicking the byte
 indicator opens the Output Inspection Modal". Each is testable as its
@@ -88,19 +88,19 @@ _Check:_ line says.
   _Check:_ in each recording, clicking every disclosure twice returns
   the entry to rest; the DOM of the chat stories contains no
   `[data-testid=fd-details]` or `[data-testid=fd-raw]` at any state.
-- **FST-B-12 Open in RAW LLM.** Every entry that comes from an LLM exchange
+- **FST-B-12 Open in LLM.** Every entry that comes from an LLM exchange
   (agent prose, thoughts, tool calls, commands, edits, groups through
-  their members) offers a quiet "Open in RAW LLM" action: a link-styled
+  their members) offers a quiet "Open in LLM" action: a link-styled
   icon button among the hover/focus actions (FEED-46, ≥ 24 × 24 px, its
   name in the tooltip) and an item of the row's context menu (right click
-  or the `⋯` button, FEED-47). It switches the page's view to RAW LLM and
+  or the `⋯` button, FEED-47). It switches the page's view to LLM and
   selects the exchange that produced the entry (the view switch and
   `onOpenExchange` of `ExchangeDetail`; the prototype may stub the jump
   with a toast or a logged call naming the exchange id). Facts that were
   only in details or raw (tool input JSON, source events, model id,
   tokens) are read there.
   _Check:_ hover or focus any work row: the action is present, has an
-  accessible name containing "RAW LLM", and activating it calls the stub
+  accessible name containing "LLM", and activating it calls the stub
   with the entry's exchange id; the context menu lists it.
 
 ### R4.3 Avatars in one right-hand column (operator point 2)
@@ -157,8 +157,8 @@ _Check:_ line says.
 ### R4.5 Coalescing across event types; the executive summary's place (operator points 4 and 6)
 
 - **FST-B-18 Cross-type groups (the Compact GUI style).** In the Compact
-  style, consecutive work entries of different kinds between two prose
-  entries coalesce into one row whose title counts each kind, in order of
+  style, consecutive work entries between two prose entries (of different
+  kinds, of one kind, or a single call: FST-B-39) coalesce into one row whose title counts each kind, in order of
   first appearance: "Read 3 files, ran 5 commands, edited 2 files" (plural
   rules, "1 file"; searches "searched 2 patterns", other tools "used 2
   tools"), the failures said in text in error colour (`1 failed`), the
@@ -251,9 +251,8 @@ _Check:_ line says.
 
 - **FST-B-25 `[GUI [E]]`.** In the view switch at the bottom of the
   central column, the GUI choice is drawn as the word "GUI" with a nested,
-  slightly tinted box (a 4–8 % tint of the switch's accent, 1 px edge ≥
-  3:1 against the choice's fill, radius one step smaller than the
-  choice's) holding the current GUI style's initial: **E** Executive,
+  slightly tinted box (frameless since FST-B-43: a slightly different
+  background, radius one step smaller than the choice's) holding the current GUI style's initial: **E** Executive,
   **C** Compact (cross-event coalescing), **D** Detailed, **F** Full.
   Clicking "GUI" switches views as today; clicking the nested box opens
   the style popup (production's verbosity popup, commit 47718ca7e3, on
@@ -293,10 +292,10 @@ some point in this session, remember?)"
 
 These amend FST-B-12, FST-B-13 and FST-B-20..22:
 
-- **FST-B-27 Open in RAW LLM lives in the context menu only.** No hover
+- **FST-B-27 Open in LLM lives in the context menu only.** No hover
   or focus button for it. The entry's context menu (right click, the
   context-menu key or Shift+F10 on a focused entry, FEED-47) offers
-  "Open in RAW LLM" with the jump of FST-B-12.
+  "Open in LLM" with the jump of FST-B-12.
   _Check:_ no `[data-fd-raw-llm]` button is visible on hover or focus;
   the context menu lists it and activating it switches the view.
 - **FST-B-28 Times on hover and focus, taking no space.** Every entry
@@ -472,6 +471,312 @@ FST-B-29:
     composite, its usable text width is measured, and a reviewer rates it;
     the operator chooses.
 
+### R4.13 The operator's corrections of 2026-11-23 (third review)
+
+"What are the principles of collapsing events? In compact mode, some
+stand-alone tool uses are display in a non-collapsed fashion while others
+aren't. I think a sing read file should look the same as the multiple
+collapsed files. The current Chat Codex/Claude Code/etc is close to The
+timestamp in messages from the user can appear below the avatar, not in
+front of it. This will make more room for the message. I don't think the
+message should start with "You" or the name - that's already shown in
+the avatar. I don't need an always-on timestamp on the first agent event
+as this pretty much always matches the timestamp of the user messages.
+The avatar design should be optimized for 2-letter names. Right now the
+cicle and the leters overlap. The font size within the instruction
+composer should be the same as the font size in the activity feed. I
+think the GUI type button should use a smaller box with a different
+backgroun instead of a frame. The contrast with the larger GUI button
+should not be high. When sub-agets are launched, I'd like to see the
+opening prompt and the response in the expandable UI (for agent software
+software where sub-agents work this way). What's the significance of
+lines joining back in the RAW LLM view. Let's shorter RAW LLM to just
+LLM. Is the font size in the changes pane larger? Would it be better to
+use consistent font size in the content area in your opinion?"
+
+These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
+
+- **FST-B-39 Compact collapses every run of work alike.** The principle:
+  in the Compact GUI style, every run of work calls (reads, searches,
+  commands, edits, other tools) by one author between two prose rows
+  (an agent message, a human message, a question, a sub-agent's report)
+  is ONE collapsed one-line group row — a run of several kinds, a run of
+  one kind and a run of a single call alike. Nothing distinguishes a lone
+  call: "a sing read file should look the same as the multiple collapsed
+  files". Its title is the width-fitted ladder of FST-B-48 (amended
+  2026-11-23; the counts — "Read 1 file", "Read 3 files" — are now the
+  ladder's last rung, and the "Read 1 file Chat.tsx" subject form is
+  gone). The row has the same dot, chevron, dimming (FST-B-16) and
+  members' indent as any group; opened, its members (one for a single
+  call) appear in their one-line form, each expandable once (FST-B-11).
+  Detailed and Full are unchanged (one row per call).
+  _Check:_ in Compact no top-level row of the agent or a sub-agent is a
+  lone call or a production per-kind group
+  (`feed-styles/__tests__/chat-coalesce.test.ts`); a lone read renders as
+  "Read utils.rs" (FST-B-48) and opens to its one member.
+
+- **FST-B-40 A human message is its bubble and its avatar.** No name
+  (nor "You") leads a human bubble, an answer folded into a question, or
+  the sticky message in effect: "I don't think the message should start
+  with "You" or the name - that's already shown in the avatar" (the
+  avatar's tooltip and the bubble's accessible name keep the name). The
+  message's time sits BELOW the avatar, in the avatar column,
+  right-aligned on the avatar's right edge, 11 px — never in front of it —
+  so the bubble runs up to the avatar column (spacing: FST-B-49). A continuation message (no
+  avatar) that is the newest shows its time in the avatar's place.
+  Supersedes FST-B-1's inline operator name and FST-B-38's `t4` "after
+  the author label" (`t4` now leads the bubble's first line with it).
+  _Check:_ no bubble's text starts with the author's name; the time's
+  box is under the avatar's box and right of the bubble's right edge.
+- **FST-B-41 No pinned time on the agent's first entry after a human
+  message.** That time "pretty much always matches the timestamp of the
+  user messages", so the first agent entry of a turn that follows a human
+  message (its run header, FST-B-37) shows its time only on hover or
+  keyboard focus, as the same chip as every other entry, taking no width.
+  Later run headers (a model change, a sub-agent) and the newest entry
+  keep their always-shown time; an Executive turn summary keeps it (it
+  closes the turn, so its time differs).
+  _Check:_ at rest, the agent row after a human bubble shows its avatar
+  but no time; hovering it shows the chip.
+
+- **FST-B-42 Person avatars sized for two initials.** "The avatar
+  design should be optimized for 2-letter names. Right now the cicle and
+  the leters overlap." A circle cannot hold two 11 px initials (FEED-66's
+  floor) inside an 18–20 px ring, so a person's mark is a rounded box
+  (radius 5 px at 18 px, 6 px at 20 px): as tall as the model marks at the
+  same place (18 px in the shared marks, 20 px in chat and the sticky
+  message), at least square, 3 px of padding beside the letters, 11 px
+  semibold, no negative tracking; it grows for wide initials ("WW") and
+  grows leftward, so every avatar keeps one right x (FST-B-36). Model
+  marks stay circles, which also tells people from models at a glance.
+  _Check:_ "ZM", "CC", "WW", "AM" each leave ≥ 2 px between the letters'
+  ink and the ring at every avatar size used (18 and 20 px).
+
+- **FST-B-43 The GUI style box: a background, not a frame.** "I think
+  the GUI type button should use a smaller box with a different
+  backgroun instead of a frame. The contrast with the larger GUI button
+  should not be high." The nested box of `[GUI [E]]` is 16 px (was 18),
+  radius 3 px, with NO border: it is told apart only by its fill — the
+  text colour at 9 % over the GUI choice (14 % on hover or while the
+  popup is open; on the shown GUI choice, the accent at 14 %, 22 % on
+  hover) — and its initial in the choice's own ink. The popup's style
+  initials use the same frameless box. This supersedes FST-B-25's "1 px
+  edge ≥ 3:1"; the 24 × 24 px target, the accessible name and the popup
+  are unchanged.
+  _Check:_ the `gui-popup` capture shows `[GUI [C]]` with a frameless box
+  a step darker or lighter than the GUI choice, in both themes.
+
+- **FST-B-44 A sub-agent opens to its prompt and its response.** "When
+  sub-agets are launched, I'd like to see the opening prompt and the
+  response in the expandable UI (for agent software software where
+  sub-agents work this way)." For every agent whose sub-agents take a
+  prompt and return a response (Claude Code's `Task`/`Agent` tool, Codex's
+  `spawn_agent`; the presentation table's `subagents.promptArgs`), the
+  sub-agent row's expansion shows, in order, a **Prompt** section — the
+  prompt the call started it with, as the call gave it (line breaks and
+  markdown kept; `ActivityRow.prompt`) — and a **Response** section — its
+  whole final report, as rendered markdown — then its steps when it has
+  any. At rest the row is unchanged (its header and the report's preview).
+  Both sections render at full contrast (FST-B-17). Production's
+  sub-agent row (`ActivitySubAgentRow`) offers the same through a "Prompt
+  and response" toggle (the prompt and the unclamped response, each under
+  its label). The recordings carry both (`claude_code_all_events`'s
+  `Task` call and its `<task-notification>` result, the synthetic
+  session's `Explore` sub-agent), so no fixture was extended.
+  _Check:_ opening the sub-agent row in Chat / Claude Code and Chat /
+  Authors and Models shows "Prompt" with the call's `prompt` and
+  "Response" with the report; production's toggle shows both
+  (`activity-feed-recordings.test.tsx`).
+
+- **FST-B-45 The composer writes at the feed's prose size.** "The font
+  size within the instruction composer should be the same as the font
+  size in the activity feed." The instruction composer's text area
+  (production's `InstructionsCard`, which the In Page stories render)
+  uses the feed's prose font and size — Manrope at
+  `--content-prose-size` (14 px) / `--content-prose-line` (1.55), was 11
+  px mono — as CARD-46 already asked: what the user types looks like the
+  bubble it becomes.
+  _Check:_ the composer's computed font size equals a chat prose
+  paragraph's (14 px) in every In Page story.
+- **FST-B-46 One content type scale.** "Is the font size in the changes
+  pane larger? Would it be better to use consistent font size in the
+  content area in your opinion?" It was: the changes pane's diffs were 14
+  px mono (`text-sm`) beside the feed's 12.5 px output, and the feed's
+  markdown 13 px beside chat's 14 px. In our opinion, yes — one prose
+  size and one code size across the content area reads as one document
+  and lets the eye compare a diff with the output that produced it.
+  Defined once in `webui/app/src/app.css`: `--content-prose-size` 14 px
+  / `--content-prose-line` 1.55 and `--content-code-size` 12.5 px /
+  `--content-code-line` 1.5. Prose: the chat feed, production's markdown
+  (`.ah-markdown`: the feed's turns, the index), the composer, AREQ card
+  bodies (summary, criteria, their editor). Code: the chat feed's code,
+  output and diffs (`CodeLines`, `--fd-code-size`), markdown code blocks,
+  production's feed output (`ActivityRows`) and the changes pane's diffs
+  (`DiffViewer`). Chrome — headers, badges, counters, labels, gutters,
+  times — keeps its smaller sizes.
+  _Check:_ a diff line in the changes pane, a feed output line and a
+  fenced code block in agent prose have the same computed font size
+  (12.5 px); the composer, chat prose and an AREQ body have 14 px.
+
+- **FST-B-47 "RAW LLM" is now "LLM".** "Let's shorter RAW LLM to just
+  LLM." Every user-visible label says **LLM**: the centre view switch
+  (GUI | TUI | LLM), its tab and tooltip, the footer's key group, the
+  feed's "Open in LLM" (the chat entry's context menu, FST-B-27; the LLM
+  request card's link), the Executive summary's menu, and the specs,
+  tests and stories that name it. Identifiers stay (`raw-llm` view id and
+  URL value, `llm-traffic`, `data-fd-raw-llm`, test ids); verbatim
+  operator quotes keep their words.
+  _Check:_ `git grep "RAW LLM"` in `webui/` and `specs/` finds only
+  verbatim quotes.
+- **Answered: the lines that join back in the LLM view.** They are the
+  thread lanes of the list (LLM-Traffic-Visualizer.md § "Threads and
+  lanes"): a git-graph gutter where lane 0 is the main conversation and
+  every sub-agent (or auxiliary) conversation gets a lane of its own. A
+  lane **forks** off the exchange whose response launched it (a
+  `Task`/`Agent` call whose `prompt` equals the sub-agent's first user
+  message), and **joins back** at the main-thread request that carries
+  that call's `tool_result` — the moment the sub-agent's response
+  returns into the main conversation (the request where the parent
+  first reads it). Without an exact match the join is temporal: the
+  first main-thread exchange that started after the sub-agent's last
+  one ended. A lane that never joins back is a sub-agent whose result
+  the main thread never received in the capture (still running, or
+  killed).
+
+### R4.14 Group titles that fit the line (2026-11-23)
+
+"The collapsing should be Read {filename}, Read {file}, {file}, .., Read
+N files (when there is not enough room), etc. The same goes for commands
+(which can detailed first, then reduced to only the command name and
+pipelines featuring only the command name before fully collapsing to N
+commands)"
+
+- **FST-B-48 A group's title is the most detailed form that fits.** A
+  Compact group row (FST-B-39) shows the first candidate of its title
+  ladder that fits its line, most detailed first; it re-picks when the
+  column's width changes (a resize, a sidebar toggled) and moves nothing
+  else (the title box takes the line's free space, the chevron right
+  after the title). The ladder (`groupTitleLadder`,
+  `feed-styles/group-title.ts`, pure and unit-tested) per kind:
+  - files read or edited: every name (`Read utils.rs`, `Read utils.rs,
+config.toml, lib.rs`; at most six before `+N`) → fewer names and
+    `+N` (`Read utils.rs, config.toml, +1`, … `Read utils.rs, +2`) → the
+    count (`Read 3 files`). A single file is just `Read utils.rs`;
+  - searches: their patterns → `+N` → `searched N patterns`;
+  - commands: the full command lines (at most three), drawn by
+    production's CommandLine (FST-B-32: highlighting, status colours,
+    inlay byte counters; a multi-line command's first line and `…`) →
+    the command names only, a pipeline or chain as its names joined by
+    its operators (`Ran cargo, rg | sort | head`) → `+N` → `Ran N
+commands`;
+  - other tools: their names → `+N` → `used N tools`.
+    A mixed run joins one segment per kind in order of first appearance
+    (`Read utils.rs, edited lib.rs, ran cargo test`) and, step by step,
+    degrades the segment that is currently the longest, until every
+    segment is its count (`Read 3 files, edited 2 files, ran 5 commands`).
+    Names and commands are in the code face; verbs in the sentence face.
+    The row measures each candidate's natural width once (an invisible,
+    inert copy, again when the fonts load) and a ResizeObserver reads the
+    free width: no per-frame reflow. Only the last candidate is ever cut,
+    with an ellipsis. The full sentence is the row's tooltip; `title` (the
+    counts) stays the row's text for the Executive summary.
+    _Check:_ `group-title.test.ts`; at 1600 px the synthetic session's
+    runs show their file names and command lines, at 900 px names and
+    counts, and no title but a last-rung one is cut; resizing the window
+    re-picks the titles in place.
+
+- **FST-B-49 Room around the time under a human avatar.** "The time stamp
+  is to close to both the border of the user message and the avatar
+  above it". The time under a human's avatar (FST-B-40) sits 6 px below
+  the mark (a 4 px gap under the 24 px avatar box, more than the mark's 3
+  px padding) and at least 12 px clear of the bubble's border; the time
+  and the avatar keep one right edge with every other avatar
+  (FST-B-36). The avatar column is in the flow (the avatar, the gap, the
+  time), and the row grows to hold it, so the time is never clipped nor
+  drawn over the next entry. This amends FST-B-40's "adds no height".
+  _Check:_ the mark's bottom to the time's top ≥ 6 px; the bubble's
+  right edge to the time's left ≥ 12 px; the time's right edge equals
+  the mark's; the time's box is inside its row
+  (`chat-round-2/avatar-time-zoom-*.png`).
+
+- **FST-B-50 Dividers span the column.** "The N hidden events line is
+  currently not spanning the entire width of the central column (it
+  should be)". The `N hidden events` divider and the system dividers
+  (FST-B-5) draw their rule from the feed's left content edge to its
+  right content edge, over the avatar column (they had an 84 px blank
+  before them), with the label centred on the column; a pinned time
+  still sits at the right as on any row. Production's `· N hidden ·`
+  marker has no rule, so nothing changes there.
+  _Check:_ the divider's box equals the feed's content box horizontally
+  and the label's centre is the column's centre
+  (`chat-round-2/hidden-events-*.png`).
+
+- **FST-B-51 The scenarios show the markdown renderer.** "The agent
+  messages in the scenarios should feature more markdown features to
+  demonstrate our markdown rendering (quoted symbols, tables, code
+  snipepts, etc)". The synthetic multi-author session (the
+  `authors-and-models` fixture; the recorded sessions stay untouched, as
+  editing them would re-record) carries two realistic agent messages
+  that between them use: h3 and h4 headings, bold and italic, inline
+  code and quoted symbols (`RetryBudget::attempts`, `src/sync.rs`),
+  fenced blocks in Rust, TypeScript, shell and diff (Shiki-highlighted),
+  a table with left- and right-aligned columns, a numbered list with
+  nested bullets, a blockquote, a GFM task list and a link. Code blocks
+  render at the content code size (12.5 px, FST-B-46); a table or code
+  line wider than the column scrolls inside its own box.
+  _Check:_ `chat-round-2/markdown-*.png` in both themes; every code
+  block's computed size is 12.5 px; no table widens the column.
+
+- **FST-B-52 A spacing knob, Comfortable by default.** "I think we can
+  afford just a little bit more vertical whitespace between
+  lines/paragraphs in the compact mode (we can also have a configuration
+  knob for it)". The chat feed's vertical rhythm comes from three
+  variables on its root, set by a per-GUI-style personal setting,
+  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; production has no
+  store for it yet, so the In Page stories' **Spacing** arg stands in):
+
+  | Spacing                 | `--feed-line-height` | `--feed-paragraph-gap` | `--feed-row-gap` |
+  | ----------------------- | -------------------: | ---------------------: | ---------------: |
+  | Tight (the old density) |                  1.5 |                   4 px |             0 px |
+  | Comfortable (default)   |                  1.6 |                   6 px |             2 px |
+  | Relaxed                 |                  1.7 |                   8 px |             4 px |
+
+  The line height is the agent's and the humans' prose; the paragraph
+  gap separates paragraphs, lists, quotes, tables and code blocks; the
+  row gap is added to every gap between rows (4 px in a turn, 12 px
+  between turns, 8 px at dividers — FST-B-6); work lines inside one strip
+  stay flush (24 px lines). Every style defaults to Comfortable.
+  _Check:_ the `…--chat-authors-and-models-tight`, the default and
+  `…-relaxed` stories (`chat-round-2/spacing-*.png`); the computed line
+  height of a prose paragraph is 1.5 / 1.6 / 1.7 × 14 px.
+
+- **FST-B-53 Pipe bytes in the recorded scenarios.** The operator
+  (2026-11-24, verbatim): "But I'm looking at the Prototypes / In Page /
+  Chat Feed Coverage story and I don't see them". Root cause: the
+  `webui_feed_coverage` recording carries no `pipeline_stages` — the
+  recorder does not capture per-stage byte counts for an agent's shell
+  calls (its Bash `tool_result` has only the final output and an unknown
+  exit code, 4294967295) — so the model splits the command itself with
+  every `outputBytes` unknown, and CommandLine draws no hint (FST-28:
+  nothing is invented). The collapsing was not the cause (an opened
+  group's row had no hints either). Fixes, the recordings untouched:
+  - the stories' events pass through `withProvenPipeBytes`
+    (`feed-styles/recordings.ts`): a `… | sort | uniq -c` tail's recorded
+    output gives back exactly what `uniq -c` and `sort` read, so those two
+    pipes get their exact byte counts and text; every other pipe stays
+    unknown;
+  - the command ladder (FST-B-48) reduces plain commands and chains to
+    their names before a pipeline, so the line with the hints is the last
+    full line to go.
+    At 1600 px with both sidebars open the coverage run's full pipeline
+    line (614 px) is wider than its 545 px title, so the title shows names
+    and the hints appear when the group is opened; at 1920 px the title
+    itself shows them. The real fix is the recorder capturing the stages
+    (`pipeline_stages`) for shell calls — out of this round (it re-records).
+    _Check:_ `feed-styles/__tests__/pipe-bytes.test.tsx` (the coverage
+    scenario renders `data-pipe-bytes` in the title and in the opened
+    group's command row).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
@@ -533,7 +838,7 @@ _Check:_ line says.
      (FST-27);
   3. **details**: the entry's facts (FST-25) as a compact definition list,
      with the actions Full output (the production output inspector), Copy
-     and, for LLM requests, Open in RAW LLM;
+     and, for LLM requests, Open in LLM;
   4. **raw**: the raw wire event(s) behind the entry, as formatted JSON,
      with Copy.
      The step is visible on the entry (`data-fd-level`, and the disclosure's
@@ -552,7 +857,7 @@ _Check:_ line says.
   and cost. Everything the production feed shows at its highest verbosity
   (Everything: technical rows inline, full outputs, source events), in
   any card, tooltip or modal (the output inspector's full output with
-  stderr marks, byte total and exit code; Copy; Open in RAW LLM; hidden
+  stderr marks, byte total and exit code; Copy; Open in LLM; hidden
   events) is reachable from the entry.
   _Check:_ for each production card field, a reviewer finds the same fact
   at some step of the same entry (a checklist per row kind in the review).
@@ -1054,7 +1359,7 @@ After the operator's second review (R4.10, R4.11; two passes of two
 reviewers): 7/7 and 7/7, then 7 (visual 8) and 7 (visual 7). Decisions
 and results:
 
-- FST-B-27: Open in RAW LLM only in the context menu (right click, the
+- FST-B-27: Open in LLM only in the context menu (right click, the
   ContextMenu key, Shift+F10); no hover button, none in the Executive
   summary.
 - FST-B-28: no time slot; the text column ends 10 px from the avatar

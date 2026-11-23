@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The LLM traffic view over its view model. The `/traffic/{id}` page and the
- * task page's RAW LLM view (TDP-AREQ24) both render it; the task page adds
+ * task page's LLM view (TDP-AREQ24) both render it; the task page adds
  * the GUI and TUI links (LTV-AREQ7).
  */
 

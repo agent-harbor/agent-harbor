@@ -11,6 +11,8 @@ use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub mod check_macos_install;
+
 #[cfg(target_os = "macos")]
 const ENV_AGENTHARBORFS_BUMP_BACKING_DIR: &str = "AGENTHARBORFS_BUMP_BACKING_DIR";
 
@@ -154,6 +156,49 @@ pub enum SystemCommands {
     /// `AgentHarborFSKitExtension`, force-unmounts live mounts + detaches devices,
     /// then resets `fskitd`. No `sudo` needed (the daemon runs as root).
     RecoverAgentHarborFsWedge,
+    /// macOS: check the installed app end to end after a deploy or install
+    /// (specs/Packaging.md PKG-AREQ8 items 4 to 7 and 12).
+    ///
+    /// Checks the app's signature, team and notarization; the FSKit
+    /// extension's enablement; a real FSKit mount, write, snapshot and branch
+    /// under your home (removed afterwards); the Background Process login
+    /// item and the privileged daemon running the installed build; and the
+    /// embedded provisioning profiles' expiry (a warning from 30 days out,
+    /// written as a node-exporter metric; a failure once expired).
+    ///
+    /// Prints one line per component: `agent-harbor: ok:`,
+    /// `agent-harbor: DEPLOY CHECK FAILED:`, `agent-harbor: DEPLOY CHECK WARNING:`
+    /// or `agent-harbor: pending consent:` (a step waiting for an
+    /// administrator or a System Settings switch, with what to do). Writes the
+    /// JSON report (`agent-harbor.check-macos-install.v1`) to `--report`.
+    ///
+    /// Exit status: 1 when any component failed; 0 otherwise, also with
+    /// warnings or pending consents; 2 for a usage error.
+    CheckMacosInstall {
+        /// The installed app bundle to check.
+        #[arg(long, value_name = "PATH", default_value = ah_macos_install_check::DEFAULT_APP_PATH)]
+        app: PathBuf,
+
+        /// Require this signing team for the app and the running processes.
+        /// Without it, the app must be signed by a team, and the processes by
+        /// the same one.
+        #[arg(long, value_name = "TEAM_ID")]
+        team_id: Option<String>,
+
+        /// Print the JSON report on stdout; the human lines go to stderr.
+        #[arg(long)]
+        json: bool,
+
+        /// Where to write the JSON report
+        /// [default: ~/.local/state/agent-harbor/check-macos-install.json].
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
+
+        /// The node-exporter textfile directory for the profile-expiry metric;
+        /// nothing is written when it does not exist.
+        #[arg(long, value_name = "DIR", default_value = ah_macos_install_check::DEFAULT_TEXTFILE_DIR)]
+        textfile_dir: PathBuf,
+    },
 }
 
 impl SystemCommands {
@@ -183,6 +228,22 @@ impl SystemCommands {
             SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
             SystemCommands::ResetFskitd { force } => reset_fskitd(force).await,
             SystemCommands::RecoverAgentHarborFsWedge => recover_agentharborfs_wedge().await,
+            SystemCommands::CheckMacosInstall {
+                app,
+                team_id,
+                json,
+                report,
+                textfile_dir,
+            } => {
+                check_macos_install::run(check_macos_install::Args {
+                    app,
+                    team_id,
+                    json,
+                    report,
+                    textfile_dir,
+                })
+                .await
+            }
         }
     }
 }
