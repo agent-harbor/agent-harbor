@@ -116,13 +116,13 @@ pass
 release_set() {
   local d="$1"
   mkdir -p "$d"
-  for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-cli_0.6.17-1_amd64.deb \
+  for f in agent-harbor_0.6.17-1_amd64.deb \
     agent-harbor-ai-tools_0.6.17-1_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb \
     agent-harbor-gui_0.6.17_amd64.deb \
     agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm \
     agent-harbor-gui-0.6.17.x86_64.rpm \
     agent-harbor_0.6.17-r1_x86_64.apk agent-harbor-fs_0.6.17-r1_x86_64.apk \
-    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-cli-0.6.17-1-x86_64.pkg.tar.zst; do
+    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-fs-0.6.17-1-x86_64.pkg.tar.zst; do
     : >"${d}/${f}"
   done
 }
@@ -431,8 +431,8 @@ run_helper() {
 }
 
 for pm in dpkg rpm pacman apk; do
+  # agent-harbor from all four (BPP-M2p: agent-harbor-cli is retired).
   pkg=agent-harbor
-  case "$pm" in pacman | apk) pkg=agent-harbor-cli ;; esac
   run_helper "$pm" "$pkg" || fail "${pm}: the helper refused a correct ${pkg} install"
   grep -q "ah --version: ah 0.6.17" "$log_file" || fail "${pm}: the helper did not run ah --version"
   grep -q "oq --version: oq 0.6.17" "$log_file" || fail "${pm}: the helper did not run oq --version"
@@ -489,19 +489,18 @@ for spec in "verify-apt-repo.sh|verify_installed_cli dpkg agent-harbor" \
   if grep -q 'VERSION_OUTPUT=.*ah --version' "$script"; then fail "${spec%%|*} still checks ah --version by itself"; fi
   pass
 done
-# The Arch and Alpine scripts install exactly the package they are given:
-# never both agent-harbor and agent-harbor-cli (they own the same files), and
-# no fallback from one to the other.
+# The Arch and Alpine scripts install exactly the package they are given, and
+# no fallback from one to another.
 for s in verify-arch-repo.sh verify-alpine-repo.sh; do
   script="${root}/scripts/${s}"
   "$script" --help >"$log_file" 2>&1 || fail "${s} --help failed"
   grep -q -- "--package" "$log_file" || fail "${s} --help does not document --package"
   if "$script" --package >"$log_file" 2>&1; then fail "${s} accepted --package without a value"; fi
-  if "$script" --package agent-harbor-cli "${work}/no-such-repo" >"$log_file" 2>&1; then
+  if "$script" --package agent-harbor "${work}/no-such-repo" >"$log_file" 2>&1; then
     fail "${s} accepted a missing repository directory"
   fi
   grep -q "does not exist" "$log_file" || fail "${s}: a missing repository was not named"
-  if grep -q "trying agent-harbor-cli" "$script"; then fail "${s} still falls back from agent-harbor to agent-harbor-cli"; fi
+  if grep -q "agent-harbor-cli" "$script"; then fail "${s} still names the retired agent-harbor-cli"; fi
   pass
 done
 
@@ -537,8 +536,8 @@ builds = {
 installs = {
     "apt": index("./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo", "APT install"),
     "yum": index("./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo", "YUM install"),
-    "arch": index("./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor-cli dist/arch-repo", "Arch install"),
-    "apk": index("./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor-cli dist/apk-repo", "Alpine install"),
+    "arch": index("./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo", "Arch install"),
+    "apk": index("./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo", "Alpine install"),
 }
 for k, v in installs.items():
     assert builds[k] < v < upload, f"{k}: the install must run after its repository is built and before the upload ({names})"
@@ -550,6 +549,16 @@ for k in ("arch", "apk"):
         f"{k}: the install step must say it trusts an unsigned repository until the 2026-11-12 signing issue is fixed"
     )
 PY
+pass
+
+# BPP-M2p: the release builds no agent-harbor-cli and no repository script
+# looks for it (specs/Packaging.md PKG-AREQ10).
+if grep -v '^ *#' "$workflow" | grep -q 'agent-harbor-cli\|bundle-[a-z]*-cli\b'; then
+  fail "release.yml still builds or installs agent-harbor-cli"
+fi
+for s in verify-apt-repo.sh verify-yum-repo.sh verify-arch-repo.sh verify-alpine-repo.sh; do
+  if grep -q "agent-harbor-cli" "${root}/scripts/${s}"; then fail "${s} still names agent-harbor-cli"; fi
+done
 pass
 
 printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, republish runs only the repository and Homebrew staging jobs, and the release installs from all four repositories and runs ah and oq from the installed package\n' "$checks"

@@ -456,7 +456,7 @@ jobs:
   # Job 5: The install script on each distribution (IS-M2)
   # ============================================================================
   # This branch's bundle, piped into each distribution container's own sh with
-  # --yes --variant agent-harbor-fs, against the production repositories; the
+  # --yes (it installs agent-harbor), against the production repositories; the
   # expected outcome per distribution is listed in the harness.
   test-distro:
     if: github.event_name != 'push'

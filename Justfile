@@ -724,10 +724,6 @@ clean:
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
 
-# Verify the Homebrew formula is syntactically valid.
-verify-homebrew-formula:
-    ./scripts/verify-homebrew-formula.sh
-
 # Install the git hooks: prek's shims, wrapped so that a commit or push made
 # outside the dev shell enters it first (scripts/install-git-hooks.sh). The
 # dev shell also runs the installer on entry.
@@ -4974,7 +4970,7 @@ test-install-script-distro-harness:
     @"{{root-dir}}/tests/install-script-distro-test/harness-test"
 
 # This branch's bundle piped into each distribution container's own sh
-# (--yes --variant agent-harbor-fs) against the production repositories, with
+# (--yes: it installs agent-harbor) against the production repositories, with
 # the outcome tests/install-script-distro-test/distro-test.sh expects per
 # distribution (nix-ci test-distro runs one distribution per job). Needs docker.
 #   just test-install-script-distro                 # every distribution
@@ -5009,8 +5005,7 @@ test-build-oq-from-cargo-lock:
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
 
-# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
-# package, installs the snapshot daemon's OpenRC service, and that the
+# Validate that the .apk of agent-harbor, and no other package, installs the snapshot daemon's OpenRC service, and that the
 # maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
 # AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
 # alpine container (needs docker).
@@ -5019,10 +5014,15 @@ test-nfpm-openrc-service:
 
 # Validate that every nFPM package with an install hook runs the same hook on
 # a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
-# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
-# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and its
+# components with the real pacman and apk in containers (needs docker).
 test-nfpm-upgrade-hooks:
     @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the CLI-only Homebrew formula is retired: only the cask is
+# packaged and staged, and nothing maintains a formula (BPP-M2p).
+test-homebrew-formula-retired:
+    @python3 "{{root-dir}}/tests/homebrew_formula_retired_test.py"
 
 # Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
 # install the same files with the same modes, and the same /usr/bin
@@ -5030,10 +5030,11 @@ test-nfpm-upgrade-hooks:
 test-nfpm-format-parity:
     @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
 
-# Validate that agent-harbor and agent-harbor-cli declare each other a
-# conflict in every format, with the file takeover from agent-harbor-fs
-# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
-# real apt, dnf, pacman and apk in containers (needs docker).
+# Validate the nFPM packages' relations and dependency tiers: three packages,
+# no shared path, the components at agent-harbor's own version, the Electron
+# libraries hard and the desktop stack soft (hard on Arch) (BPP-M2p).
+# AH_NFPM_RELATIONS_CONTAINER_TEST=1 also upgrades an earlier agent-harbor with
+# the real apt, dnf, pacman and apk in containers (needs docker).
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
 
@@ -5046,8 +5047,8 @@ test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
 # Refuse the nFPM packages in <dist> unless each is there in all four formats
-# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
-# PATH, pacman and apk upgrades run the activation, and (with
+# with identical files, no path is in two packages, agent-harbor carries the
+# Electron app and puts ah and oq on PATH, pacman and apk upgrades run the activation, and (with
 # --ah-channel=<channel>) the ah payload reports that build channel. release.yml
 # runs it on the packages it built (IS-M9).
 [positional-arguments]
@@ -7877,9 +7878,10 @@ run-loop-driver *args:
 # M13/M18: Linux Package Split and Naming
 # ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  AgentHarborFS filesystem components
-#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
-#   - agent-harbor:     Meta package with all components
+#   - agent-harbor-fs:       AgentHarborFS filesystem components
+#   - agent-harbor-ai-tools: codex, codex-acp, claude-code-acp
+#   - agent-harbor:          the CLI and the Electron app; depends on both
+#   (the CLI-only agent-harbor-cli is retired: BPP-M2p)
 #
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
@@ -7942,10 +7944,6 @@ bundle-deb:
 bundle-deb-fs:
     ./scripts/build-lightweight-packages.sh deb agent-harbor-fs
 
-# Build lightweight agent-harbor-cli .deb package
-bundle-deb-cli:
-    ./scripts/build-lightweight-packages.sh deb agent-harbor-cli
-
 # Build all lightweight .deb packages
 bundle-deb-all:
     ./scripts/build-lightweight-packages.sh deb all
@@ -7957,10 +7955,6 @@ bundle-rpm:
 # Build lightweight agent-harbor-fs .rpm package
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
-
-# Build lightweight agent-harbor-cli .rpm package
-bundle-rpm-cli:
-    ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
 
 # Build all lightweight .rpm packages
 bundle-rpm-all:
@@ -7974,10 +7968,6 @@ bundle-archlinux:
 bundle-archlinux-fs:
     ./scripts/build-lightweight-packages.sh archlinux agent-harbor-fs
 
-# Build lightweight agent-harbor-cli Arch Linux package
-bundle-archlinux-cli:
-    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-cli
-
 # Build all lightweight Arch Linux packages
 bundle-archlinux-all:
     ./scripts/build-lightweight-packages.sh archlinux all
@@ -7989,10 +7979,6 @@ bundle-apk:
 # Build lightweight agent-harbor-fs Alpine package
 bundle-apk-fs:
     ./scripts/build-lightweight-packages.sh apk agent-harbor-fs
-
-# Build lightweight agent-harbor-cli Alpine package
-bundle-apk-cli:
-    ./scripts/build-lightweight-packages.sh apk agent-harbor-cli
 
 # Build all lightweight Alpine packages
 bundle-apk-all:

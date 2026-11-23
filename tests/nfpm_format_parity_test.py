@@ -4,9 +4,9 @@
 
 """The four nFPM formats of each package install the same files (IS-M9, G3).
 
-specs/Packaging.md § "Package Components": "The `agent-harbor` and
-`agent-harbor-cli` nFPM packages (`.deb`, `.rpm`, `.pkg.tar.zst`, `.apk`)
-install `/usr/bin/oq` as the same stable launcher as `/usr/bin/ah`". Today
+specs/Packaging.md § "Package Components": "The `agent-harbor` nFPM package
+(`.deb`, `.rpm`, `.pkg.tar.zst`, `.apk`) installs `/usr/bin/oq` as the same
+stable launcher as `/usr/bin/ah`". Today
 that holds by construction, since each config has one `contents:` list and no
 override changes it; nothing checked it, so a future
 `overrides.<format>.contents` or packager setting could drop a link from one
@@ -53,9 +53,8 @@ from nfpm_packages import parity_problems as compare  # noqa: E402
 LAUNCHER = ROOT / "packaging/nfpm/launchers/agent-harbor-launcher"
 # The /usr/bin set each package installs (the parity draft's § 2 table).
 USR_BIN = {
-    "agent-harbor": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "agentharborfs-fuse",
-                     "agentharborfs-daemon"},
-    "agent-harbor-cli": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq"},
+    # AgentHarborFS's two links are agent-harbor-fs's alone (BPP-M2p).
+    "agent-harbor": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq"},
     "agent-harbor-fs": {"agentharborfs-fuse", "agentharborfs-daemon"},
     "agent-harbor-ai-tools": {"codex", "codex-acp", "claude-code-acp"},
 }

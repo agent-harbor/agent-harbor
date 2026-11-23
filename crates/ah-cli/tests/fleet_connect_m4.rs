@@ -428,7 +428,6 @@ const INSTALL_TIME_SCRIPTS: &[&str] = &[
     "packaging/nfpm/scripts/postinstall.sh",
     "packaging/nfpm/scripts/preremove.sh",
     "packaging/linux/postinstall.sh",
-    "packaging/homebrew/agent-harbor.rb",
     "packaging/homebrew/agent-harbor.rb.cask",
     "electron-app/build-resources/installer.nsh",
     "electron-app/build-resources/msiWinFsp.cjs",
@@ -437,7 +436,6 @@ const INSTALL_TIME_SCRIPTS: &[&str] = &[
 /// The nfpm manifests, which are what decide whether a script runs at all.
 const NFPM_MANIFESTS: &[&str] = &[
     "packaging/nfpm/agent-harbor.yaml",
-    "packaging/nfpm/agent-harbor-cli.yaml",
     "packaging/nfpm/agent-harbor-fs.yaml",
     "packaging/nfpm/agent-harbor-ai-tools.yaml",
 ];
@@ -847,12 +845,8 @@ fn test_package_postinstall_activates_no_resident_mode() {
             log.hint()
         );
     }
-    let formula = read_repo("packaging/homebrew/agent-harbor.rb");
-    assert!(
-        !formula.contains("service do") && !formula.contains("plist_options"),
-        "the Homebrew formula must not declare a service; {}",
-        log.hint()
-    );
+    // The CLI-only Homebrew formula is retired (BPP-M2p); the cask above is
+    // the one Homebrew package.
 
     // No nfpm package ships an enrollment-daemon unit at all, so there is
     // nothing for a postinstall to enable.

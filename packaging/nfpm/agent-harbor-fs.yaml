@@ -46,6 +46,26 @@ priority: 'optional'
 depends:
   - fuse3
 
+# These five files were also in agent-harbor before BPP-M2p, whose .deb
+# Replaced and whose .apk `replaces` agent-harbor-fs. agent-harbor now depends
+# on this package instead, so on an upgrade this package takes its files back:
+# the .deb Replaces and Breaks the earlier agent-harbor (Debian Policy § 7.6.1,
+# moving files between packages,
+# https://www.debian.org/doc/debian-policy/ch-relationships.html#s-replaces),
+# and the .apk `replaces` it (https://wiki.alpinelinux.org/wiki/Apk_spec).
+# RPM changes the files' owner within the one transaction, and pacman checks
+# file ownership against the packages left after it, so neither needs a
+# relation; nFPM would write `replaces:` as an RPM Obsoletes and an Arch
+# `replaces`, which would remove agent-harbor, so the relation is set per
+# packager (specs/Packaging.md § Linux Package Repositories).
+overrides:
+  deb:
+    replaces:
+      - agent-harbor (<< ${VERSION}-1)
+  apk:
+    replaces:
+      - agent-harbor
+
 # Package contents
 contents:
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
@@ -81,6 +101,11 @@ rpm:
 # DEB-specific settings
 deb:
   compression: xz
+  # With the Replaces above (see `overrides:`): an earlier agent-harbor that
+  # still carries these files is upgraded, not kept beside this package.
+  # nFPM takes `breaks` here, not in `overrides:`.
+  breaks:
+    - agent-harbor (<< ${VERSION}-1)
 
 # Arch Linux-specific settings
 archlinux:
