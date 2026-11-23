@@ -3700,10 +3700,13 @@ export class ApiClient {
 
   /**
    * Reads the state of each credential an Extension declares in the
-   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`):
-   * sealed, missing, ambiguous or unknown, with the OAuth expiry and the
-   * intersected egress hosts. Never carries a secret or token. A multi-tenant
-   * server, or one with no device vault, answers 404.
+   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`),
+   * the session's and then the executor's, each with its `role`: sealed,
+   * missing, ambiguous or unknown, with the OAuth expiry and the intersected
+   * egress hosts. The answer is returned as sent: an older server's entries
+   * carry no `role`, which a reader takes as `session`. Never carries a
+   * secret or token. A multi-tenant server, or one with no device vault,
+   * answers 404.
    *
    * @param name - The Extension name
    * @returns The declared credentials' states

@@ -10177,9 +10177,22 @@ export interface CredentialOAuthStatus {
   refreshTokenStored: boolean;
 }
 
-/** One `[[credentials]]` entry of the manifest and its vault state. */
+/**
+ * Who uses a declared credential: `session` for a `[[credentials]]` entry,
+ * `executor` for an `[[executor_credentials]]` entry, which only the server's
+ * executor of an approved call binds.
+ */
+export type DeclaredCredentialRole = 'session' | 'executor';
+
+/** One `[[credentials]]` or `[[executor_credentials]]` entry and its vault state. */
 export interface DeclaredCredentialStatus {
   name: string;
+  /**
+   * Always sent by a current server. A server from before it omits it and
+   * lists session credentials only, so a reader takes a missing `role` as
+   * `session` (`specs/REST-Service/API.md` §"Extensions", "Versioning").
+   */
+  role?: DeclaredCredentialRole;
   /** `api_key`, `oauth_subscription` or `bearer_token` */
   kind: string;
   state: DeclaredCredentialState;
@@ -10197,7 +10210,7 @@ export interface ExtensionCredentialStatusResponse {
   vault: CredentialVaultState;
   /** Why the vault is `locked` or `unreadable` */
   vaultProblem?: string;
-  /** Each declared credential, in manifest order */
+  /** The session credentials, then the executor credentials, each in manifest order */
   credentials: DeclaredCredentialStatus[];
 }
 
