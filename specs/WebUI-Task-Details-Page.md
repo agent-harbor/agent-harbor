@@ -1170,7 +1170,11 @@ indicators in the middle" / "No, I meant that they should be dropped".
   **TUI** (the terminal) and **RAW LLM** (the LLM traffic,
   [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
   and RAW LLM the card collapses to its bottom row; in TUI the terminal takes
-  the focus.
+  the focus. ☐ Amended (operator, 2026-11-23): the GUI choice is drawn
+  `[GUI [E]]`, with the current GUI style's initial in a nested, slightly
+  tinted box that opens the GUI style menu
+  ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control));
+  the box is never dropped when the card is squeezed.
 - **The central indicator group**, centered in the row, is chips with the
   WebUI's usual rounded chip border (amended, operator, 2026-11-19: "The
   money spend indicator should name the model outside of the popup as well I

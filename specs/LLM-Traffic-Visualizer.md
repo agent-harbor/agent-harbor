@@ -473,7 +473,7 @@ and the `/traffic/{id}` page, one component.
   - Every cell of a row selects it on click, the lane gutter included; rows
     show a pointer and a hover tint (the operator, 2026-11-21: "It's
     surprising that I cannot click on the rows within the list").
-  - The tabs, keyed `1`–`6`:
+  - The tabs, keyed `1`–`7`:
     1. **Turn** (the default) shows only what was added to the prompt
        since the previous request of the thread, then the response as
        chat blocks. A tool call links to the exchange carrying its result,
@@ -500,6 +500,12 @@ and the `/traffic/{id}` page, one component.
        thread, or with any exchange picked with "Compare with…". It is a
        structural diff over messages, with a text diff inside a changed
        block.
+    6. ☐ **Events** (key `7`; operator, 2026-11-23) lists the session
+       events between this exchange and the next of its thread, each with
+       its facts and its raw event as JSON. It is the only place the feed's
+       former details and raw-event steps are shown, and with no captured
+       traffic the view lists the events alone
+       ([Activity-Feed-Presentation.md → AFP-AREQ1](Activity-Feed-Presentation.md#afp-areq1-nothing-is-lost-everything-collapsed-or-hidden-can-be-expanded)).
   - The Terminal tab is gone: the TUI button is the live seek.
 - **LTV-AREQ5: Huge bodies never render eagerly.**
   - The list is virtualized past about 200 rows.
