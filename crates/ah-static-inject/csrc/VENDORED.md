@@ -170,7 +170,7 @@ NOT vendored (out of SBI-H1 scope, and/or not freestanding):
   vDSO-patch + atomic-window classifier + JIT-range primitives from the same
   emit block. Those pull in `<dlfcn.h>`/`<link.h>`/`<ucontext.h>`/`<sys/auxv.h>`
   and (for the INT3 path) `dlsym`/`dl_iterate_phdr`.
-- `codetracer-native-recorder`'s `program_syscall_scan.c` INT3 scanner (Apache-2.0):
+- A native-code recorder's `program_syscall_scan.c` INT3 scanner (Apache-2.0):
   it is heavily coupled to MCR recording internals (`ctRecordOsEvent`, Go FS-swap,
   sigaction-interception) AND depends on the `stackable_linux_*` primitives anyway,
   so it was NOT the cleanest wrap. See the SBI-H1 report for the full rationale.

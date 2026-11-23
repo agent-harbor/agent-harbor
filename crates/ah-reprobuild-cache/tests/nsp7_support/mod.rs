@@ -28,16 +28,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Progress of a long VM test, for the person watching it: stderr, which
-/// nextest shows with `--no-capture` and keeps with a failure. Tests have no
-/// logger to configure, so this is the one place they print.
-#[allow(clippy::disallowed_methods)]
-pub fn note(message: impl std::fmt::Display) {
-    eprintln!("{message}");
-}
+mod vm;
+pub use vm::*;
 
 /// The environment variable that turns the VM tests on.
 pub const GATE: &str = "AH_NSP7_VM_GATE";
@@ -50,13 +45,6 @@ pub const REMAINING: [&str; 2] = ["alpha", "beta"];
 pub const EXCLUDED: &str = "gamma";
 /// The tenant.
 pub const TENANT: &str = "acme";
-
-/// The plain base: Canonical's Ubuntu 24.04 cloud image, the base the AWS
-/// session image is built from (`tests/nsp10-session-guest/run.sh`).
-pub const BASE_IMAGE_URL: &str = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img";
-/// Its SHA-256.
-pub const BASE_IMAGE_SHA256: &str =
-    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94";
 
 /// Whether the VM tests run. They need `/dev/kvm`, QEMU, cloud-localds, Nix
 /// with a packaged `repro`, and must run outside Agent Harbor's command
@@ -90,21 +78,6 @@ pub fn marker(repo: &str) -> String {
 /// The output of `repo`'s build, relative to its checkout.
 pub fn output_of(repo: &str) -> String {
     format!("out/{repo}.o")
-}
-
-pub fn run(command: &mut Command, what: &str) -> String {
-    let output = command
-        .stdin(Stdio::null())
-        .reliable_output()
-        .unwrap_or_else(|e| panic!("{what}: {e}"));
-    assert!(
-        output.status.success(),
-        "{what} failed ({}):\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -426,64 +399,18 @@ impl Fixture {
 /// cloud image, no Agent Harbor and no starting-point layer, reached over
 /// SSH on a loopback port forwarded by QEMU's user-mode network.
 pub struct PlainVm {
-    pub dir: tempfile::TempDir,
-    child: Child,
+    pub process: VmProcess,
     pub target: SshTarget,
-}
-
-fn base_image() -> PathBuf {
-    if let Ok(path) = std::env::var("AH_NSP7_BASE_IMAGE") {
-        let path = PathBuf::from(path);
-        check_base_image(&path);
-        return path;
-    }
-    // Under the build's target directory: the test runner gives every run
-    // a fresh HOME-like cache, which would download the image each time.
-    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("nsp7");
-    std::fs::create_dir_all(&cache).expect("cache");
-    let image = cache.join("ubuntu-24.04-server-cloudimg-amd64.img");
-    if !image.is_file() {
-        let part = cache.join("download.part");
-        run(
-            Command::new("curl").args(["-fsSL", "-o"]).arg(&part).arg(BASE_IMAGE_URL),
-            "download the base image",
-        );
-        std::fs::rename(&part, &image).expect("rename");
-    }
-    check_base_image(&image);
-    image
-}
-
-fn check_base_image(path: &Path) {
-    let digest = ah_cache_algebra::digest::file_address(path).expect("read the base image");
-    assert_eq!(
-        digest,
-        format!("sha256:{BASE_IMAGE_SHA256}"),
-        "{} is not the pinned base image",
-        path.display()
-    );
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port")
-        .port()
 }
 
 impl PlainVm {
     /// Boot a fresh VM named `name` and wait for SSH and cloud-init.
     pub fn boot(name: &str) -> Self {
-        assert!(
-            std::fs::metadata("/dev/kvm").is_ok(),
-            "/dev/kvm is not usable on this host"
-        );
-        let base = base_image();
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("nsp7-vm-{name}-"))
+        let key_dir = tempfile::Builder::new()
+            .prefix(&format!("nsp7-key-{name}-"))
             .tempdir()
-            .expect("vm dir");
-        let key = dir.path().join("key");
+            .expect("key dir");
+        let key = key_dir.path().join("key");
         run(
             Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -491,70 +418,30 @@ impl PlainVm {
             "ssh-keygen",
         );
         let public = std::fs::read_to_string(key.with_extension("pub")).expect("pub");
-        std::fs::write(
-            dir.path().join("user-data"),
-            format!("#cloud-config\nssh_authorized_keys:\n  - {}\npackage_update: false\npackage_upgrade: false\n", public.trim()),
-        )
-        .expect("user-data");
-        std::fs::write(
-            dir.path().join("meta-data"),
-            format!("instance-id: nsp7-{name}\nlocal-hostname: nsp7-{name}\n"),
-        )
-        .expect("meta-data");
-        run(
-            Command::new("cloud-localds")
-                .arg(dir.path().join("seed.iso"))
-                .arg(dir.path().join("user-data"))
-                .arg(dir.path().join("meta-data")),
-            "cloud-localds",
-        );
-        let disk = dir.path().join("disk.qcow2");
-        run(
-            Command::new("qemu-img")
-                .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
-                .arg(&base)
-                .arg(&disk)
-                .arg("20G"),
-            "qemu-img create",
-        );
         let port = free_port();
-        let child = Command::new("qemu-system-x86_64")
-            .args([
-                "-enable-kvm",
-                "-cpu",
-                "host",
-                "-m",
-                "4096",
-                "-smp",
-                "4",
-                "-drive",
-            ])
-            .arg(format!("file={},if=virtio,format=qcow2", disk.display()))
-            .arg("-drive")
-            .arg(format!(
-                "file={},media=cdrom",
-                dir.path().join("seed.iso").display()
-            ))
-            .arg("-nic")
-            .arg(format!("user,hostfwd=tcp:127.0.0.1:{port}-:22"))
-            .args(["-display", "none", "-serial"])
-            .arg(format!("file:{}", dir.path().join("serial.log").display()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("qemu-system-x86_64");
+        let process = VmProcess::start(
+            name,
+            &format!(
+                "#cloud-config\nssh_authorized_keys:\n  - {}\npackage_update: false\npackage_upgrade: false\n",
+                public.trim()
+            ),
+            port,
+        );
+        // The key lives beside the VM's own files.
+        let kept = process.dir.path().join("key");
+        std::fs::rename(&key, &kept).expect("keep the key");
         let mut vm = Self {
             target: SshTarget {
                 declaration: TargetDeclaration::without_images(format!("local-vm/{name}")),
                 host: "127.0.0.1".to_string(),
                 port,
                 user: "ubuntu".to_string(),
-                key,
+                key: kept,
                 known_hosts: None,
+                host_key_alias: None,
+                session_account: None,
             },
-            dir,
-            child,
+            process,
         };
         let deadline = Instant::now() + Duration::from_secs(600);
         loop {
@@ -563,10 +450,10 @@ impl PlainVm {
                     break;
                 }
             }
-            if let Ok(Some(status)) = vm.child.try_wait() {
+            if let Some(status) = vm.process.exited() {
                 panic!(
                     "the VM exited before SSH came up ({status}); serial: {}",
-                    vm.dir.path().join("serial.log").display()
+                    vm.process.serial_log().display()
                 );
             }
             assert!(
@@ -636,10 +523,23 @@ impl PlainVm {
         workspace: &Path,
         repo: &str,
     ) -> (i32, String, Option<Value>) {
+        self.build_as(activate, workspace, repo, None)
+    }
+
+    /// [`Self::build`] as `user` (`runuser`), or as root with `None`. The
+    /// report and the log are written where the user can.
+    pub fn build_as(
+        &mut self,
+        activate: &str,
+        workspace: &Path,
+        repo: &str,
+        user: Option<&str>,
+    ) -> (i32, String, Option<Value>) {
         let report = format!("/var/tmp/nsp7-report-{repo}.json");
+        let runas = user.map(|u| format!("runuser -u '{u}' -- ")).unwrap_or_default();
         let script = format!(
-            "rm -f '{report}'\n\
-             env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c \
+            "rm -f '{report}' /var/tmp/nsp7-build-{repo}.log\n\
+             {runas}env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c \
              '. \"$0\" && cd \"$1\" && exec repro build --measure=trace,cache-evidence --write-report=\"$2\"' \
              '{activate}' '{dir}' '{report}' > /var/tmp/nsp7-build-{repo}.log 2>&1\n\
              echo \"status=$?\"\ncat /var/tmp/nsp7-build-{repo}.log\necho '-----REPORT-----'\ncat '{report}' 2>/dev/null || true\n",
@@ -654,14 +554,6 @@ impl PlainVm {
             .unwrap_or(-1);
         let report = serde_json::from_str(report.trim()).ok();
         (status, head.to_string(), report)
-    }
-}
-
-impl Drop for PlainVm {
-    fn drop(&mut self) {
-        // Our own child: QEMU started above.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

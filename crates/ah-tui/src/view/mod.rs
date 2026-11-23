@@ -89,6 +89,12 @@ pub struct TuiDependencies {
     /// `None` shows an error in the picker's place and keeps the Account rows
     /// at the default strategy.
     pub account_picker: Option<crate::view_model::account_picker::AccountPickerSource>,
+    /// What the daemon asks this dashboard to show (M11, AUL-AREQ2): the
+    /// targets of `agent-harbor://` links with `surface=tui`, from the
+    /// dashboard's registration as the user's primary dashboard. `None` for a
+    /// dashboard that is not registered.
+    pub open_targets:
+        Option<tokio::sync::mpsc::UnboundedReceiver<ah_core::dashboard_wire::OpenTarget>>,
 }
 pub mod account_popup; // The account popup (SVSB-AREQ7)
 pub mod activity_card; // ActivityCard trait for card type abstraction

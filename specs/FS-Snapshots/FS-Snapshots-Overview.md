@@ -130,6 +130,18 @@ Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
 when FSKit is unavailable.
 
+Two execution environments change what `auto` selects. Both were approved by
+Zahary Karadjov on 2026-11-21 (G6 v5, D7″ and D10).
+
+- Inside a devcontainer, a session's own workspace uses no provider unless
+  fs-snapshots are requested, and the branch commands use AgentHarborFS over
+  interpose, which every devcontainer runs
+  ([CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](../CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer)).
+- In a VM guest built from an Agent Harbor image, `auto` uses the guest OS's
+  configured provider (Btrfs or ZFS on Linux, AgentHarborFS over WinFsp or
+  FSKit on Windows and macOS), which the image guarantees
+  ([CLI-FS-Snapshot-Provider-Selection.md § Inside a VM guest](../CLI-FS-Snapshot-Provider-Selection.md#inside-a-vm-guest)).
+
 ## Build-Cache Warmth in Isolated Branches
 
 A core objective (above) is that an isolated branch builds **as warm as the host
@@ -346,7 +358,11 @@ Auto detection evaluates all available providers and picks the highest‑scoring
 3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
    fallback) and Windows (WinFsp). It scores as preferred when its host can
    be brought up for the path, and below Git otherwise. Interpose mode is
-   experimental on all three, and is considered only when named.
+   experimental on all three, and on a host and in a VM guest it is
+   considered only when named. In a devcontainer it is the provider of the
+   branch commands
+   ([CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](../CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer)).
+   <!-- Amended by D7″; approved by Zahary Karadjov, 2026-11-21 (G6 v5). -->
 4. Git‑based snapshots: supports Worktree and In‑Place; does not support Cow‑Overlay. When Cow‑Overlay is requested and only Git is available, the orchestrator SHALL either select AgentHarborFS (if available) or fall back to Worktree with a diagnostic.
 
 Working‑copy compatibility:
@@ -650,6 +666,20 @@ running a test selects it itself:
 
 `scripts/check_test_daemon_selection.py` (the `verify-test-daemon-selection`
 hook) fails when a dev environment sets it or a test entry point does not.
+
+**A missing production daemon is reported, never replaced by the test daemon**
+(operator decision, 2026-11-23,
+[issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
+When a workspace needs the privileged snapshots daemon and its ping fails, `ah`
+does not look for or run `scripts/start-ah-fs-snapshots-daemon.sh` (the
+checkout's test-daemon script), outside the test harness and whatever
+`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART` says. It fails the launch with a message that
+names the missing production daemon, the socket it tried and how to enable the
+`ah-fs-snapshots-daemon` system service. The test harness keeps starting its own
+test daemon through the test entry points above. A host whose daemon is down (for
+example after a reboot) therefore refuses snapshot-backed launches until the
+daemon is started, instead of silently working on a daemon that allows only the
+test dataset.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):

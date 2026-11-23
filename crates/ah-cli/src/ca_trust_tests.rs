@@ -258,3 +258,93 @@ async fn platform_entitlement_lookup_trusts_the_catalog_ca() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// The retired `AH_INSECURE_TLS` toggle (operator decision D, 2026-11-21).
+//
+// The enrollment-pool HTTP client and the agent host session stream used to
+// turn certificate verification off entirely when `AH_INSECURE_TLS` was set.
+// Trust for an internal or self-signed hub goes ONLY through the server's
+// `ca_cert_file` now. These tests keep the variable set in the process
+// environment and assert that an untrusted certificate is still refused, while
+// the registered CA still works (a real HTTPS server behind a throwaway CA, no
+// mock). Without the removal the first assertion fails.
+// ---------------------------------------------------------------------------
+
+use ah_rest_client::trust::test_tls::TestTlsServer;
+use std::sync::atomic::Ordering;
+
+/// Sets `AH_INSECURE_TLS=1` for the scope of a test and restores the previous
+/// state. The environment is process-wide, so the guard also holds a lock that
+/// serialises the tests using it.
+struct InsecureTlsEnv {
+    previous: Option<std::ffi::OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl InsecureTlsEnv {
+    async fn set() -> Self {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let lock = LOCK.lock().await;
+        let previous = std::env::var_os("AH_INSECURE_TLS");
+        std::env::set_var("AH_INSECURE_TLS", "1");
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for InsecureTlsEnv {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("AH_INSECURE_TLS", value),
+            None => std::env::remove_var("AH_INSECURE_TLS"),
+        }
+    }
+}
+
+/// With `AH_INSECURE_TLS=1` set, `call` must still be refused by a server whose
+/// CA is not registered and must succeed once the CA is.
+async fn assert_insecure_env_does_not_bypass_verification<F, Fut>(call: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _env = InsecureTlsEnv::set().await;
+    let server = TestTlsServer::start("{}").await;
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    call(server.url.clone()).await;
+    assert_eq!(
+        server.handshakes.load(Ordering::SeqCst),
+        0,
+        "AH_INSECURE_TLS must not make the client accept an untrusted certificate"
+    );
+
+    server.register_catalog_ca(dir.path(), "hub");
+    call(server.url.clone()).await;
+    assert!(
+        server.handshakes.load(Ordering::SeqCst) >= 1,
+        "the server's ca_cert_file must still make the connection succeed"
+    );
+}
+
+#[tokio::test]
+async fn host_sse_session_events_ignore_ah_insecure_tls() {
+    assert_insecure_env_does_not_bypass_verification(|url| async move {
+        let _ = crate::agent::start::render_host_sse_session_events(&url, "session-1").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enrollment_http_client_ignores_ah_insecure_tls() {
+    assert_insecure_env_does_not_bypass_verification(|url| async move {
+        let client =
+            crate::server::enrollment_pool::production_connector::enrollment_http_client(&url)
+                .unwrap();
+        let _ = client.get(&url).send().await;
+    })
+    .await;
+}

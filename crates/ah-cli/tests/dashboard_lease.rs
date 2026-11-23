@@ -15,7 +15,8 @@
 //! The restart case stops the listener and every connection, then serves a
 //! **new** registry on the same socket path, which is what a daemon restart
 //! looks like to a dashboard. It waits for the lease's renewal interval
-//! (3 s), so this file takes a few seconds.
+//! (3 s), so this file takes a few seconds. The delivery case checks that a
+//! target `open_on_primary` sends arrives on the dashboard's target channel.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::path::{Path, PathBuf};
@@ -128,4 +129,85 @@ async fn a_claiming_dashboard_is_primary_and_registers_again_after_a_daemon_rest
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// M11 land 2: what `ah tui open` sends reaches the primary dashboard's target
+/// channel, validated, and replies on the same connection keep working.
+#[tokio::test]
+async fn a_target_sent_by_the_handler_reaches_the_primary_dashboards_channel() {
+    use ah_core::dashboard_wire::{OpenOutcome, OpenTarget};
+    let dir = tempfile::tempdir().expect("a socket directory");
+    let socket = dir.path().join("control.sock");
+    let _daemon = start_daemon(socket.clone());
+    let lease = ah_cli::dashboard_lease::register(&socket, DashboardSessionKind::LocalGui, true)
+        .await
+        .expect("the dashboard registers");
+    let mut targets = lease.take_targets().expect("the target channel");
+    assert!(
+        lease.take_targets().is_none(),
+        "the channel is handed out once"
+    );
+
+    let shared = OpenTarget::Shared {
+        session_id: "s-1".into(),
+        share_token: "tok.en".into(),
+        host: Some("https://ah.example.com".into()),
+    };
+    for target in [
+        OpenTarget::Task {
+            task_id: "01JTASK".into(),
+        },
+        shared.clone(),
+    ] {
+        match ah_cli::dashboard_lease::open_on_primary(&socket, target.clone())
+            .await
+            .expect("the daemon answers")
+        {
+            OpenOutcome::Delivered { dashboard } => assert_eq!(dashboard.id, lease.current().id),
+            OpenOutcome::NoPrimary => panic!("the dashboard is primary"),
+        }
+        let received = tokio::time::timeout(Duration::from_secs(5), targets.recv())
+            .await
+            .expect("a target within 5 s")
+            .expect("the channel is open");
+        assert_eq!(received, target);
+    }
+
+    // An invalid target is refused at the sender, before the daemon.
+    let refused = ah_cli::dashboard_lease::open_on_primary(
+        &socket,
+        OpenTarget::Task {
+            task_id: "../etc".into(),
+        },
+    )
+    .await;
+    assert!(refused.is_err());
+
+    // The lease still renews over the connection the pushes arrived on: after
+    // two renewal intervals the dashboard is still the primary, under the
+    // same id.
+    let id = lease.current().id;
+    tokio::time::sleep(Duration::from_millis(
+        2 * ah_core::dashboard_wire::LEASE_RENEW_INTERVAL_MS + 500,
+    ))
+    .await;
+    assert_eq!(primary(&socket).await.map(|p| p.id), Some(id.clone()));
+    assert_eq!(lease.current().id, id, "no re-registration was needed");
+}
+
+/// No daemon means no dashboard: the handler is told there is none, and no
+/// daemon is started to find that out.
+#[tokio::test]
+async fn with_no_daemon_the_handler_hears_no_primary() {
+    use ah_core::dashboard_wire::{OpenOutcome, OpenTarget};
+    let dir = tempfile::tempdir().expect("a directory");
+    let outcome = ah_cli::dashboard_lease::open_on_primary(
+        &dir.path().join("absent.sock"),
+        OpenTarget::Portal {
+            page: "account-limits".into(),
+        },
+    )
+    .await
+    .expect("an absent daemon is not an error");
+    assert_eq!(outcome, OpenOutcome::NoPrimary);
 }

@@ -54,6 +54,26 @@ export const STRIPE_FINANCE: ConnectorCatalogExtension = {
     option: 'access_mode',
     values: ['read-only', 'write-gated'],
   },
+  credentials: [
+    {
+      name: 'stripe-restricted-key',
+      service: 'stripe',
+      kind: 'api_key',
+      scopes: ['balance:read', 'invoices:read'],
+      addCommand:
+        'ah credentials add --service stripe --credential stripe-restricted-key --kind api_key',
+    },
+  ],
+  executorCredentials: [
+    {
+      name: 'stripe-write-key',
+      service: 'stripe',
+      kind: 'api_key',
+      scopes: ['refunds:write'],
+      addCommand:
+        'ah credentials add --service stripe --credential stripe-write-key --kind api_key',
+    },
+  ],
 };
 
 export const MERCURY_BREX: ConnectorCatalogExtension = {
@@ -102,6 +122,26 @@ export const HUBSPOT_CRM: ConnectorCatalogExtension = {
     option: 'access_mode',
     values: ['read-only', 'write-gated'],
   },
+  credentials: [
+    {
+      name: 'hubspot-oauth',
+      service: 'hubspot',
+      kind: 'oauth_subscription',
+      scopes: ['crm.objects.deals.read'],
+      addCommand:
+        'ah credentials add --service hubspot --credential hubspot-oauth --kind oauth_subscription --client-id <ID>',
+    },
+  ],
+  executorCredentials: [
+    {
+      name: 'hubspot-write-oauth',
+      service: 'hubspot',
+      kind: 'oauth_subscription',
+      scopes: ['crm.objects.deals.write'],
+      addCommand:
+        'ah credentials add --service hubspot --credential hubspot-write-oauth --kind oauth_subscription --client-id <ID>',
+    },
+  ],
 };
 
 export const DOCUSIGN_PANDADOC: ConnectorCatalogExtension = {
@@ -121,6 +161,24 @@ export const DOCUSIGN_PANDADOC: ConnectorCatalogExtension = {
     forbiddenTools: ['pandadoc.documents.delete'],
   },
   accessMode: { default: 'read-only', values: ['read-only'] },
+  credentials: [
+    {
+      name: 'docusign-oauth',
+      service: 'docusign',
+      kind: 'oauth_subscription',
+      scopes: ['signature'],
+      addCommand:
+        'ah credentials add --service docusign --credential docusign-oauth --kind oauth_subscription --client-id <ID>',
+    },
+    {
+      name: 'pandadoc-token',
+      service: 'pandadoc',
+      kind: 'bearer_token',
+      scopes: ['read'],
+      addCommand:
+        'ah credentials add --service pandadoc --credential pandadoc-token --kind bearer_token',
+    },
+  ],
 };
 
 export const NOTION_KNOWLEDGE: ConnectorCatalogExtension = {
@@ -140,6 +198,56 @@ export const NOTION_KNOWLEDGE: ConnectorCatalogExtension = {
     forbiddenTools: [],
   },
   accessMode: { default: 'read-only', values: ['read-only'] },
+  credentials: [
+    {
+      name: 'notion-token',
+      service: 'notion',
+      kind: 'bearer_token',
+      scopes: ['read_content'],
+      addCommand:
+        'ah credentials add --service notion --credential notion-token --kind bearer_token',
+    },
+  ],
+};
+
+/**
+ * QuickBooks under operator option 4: no session credential, one executor
+ * sign-in (`qbo-write-oauth`), which the credential status does not report.
+ */
+export const QUICKBOOKS_ACCOUNTING: ConnectorCatalogExtension = {
+  name: 'quickbooks-accounting',
+  title: 'QuickBooks Accounting Connector',
+  version: '1.0.0',
+  description: 'QuickBooks reads and journal entries, each run only once approved.',
+  categories: ['saas-connector'],
+  source: 'built-in',
+  dependsOn: [],
+  connectorPolicy: {
+    department: 'finance',
+    allowedEgressHosts: ['quickbooks.api.intuit.com'],
+    shieldPatterns: ['tax_id_ein_ssn'],
+    readOnlyTools: [],
+    writeGatedTools: [
+      {
+        tool: 'quickbooks.journal_entries.create',
+        approvalCategory: 'spend.approve',
+        amountField: '$.total_usd',
+        artifactDir: 'departments/finance/outbox/journal-entries',
+      },
+    ],
+    forbiddenTools: ['*'],
+  },
+  accessMode: { default: 'write-gated', values: ['write-gated'] },
+  executorCredentials: [
+    {
+      name: 'qbo-write-oauth',
+      service: 'quickbooks',
+      kind: 'oauth_subscription',
+      scopes: ['com.intuit.quickbooks.accounting'],
+      addCommand:
+        'ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>',
+    },
+  ],
 };
 
 /** An installed connector of a department the spec names no group for. */
@@ -177,6 +285,7 @@ export const CONNECTORS: ConnectorCatalogResponse = {
     HUBSPOT_CRM,
     MERCURY_BREX,
     NOTION_KNOWLEDGE,
+    QUICKBOOKS_ACCOUNTING,
     STRIPE_FINANCE,
   ],
   problems: [],
@@ -338,6 +447,8 @@ export const CREDENTIAL_STATUSES: Record<string, ExtensionCredentialStatusRespon
   'hubspot-crm': HUBSPOT_EXPIRED,
   'docusign-pandadoc-legal': DOCUSIGN_NEEDS_SETUP,
   'mercury-brex-treasury': { name: 'mercury-brex-treasury', vault: 'readable', credentials: [] },
+  // Option 4: the status covers session credentials only, so it lists none.
+  'quickbooks-accounting': { name: 'quickbooks-accounting', vault: 'readable', credentials: [] },
   'notion-knowledge': {
     name: 'notion-knowledge',
     vault: 'locked',

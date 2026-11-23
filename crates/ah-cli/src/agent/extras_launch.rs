@@ -4628,6 +4628,301 @@ command = "/usr/bin/tool"
         assert!(!file.exists(), "the placeholder file is torn down");
     }
 
+    /// Department SaaS Connectors M4, operator option 4 (2026-11-21;
+    /// `specs/Department-SaaS-Connectors.md` § "QuickBooks gives the session
+    /// no credential"): a launch with the built-in `quickbooks-accounting`,
+    /// exactly as `ah-lib` packages it, gives the session no QuickBooks
+    /// credential. The connector is not a credentialed one, nothing is bound
+    /// for it (no binding spec, and the session's broker is not started, so
+    /// no vault is opened: the vault directory does not even exist), and the
+    /// launch, with no broker at all, materializes it with no
+    /// `QUICKBOOKS_ACCESS_TOKEN`, no `ah_broker_ref:quickbooks:…` placeholder
+    /// and no injected secret anywhere: not in the agent's environment, the
+    /// connector server's, the MCP configuration or any file written. Its
+    /// gateway-wrapped server runs `quickbooks --mode write-gated`, the mode
+    /// in which every tool is held.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn the_builtin_quickbooks_connector_launches_with_no_credential() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        std::env::remove_var("QUICKBOOKS_ACCESS_TOKEN");
+        // The packaged manifest and the README it names (the payload loader
+        // reads every file a manifest declares; the skill is a stub).
+        let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ah-lib/extensions/quickbooks-accounting");
+        let manifest_text = std::fs::read_to_string(packaged.join("extension.toml"))
+            .expect("the packaged manifest");
+        let extras = temp.path().join("extras");
+        std::fs::create_dir_all(&extras).unwrap();
+        let mut store = TempStore::new(extras.clone());
+        store.add("quickbooks-accounting", &manifest_text);
+        std::fs::copy(
+            packaged.join("README.md"),
+            extras.join("quickbooks-accounting").join("README.md"),
+        )
+        .expect("the packaged README");
+        let resolved = resolve_launch_extras(
+            &[(Scope::User, v(&["quickbooks-accounting"]))],
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+        )
+        .expect("the packaged connector resolves");
+        let manifest = &resolved[0].extra.manifest;
+
+        assert!(
+            manifest.credentials.is_empty(),
+            "the packaged connector declares no session credential: {:?}",
+            manifest.credentials
+        );
+        assert!(!is_credentialed_connector(manifest));
+        assert!(!launch_needs_vault(&resolved));
+        assert_eq!(
+            crate::credentials::service_credentials::broker_bridge::connector_binding_specs([
+                manifest
+            ])
+            .expect("specs"),
+            vec![],
+            "the session's broker has nothing to bind for QuickBooks"
+        );
+        let home = temp.path().join("home");
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let ca_dir = crate::agent::connector_broker_launch::broker_ca_dir(&home);
+        let broker = m7d_start_broker(
+            &resolved,
+            &temp.path().join("no-vault-here"),
+            &ca_dir,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .expect("nothing to bind is no refusal");
+        assert!(broker.is_none(), "no broker runs for QuickBooks");
+
+        let mut config = AgentLaunchConfig::new(&home);
+        let materialized = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            Some("session-option-4"),
+            None,
+            |config| inject_credentials_with(&resolved, config, None),
+        )
+        .expect("a connector with no session credential launches without a broker");
+        assert!(materialized.injected_secrets.is_empty());
+        assert!(
+            config.env_vars.iter().all(|(key, _)| key != "QUICKBOOKS_ACCESS_TOKEN"),
+            "{:?}",
+            config.env_vars
+        );
+        let server = materialized
+            .outcome
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "quickbooks")
+            .expect("the connector's server");
+        let server_env = server.env.clone().unwrap_or_default();
+        assert!(
+            !server_env.contains_key("QUICKBOOKS_ACCESS_TOKEN"),
+            "{server_env:?}"
+        );
+        for key in CONNECTOR_PROXY_ENV_VARS {
+            assert!(!server_env.contains_key(key), "no broker proxy: {key}");
+        }
+        let args = server.args.clone().unwrap_or_default();
+        assert!(
+            args.ends_with(&[
+                "quickbooks".to_string(),
+                "--mode".into(),
+                "write-gated".into()
+            ]),
+            "{args:?}"
+        );
+        let launch = format!(
+            "{:?} {:?} {:?}",
+            config.env_vars, config.mcp_servers, materialized.outcome.mcp_servers
+        );
+        let written: Vec<String> = m7d_files(&home)
+            .into_iter()
+            .chain(m7d_files(&root))
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect();
+        for needle in [
+            "ah_broker_ref:quickbooks",
+            "qbo-oauth",
+            "qbo-write-oauth",
+            "QUICKBOOKS_ACCESS_TOKEN",
+        ] {
+            assert!(!launch.contains(needle), "{needle} in the launch: {launch}");
+            assert!(
+                written.iter().all(|text| !text.contains(needle)),
+                "{needle} in a written file"
+            );
+        }
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        guard.teardown_now();
+    }
+
+    /// Department SaaS Connectors M5, operator option 2 on the WordPress.com
+    /// question (2026-11-23; `specs/Department-SaaS-Connectors.md` §
+    /// "WordPress.com gives the session no credential"): a launch with the
+    /// built-in `cms-social-publisher`, exactly as `ah-lib` packages it, gives
+    /// the session no WordPress.com credential, while Webflow, X and LinkedIn
+    /// keep theirs. The session's broker is asked to bind exactly the three
+    /// read credentials and nothing under `wordpress-com`, so it has nothing
+    /// it could substitute in a request to `public-api.wordpress.com`; the
+    /// launch materializes `ah_broker_ref:` placeholders for those three and
+    /// no `WORDPRESS_COM_ACCESS_TOKEN`, no `ah_broker_ref:wordpress-com:…`
+    /// placeholder and no WordPress.com credential name anywhere: not in the
+    /// agent's environment, the connector server's, the MCP configuration or
+    /// any file written. The broker access here is a value, not a running
+    /// broker: what is asserted is what the launch configuration carries,
+    /// and the binding specs are what the running broker would load.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn the_builtin_cms_social_connector_launches_with_no_wordpress_credential() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        std::env::remove_var("WORDPRESS_COM_ACCESS_TOKEN");
+        let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ah-lib/extensions/cms-social-publisher");
+        let manifest_text = std::fs::read_to_string(packaged.join("extension.toml"))
+            .expect("the packaged manifest");
+        let extras = temp.path().join("extras");
+        std::fs::create_dir_all(&extras).unwrap();
+        let mut store = TempStore::new(extras.clone());
+        store.add("cms-social-publisher", &manifest_text);
+        std::fs::copy(
+            packaged.join("README.md"),
+            extras.join("cms-social-publisher").join("README.md"),
+        )
+        .expect("the packaged README");
+        let resolved = resolve_launch_extras(
+            &[(Scope::User, v(&["cms-social-publisher"]))],
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+        )
+        .expect("the packaged connector resolves");
+        let manifest = &resolved[0].extra.manifest;
+        assert!(
+            is_credentialed_connector(manifest),
+            "Webflow, X and LinkedIn"
+        );
+
+        let specs =
+            crate::credentials::service_credentials::broker_bridge::connector_binding_specs([
+                manifest,
+            ])
+            .expect("specs");
+        let bound: Vec<(&str, &str)> = specs
+            .iter()
+            .map(|spec| (spec.service.as_str(), spec.credential.as_str()))
+            .collect();
+        assert_eq!(
+            bound,
+            [
+                ("webflow", "webflow-site-token"),
+                ("x", "x-oauth"),
+                ("linkedin", "linkedin-oauth"),
+            ],
+            "the session's broker binds nothing for WordPress.com"
+        );
+
+        let home = temp.path().join("home");
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let access = ConnectorBrokerAccess {
+            proxy_url: "http://ah-session:m5-proxy-secret@127.0.0.1:9".into(),
+            ca_file: home.join(".ah-broker/ca.pem"),
+        };
+        let mut config = AgentLaunchConfig::new(&home);
+        let materialized = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            Some("session-option-2"),
+            Some(&access),
+            |config| inject_credentials_with(&resolved, config, None),
+        )
+        .expect("the brokered connector launches");
+
+        let env =
+            |key: &str| config.env_vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        for (variable, placeholder) in [
+            (
+                "WEBFLOW_API_TOKEN",
+                "ah_broker_ref:webflow:webflow-site-token",
+            ),
+            ("X_ACCESS_TOKEN", "ah_broker_ref:x:x-oauth"),
+            (
+                "LINKEDIN_ACCESS_TOKEN",
+                "ah_broker_ref:linkedin:linkedin-oauth",
+            ),
+        ] {
+            assert_eq!(env(variable).as_deref(), Some(placeholder), "{variable}");
+        }
+        assert_eq!(env("WORDPRESS_COM_ACCESS_TOKEN"), None);
+        let server = materialized
+            .outcome
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "cms-social")
+            .expect("the connector's server");
+        let server_env = server.env.clone().unwrap_or_default();
+        assert!(
+            !server_env.contains_key("WORDPRESS_COM_ACCESS_TOKEN"),
+            "{:?}",
+            server_env.keys().collect::<Vec<_>>()
+        );
+        let launch = format!(
+            "{:?} {:?} {:?}",
+            config.env_vars, config.mcp_servers, materialized.outcome.mcp_servers
+        );
+        let written: Vec<String> = m7d_files(&home)
+            .into_iter()
+            .chain(m7d_files(&root))
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect();
+        for needle in [
+            "ah_broker_ref:wordpress-com",
+            "wordpress-com-oauth",
+            "wordpress-com-write-oauth",
+            "WORDPRESS_COM_ACCESS_TOKEN",
+        ] {
+            assert!(!launch.contains(needle), "{needle} in the launch: {launch}");
+            assert!(
+                written.iter().all(|text| !text.contains(needle)),
+                "{needle} in a written file"
+            );
+        }
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        guard.teardown_now();
+    }
+
     /// The sealed bytes of the `brokered_stripe_manifest` credential `name`.
     #[cfg(unix)]
     fn secret_bytes(name: &str) -> Vec<u8> {

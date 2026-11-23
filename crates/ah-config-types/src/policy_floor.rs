@@ -889,6 +889,27 @@ security_critical_keys! {
         // absent floor: empty (no account is minted unattended).
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[credentials.passkey-import] enabled` — whether the operator may import
+    /// passkeys into the vault (`specs/Passkey-Credential-Importer.md` § Policy;
+    /// PCI-M1). Trusted scopes only: the spec says only the operator's personal
+    /// configuration enables it and a project configuration cannot turn it on
+    /// for a user who did not, so a repository's value is ignored either way.
+    CredentialsPasskeyImportEnabled => "credentials.passkey-import.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the reader's default is `false` (the importer is off).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.passkey-unattended] <provider>` — whether the vault-backed
+    /// authenticator may sign an unattended login for one provider
+    /// (`specs/Passkey-Credential-Importer.md` § Policy, decision 5). The
+    /// provider token is a template (`*`): [`classify_key`] maps every
+    /// `credentials.passkey-unattended.<provider>` spelling onto this key.
+    /// Trusted scopes only, like the importer key.
+    CredentialsPasskeyUnattended => "credentials.passkey-unattended.*",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the reader's default is `false` for every provider.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[credentials.crypto] memory-kib` — the Argon2id memory cost of a written
     /// encrypted key. A lower-trust scope may only raise it.
     CredentialsCryptoMemoryKib => "credentials.crypto.memory-kib",
@@ -1532,6 +1553,16 @@ pub fn account_policy_key(dotted: &str) -> Option<SecurityCriticalKey> {
     })
 }
 
+/// The templated passkey key a concrete dotted path names
+/// (`credentials.passkey-unattended.chatgpt`), if any. The provider token is
+/// the one segment after the table; it is not empty and holds no further `.`.
+pub fn passkey_unattended_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    dotted
+        .strip_prefix("credentials.passkey-unattended.")
+        .filter(|provider| !provider.is_empty() && !provider.contains('.'))
+        .map(|_| SecurityCriticalKey::CredentialsPasskeyUnattended)
+}
+
 /// Scope tags of the **repository and workspace** configuration layers: the
 /// in-tree `.agents/config.toml` and `config.user.toml`, the workspace file,
 /// and the database repository and workspace layers (`config_core::Scope`'s
@@ -1706,6 +1737,7 @@ pub fn classify_key(dotted: &str) -> KeyClass {
     match SecurityCriticalKey::from_dotted(dotted)
         .or_else(|| data_source_key(dotted))
         .or_else(|| account_policy_key(dotted))
+        .or_else(|| passkey_unattended_key(dotted))
     {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
@@ -2856,12 +2888,35 @@ mod tests {
         // tenant_id, dataset, four content switches, hash_account_names —
         // OpenTelemetry-Observability-Export M6) and 5 credentials registry
         // keys (storage-path, minting.on-demand-accounts and the three
-        // crypto costs — decided 2026-11-16 on the 2026-10-27 issue).
+        // crypto costs — decided 2026-11-16 on the 2026-10-27 issue) and 2
+        // passkey keys (passkey-import.enabled and the templated
+        // passkey-unattended.<provider> — Passkey-Credential-Importer PCI-M1).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2 + 17 + 5,
-            94
+            10 + 3
+                + 5
+                + 1
+                + 2
+                + 3
+                + 1
+                + 3
+                + 1
+                + 5
+                + 9
+                + 4
+                + 2
+                + 4
+                + 2
+                + 5
+                + 3
+                + 5
+                + 2
+                + 2
+                + 17
+                + 5
+                + 2,
+            96
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 94);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 96);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3579,6 +3634,14 @@ mod tests {
             (K::CredentialsStoragePath, AbsentFloor::LowerScopeStands),
             (
                 K::CredentialsMintingOnDemandAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsPasskeyImportEnabled,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::CredentialsPasskeyUnattended,
                 AbsentFloor::LowerScopeStands,
             ),
             // Raise-only costs: the default cost is the floor.

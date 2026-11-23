@@ -66,8 +66,10 @@ fn suite(factory: &dyn ah_cache_algebra::conformance::BackendFactory) -> Conform
 
 /// The broken backends (order-dependent `combine`; a `contract` that keeps
 /// the excluded repository's cache; an identity that omits the
-/// configuration; an `export` that includes artifacts not asked for) each fail
-/// with the name of their own violated law, and the correct reference
+/// configuration; an `export` that includes artifacts not asked for; a cut
+/// to `paths` that keeps every directory; an `inspect` that skips the
+/// digest; an `export` that answers `delivery` with a plain bundle) each
+/// fail with the name of their own violated law, and the correct reference
 /// backends pass the same suite.
 /// @tag nsp2
 /// @tag cache-algebra
@@ -83,8 +85,9 @@ fn test_conformance_suite_rejects_broken_backends() {
     );
     assert_eq!(
         correct.checks.len(),
-        checks::for_mode(CacheMode::Composable).len()
+        checks::expected(CacheMode::Composable, SCHEMA_VERSION, true).len()
     );
+    assert_eq!(correct.checks.len(), 19, "every law of revision 3");
     let whole = suite(&InProcessFactory(|store: &Path| {
         StoreBackend::whole_workspace(store, Box::new(SyntheticBuilder))
     }));
@@ -127,8 +130,9 @@ fn test_conformance_suite_rejects_broken_backends() {
     // breaks the laws that depend on telling two configurations apart, as a
     // consequence of the one rule it changes.
     // The contraction law's content scan transports the artifact, so with
-    // the export fault it is reported as not run (its identity part passed).
-    let expected: [(Fault, &[&str], &[&str]); 4] = [
+    // the export fault it is reported as not run (its identity part passed),
+    // as is the content scan of a cut to paths.
+    let expected: [(Fault, &[&str], &[&str]); 7] = [
         (
             Fault::OrderDependentCombine,
             &[checks::COMBINE_ORDER_INDEPENDENT],
@@ -151,7 +155,21 @@ fn test_conformance_suite_rejects_broken_backends() {
         (
             Fault::ExportIncludesUnrequested,
             &[checks::EXPORT_EXACT],
-            &[checks::CONTRACT_EQUALS_PRODUCE],
+            &[
+                checks::CONTRACT_EQUALS_PRODUCE,
+                checks::CONTRACT_PATHS_CONTENT,
+            ],
+        ),
+        (
+            Fault::PathsCutKeepsEverything,
+            &[checks::CONTRACT_PATHS_CONTENT],
+            &[],
+        ),
+        (Fault::InspectSkipsDigest, &[checks::INSPECT_VERIFIES], &[]),
+        (
+            Fault::DeliveryAnswersPlainBundle,
+            &[checks::EXPORT_DELIVERY],
+            &[],
         ),
     ];
     for (fault, laws, dependents) in expected {

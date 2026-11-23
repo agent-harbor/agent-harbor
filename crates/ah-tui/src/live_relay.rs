@@ -18,7 +18,9 @@
 //! [`relay_notice`] turns the two queues (keys held for the agent, frames
 //! held for the terminal) into the footer text, and a watchdog thread paints
 //! "relay stalled Ns" over the footer itself when the loop misses its
-//! heartbeat, since a stalled loop cannot draw.
+//! heartbeat, since a stalled loop cannot draw. The watchdog also logs the
+//! stall once when it starts (`live_relay_stalled`) and once when the loop
+//! recovers (`live_relay_resumed`), per specs/Fleet-Observability.md § 3.4.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -203,8 +205,11 @@ impl LiveRelay {
     /// Queue terminal output to stdout and watch `input` (the agent PTY's
     /// input queue, when the recorder has one). Returns the relay and the
     /// writer the live viewer's ratatui backend draws into. Starts the
-    /// heartbeat watchdog.
-    pub fn start(input: Option<QueuedWriterStatus>) -> (Self, TerminalOutput) {
+    /// heartbeat watchdog, which names `session_id` in what it logs.
+    pub fn start(
+        input: Option<QueuedWriterStatus>,
+        session_id: Option<String>,
+    ) -> (Self, TerminalOutput) {
         let (destination, wait) = stdout_destination();
         let queue =
             QueuedWriter::spawn("ah-terminal-out", destination, wait, TERMINAL_OUTPUT_LIMIT);
@@ -216,7 +221,11 @@ impl LiveRelay {
             painted: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
-        spawn_watchdog(Arc::clone(&heartbeat), Arc::clone(&queue));
+        spawn_watchdog(
+            Arc::clone(&heartbeat),
+            Arc::clone(&queue),
+            StallLog::new(session_id, input.clone()),
+        );
         let frame_hold = FrameHold::default();
         let relay = Self {
             output,
@@ -332,11 +341,117 @@ impl Drop for LiveRelay {
     }
 }
 
+/// What the watchdog logs about the loop's heartbeat
+/// (specs/Fleet-Observability.md § 3.4): `live_relay_stalled` at WARN once
+/// when a stall begins, DEBUG for each further second it lasts, and
+/// `live_relay_resumed` at INFO once when the loop beats again. A stall that
+/// lasts an hour is two lines at INFO and above, not 3600.
+struct StallLog {
+    /// `not reported` when the recorder was started without one.
+    session_id: String,
+    /// The agent PTY's input queue, whose held and refused bytes say whether
+    /// keys are waiting on the stalled loop.
+    input: Option<QueuedWriterStatus>,
+    /// The longest time without a heartbeat seen during the current stall;
+    /// `None` while the loop beats.
+    stalled_ms: Option<u64>,
+}
+
+impl StallLog {
+    fn new(session_id: Option<String>, input: Option<QueuedWriterStatus>) -> Self {
+        Self {
+            session_id: session_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| NOT_REPORTED.to_string()),
+            input,
+            stalled_ms: None,
+        }
+    }
+
+    /// The input queue's held and refused bytes, or `not reported` for each
+    /// when the recorder has no input queue.
+    fn input_fields(&self) -> (String, String) {
+        match self.input.as_ref().map(QueuedWriterStatus::snapshot) {
+            Some(input) => (
+                input.held_bytes.to_string(),
+                input.refused_bytes.to_string(),
+            ),
+            None => (NOT_REPORTED.to_string(), NOT_REPORTED.to_string()),
+        }
+    }
+
+    /// The watchdog found the loop `since` without a heartbeat, at least
+    /// [`RELAY_HEARTBEAT_STALL`]. `new_second` is whether the stall reached a
+    /// new whole second (the watchdog paints, and logs repeats, once a second).
+    fn stalled(&mut self, since: Duration, new_second: bool) {
+        let ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        let first = self.stalled_ms.is_none();
+        self.stalled_ms = Some(self.stalled_ms.map_or(ms, |seen| seen.max(ms)));
+        if !first && !new_second {
+            return;
+        }
+        let (input_held, input_refused) = self.input_fields();
+        if first {
+            warn!(
+                event = "live_relay_stalled",
+                session_id = %self.session_id,
+                stalled_ms = ms,
+                input_held = %input_held,
+                input_refused = %input_refused,
+                "the live recorder loop missed its heartbeat"
+            );
+        } else {
+            debug!(
+                event = "live_relay_stalled",
+                session_id = %self.session_id,
+                stalled_ms = ms,
+                input_held = %input_held,
+                input_refused = %input_refused,
+                "the live recorder loop is still stalled"
+            );
+        }
+    }
+
+    /// The loop beats again. Logs the end of a stall once; `stalled_ms` is the
+    /// longest gap the watchdog saw, so it may fall short of the real one by
+    /// up to one [`RELAY_TICK`].
+    fn beating(&mut self) {
+        let Some(stalled_ms) = self.stalled_ms.take() else {
+            return;
+        };
+        let (input_held, input_refused) = self.input_fields();
+        tracing::info!(
+            event = "live_relay_resumed",
+            session_id = %self.session_id,
+            stalled_ms,
+            input_held = %input_held,
+            input_refused = %input_refused,
+            "the live recorder loop recovered"
+        );
+    }
+}
+
+/// How a field the watchdog cannot know is logged (specs/Fleet-Observability.md
+/// § 3.1).
+const NOT_REPORTED: &str = "not reported";
+
 /// Paint "relay stalled Ns" over the footer whenever the loop misses its
 /// heartbeat, once a second. The loop cannot draw while it is stalled; the
 /// bytes go to the terminal through the same queue as its frames.
-fn spawn_watchdog(heartbeat: Arc<Heartbeat>, queue: Arc<Mutex<QueuedWriter>>) {
+///
+/// The thread logs through the subscriber that was current where the relay
+/// was started, so a recorder whose subscriber is not the global default (a
+/// test's, a scoped one) still sees the watchdog's lines. When none was set
+/// there, it uses the global one, whenever that is installed.
+fn spawn_watchdog(
+    heartbeat: Arc<Heartbeat>,
+    queue: Arc<Mutex<QueuedWriter>>,
+    mut stall_log: StallLog,
+) {
+    let dispatch = tracing::dispatcher::get_default(|current| current.clone());
     let spawned = thread::Builder::new().name("ah-relay-watchdog".into()).spawn(move || {
+        let _dispatch = (!dispatch.is::<tracing::subscriber::NoSubscriber>())
+            .then(|| tracing::dispatcher::set_default(&dispatch));
         let mut painted_secs = 0;
         while !heartbeat.stop.load(Ordering::Relaxed) {
             thread::sleep(RELAY_TICK);
@@ -348,17 +463,15 @@ fn spawn_watchdog(heartbeat: Arc<Heartbeat>, queue: Arc<Mutex<QueuedWriter>>) {
             let since = heartbeat.since_last();
             if since < RELAY_HEARTBEAT_STALL {
                 painted_secs = 0;
+                stall_log.beating();
                 continue;
             }
             let secs = since.as_secs();
+            stall_log.stalled(since, secs != painted_secs);
             if secs == painted_secs {
                 continue;
             }
             painted_secs = secs;
-            warn!(
-                stalled_secs = secs,
-                "live recorder loop missed its heartbeat"
-            );
             let rows = crossterm::terminal::size().map(|(_, rows)| rows).unwrap_or(0);
             if rows == 0 {
                 continue;
@@ -560,5 +673,117 @@ mod tests {
         hold.release();
         output.flush().expect("the whole frame is committed");
         assert!(output.frame.is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// specs/Fleet-Observability.md § 3.4: a stall of the loop's heartbeat is
+    /// logged at WARN once when it starts, at DEBUG while it lasts, and at
+    /// INFO once when the loop beats again, with the session and the input
+    /// the stall held up. The watchdog runs on its own thread, so this also
+    /// checks it logs to the subscriber of the thread that started it.
+    #[test]
+    fn a_stall_is_logged_once_when_it_starts_and_once_when_it_ends() {
+        let log = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let input_queue = QueuedWriter::spawn(
+            "test-stall-input",
+            Box::new(io::sink()),
+            WritableWait::Retry,
+            1024,
+        );
+        let terminal = QueuedWriter::spawn(
+            "test-stall-terminal",
+            Box::new(io::sink()),
+            WritableWait::Retry,
+            1024,
+        );
+        let heartbeat = Arc::new(Heartbeat {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(NOT_STARTED),
+            painted: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let beat = |heartbeat: &Heartbeat| {
+            let now = heartbeat.start.elapsed().as_millis() as u64;
+            heartbeat.last_ms.store(now, Ordering::Relaxed);
+        };
+        beat(&heartbeat);
+        spawn_watchdog(
+            Arc::clone(&heartbeat),
+            Arc::new(Mutex::new(terminal)),
+            StallLog::new(Some("s-stall".into()), Some(input_queue.status())),
+        );
+        // Long enough to cross both the 2 s threshold and the next second,
+        // with a margin for a loaded host's late ticks.
+        thread::sleep(RELAY_HEARTBEAT_STALL + Duration::from_millis(2500));
+        beat(&heartbeat);
+        thread::sleep(RELAY_TICK * 3);
+        heartbeat.stop.store(true, Ordering::Relaxed);
+
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        let stalled: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("event=\"live_relay_stalled\""))
+            .collect();
+        let resumed: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("event=\"live_relay_resumed\""))
+            .collect();
+        assert!(
+            stalled.len() >= 2,
+            "the stall is logged while it lasts:\n{text}"
+        );
+        assert!(
+            stalled[0].contains(" WARN "),
+            "it starts at WARN: {}",
+            stalled[0]
+        );
+        for line in &stalled[1..] {
+            assert!(line.contains(" DEBUG "), "it repeats at DEBUG: {line}");
+        }
+        assert_eq!(resumed.len(), 1, "the recovery is logged once:\n{text}");
+        assert!(resumed[0].contains(" INFO "), "{}", resumed[0]);
+        for line in stalled.iter().chain(&resumed) {
+            assert!(line.contains("session_id=s-stall"), "{line}");
+            assert!(
+                line.contains("input_held=0") && line.contains("input_refused=0"),
+                "{line}"
+            );
+        }
+        let stalled_ms: u64 = resumed[0]
+            .split("stalled_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|ms| ms.parse().ok())
+            .expect("stalled_ms");
+        assert!(
+            stalled_ms >= 3000,
+            "the recovery says how long it lasted: {stalled_ms}"
+        );
     }
 }

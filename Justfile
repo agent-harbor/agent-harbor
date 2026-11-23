@@ -642,11 +642,31 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
+# cloud-init document and a blank data volume, against the local `ah` (M6).
+test-nixos-oss-hub-appliance:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
     system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
     {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentharborfs-entrypoint-test"
+
+# The shared devcontainer entrypoint's policy, Docker-free, with a fake daemon.
+test-devcontainer-entrypoint-shell:
+    bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-test.sh
+
+# The devcontainer entrypoint with the real daemon in the smallest Family A
+# image (Linux, Docker): builds the image and the debug ah, daemon and shim.
+test-devcontainer-entrypoint-docker:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    image="$({{nix}} build --no-link --print-out-paths .#ah-devcontainer-entrypoint-test-image)"
+    cargo build -p ah-cli --bin ah -p agentharborfs-daemon -p agentharborfs-interpose-shim
+    target="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug"
+    bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh \
+      --image-tar "$image" --bin-dir "$target"
 
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
@@ -703,10 +723,6 @@ clean:
 # Usage: just generate-completions bash > ah.bash
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
-
-# Verify the Homebrew formula is syntactically valid.
-verify-homebrew-formula:
-    ./scripts/verify-homebrew-formula.sh
 
 # Install the git hooks: prek's shims, wrapped so that a commit or push made
 # outside the dev shell enters it first (scripts/install-git-hooks.sh). The
@@ -1170,6 +1186,46 @@ test-nsp7-bundle-delivery *args:
     export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
     systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp7_bundle_delivery "${@:1}"' \
+      "$env_file" "$@"
+
+# NSP10: the AWS launcher's fallback for an account without the session base
+# image (crates/ah-reprobuild-cache/tests/nsp10_plain_ami_bundle_fallback.rs):
+# against a recording EC2 endpoint, the launcher requests Canonical's plain
+# Ubuntu 24.04 image and delivers the starting point as a bundle over pinned
+# SSH to a local QEMU/KVM VM booted from the launch's user data, which then
+# builds without recompiling; with a tagged image it takes the image path.
+# Needs what test-nsp7-bundle-delivery needs, and runs the same way (a
+# transient user service, the VM gate on).
+[positional-arguments]
+test-nsp10-plain-ami-bundle-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp10_plain_ami_bundle_fallback "${@:1}"' \
+      "$env_file" "$@"
+
+# NSP10 (CVA-AREQ3): an AWS session whose account and region hold no session
+# image runs on the plain base image, through both REST routes
+# (crates/ah-cli/tests/nsp10_plain_ami_fallback.rs). Against a recording EC2
+# endpoint, a locally started `ah server start` launches Canonical's Ubuntu
+# 24.04 image; a local QEMU/KVM VM booted from that launch's user data stands
+# in for the instance, is provisioned over pinned SSH, enrolls and runs the
+# session's agent; the negative controls run first. Needs /dev/kvm, QEMU,
+# cloud-localds and the cloud image (~600 MB, cached under the target
+# directory's tmp/nsp7, or AH_NSP7_BASE_IMAGE). Runs in a transient user
+# service like test-nsp7-bundle-delivery; pass a test name to run one.
+[positional-arguments]
+test-nsp10-plain-ami-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
       "$env_file" "$@"
 
 # Fleet-Connect M13: the two-machine acceptance gate.
@@ -3079,15 +3135,17 @@ conf-schema-docs:
 
 # Validate Mermaid diagrams in Markdown with mermaid-cli (mmdc)
 md-mermaid-check:
-    bash scripts/md-mermaid-validate.sh specs/**/*.md
+    bash scripts/md-mermaid-validate.sh
 
 # Lint Markdown structure/style in specs with markdownlint-cli2
 md-lint:
     markdownlint-cli2 "specs/**/*.md"
 
-# Check external links in Markdown with lychee
+# Check external links in Markdown with lychee. `specs/Public` is a symlink
+# to `specs/` itself, so the glob would walk it about 40 levels deep (until
+# ELOOP) and check every document again at each level; skip it.
 md-links:
-    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 "specs/**/*.md"
+    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 --exclude-path 'specs/Public/' "specs/**/*.md"
 
 # Seed the lychee cache with known-good URLs (run once after cloning)
 # This adds manually verified URLs that may fail automated checks (bot detection, etc.)
@@ -4780,6 +4838,10 @@ test-portable-linux-tarball-contents:
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
 
+# Validate the Linux/macOS WebUI release check's timing, fail-fast and diagnostics.
+test-assert-webui-sh:
+    @"{{root-dir}}/tests/assert-webui-sh-test"
+
 # Validate that the release dev shell carries the package verifier's extractors.
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
@@ -4890,13 +4952,20 @@ test-install-script-release-contract:
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
 
+# The end-user Docker image is discontinued: no release job builds or pushes
+# it, no Nix output or recipe builds it, the installer does not offer it,
+# packaging/docker/ is gone and the Helm chart is marked deprecated. Reads the
+# tree.
+test-end-user-docker-image-discontinued:
+    @python3 -I "{{root-dir}}/tests/end_user_docker_image_discontinued_test.py"
+
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
 test-install-script-distro-harness:
     @"{{root-dir}}/tests/install-script-distro-test/harness-test"
 
 # This branch's bundle piped into each distribution container's own sh
-# (--yes --variant agent-harbor-fs) against the production repositories, with
+# (--yes: it installs agent-harbor) against the production repositories, with
 # the outcome tests/install-script-distro-test/distro-test.sh expects per
 # distribution (nix-ci test-distro runs one distribution per job). Needs docker.
 #   just test-install-script-distro                 # every distribution
@@ -4931,8 +5000,7 @@ test-build-oq-from-cargo-lock:
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
 
-# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
-# package, installs the snapshot daemon's OpenRC service, and that the
+# Validate that the .apk of agent-harbor, and no other package, installs the snapshot daemon's OpenRC service, and that the
 # maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
 # AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
 # alpine container (needs docker).
@@ -4941,10 +5009,15 @@ test-nfpm-openrc-service:
 
 # Validate that every nFPM package with an install hook runs the same hook on
 # a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
-# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
-# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and its
+# components with the real pacman and apk in containers (needs docker).
 test-nfpm-upgrade-hooks:
     @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the CLI-only Homebrew formula is retired: only the cask is
+# packaged and staged, and nothing maintains a formula (BPP-M2p).
+test-homebrew-formula-retired:
+    @python3 "{{root-dir}}/tests/homebrew_formula_retired_test.py"
 
 # Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
 # install the same files with the same modes, and the same /usr/bin
@@ -4952,27 +5025,37 @@ test-nfpm-upgrade-hooks:
 test-nfpm-format-parity:
     @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
 
-# Validate that agent-harbor and agent-harbor-cli declare each other a
-# conflict in every format, with the file takeover from agent-harbor-fs
-# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
-# real apt, dnf, pacman and apk in containers (needs docker).
+# Validate the nFPM packages' relations and dependency tiers: three packages,
+# no shared path, the components at agent-harbor's own version, the Electron
+# libraries hard and the desktop stack soft (hard on Arch) (BPP-M2p).
+# AH_NFPM_RELATIONS_CONTAINER_TEST=1 also upgrades an earlier agent-harbor with
+# the real apt, dnf, pacman and apk in containers (needs docker).
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
 
-# Validate that the nFPM packages' channel-bearing payloads follow
-# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
-# (IS-M9; no Nix build).
+# Validate that every published ah (the nFPM packages' and the portable and
+# musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
+# before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
+# build), and that every Linux portable tarball job checks its ah serves
+# the embedded WebUI.
 test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
 # Refuse the nFPM packages in <dist> unless each is there in all four formats
-# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
-# PATH, pacman and apk upgrades run the activation, and (with
+# with identical files, no path is in two packages, agent-harbor carries the
+# Electron app and puts ah and oq on PATH, pacman and apk upgrades run the activation, and (with
 # --ah-channel=<channel>) the ah payload reports that build channel. release.yml
 # runs it on the packages it built (IS-M9).
 [positional-arguments]
 check-nfpm-packages dist="dist" *options:
     python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# Refuse each Linux tarball (portable or musl static) whose bin/ah does not
+# report the given build channel in `ah --version`. release.yml runs it on the
+# tarballs of the runner's own architecture before they are uploaded.
+[positional-arguments]
+check-tarball-ah-channel channel +tarballs:
+    python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
@@ -5078,6 +5161,14 @@ test-ci-reclaim-nix-store:
 test-check-public-channels:
     @"{{root-dir}}/tests/check-public-channels-test"
 
+# Validate the SDK transparency-log carrier's two safety properties: an empty
+# log is never inferred from a failed fetch, and an unsigned tree head never
+# reaches the public origin. Both are statements about what must NEVER happen,
+# so no green release run demonstrates them. Runs against a fake `rclone` and a
+# fake publish gate -- no credentials, no network, no writes to the live bucket.
+test-publish-sdk-transparency-log:
+    @"{{root-dir}}/tests/publish-sdk-transparency-log-test"
+
 # Validate the release gate's retrying probe loop (lagging, converging,
 # unreadable, bounded retries) against recorded channel responses.
 test-public-channels-gate:
@@ -5130,6 +5221,13 @@ test-notify-macos-backend-contract:
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
+# Every Rust target a Windows release job builds must be carried by the rustc
+# its Reprobuild dev env realizes for that runner. Reads the sibling reprobuild
+# checkout (REPROBUILD_SOURCE_ROOT or ../reprobuild); not in CI's lint job,
+# which has no reprobuild checkout.
+test-windows-rust-target-std-contract:
+    @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
@@ -5176,14 +5274,6 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
-
-# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
-# cgroup and kernel-log facts of a failed Yarn install only after it fails,
-# without changing the job's result
-# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
-# Executes the step's script with failing and working stubbed tools.
-test-arm64-yarn-failure-diagnostics-contract:
-    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
 
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,
@@ -5253,11 +5343,17 @@ test-reap-orphan-test-binaries:
 # nothing, and held artifacts, a live session's units and everything outside
 # the root survive. Both deleting sweeps also run through the lsof holder
 # backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Then the run bound of the two deleting scripts (CTL-AREQ11): a sweep, or a
+# unit prune holding a profile's .cargo-lock, that hangs (reproduced: a
+# subshell deadlocked on its own pipe, as on m3 in 2026-11) is stopped by
+# --max-run-seconds and releases its locks, and a lock held past its holder's
+# bound is reported, never broken; on macOS as well as Linux.
 # Last, the scheduled entry point over a whole root, and its flake package
 # outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/cargo-target-run-bound-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
@@ -5281,7 +5377,8 @@ test-electron-linux-release-channels:
 
 # Every release recipe builds, and refuses to package without, the preloads and
 # renderers the Electron windows load, and stages ah-lib's runtime before
-# electron-builder. `--contract-only` skips the real build.
+# electron-builder; each Windows recipe builds only its own architecture.
+# `--contract-only` skips the real build.
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
@@ -7588,7 +7685,17 @@ test-embed:
 # Three steps, and only the middle one is Rust: the SDK package's own `build`
 # script writes `js-libs/embed/dist`, `ah-sdk-release` measures THAT output
 # through `BundleBuilder::conforming` and writes the record the deployment plan
-# reads plus the tree head an auditor fetches, and CI uploads them.
+# reads plus the tree head an auditor fetches, and CI publishes them.
+#
+# The third step is the one that differs between here and CI, and it is the only
+# one: `log.agent-harbor.com` is served out of a private R2 bucket, so uploading
+# to it needs credentials this recipe deliberately does not want. CI brackets
+# this recipe with `scripts/publish-sdk-transparency-log.sh fetch` and
+# `... publish`; locally the same measurer runs over the same log file, which
+# accumulates under `{{out}}` instead of in the bucket. What is NOT different is
+# the gate: the script publishes nothing unless
+# `ah-sdk-release --check-publishable` admits the head, and that is the same
+# decision in both places because it is one function.
 #
 # Everything the record identifies the build by is DERIVED here rather than
 # passed in: the release id from the package's own `version`, the commit and
@@ -7607,7 +7714,7 @@ test-embed:
 # direction is platform -> parent and never the reverse. A checkout without the
 # submodule cannot run this recipe, and it says so rather than measuring
 # nothing.
-sdk-release out="target/sdk-release" channel="preview" release-id="":
+sdk-release out="target/sdk-release" channel="preview" release-id="" log="":
     #!/usr/bin/env bash
     set -euo pipefail
     cd "{{root-dir}}"
@@ -7622,6 +7729,18 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     fi
     commit="$(git rev-parse HEAD)"
     epoch="$(git log -1 --format=%ct HEAD)"
+    # The log's accumulated entries. ALWAYS passed, so the measurer appends this
+    # run's leaf to it and the NEXT run has a previous head to prove consistency
+    # against. An absent file is an empty log and the first release -- which
+    # `load_log` distinguishes from a present-but-unreadable one, because
+    # silently starting a new log is the one thing the append-only property
+    # exists to prevent. In CI the file is downloaded from the served bucket
+    # first (`scripts/publish-sdk-transparency-log.sh fetch`); locally it is
+    # whatever previous local runs left, which is the right local analogue.
+    log_file="{{log}}"
+    if [ -z "$log_file" ]; then
+      log_file="{{out}}/sdk-log.txt"
+    fi
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
     # The dependency first. `@agent-harbor/embed` depends on
@@ -7639,6 +7758,7 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
       --source-commit "$commit" \
       --source-date-epoch "$epoch" \
       --out "{{out}}" \
+      --log "$log_file" \
       --channel "{{channel}}"
 
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
@@ -7759,9 +7879,10 @@ run-loop-driver *args:
 # M13/M18: Linux Package Split and Naming
 # ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  AgentHarborFS filesystem components
-#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
-#   - agent-harbor:     Meta package with all components
+#   - agent-harbor-fs:       AgentHarborFS filesystem components
+#   - agent-harbor-ai-tools: codex, codex-acp, claude-code-acp
+#   - agent-harbor:          the CLI and the Electron app; depends on both
+#   (the CLI-only agent-harbor-cli is retired: BPP-M2p)
 #
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
@@ -7824,10 +7945,6 @@ bundle-deb:
 bundle-deb-fs:
     ./scripts/build-lightweight-packages.sh deb agent-harbor-fs
 
-# Build lightweight agent-harbor-cli .deb package
-bundle-deb-cli:
-    ./scripts/build-lightweight-packages.sh deb agent-harbor-cli
-
 # Build all lightweight .deb packages
 bundle-deb-all:
     ./scripts/build-lightweight-packages.sh deb all
@@ -7839,10 +7956,6 @@ bundle-rpm:
 # Build lightweight agent-harbor-fs .rpm package
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
-
-# Build lightweight agent-harbor-cli .rpm package
-bundle-rpm-cli:
-    ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
 
 # Build all lightweight .rpm packages
 bundle-rpm-all:
@@ -7856,10 +7969,6 @@ bundle-archlinux:
 bundle-archlinux-fs:
     ./scripts/build-lightweight-packages.sh archlinux agent-harbor-fs
 
-# Build lightweight agent-harbor-cli Arch Linux package
-bundle-archlinux-cli:
-    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-cli
-
 # Build all lightweight Arch Linux packages
 bundle-archlinux-all:
     ./scripts/build-lightweight-packages.sh archlinux all
@@ -7871,10 +7980,6 @@ bundle-apk:
 # Build lightweight agent-harbor-fs Alpine package
 bundle-apk-fs:
     ./scripts/build-lightweight-packages.sh apk agent-harbor-fs
-
-# Build lightweight agent-harbor-cli Alpine package
-bundle-apk-cli:
-    ./scripts/build-lightweight-packages.sh apk agent-harbor-cli
 
 # Build all lightweight Alpine packages
 bundle-apk-all:
@@ -8160,37 +8265,10 @@ test-install-script-e2e distro="ubuntu:24.04":
     ./scripts/test-install-script-e2e.sh "{{distro}}"
 
 # ============================================================================
-# Docker Image (requires Nix; Linux builder needed for full build)
+# Admin API Docker image (requires Nix; Linux builder needed for full build)
 # ============================================================================
-# Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.
-# The image is built via Nix's dockerTools.buildImage and output as a tarball.
-# On macOS, a remote Linux builder is required to produce the image.
-# Load the resulting tarball with: docker load < result-docker
-
-# Build Docker image via Nix (outputs a tarball)
-build-docker:
-    {{nix}} build .#docker-image -o result-docker
-    @echo "Docker image built: result-docker"
-    @echo "Load with: docker load < result-docker"
-
-# Build and load the Docker image into the local Docker daemon
-load-docker: build-docker
-    docker load < result-docker
-    @echo "Docker image loaded. Run with: docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version"
-
-# Verify Docker image works correctly (requires Docker daemon)
-# Usage: just verify-docker [image-name]
-# If no image is provided, uses result-docker tarball
-verify-docker image="result-docker":
-    ./scripts/verify-docker.sh "{{image}}"
-
-# Push Docker image to GHCR (requires authentication)
-# Usage: just push-docker <version>
-# Example: just push-docker 1.0.0
-# Note: You must be logged in to ghcr.io first:
-#   echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
-push-docker version:
-    ./scripts/push-docker.sh "{{version}}"
+# The end-user image ghcr.io/agent-harbor/agent-harbor is discontinued, and its
+# recipes are gone (specs/Packaging.md, "Discontinued: the Docker image").
 
 # Build Admin API Docker image via Nix (outputs a tarball)
 build-docker-admin-api:
@@ -8198,7 +8276,7 @@ build-docker-admin-api:
     @echo "Admin API Docker image built: result-docker-admin-api"
     @echo "Load with: docker load < result-docker-admin-api"
 
-# --- Release Docker pipeline (delegates to scripts/) -----------------------
+# --- WebUI embed (delegates to scripts/) ------------------------------------
 
 # Build the WebUI CSR client bundle and git-add it so the Nix flake embeds it.
 build-webui-csr-embed:
@@ -8221,30 +8299,6 @@ verify-webui-embed:
 # proof used across packaging channels. Pass the path to the binary to check.
 verify-webui-served binary="result-ah-portable/bin/ah":
     ./scripts/assert-ah-webui-embedded.sh "{{binary}}"
-
-# Build the release Docker image for a specific arch (x86_64 / aarch64).
-# Prefer `release-docker-image` for release prep: this target alone does NOT
-# build the embedded WebUI, so calling it directly on a tree without a prior
-# `build-webui-csr-embed` ships an image whose `ah` serves a "WebUI not
-# available" page.
-build-docker-image arch="x86_64":
-    {{nix}} build .#packages.{{arch}}-linux.docker-image -o result-docker
-
-# Release-prep one-shot: build+embed the WebUI CSR bundle, then build the Docker
-# image. Use this (not the two steps separately) when preparing a release so the
-# embed can never be skipped or run out of order. `build-webui-csr-embed`
-# self-verifies its output, so a missing/partial bundle fails before the image
-# build instead of silently producing a WebUI-less image.
-release-docker-image arch="x86_64": build-webui-csr-embed
-    just build-docker-image {{arch}}
-
-# Load result-docker and tag ghcr.io/<owner>/agent-harbor:<version>-<arch>.
-docker-load-and-tag version owner arch="amd64":
-    ./scripts/docker-load-and-tag.sh {{version}} {{owner}} {{arch}}
-
-# Push the arch-tagged image to the source GHCR (GHCR_TOKEN/GHCR_ACTOR via env).
-docker-push-ghcr version owner arch="amd64":
-    ./scripts/docker-push-ghcr.sh {{version}} {{owner}} {{arch}}
 
 # Build and load the Admin API Docker image into the local Docker daemon
 load-docker-admin-api: build-docker-admin-api
@@ -8335,9 +8389,11 @@ verify-portable-agentharborfs-fuse binary_path="result-agentharborfs-fuse-portab
 #   just verify-portable-ah
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah CLI binary via musl static linking in Nix (Linux only)
+# Build portable ah CLI binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release (the release jobs) builds `.#ah-portable-release`;
+# see scripts/build-channel-output.sh.
 build-portable-ah:
-    {{nix}} build .#ah-portable -o result-ah-portable
+    ./scripts/build-channel-output.sh ah-portable result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
@@ -8386,8 +8442,9 @@ build-portable-ah-mcp-connector:
 # The capture proxy (static musl, the build the native packages ship) for the
 # portable tarball: `ah agent start` looks for it beside its own executable,
 # and the agent-harbor/nixpkgs package installs it from there (IS-M2).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-llm-api-proxy:
-    {{nix}} build .#llm-api-proxy-portable -o result-llm-api-proxy-portable
+    ./scripts/build-channel-output.sh llm-api-proxy-portable result-llm-api-proxy-portable
     @echo "Portable llm-api-proxy binary built: result-llm-api-proxy-portable/bin/llm-api-proxy"
 
 # The shipped connector server is a production build: it refuses the test-only
@@ -8395,9 +8452,10 @@ build-portable-llm-api-proxy:
 verify-portable-ah-mcp-connector binary_path="result-ah-mcp-connector-portable/bin/ah-mcp-connector":
     ./scripts/verify-package-completeness.sh --connector-server "{{binary_path}}"
 
-# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
+# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-ah-fs-snapshots-daemon:
-    {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    ./scripts/build-channel-output.sh ah-fs-snapshots-daemon-portable result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
@@ -8513,9 +8571,10 @@ build-musl-agentharborfs-fuse:
     @file result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
     @ls -lh result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
 
-# Build musl-static ah CLI binary
+# Build musl-static ah CLI binary. AH_BUILD_CHANNEL=release builds
+# `.#ah-musl-release`; see scripts/build-channel-output.sh.
 build-musl-ah:
-    {{nix}} build .#ah-musl -o result-ah-musl
+    ./scripts/build-channel-output.sh ah-musl result-ah-musl
     @echo "Musl static ah built: result-ah-musl/bin/ah"
     @file result-ah-musl/bin/ah
     @ls -lh result-ah-musl/bin/ah

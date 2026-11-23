@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA3 is in progress (2026-11-16, nixos-ci-bare-003): every deliverable is implemented and the server-preparation half is committed on =nsp-wa3-server= after review round 2: the executor wiring (=ah_rest_server::contract_preparation=, called from the dispatch after =reauthorize= and before provisioning, with the per-organization repository credential store =DirectoryCredentialSource=), the server materializes the snapshot the admitted contract recorded instead of re-resolving (decided 2026-11-14), reclaims the prepared directory with the session's workspace, binds a task's sessions to the task from their first durable row (a fail-open fixed 2026-11-14), and recognises a sub-session by its narrowed contract (rule A, decided 2026-11-15). The two real-ZFS tests passed on 2026-11-16 in the driver's checkout. Remaining: the parked-directory path-class test fails for the =ah sandbox= provider on Linux (=issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=, Sandbox Profiles track; the parked directory's hiding is met through the session sandbox) and is not yet run on macOS/Windows; the named follow-up deliverable of preparing sessions of a workspace that names =reprobuild= through its materializer (not built in WA2b; the sessions-refused behaviour and its test stay); product decisions on =issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org= and =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b is completed (2026-11-17: the five reprobuild-pm commands verified in real =repro=; the Reprobuild adapter passes all twelve WA2 conformance checks unchanged on Linux (nixos-ci-bare-004, =plan-is-pure= included) and eleven on macOS, where the sandbox does not exist; it reports each repository's =track= as its repo fragment's =branch=; the server plans through the materializer a workspace names, and the production server's own sweep passed on Linux). WA3's contract preparation for a workspace that names =reprobuild= is a named follow-up deliverable owned by WA3's materializer, not part of WA2b. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=).
-  :last_updated: 2026-11-17
+  :next_steps: WA3 is in progress (2026-11-16, nixos-ci-bare-003): every deliverable is implemented and the server-preparation half is committed on =nsp-wa3-server= after review round 2: the executor wiring (=ah_rest_server::contract_preparation=, called from the dispatch after =reauthorize= and before provisioning, with the per-organization repository credential store =DirectoryCredentialSource=), the server materializes the snapshot the admitted contract recorded instead of re-resolving (decided 2026-11-14), reclaims the prepared directory with the session's workspace, binds a task's sessions to the task from their first durable row (a fail-open fixed 2026-11-14), and recognises a sub-session by its narrowed contract (rule A, decided 2026-11-15). The two real-ZFS tests passed on 2026-11-16 in the driver's checkout. Remaining: the parked-directory path-class test fails for the =ah sandbox= provider on Linux (=issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=, Sandbox Profiles track; the parked directory's hiding is met through the session sandbox) and is not yet run on macOS/Windows; the named follow-up deliverable of preparing sessions of a workspace that names =reprobuild= through its materializer (not built in WA2b; the sessions-refused behaviour and its test stay); product decisions on =issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org= and =issues/2026-11-15-a-sub-session-of-a-prepared-task-works-in-the-tasks-request-path-not-its-parents-prepared-workspace.org=. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b is completed (2026-11-17: the five reprobuild-pm commands verified in real =repro=; the Reprobuild adapter passes all twelve WA2 conformance checks unchanged on Linux (nixos-ci-bare-004, =plan-is-pure= included) and eleven on macOS, where the sandbox does not exist; it reports each repository's =track= as its repo fragment's =branch=; the server plans through the materializer a workspace names, and the production server's own sweep passed on Linux). WA3's contract preparation for a workspace that names =reprobuild= is a named follow-up deliverable owned by WA3's materializer, not part of WA2b. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=). WA3f is in progress (2026-11-21, uncommitted): the shared entrypoint, images, launcher, devcontainer definitions and =ah health= are done and their tests pass; the devcontainer branch mutation check moved to WA3g and waits for WA3b (=ah branch create --exec= runs unbound, security-relevant). G6 v5 (approved by Zahary Karadjov, 2026-11-21) adds WA3f to WA3m at the end of the file: devcontainers always run the branch provider (WA3f), one selector for the execution environment with the three G6 findings (WA3g), the ahpool and UID 605 unification (WA3h), the P8 FSKit-activation investigation (WA3i), the Linux, Windows and macOS guest images (WA3j to WA3l), then the VM-guest arm of the selector, split per OS on 2026-11-23 (Zahary Karadjov) into WA3m.Linux, WA3m.Windows and WA3m.macOS, each of which waits for its own OS's republished images (Windows also for AH9.5, macOS for P8).
+  :last_updated: 2026-11-21
   :current_milestone: WA3 (in progress; the =ah sandbox= path-class gap on Linux, the macOS/Windows path-class runs two product decisions and the follow-up deliverable of preparing sessions of a =reprobuild= workspace through its materializer remain)
   :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches and confined fetches, execution profiles with intersected grants, immutable revisions and a pure preview; one admission path for every existing caller (conversation dispatch included) persists each launch's execution contract before dispatch, re-checks its grants at dispatch and enforces binding-level budgets.
   :END:
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Explicit workspace sources, project materializers, full starting points with fast session subsets, and one execution contract for every launch path.
-  :related_specs: [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Execution-Profiles.md][Execution Profiles]], [[file:../specs/Session-Starting-Points.md][Starting Points]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandbox Spec]], [[file:2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles (SBP-M2, SBP-M3, SBP-M4)]], [[file:Session-Starting-Points.plan.org][Session Starting Points plan (M7, M8, M15, M23, M52)]], [[file:2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph Workflows (GW1, GW2, GW8, GW10, GW11)]], [[file:2026-10-06-Enabled-Practices.milestones.org][Enabled Practices (EP5, EP8, EP11, EP17)]], [[file:../platform/specs/Platform-Webhooks-and-Automation.milestones.org][Platform Webhooks and Automation (PA2, PA5, PA6)]], [[https://github.com/metacraft-labs/reprobuild-pm/tree/latest/issues][reprobuild-pm issues (2026-10-09)]]
+  :related_specs: [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Execution-Profiles.md][Execution Profiles]], [[file:../specs/Session-Starting-Points.md][Starting Points]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandbox Spec]], [[file:2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles (SBP-M2, SBP-M3, SBP-M4)]], [[file:Session-Starting-Points.plan.org][Session Starting Points plan (M7, M8, M15, M23, M52)]], [[file:2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph Workflows (GW1, GW2, GW8, GW10, GW11)]], [[file:2026-10-06-Enabled-Practices.milestones.org][Enabled Practices (EP5, EP8, EP11, EP17)]], [[file:../platform/specs/Platform-Webhooks-and-Automation.milestones.org][Platform Webhooks and Automation (PA2, PA5, PA6)]], [[https://github.com/metacraft-labs/reprobuild-pm/tree/latest/issues][reprobuild-pm issues (2026-10-09)]], [[file:../specs/CLI-FS-Snapshot-Provider-Selection.md][CLI FS Snapshot Provider Selection]], [[file:../specs/Nix-Devcontainer/Devcontainer-Design.md][Devcontainer Design]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud VM Base Images]], [[file:../specs/AgentHarborFS/AgentHarborFS-Persistence.md][AgentHarborFS Persistence]]
   :END:
 
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
@@ -95,6 +95,17 @@
   and WA5b, PA6 embeds WA7's execution panel, and WA8 needs PA2's
   connected-account grants and PA5's activation. GW11 reuses WA6's
   draft/activation mechanism for workflow definitions.
+
+  Added 2026-11-21 (G6 v5, approved by Zahary Karadjov the same day): WA3f to
+  WA3m (split per OS on 2026-11-23 into WA3m.Linux, WA3m.Windows and
+  WA3m.macOS), at the end of the Milestones section. They give devcontainers an
+  always-on branch provider, choose snapshot providers by execution
+  environment, and make every VM guest image ship its OS's provider. They
+  build on WA3e (interpose without a branch view) and, for =ah branch exec=,
+  on WA3b. Each guest OS's images (WA3j to WA3l) are rebuilt before the
+  VM-guest arm of the selector turns on for that OS (WA3m.Linux,
+  WA3m.Windows, WA3m.macOS). Two of them land in the separate
+  =ah-vm-image-templates= repository, through its own pull requests.
 
   Shared test harness (a deliverable of the first milestone that needs each
   piece): a multi-repository fixture with local bare =file://= remotes, a
@@ -750,6 +761,139 @@
     - =specs/Sandboxing/Sandbox-Spec.md= (=FilesystemPolicy= is spec-only, path-class row of the capability matrix, SBP-M4's "measure" cells).
     - =milestones/Session-Starting-Points.plan.org= audit of partial milestones (M7, M8, M15, M23, M52).
 
+** WA3e: Interpose keeps every mutation in the branch, with or without a branch view
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: WA3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Operator decisions D5 (a) (Zahary Karadjov, 2026-11-21): on Linux the
+   AgentHarborFS branch view is an optional safety net, and anything unhooked
+   is refused rather than reaching the baseline
+   (=specs/AgentHarborFS/AgentHarborFS-Persistence.md= § The interpose
+   transport, item 2). And (same day): interpose is a thin layer over the
+   shared core, so every backstore mode (HostFs, InMemory, Persistent) keeps
+   every mutation in the branch exactly as FUSE, FSKit and WinFsp do; the
+   write-through paths are fixed, not disabled. The refusal of HostFs and
+   InMemory without a bind (=ERR baseline-unprotected=) was a temporary guard
+   while the fixes landed; it lands removed with them, so it never ships.
+
+   *Release concern (macOS).* =auto= picks interpose on macOS where FSKit is
+   not available, with a HostFs core and no bind, so the write-through
+   defects reach the baseline of every such macOS session until this
+   milestone's fixes are verified on a macOS host. *Windows* follows WA3d
+   (the Windows interpose parity work); the shared core fixes apply there too.
+
+   Issues: =issues/2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org=,
+   =issues/2026-11-21-linux-interpose-runs-only-over-a-fuse-branch-view.org=,
+   =issues/2026-11-21-agentharborfs-daemon-loses-its-refusal-reason-when-it-exits-at-startup.org=,
+   =issues/2026-11-21-a-hostfs-interpose-branch-lists-the-backstores-blobs-directory-after-a-hard-link.org=,
+   =issues/2026-11-21-over-the-fuse-branch-view-a-write-through-a-new-hard-link-to-a-baseline-file-is-not-seen-through-its-other-name.org=.
+
+*** Deliverables
+    - [X] The shim repeats a namespace operation on the caller's path only where that path is the bound path-mirrored upper (=mirror_to_host=); =renameat2= hooked.
+    - [X] The core never writes the workspace path: =mkdir= persists to the upper; =link= copies a lower-only file up and links the upper's copy, so both names share it; an open that may write copies the lower file up first; =O_CREAT= with a missing parent is =ENOENT= (no parent walk on the lower root); =chmod= and =utimensat= reach only the upper; an InMemory interpose core keeps a private on-disk upper; an empty backstore root yields no path.
+    - [X] Interpose without a branch view: exec of a workspace file runs a private copy of the branch's file (never staged in the branch), with the branch file's permission bits less set-user-ID, set-group-ID and sticky; a forked child reconnects; created files get =mode & ~umask=; directories of a store are served by the daemon through a placeholder descriptor.
+    - [X] macOS =renameatx_np= has a daemon handler (=RENAME_EXCL=; =RENAME_SWAP= refused).
+    - [ ] Supervisor FUSE probe; =execveat= on the core's descriptor (D5 item 2); static exec refused unless hybrid interception is armed; the remaining issues (=ld.so=/=dlopen=, =io_uring=, =/proc/self/fd= names, fortified =readlink=).
+    - [ ] Verified on a macOS host and a Windows host.
+    - [ ] CI runs the AgentHarborFS interpose suites on macOS and Windows: =agentharborfs-e2e-tests= and the =agentharborfs= =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER= in the Justfile excludes =package(agentharborfs-e2e-tests)=; =test-rust-unit-shard= runs =--lib= only, so =shared_fs_tests= under =tests/= never runs there). Windows CI's =test-rust-shard= runs both, but the mutation suite is Linux-only. Add a job on the =aarch64-darwin= runner pool that runs both, and macOS and Windows variants of the mutation suite (BSD =stat= and =touch= on macOS).
+    - [ ] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above).
+    - [ ] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above); then the mutation suite checks it through both names.
+
+*** Verification
+    - test_name: branch_mutations_never_reach_the_baseline
+      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change.
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: interpose_end_to_end_file_operations
+      description: The interpose matrix (=interpose_end_to_end_*= in InMemory, HostFs and Persistent, and =remote_fs_*=) in its original backstore modes; formerly vacuous cases such as this one assert success.
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: test_namespace_ops
+      description: The agentharborfs shared file-system tests (=fs_test!=) over interpose (=case::interpose=, InMemory backstore), this one among them.
+      file: crates/agentharborfs/tests/shared_fs_tests.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: macOS and Windows runs
+      description: =agentharborfs-e2e-tests= and =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER=, =--lib=); they run in =just test-rust= / =test-rust-shard= (Windows CI) and on a macOS host by hand. The mutation suite is Linux-only (GNU coreutils); a macOS variant is pending.
+      status: pending
+
+** WA3b: Branch trees, bound connections and interpose branches
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: WA3e
+   :complexity: large
+   :END:
+
+   Status: proposed; only the four daemon security fixes below have landed,
+   ahead of the operator's approval of the rest. The scope is drafted in
+   WA3b v5 for the operator (A1/A3 branch trees,
+   A2 confinement of bound connections, A6 Windows interpose without
+   WinFsp). Nothing in this entry is an approval of the v5 text.
+
+   *Decisions so far.*
+   - Approved by Zahary Karadjov, 2026-11-20: T1(b), F2 (committed
+     =296034d40f1=), Q2, Q3, Q4, Q6, providers-by-platform (=296034d40f1=),
+     A4, A5, A7.
+   - Operator answers to WA3b v4, Zahary Karadjov, 2026-11-23 (directions,
+     not approvals of spec text):
+     - D1 revised: branches have a genesis parent recorded and shown like a
+       process's parent; their lifetimes are not nested. Deleting a parent
+       does not delete its children, and a child outlives its parent. Each
+       provider is worked out and tested for it.
+     - D4 revised: Windows interpose works without WinFsp (process hooks to
+       the local AgentHarborFS daemon, as on the other platforms). The
+       limitations that kept it out of production are fixed in this
+       campaign; WA3d becomes campaign work, its gaps closed rather than
+       filed. WinFsp stays the fully working Windows transport.
+     - D6: hosted sessions on every provider can create branches; a
+       milestone of this campaign, not an issue.
+     - D2, D3, D5 drew no objection; they are re-presented in v5.
+     - The four daemon security defects are fixed first, test-first.
+     - General rule: gaps found are fixed in this campaign, not only filed.
+
+   *Landed ahead of approval (2026-11-23).* The four defects of
+   =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=,
+   fixed in =d2c29f77c01= with the minimum of A2 they need: a connection whose
+   kernel-attested process is bound to a branch is confined to that branch's
+   scope (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security
+   and Access Control, "Interpose daemon: connections from bound processes").
+   Not yet done, and part of A2 (D2): the scoped endpoint per hosted session
+   (a process that double-forks before it first connects is not bound),
+   =own_branch_immutable= (=close_session= is checked only by its token),
+   =daemon_scope_refused=, =branch.delete=, the handshake's uid and gid
+   (still taken as claimed, for permission identity), and Windows, where the
+   gate uses the handshake pid until WA3d.
+
+*** Deliverables
+    - [X] Tests first, red on =origin/agents= @ =9aa60129dbf= for the defect named (=crates/agentharborfs-daemon/tests/bound_connections.rs=).
+    - [X] Defect 1: =snapshot.create= snapshots the branch it names, or the caller's own (its binding; the default branch for an unbound caller), and a bound caller only within its scope.
+    - [X] Defect 2: =branch.bind= on a bound connection only to a branch in its scope, of the caller or its descendant by the kernel's parent links; =branch.unbind= refused (=bound_connection_rebind=).
+    - [X] Defect 3: =branch.create= on a bound connection refuses an empty =from= and a snapshot outside its scope (=outside_branch_scope=) and a policy or prefix of its own (=branch_policy_inherited=); the child takes its parent's path policy and prefix. =snapshot.list=, =branch.list=, =snapshot.export= and =snapshot.info= are scoped as well.
+    - [X] Defect 4: the Unix daemon takes the client's pid and parent from the kernel (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=) and refuses a peer the kernel does not name; the remote-mode daemon keeps the handshake's values.
+    - [X] The macOS/Linux interpose provider snapshots the session's branch by id (=ah-fs-snapshots=, as its FUSE arm does).
+    - [ ] The rest of WA3b, once v5 is approved.
+
+*** Verification
+    - test_name: a2_bound_snapshot_captures_the_callers_branch
+      description: On a connection bound to B, =snapshot.create= with no =branch_id= captures B (a file written in B is in it; a baseline file B deleted is not); an unbound caller still snapshots the default branch. Red before: it captured the default branch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_rebind
+      description: A process bound by its launcher cannot bind itself to a sibling or the default branch, bind the launcher, or unbind (=bound_connection_rebind=), and still reads its own branch after each attempt. Red before: the binds succeeded. Daemon-level: a launched process bound as =ah sandbox= binds it, not a full =ah sandbox= launch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_branch_from_the_baseline
+      description: A bound process cannot snapshot the default branch or a sibling, branch the baseline snapshot or an unknown id, make a blank branch or export the baseline snapshot (=outside_branch_scope=), nor branch with a policy of its own (=branch_policy_inherited=); its lists show only its own; it can branch its own snapshot and bind down into it; refused requests allocate nothing. Red before: every request succeeded. Daemon-level, as above.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: a2_scope_comes_from_the_kernel_pid
+      description: A bound process whose handshake claims the launcher's pid and init as its parent is still confined, and so is its child claiming init as its parent. Red before: the claimed pid made it the launcher.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+
 ** WA4: Shared execution-profile schema and revisions
    :PROPERTIES:
    :status: completed
@@ -1144,3 +1288,564 @@
     - test_name: test_capability_matrix_matches_test_results
       description: The generated capability matrix agrees with the passing and refusing test results it is built from.
       status: pending
+
+** WA3f: Devcontainers always run the branch provider: the entrypoint daemon on a persistent store, as =agent=
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: WA3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Operator decisions of 2026-11-21 (Zahary Karadjov; G6 v5, D7″, D11′, P1
+   no, P5 no, P6): every devcontainer runs =agentharborfs-daemon= from
+   container start, on a persistent store, as the =agent= user and never as
+   root, so that =ah branch create= and =ah agent branch= work whether or
+   not fs-snapshots were requested
+   (=specs/Nix-Devcontainer/Devcontainer-Design.md= § Requirements on a
+   devcontainer definition, items 4 to 7). There is one =.devcontainer/=
+   configuration and no FUSE-dev configuration: this repository's FUSE test
+   suites run on a host or in a VM, never in the reference devcontainer
+   (P5). =--sandbox= keeps ignoring =devcontainer.json= (P1).
+
+   Order and dependencies. Interpose without a branch view must keep every
+   mutation in the branch first: WA3e (in progress, D5 (a)). =ah branch exec=
+   binding a second process to an existing interpose branch, and the branch
+   outliving =ah branch create=, are WA3b (proposed, awaiting approval), with
+   the confinement of bound connections
+   (=issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=).
+   Until WA3b lands, =ah branch create --exec= works inside a devcontainer
+   and =ah branch exec= refuses. The selection of interpose for the branch
+   commands with =auto= is WA3g.
+
+   Issue: =issues/2026-11-21-the-devcontainer-entrypoints-run-the-agentharborfs-daemon-on-a-scratch-backstore-and-disagree-on-failures.org=.
+
+   *Moved out (2026-11-21, coordinator decision (b)).* =ah branch create= with
+   a mutation inside the branch, leaving the checkout unchanged, does not
+   work in a devcontainer today and is not WA3f's to fix: =--exec= runs the
+   command without the shim and without the branch id, so its writes reach
+   the real checkout (security-relevant; item 8 of
+   =issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org=),
+   and a daemon started at container boot has no checkout to serve
+   (=issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org=).
+   Both belong to WA3b (proposed, not in this plan yet); the verification
+   moved to WA3g (=e2e_devcontainer_branch_create_exec_keeps_the_checkout=),
+   which therefore also waits for WA3b. WA3f's own deliverables do not
+   depend on it: the entrypoint runs the daemon, and =ah branch create=
+   without =--exec=, =ah branch list= and the give-up refusal work.
+
+   *Follow-up decisions (Zahary Karadjov, 2026-11-23, Part 5 of
+   =bpp-answers-2026-11-23.md=, on =bpp-wa3f-question.md= and
+   =bpp-context-for-operator-2026-11-23.md=)*, verbatim: "W1: store mode
+   0700. W2: (a), the bare hybrid image refuses to start, naming the missing
+   daemon. W3: (a), no-new-privileges on the daemon, except when
+   agentharborfs-fuse is named."
+   - W1: the store is =0700= (it was =2750=), so only =agent= reads the raw
+     store and =ah-enroll= and any other member of =ah-enroll-client= reach
+     branches only through the socket. The state directory stays =2750= and
+     the socket =0660=, which the executor needs.
+   - W2 (a): the bare nix-on-ubuntu hybrid, which carries no daemon by
+     design, refuses to start and names the missing daemon; the daemon is
+     not moved into the hybrid's base layer.
+   - W3 (a): the daemon runs with no-new-privileges, so a compromised daemon
+     cannot reach root through =agent='s passwordless =sudo=; not when the
+     container's sessions named =agentharborfs-fuse=, whose mounts need the
+     setuid =fusermount3=.
+
+*** Deliverables
+    - [X] Tests first: the entrypoint matrix fails on today's tree (HostFs, root, no restart, no keep-alive), recorded before the change. The Docker-free shell test against the previous Family B entrypoint: 22 of 30 checks fail; the Docker test against the previous Family B entrypoint in the test image: 27 of 35 fail; =test_devcontainer_launcher_run_argv_by_requested_provider= failed (no marker) before the launcher change.
+    - [ ] Unprivileged check first (P6). Covered for the entrypoint's daemon by the Docker test (the real daemon as UID 605 with =CapEff= 0, no =/dev/fuse=, no =SYS_ADMIN=: a branch is created and listed, survives a daemon restart, and nothing under the state directory is owned by root). Writing and reading a branch's files through the container's daemon is blocked by the issues moved to WA3g above, so =test_agentharborfs_persistent_interpose_unprivileged_as_agent= is not written.
+    - [X] One shared entrypoint, =packaging/devcontainers/shared/ah-container-entrypoint.sh=, installed in Family A (=nix/sc28-devcontainer-images.nix= =entrypointShim=, a wrapper that appends its tools to =PATH=) and byte-identical in Family B and nix-on-ubuntu (=packaging/devcontainers/{ubuntu-base,nix-on-ubuntu-base}/scripts/ah-container-entrypoint.sh=; =nix-base= is a symlink): =--backstore-mode Persistent --backstore-root <state>/store=, no =--branch-view=; the daemon run as =agent= through =setpriv= (inheritable capabilities cleared) when the entrypoint is root; directory and store =2750=, socket =0660=, all =agent:ah-enroll-client=; =<state>/agentharborfs-daemon.{pid,log,unavailable}=. Every file the entrypoint creates, writes, reads back or re-modes under the state directory (the store, the log, the reason and PID files, the socket's mode) goes through the daemon account, never root: the directory is that account's, so a root open, =chmod= or =chown= there could be redirected by a symlink swapped in after the check (review, 2026-11-21).
+    - [X] Failure policy: missing daemon, state checks, early exit or a socket not usable within =AGENTHARBORFS_READY_TIMEOUT_SECONDS= is fatal; a death during the workload is recorded and restarted on the same store as =agent=; the fourth death within 60 s gives up, ending the container only when =AH_FS_SNAPSHOTS= names an =agentharborfs*= provider, and otherwise =ah branch create= fails with the recorded reason (=ah_fs_snapshots::devcontainer_daemon=, checked before the interpose path would start a daemon of its own); =SIGTERM= stops the daemon cleanly. Children start with default signal dispositions (=env --default-signal=), so a forwarded =SIGINT= reaches the workload.
+    - [X] Dispatch without a command: the enrollment agent when =AH_BOOTSTRAP_PAYLOAD_BASE64= is set, a login shell on a terminal, otherwise a keep-alive until signalled. The images declare no =CMD= (Family A =Cmd= removed; Family B and the hybrid =CMD= removed).
+    - [X] Images: =AH_EXECUTION_ENVIRONMENT=devcontainer= and =AGENTHARBORFS_INTERPOSE_SOCKET=/tmp/agentharborfs-daemon/agentharborfs.sock= in Family A, Family B, the hybrid and agents-base (=Dockerfile.{ubuntu,nixos}=); =git=, =socat= and =util-linux= in Family B's apt list; =agent= in =ah-enroll-client= (Family B); the hybrid gains the =ah-enroll= and =agent= accounts and groups, and until Layer-3 adds =agentharborfs-daemon= its Layer-2 alone fails at start naming the missing daemon (item 8). The stale fallback comment in the Family B entrypoint is gone with it (the one in =scripts/dev-vm/build-tart-image.sh= is about VM guests, WA3g).
+    - [X] Launcher (=crates/ah-cli/src/agent/devcontainer_session_launcher.rs=): =--env AH_EXECUTION_ENVIRONMENT=devcontainer= always; =--env AH_FS_SNAPSHOTS=<named>= only for a named provider, from the new =VmLaunchSpec::fs_snapshots= the handler fills from the request; =--device /dev/fuse=, =--cap-add SYS_ADMIN= and =--security-opt apparmor=unconfined= only for a named =agentharborfs-fuse=; both variables passed through =sudo= to the enrollment agent.
+    - [X] =.devcontainer/devcontainer.json=: =runArgs= deleted; ="overrideCommand": false= after ="remoteUser": "agent"=; =CONTAINER_ENV= replaced by =AH_EXECUTION_ENVIRONMENT=. No FUSE-dev configuration (P5).
+    - [X] =infra/devcontainer/reference/devcontainer.json= starts from the Family B base image (=image=, which a project extends with =build= =FROM=; the README shows that), user =agent=, ="overrideCommand": false=, only mounts and ports; =crates/ah-devcontainer/tests/reference_devcontainer.rs= checks it. The image is not published, so =test_reference_devcontainer_opens= skips (recorded) where it can neither pull nor find it.
+    - [X] =ah health= in a devcontainer (=AH_EXECUTION_ENVIRONMENT=devcontainer=) adds to the snapshot notes: the environment and its source, that the session workspace uses no provider by default, the daemon running with its socket and store, or not running with the entrypoint's recorded reason. The full detection order is WA3g's.
+    - [X] W1, W2 (a) and W3 (a) (2026-11-23), tests first: the shell test, the Docker test and the NixOS test each gained checks that fail against the WA3f entrypoint (store =700=; =NoNewPrivs: 1= for the daemon and the restarted daemon, =0= with =AH_FS_SNAPSHOTS=agentharborfs-fuse=; =ah-enroll= cannot list the store; the missing-daemon refusal says a hybrid-based image must add the daemon in its own layer). Then the entrypoint: =ensure_owned_entry store dir 00700= (the leading zeros clear the setgid bit the store inherits from the state directory, which GNU =chmod= keeps for a shorter numeric mode); the daemon launched through =setpriv --no-new-privs= after the drop to =agent= unless =AH_FS_SNAPSHOTS= is exactly =agentharborfs-fuse= (=daemon_launch_prefix=; the helpers the entrypoint runs as =agent= are unchanged); the refusal "agentharborfs-daemon is not on PATH; this container cannot branch (an image built on agent-harbor-nix-on-ubuntu-base must add the daemon in its own layer)". The Family B and hybrid copies are again byte-identical. The NixOS test's give-up step now waits for the give-up reason itself rather than for a non-empty reason file, which also holds "...; restarting" between a death and the next start (a race the slower start under =setpriv= exposed).
+    - [X] Cost on record: the real daemon (debug build), idle on its Persistent store in the test image, printed by the Docker test on 2026-11-21: readiness 132 ms (135 ms in an earlier run), VmRSS 11,632 kB after readiness and 11,984 kB after 60 s idle. Test image: 219,691,318 bytes.
+
+*** Verification
+    - test_name: nix build .#checks.x86_64-linux.ah-devcontainer-agentharborfs-entrypoint-test
+      description: The NixOS test (nix/nixos-modules/tests/ah-devcontainer-agentharborfs-entrypoint-test.nix) of the entrypoint as Family A installs it, with a fake daemon. Root and agent starts: the daemon's arguments (Persistent store, no branch view), UID 605 and CapEff 0, directory and store 2750 and socket 0660 as agent:ah-enroll-client, nothing owned by root, connections by 602 and 605 and not 606; the daemon's NoNewPrivs 1 at the root and agent starts and 0 with AH_FS_SNAPSHOTS=agentharborfs-fuse (W3); the store 700 (W1); any other user refused; a killed daemon restarted as agent on the same store with the workload running; four deaths within 60 s give up with the reason recorded and the workload running, and with AH_FS_SNAPSHOTS=agentharborfs-interpose end the container non-zero; early exit, timeout and a missing daemon are fatal, the last naming where a hybrid-based image adds it (W2); the enrollment agent with a carrier and no command; a keep-alive with neither, ended by TERM with status 0; HUP, INT and TERM forwarded; and the hardening assertions (symlinks, foreign and root-owned state, stale and replacement sockets, renamed directory). ah branch create and the cost record are in the Docker test, which runs the real daemon.
+      status: passing (Linux, 2026-11-23, with W1 to W3)
+      negative_control: Covered by the shell and Docker tests' runs against the previous entrypoint (below); the previous NixOS test asserted the old contract. For W1 to W3 (2026-11-23): built with the WA3f entrypoint (8b6f496d1ac), the test fails at its first new assertion (store 700).
+    - test_name: bash packaging/devcontainers/tests/ah-container-entrypoint-test.sh
+      description: Docker-free test of the shared script under bash with a fake daemon on PATH (start contract, store 700 (W1), the daemon and its restart with no-new-privileges and a named agentharborfs-fuse without (W3), restart, give-up with and without a request, fatal start and timeout, missing daemon and its message naming where a hybrid-based image adds it (W2), keep-alive, TERM, and the Family B and hybrid copies identical). Run unprivileged, the daemon account is the current user; the drop from root to agent is checked by the NixOS and Docker tests.
+      status: passing (Linux, 2026-11-23, 42 of 42)
+      negative_control: Against the previous Family B entrypoint, 22 of 30 checks fail. Against the WA3f entrypoint (8b6f496d1ac), 4 of 40 fail, exactly the W1 to W3 checks (store 700, no-new-privileges at start and after a restart, the hybrid refusal).
+      allowed_mocks: The daemon is a fake script, because this test checks the entrypoint's policy without building the daemon.
+    - test_name: bash packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh --image-tar <nix build .#ah-devcontainer-entrypoint-test-image> --bin-dir <debug target dir>
+      description: The smallest Family A image (users, sudoers, entrypoint, environment, git; no ah, agent CLIs or computer-use runtimes) with the ah, daemon and shim built from the tree bind-mounted, started as the launcher starts it (--user root, no command, no terminal, no /dev/fuse, no SYS_ADMIN). The daemon as UID 605 with no capability and NoNewPrivs 1 on the Persistent store, also after a restart, and NoNewPrivs 0 with AH_FS_SNAPSHOTS=agentharborfs-fuse (W3); ownership and modes, the store 700 and unlistable by ah-enroll (W1); docker exec sessions as agent, ah-enroll and root find the socket from the image ENV and ah health --json reports it running with the environment and its source; ah branch create --fs-snapshots agentharborfs-interpose (no --exec) and ah branch list with the checkout's tree hash and status unchanged; restart as agent on the same store with the branch still listed; give-up without a request (container running, ah branch create and ah health give the recorded reason) and with one (container ends non-zero); a fatal start; the cost record.
+      status: passing (Linux, 2026-11-23, 40 of 40; readiness 557 ms on a host at load ~30, VmRSS 10,772 kB after readiness and 11,652 kB after 60 s idle)
+      negative_control: With the previous Family B entrypoint (--entrypoint-script), 27 of 35 checks fail. For W1 and W3 (2026-11-23): the test image built with the WA3f entrypoint (8b6f496d1ac) fails 4 of 40, exactly the store-mode, store-listing and two no-new-privileges checks. (--entrypoint-script cannot run the shared script itself: the override bypasses Family A's wrapper, which puts getent and the other tools on PATH.)
+    - test_name: test_agentharborfs_persistent_interpose_unprivileged_as_agent
+      description: P6. Moved with the branch mutation check: writing and reading files through an interpose branch of the container's daemon waits for WA3b (see above). The unprivileged daemon's start, store, ownership and restart are covered by the Docker test.
+      status: pending (blocked on WA3b)
+    - test_name: test_devcontainer_launcher_run_argv_by_requested_provider
+      description: Unit tests on build_run_argv. None, empty, auto and disable add AH_EXECUTION_ENVIRONMENT=devcontainer and no AH_FS_SNAPSHOTS, /dev/fuse, SYS_ADMIN or AppArmor relaxation; a named agentharborfs-interpose adds AH_FS_SNAPSHOTS only; a named agentharborfs-fuse adds the device, the capability and the AppArmor option before the image.
+      file: crates/ah-cli/src/agent/devcontainer_session_launcher.rs
+      status: passing (2026-11-21; failed before the change on the missing marker)
+    - test_name: test_devcontainer_health_reports_environment_and_daemon, a_dead_daemon_reports_the_entrypoints_reason, a_listening_socket_is_running
+      description: The ah health notes and the daemon state reader, over a real reason file and a real socket.
+      file: crates/ah-cli/src/health/fs_snapshot.rs; crates/ah-fs-snapshots/src/devcontainer_daemon.rs
+      status: passing (2026-11-21)
+    - test_name: reference_devcontainer (test_ah_available_in_container, test_ah_health_in_container, test_reference_devcontainer_opens)
+      description: The reference starts from an Agent Harbor base image with no lifecycle command, overrideCommand false and no runArgs, capability or device.
+      file: crates/ah-devcontainer/tests/reference_devcontainer.rs
+      status: passing (2026-11-21; the opens test skips where the base image is neither pullable nor local)
+
+*** Spec Changes
+    - spec: specs/Nix-Devcontainer/Devcontainer-Design.md
+      sections: Requirements on a devcontainer definition (approval line; item 5); Layered Images (Hybrid alias)
+      summary: Records the decisions W1, W2 (a) and W3 (a) of bpp-answers-2026-11-23.md Part 5 and adds nothing beyond them. W1, the store is mode 0700 and only agent reads it raw; W2 (a), the bare nix-on-ubuntu hybrid carries no daemon, so it refuses to start and names the missing daemon, and an image built on it adds the daemon in its own layer; W3 (a), the daemon runs with no-new-privileges except in a container whose sessions named agentharborfs-fuse (fusermount3 is setuid).
+      commits: 06d8df322f7
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Nix-Devcontainer/Devcontainer-Design.md
+      sections: Requirements on a devcontainer definition, items 4 and 5
+      summary: Amended during implementation, within the approved D11′/P6 text, where it was silent - the images declare no CMD (so the no-command cases occur); a missing agentharborfs-daemon is a start failure; the store is 2750 (0700 since W1, 2026-11-23); agent is a member of ah-enroll-client; the entrypoint records the reason the daemon is not running in <state>/agentharborfs-daemon.unavailable (and its PID and log beside it).
+      commits: (uncommitted, WA3f)
+      approval: implementation detail of D11′ with P6, approved 2026-11-21 by Zahary Karadjov; the amendment itself is reported for review
+    - spec: specs/Nix-Devcontainer/Devcontainer-Design.md
+      sections: Snapshot Providers in a Devcontainer; Requirements on a devcontainer definition; devcontainer.json (reference); Implementation Details
+      summary: Every devcontainer runs the AgentHarborFS daemon from container start on a persistent store, as the agent user, with a fatal start, restart on death and a give-up rule; one definition serves Agent Harbor and VS Code, and the launcher grants FUSE privileges only to a named agentharborfs-fuse.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/CLI-FS-Snapshot-Provider-Selection.md
+      sections: Inside a devcontainer
+      summary: In a devcontainer a session's workspace is prepared in place unless fs-snapshots are requested, and the branch commands select AgentHarborFS interpose with auto; a requested provider that cannot run fails the launch.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Providers by platform; Provider Selection (Auto)
+      summary: Interpose stays named-only on a host and in a VM guest, and is the branch commands' provider in a devcontainer; a VM guest's auto uses the guest OS's configured provider.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+
+** WA3g: One selector for the execution environment, and no silently ignored provider
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3f
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Operator decisions of 2026-11-21 (D7″, D8, D10-e; the D6 scoring rule).
+   One function decides the provider for the local CLI, the branch commands
+   and the in-guest dispatcher from the execution environment, the guest OS,
+   the purpose (a session's workspace or a branch command), the requested
+   value and the path. This milestone turns on the devcontainer and host
+   arms. The VM-guest arm is implemented and unit-tested here, and stays off
+   until the guest images that set the =vm-guest= marker are republished,
+   and then turns on per guest OS (WA3m.Linux, WA3m.Windows, WA3m.macOS).
+
+   Issues: =issues/2026-11-21-the-in-guest-dispatcher-maps-auto-to-agentharborfs-by-guest-os-instead-of-by-execution-environment.org=,
+   =issues/2026-11-21-a-requested-snapshot-provider-that-fails-in-the-guest-is-ignored-and-the-agent-runs-on-the-raw-checkout.org=,
+   =issues/2026-11-21-agentharborfs-scores-80-for-auto-on-linux-when-the-snapshots-daemon-socket-exists-without-checking-that-fuse-can-mount.org=;
+   related: =issues/2026-11-20-ah-sandbox-ranks-snapshot-providers-with-its-own-cascade.org=,
+   =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=.
+
+*** Deliverables
+    - [ ] Tests first (each fails on today's tree before the change): the selection table test, the fail-before-spawn tests and the FUSE readiness test below.
+    - [ ] =ah_fs_snapshots::ExecutionEnvironment::detect()=: the system-scope key =execution-environment=, then =AH_EXECUTION_ENVIRONMENT=, then (under =auto=) =REMOTE_CONTAINERS=true= / =CODESPACES=true=; =/.dockerenv=, =/run/.containerenv= and cgroups alone never make a devcontainer.
+    - [ ] =select_for_environment(env, os, purpose, requested, path)= shared by the local CLI, =ah branch=, =ah agent branch= and the dispatcher; =parse_agentharborfs_request= and =in_vm_default_agentharborfs_mode= replaced by it; the dispatcher prepares the selected provider generically (=prepare_writable_workspace=). The ACP path that forwards the raw =fs_snapshots= to =ah tui acp-client= resolves the same way.
+    - [ ] Devcontainer arm: a session's workspace with =auto= or nothing requested uses no provider and =--working-copy auto= resolves to =in-place=; the branch commands select interpose; a named provider is used exactly; =disable= prepares nothing; =--working-copy cow-overlay= with no provider selects interpose, =worktree= selects Git. With the daemon down, =ah branch create= fails with "the container's AgentHarborFS daemon is not running" and the entrypoint's recorded reason, and never falls back to Git.
+    - [ ] A selected provider that cannot be prepared is an error on every path: the "benign" message match in =prepare_agentharborfs_session= is deleted, =Ok(None)= means only that the selector selected nothing, and =execute_agent= returns a =PullRpcError= naming the provider, the mode and the notes, with nothing spawned and the checkout untouched. Checked against the 2026-10-30 host-path issue; the result noted in both issues.
+    - [ ] Linux host scoring (D6): AgentHarborFS scores 80 only when the snapshots daemon is reachable, the FUSE host binary resolves and the daemon reports it can mount (=/dev/fuse= opens read-write, plus =CAP_SYS_ADMIN= in its user namespace or a working =fusermount3=); otherwise 5 with the note "FUSE host cannot be brought up: /dev/fuse missing". The daemon gains the can-mount query if it has none.
+    - [ ] Configuration: the =execution-environment= key (=auto|host|devcontainer|vm-guest=) in the =config-core= schema mirror, =specs/config.schema.expected.json= regenerated with =just regen-config-schema=, and system-scope enforcement honoured.
+    - [ ] =ah health= reports the environment, its source and every provider's notes.
+
+*** Verification
+    - test_name: in_guest_selection_follows_execution_environment
+      description: Table test over marker (devcontainer, vm-guest, none) x guest OS (linux, windows, macos) x purpose (session, branch) x value ("", auto, disable, git, btrfs, zfs, agentharborfs, agentharborfs-fuse, agentharborfs-fskit, agentharborfs-interpose); asserts none, a provider plus mode, or an error. Fails on today's tree at least for devcontainer + auto + session, vm-guest + Linux + auto/agentharborfs/btrfs/zfs, vm-guest + Windows + auto/agentharborfs and vm-guest + macOS + auto.
+      status: pending
+    - test_name: test_execution_environment_detection_order
+      description: The system-scope key wins over the variable, the variable over the D8 fallback; host forces host rules; /.dockerenv alone is the host rules.
+      status: pending
+    - test_name: prepare_named_provider_without_daemon_is_an_error
+      description: Replaces sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent. A named agentharborfs, agentharborfs-interpose or agentharborfs-fuse with no daemon, btrfs on tmpfs and zfs with no /dev/zfs each return Err carrying the provider's notes.
+      status: pending
+    - test_name: execute_agent_with_unpreparable_named_provider_fails_before_spawn
+      description: A real tempdir checkout and a socket with no listener. execute_agent returns a PullRpcError, the session map stays empty and git status is clean. Includes the vm-guest auto case.
+      status: pending
+    - test_name: test_agentharborfs_linux_score_needs_a_fuse_host_that_can_mount
+      description: Through the FuseHostReadiness probe. Daemon reachable and /dev/fuse absent gives 5 with the note; /dev/fuse present but not openable gives 5; all three conditions give 80; daemon absent gives 5.
+      status: pending
+      allowed_mocks: The readiness probe has a test implementation, because an unprivileged CI runner cannot add or remove /dev/fuse on demand; the integration test below runs the real probe.
+    - test_name: e2e_devcontainer_auto_session_in_place_and_branch_interpose
+      description: Linux, real filesystem. Devcontainer marker with fs_snapshots auto runs the agent in the raw cwd; ah branch create with no flag and a running persistent interpose daemon makes an interpose branch.
+      status: pending
+    - test_name: e2e_devcontainer_branch_create_exec_keeps_the_checkout
+      description: Moved from WA3f (2026-11-21, coordinator decision (b)). In a devcontainer built from a base image, with no /dev/fuse and no SYS_ADMIN and the entrypoint's daemon running as agent, ah branch create (with no flag, and with --fs-snapshots agentharborfs-interpose) --exec runs a mutation script; the checkout's tree hash and git status are unchanged and the mutations are visible in the branch. Waits for WA3b (binding a process to an interpose branch, issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org item 8, security-relevant) and for the container-wide daemon design (issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org). Runs in packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh.
+      status: pending (blocked on WA3b)
+    - test_name: e2e_unprivileged_container_auto_selects_git_without_dev_fuse
+      description: An unprivileged container with no /dev/fuse and a real snapshots daemon socket, under the host rules: ah branch create --fs-snapshots auto selects Git and succeeds, and ah health lists AgentHarborFS with the note.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: Filesystem Snapshots
+      summary: Adds the execution-environment key (auto, host, devcontainer, vm-guest), which selects the devcontainer or VM-guest provider rules; VM guest images set vm-guest at system scope and enforce it.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/configuration-keys-inventory.md
+      sections: Filesystem snapshots
+      summary: Lists the execution-environment key.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+
+** WA3h: One ZFS pool name and one agent UID across the images
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3
+   :complexity: medium
+   :END:
+
+   Operator decisions of 2026-11-21 (D13, D14). The ZFS pool is =ahpool=,
+   with the dataset =ahpool/agent= mounted at =/home/agent=. =agent= is UID
+   and GID 605 on Linux and macOS; =ah-enroll= is 602, =ah-enroll-admin=
+   603 and =ah-enroll-client= 604. Windows identifies =agent= by name. This
+   comes before the guest images (WA3j to WA3l), which build on it.
+
+   =ah-vm-image-templates= is a separate repository. Its fragment
+   (=repos/ah-vm-image-templates.toml=, profile =product-unreleased=,
+   =unstable = false=) makes =dev= its mainline, landed by pull request with
+   a merge commit. At planning time (2026-11-21) its =dev= (=b3a0caf=) is six
+   commits behind =main= (=51182cd=), which holds the current templates the
+   G6 v5 draft was checked against; the two must be reconciled, by the
+   repository's owner, before the first pull request of this milestone.
+
+*** Deliverables
+    - [ ] agent-harbor, pool: =docs/vm-provisioning.md:160-198= and the commented examples of =infra/vm/cloud-config/cloud-config-{ubuntu,alpine}.yaml= (=ahpool/sessions= → =ahpool/agent=); =infra/packer/scripts/setup-zfs.sh:13-29= (default =tank= → =ahpool=, =tank/workspaces= → =ahpool/agent= at =/home/agent=); =infra/packer/variables.pkr.hcl:79= (="tank"= → ="ahpool"=); the comments of =infra/packer/{ubuntu,alpine}-zfs.pkr.hcl:8=; =.github/workflows/packer-images.yml:336-337= (=zpool status= and =zfs list -r= on =ahpool=); the example comments of =packaging/systemd/ah-fs-snapshots-daemon.service:27= and =packaging/openrc/ah-fs-snapshots-daemon:33= (=tank/home= → =ahpool/agent=); =nix/ah-linux-nixos-base.nix= (ZFS variant, if built: =ahpool= with =networking.hostId=).
+    - [ ] ah-vm-image-templates, pool: =scripts/setup-zfs-pool-linux.sh:5-26= (pool =ahpool=, dataset =agent= at =/home/agent=, no =/var/lib/ah/workspaces= default); =templates/ah-ubuntu-zfs-{x86_64,aarch64}.pkr.hcl:144-146=, =templates/ah-alpine-zfs-{x86_64,aarch64}.pkr.hcl:161,182= and the comments at =ah-ubuntu-zfs-x86_64:14= and =ah-alpine-zfs-x86_64:22= (=AH_ZFS_POOL_NAME=ahpool=, mountpoint =/home/agent=); =golden-verify/src/main.rs:27-34,106-120= (doc example and default mountpoint); =.github/workflows/build-and-push-zfs-goldens.yml:22,140= (=--expect-zfs-pool ahpool=); =README.md:41,184=.
+    - [ ] agent-harbor, UID: =nix/ah-linux-nixos-base.nix:37-41= drops the comment saying the spec gives 2000 (the specs were changed with this approval).
+    - [ ] ah-vm-image-templates, UID: =scripts/create-agent-user.sh:9,20= (macOS: 502 → 605; =PrimaryGroupID 20= → a group =agent= at GID 605, =staff= supplementary; add =ah-enroll= 602 and the groups 603 and 604, as =build-tart-image.sh= does); =scripts/create-agent-user-linux.sh:12-14,28,35-37= and =scripts/create-agent-user-alpine.sh:6,22= (502 → 605, comments corrected); the comments of =templates/ah-ubuntu-arm.pkr.hcl:15,157=, =templates/ah-ubuntu-zfs-x86_64.pkr.hcl:18=, =templates/ah-alpine-zfs-x86_64.pkr.hcl:31=, =templates/http_ubuntu/user-data:38=; =README.md:37= and =docs/fork-and-customize.md:57=. =scripts/create-agent-user-windows.ps1= is unchanged.
+    - [ ] Not changed, by decision: =tank= in =scripts/tests/test-zfs-test-delegation.sh= (the test host's own pool), =/tank/workspaces= in =webui/…/SnapshotBrowser.stories.tsx= (a mock), =/srv/ah-workspaces= in the enrollment-daemon module (a path).
+
+*** Verification
+    - test_name: bash scripts/check-pool-and-uid-unification.sh
+      description: Written first, failing on today's trees. Greps both repositories for a pool other than ahpool in the files above, for ahpool/sessions, and for an agent UID other than 605 or an ah-enroll UID other than 602 in user-creation scripts and image definitions; the exempt files above are listed in the script with their reasons.
+      status: pending
+      negative_control: Each exempt file still contains its tank or ah-workspaces string and is not reported.
+    - test_name: golden-verify reports the ahpool/agent dataset at /home/agent
+      description: ah-vm-image-templates golden-verify with --expect-zfs-pool ahpool on a ZFS golden finds ahpool/agent mounted at /home/agent and agent at UID 605.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Project-VM-Recipes.md
+      sections: [[stage]] — ordered build steps
+      summary: The agent account a Linux stage runs as is UID 605, as in every image sessions boot.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+
+** WA3i: P8: activating FSKit with no person present on the Tart macOS base
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :requires: os.macos
+   :next_steps: Measure (a) to (d) on a Tart guest of the SIP-enabled cirruslabs Tahoe base first. Then implement O1 with the loud check in the image build, test-first (the probe script fails on today's base). O4, O3a and O3b are follow-ups, each started only if O1's result calls for it (Deliverables).
+   :END:
+
+   The investigation of 2026-11-21 (operator: "INVESTIGATE how FSKit can be
+   activated on the SIP-enabled Tart macOS base without a person present
+   (MDM/configuration profile, SIP state, a golden baked after one consent),
+   and report the options") reported options O1 to O6
+   (=~/.local/state/voice-mgr/bpp-p8-fskit-unattended.md=, from documents
+   and code only; no Mac or VM was touched). Its findings: SIP is not the
+   obstacle, the per-user consent is; no MDM or configuration-profile
+   payload covers FSKit; enablement is the per-user =enabledModules.plist=
+   that =ah system enable-extensions= already writes.
+
+   *Decision.* Approved by Zahary Karadjov on 2026-11-23 (P8-1, Part 4 of
+   bpp-answers-2026-11-23.md), verbatim: "P8-1: O1 APPROVED (write the
+   per-user enabled-modules file at image build), with the loud check that
+   proves a real mount, snapshot and branch. Plan O4, O3a and O3b as you
+   proposed, unless O1 alone proves enough." The rule of
+   =specs/Packaging.md= § PKG-AREQ8 still applies: O1 bypasses the consent
+   step, so the build names it ("FSKit enablement written directly for user
+   =agent=") and fails loudly when it does not take; it is never silently
+   skipped. Interpose stays forbidden in macOS guests (D10-b, D10-c), so a
+   guest where O1 fails has no snapshot provider; the check catches that at
+   bake time, not at session launch. WA3l's activation step uses this route.
+   P8-2 (the =pluginkit= wording of PKG-AREQ8 item 2) was decided by Zahary
+   Karadjov on 2026-11-23, verbatim: "I think =ah system enable-extensions= is
+   the right way." PKG-AREQ8 item 2 now says the extension is enabled with
+   =ah system enable-extensions= and checked with =pluginkit=, which is this
+   milestone's route too; the loud check that command still lacks is
+   BPP-M4 deliverable (i) (=2026-11-02-Background-Process-Packaging.milestones.org=).
+
+*** Deliverables
+    - [x] The options, with what each requires and leaves for a person (2026-11-21, documentary): O1 the plist write as =agent= at image build; O2 MDM or a configuration profile (not feasible for FSKit); O3a the System Settings toggle clicked through the hypervisor's VNC; O3b in-guest GuiAssert (not possible today); O4 a golden baked after one consent; O5 a SIP-disabled base (does not solve it); O6 interpose (forbidden).
+    - [x] The operator's decision recorded here, with its date (2026-11-23, O1 with the loud check).
+    - [ ] Measurements on a Tart guest of the base, before the route is trusted: (a) whether =fskit_agent= runs for =agent= without a console login (if not, the bake turns on console auto-login of =agent=); (b) which user's enablement a mount by the root =ah-fs-snapshots-daemon= consults; (c) whether Tahoe accepts the plist write without a group-container prompt; (d) whether Tahoe's File System Extensions pane lists a Developer ID module (O3a's premise). Each result is recorded here.
+    - [ ] O1 in the image build: install the Developer ID-signed app in =/Applications=, run =lsregister -f= and =killall fskitd=, then as =agent= run =ah system enable-extensions= (writes =~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist= and signals =fskit_agent=). Developer ID builds only, so no device binding applies. The step is named in the build's output as "FSKit enablement written directly for user =agent=", and the template and =golden-verify= name the file as a known fragility (Apple calls it an implementation detail that may become protected).
+    - [ ] The loud check, on every bake: =pluginkit -m -p com.apple.fskit.fsmodule= lists the module; FSKit reports it enabled for =agent=; a real =mount -F -t AgentHarborFS=, a write, a snapshot and a branch succeed under =/Users/agent= through =ah-fs-snapshots-daemon=; =ah health --self-check= passes. On any failure the build stops, names the failing step ("FSKit enablement for user =agent= missing", "mount refused", ...) and publishes nothing.
+    - [x] =specs/Cloud-VM-Base-Images.md= § 3.2, Open point (P8), and its § 3 note, amended by the decision (O1 with the loud check), 2026-11-23.
+    - [ ] Follow-ups, each started only if O1's result calls for it; if O1 with the loud check passes on every bake, none is needed for guests:
+      - O4: if (a) or (b) shows the enable cannot run in every unattended bake, enable once (by O1, or by one recorded consent) into a golden image and =tart clone= it; the enablement is keyed by bundle ID and survives clones; the loud check re-runs on every app bump.
+      - O3a: if O1 is refused or ignored on Tahoe ((c), or a later macOS protecting the file), script the documented toggle: =tart run --vnc-experimental= with =ah-vm-computer-use= (finish VM1's and VM4's live cells against a Tart guest), gosti or the bake script starting Tart with VNC, and =agent='s own Aqua session; OCR-anchored, failing on a mismatch.
+      - O3b: for fleet Macs (PKG-AREQ8), which have no hypervisor screen, once GuiAssert's macOS GS7 and GS8 land, and only if O1 cannot be used there.
+
+*** Spec Changes
+    - spec: specs/Cloud-VM-Base-Images.md
+      sections: 3.2 (macOS, the P8 paragraph and the approval line), 3 (the macOS dev-mode note)
+      summary: The open point becomes the decision: O1 (the per-user enabled-modules file written as agent at image build, named as a bypassed consent under PKG-AREQ8) with the loud check (listed, enabled, and a real mount, write, snapshot and branch under /Users/agent on every bake); O4, O3a and O3b are follow-ups only if O1's result calls for them.
+      commits: 0ed1c4c2d53
+      approval: decision approved 2026-11-23 by Zahary Karadjov (P8-1); the text records that decision and adds nothing beyond it
+
+*** Verification
+    - test_name: bash scripts/dev-vm/probe-fskit-activation-on-tart-base.sh
+      description: Written first, failing on today's base (no app, no extension). Boots the SIP-enabled Tart base, applies O1 with no interaction, and runs the loud check - pluginkit lists the Agent Harbor FSKit extension enabled for agent, and a real AgentHarborFS mount, write, snapshot and branch succeed under /Users/agent through ah-fs-snapshots-daemon. A step that does not take names itself and exits non-zero.
+      status: pending
+      negative_control: With the plist entry removed after the enable, the probe fails naming "FSKit enablement for user agent missing".
+
+** WA3j: Linux guest images ship Btrfs by default, or ZFS, with the snapshots daemon and the marker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3h
+   :complexity: large
+   :requires: os.linux vm.kvm
+   :END:
+
+   Operator decisions of 2026-11-21 (D10-a to D10-e, D12, D13). Every Linux
+   VM guest image ships its configured provider running from boot: Btrfs by
+   default with =/home/agent= a subvolume, ZFS (=ahpool/agent=) as the
+   supported variant, =ah-fs-snapshots-daemon= allowlisted for exactly that
+   path, and =execution-environment = "vm-guest"= at system scope, enforced
+   (=specs/Cloud-VM-Base-Images.md= § 3.2). System-container images (Family
+   A Incus, Family B OCI) are not VM guests and do not change.
+
+*** Deliverables
+    - [ ] Tests first: each image's build gate (=ah health --self-check= under the marker: =auto= resolves to Btrfs or ZFS for =/home/agent=, and a branch is created, written and removed) fails on today's images.
+    - [ ] Family A QEMU (=nix/sc27-base-images.nix= =qemuModules=, =nix/ah-linux-nixos-base.nix=): a Btrfs root with a =/home/agent= subvolume, or a second Btrfs partition; =boot.supportedFilesystems = [ "fuse" "btrfs" ]= and =btrfs-progs=; a new NixOS module for =ah-fs-snapshots-daemon= with =--allowed-btrfs-path /home/agent=; the system-scope marker.
+    - [ ] AWS session AMI (=infra/packer/aws-session-base.pkr.hcl=): a Btrfs volume at =/home/agent= (a second EBS volume or a loop file) and =btrfs-progs=; the daemon unit with its allowlist, the marker and the gate.
+    - [ ] infra ZFS templates (=infra/packer/{ubuntu,alpine}-zfs.pkr.hcl=, =scripts/setup-zfs.sh=, =variables.pkr.hcl=): =ahpool/agent= at =/home/agent=, the daemon allowlisted for it; or retired in favour of the =ah-vm-image-templates= goldens, by the operator's choice.
+    - [ ] =ah-vm-image-templates/templates/ah-ubuntu-arm.pkr.hcl=: Btrfs for =/home/agent=; =skip_zfs_install= replaced by =skip_snapshot_fs=; =ah-fs-snapshots-daemon= installed and enabled (=install-ah-linux.sh= installs only =ah= today); the marker.
+    - [ ] =ah-ubuntu-zfs-*=, =ah-alpine-zfs-*=, =scripts/setup-zfs-pool-linux.sh=: =ahpool/agent= at =/home/agent= and the ARC cap (a quarter of guest memory); the daemon and the marker; =zfs-dkms= dropped on Ubuntu 24.04; =zfs-virt= on Alpine =virt= (the kernel-flavour mismatch is unconfirmed until a build shows it).
+    - [ ] New Btrfs Linux goldens (=ah-ubuntu-btrfs-*=) as the defaults.
+    - [ ] =golden-verify=: the per-OS provider property (Linux: the filesystem type at =/home/agent=), plus =ah health --self-check= under the marker; the README table lists each image's provider.
+    - [ ] Images published (Linux) before WA3m.Linux turns on the guest arm.
+
+*** Verification
+    - test_name: nix build .#checks.x86_64-linux.ah-linux-nixos-base-btrfs-branch-test
+      description: NixOS VM test of Family A. ah health reports Btrfs for /home/agent under the vm-guest marker, and a session with fs_snapshots auto gets a Btrfs branch under /home/agent through the allowlisted snapshots daemon.
+      status: pending
+    - test_name: golden-verify checks the Linux snapshot provider property
+      description: ah-vm-image-templates golden-verify on each Linux golden. /home/agent is Btrfs (or ahpool/agent on the ZFS variant), the snapshots daemon socket is reachable by agent and ah-enroll, the marker is set at system scope, and ah health --self-check passes.
+      status: pending
+      negative_control: Today's ah-ubuntu-arm golden (ext4, no daemon) fails the property.
+
+*** Spec Changes
+    - spec: specs/Cloud-VM-Base-Images.md
+      sections: 3. Base-image contents; 3.2 Snapshot provider in VM guest images
+      summary: Every VM guest image ships its OS's snapshot provider running from boot (Btrfs by default or ZFS ahpool/agent on Linux, WinFsp on Windows, FSKit on macOS), the vm-guest marker and agent at UID 605, and is not published unless its build gate creates a branch; P8 is open.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/VM-Orchestration/VM-Orchestration-Overview.md
+      sections: 3. Pre-built ZFS-enabled Images (Optional)
+      summary: The ZFS images are the Linux ZFS variant of the guest provider requirement, with the pool ahpool.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Executor-Enrollment.md
+      sections: Canonical feature catalog (v1)
+      summary: An Agent Harbor VM guest advertises its configured provider as Available from its image manifest.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+
+** WA3k: Windows guest images ship WinFsp and the AgentHarborFS host, and a Windows x64 session guest exists
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3h
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+   Operator decisions of 2026-11-21 (D10, P7: "YES, add a Windows x64
+   session-guest template, with WinFsp and AgentHarborFS in our own template
+   layer"). Windows guests take branches and snapshots with AgentHarborFS
+   over WinFsp, from a boot-time service on a persistent store
+   (=specs/Cloud-VM-Base-Images.md= § 3.2, Windows). The provider goes into
+   =ah-vm-image-templates= only, never into =metacraft-labs/infra='s
+   vm-harness recipes: infra's =checks/t_win_shared_store_bakeoff.sh= B5
+   fails if any vm-harness guest recipe references WinFsp, and those goldens
+   are CI runners. Depends on a persistent WinFsp host, AH9.5
+   (=specs/AgentHarborFS/AgentHarborFS-Persistence.md= § Which hosts serve
+   persistent stores).
+
+*** Deliverables
+    - [ ] Tests first: the =golden-verify= Windows property and the gate fail on today's =ah-windows-arm= (no WinFsp, no host, no service).
+    - [ ] =scripts/install-winfsp-windows.ps1= (new): downloads the pinned WinFsp MSI, verifies its SHA-256 and Authenticode publisher, =msiexec /i … /qn=; reads the pin from one place shared with =install/install.ps1= and copies no number.
+    - [ ] =install-ah-windows.ps1= installs the full Windows payload (=ah.exe=, =agentharborfs-winfsp-host.exe=, the interpose shim DLL): the release publishes a guest payload, or the template uses the per-machine MSI.
+    - [ ] =scripts/install-agentharborfs-service-windows.ps1= (new): a boot-time service that starts the host at the default mount with =C:\Users\agent= as the lower layer and =--backstore persistent= under =%ProgramData%\agent-harbor\agentharborfs\store=, joins the shared kill-on-close job, and restarts the host if it exits.
+    - [ ] =%ProgramData%\agent-harbor\config.toml= with the enforced =vm-guest= marker.
+    - [ ] =ah-windows-arm.pkr.hcl= runs the above before its health gate, which creates and removes a branch under =C:\Users\agent=.
+    - [ ] A new =ah-windows-x64= session-guest template (P7) in =ah-vm-image-templates=, with the same provisioners and gate. Its hypervisor and builder (QEMU/KVM or Hyper-V) are chosen in the template's own review; it never reuses vm-harness =windows-x64-base=.
+    - [ ] =golden-verify=: a Windows property checks the WinFsp registry key, the running host service and the mount's control file.
+
+*** Verification
+    - test_name: golden-verify checks the Windows WinFsp provider property
+      description: On ah-windows-arm and ah-windows-x64. WinFsp is installed at the pinned version, the AgentHarborFS host service is running, the mount's control file exists, the marker is enforced, and ah health --self-check creates and removes a branch under C:\Users\agent.
+      status: pending
+      negative_control: Today's ah-windows-arm fails the property.
+    - test_name: test_winfsp_guest_store_survives_host_service_restart
+      description: In a Windows guest built from the template, a branch committed before the host service is restarted is listed and readable after it.
+      status: pending
+
+** WA3l: macOS guest images ship the signed app with FSKit and the snapshots daemon, without OpenZFS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3h WA3i
+   :complexity: large
+   :requires: os.macos
+   :END:
+
+   Operator decision of 2026-11-21: macOS guests drop OpenZFS for the signed
+   Agent Harbor app with its FSKit extension and =ah-fs-snapshots-daemon=,
+   and never fall back to interpose (=specs/Cloud-VM-Base-Images.md= § 3.2,
+   macOS). The activation step follows P8 (WA3i: O1, approved 2026-11-23).
+
+*** Deliverables
+    - [ ] Tests first: the =golden-verify= macOS property and the gate fail on today's =ah-macos-tahoe= (no app, no extension, no daemon, OpenZFS).
+    - [ ] =ah-macos-tahoe.pkr.hcl=: the OpenZFS provisioner and =skip_zfs_install= dropped.
+    - [ ] =scripts/install-agent-harbor-app-macos.sh= (new; the =install-agent-harbor-app.sh= the spec named): installs the signed app into =/Applications=, registers and enables the FSKit extension by WA3i's route (O1, approved 2026-11-23: the per-user enabled-modules file written as =agent=), and runs WA3i's loud check (a real mount, snapshot and branch). A step that needs a consent the route does not cover is named and fails the build (PKG-AREQ8).
+    - [ ] =ah-fs-snapshots-daemon install= as a LaunchDaemon (root, =RunAtLoad=, =KeepAlive=) on =/var/run/agent-harbor/ah-fs-snapshots-daemon=.
+    - [ ] =/Library/Application Support/agent-harbor/config.toml= with the enforced marker; the health gate creates a branch under =/Users/agent=.
+    - [ ] =golden-verify=: the macOS P3 property stops requiring =zpool=; a new property checks the FSKit extension in =pluginkit= and the snapshots daemon's socket.
+    - [ ] =agent-harbor/scripts/dev-vm/build-tart-image.sh= (dev base): installs =ah-fs-snapshots-daemon= as a LaunchDaemon, verifies the FSKit extension instead of assuming the parent has it, moves the interpose daemon from =HostFs= to =Persistent=, and sets the marker.
+
+*** Verification
+    - test_name: golden-verify checks the macOS FSKit provider property
+      description: On ah-macos-tahoe. The app is in /Applications, pluginkit lists the FSKit extension enabled, the snapshots daemon's socket answers, no zpool is present, the marker is enforced, and ah health --self-check creates and removes an FSKit branch under /Users/agent with no fallback to interpose.
+      status: pending
+      negative_control: Today's ah-macos-tahoe fails the property.
+
+** WA3m.Linux: The VM-guest arm of the selector on Linux: =auto= picks Btrfs or ZFS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3g WA3j
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Operator decisions of 2026-11-21 (D10-a to D10-e). In a guest with the
+   =vm-guest= marker, =auto= selects the guest OS's configured provider (Btrfs
+   or ZFS on Linux, WinFsp on Windows, FSKit on macOS) for the session's
+   workspace and the branch commands, and fails the launch, naming the image
+   defect, when the image lacks it: no fallback to Git, to interpose, or from
+   FSKit to interpose. A bare =agentharborfs= uses the kernel transport;
+   interpose only when named. Without the marker the host rules apply.
+
+   *Split per OS.* Decided by Zahary Karadjov on 2026-11-23 (Part 5 of
+   =bpp-answers-2026-11-23.md=: "WA3m: split per OS (WA3m-Linux / -Windows /
+   -macOS)"). The single WA3m waited for all three image milestones, and
+   Windows and macOS each have a blocker of their own, so it became
+   WA3m.Linux, WA3m.Windows and WA3m.macOS. (The ids use =.= because
+   =ah lint='s milestone-id rule accepts a =PREFIX-= only when the prefix is
+   all letters, so =WA3m-Linux= is not a milestone id.) Each one turns the
+   arm on for its own guest OS once that OS's images are republished. Until
+   then a guest of that OS keeps the rules it has with the arm off (WA3g),
+   even with the marker set; an image without the marker keeps the host rules on every
+   OS. For a while the three OSes therefore behave differently in a guest,
+   which is safe for the same reason.
+
+   This milestone turns the arm on for Linux guests and builds the parts
+   the three share: the per-OS switch itself, the launch error and the
+   =ah health= report. Blocker: only the republished Linux images (WA3j),
+   or every =auto= launch in a Linux guest fails under D10-b.
+
+*** Deliverables
+    - [ ] The vm-guest arm of =select_for_environment= (implemented and unit-tested in WA3g) enabled for Linux guests in the dispatcher, the local CLI and the branch commands, through a per-OS switch that WA3m.Windows and WA3m.macOS turn on for their OSes; until they do, a Windows or macOS guest keeps today's rules with the marker set.
+    - [ ] The launch error names each provider's notes and says the image does not meet =Cloud-VM-Base-Images.md= § 3.2; =ah health= in a guest reports the environment, the marker and every provider's notes, and whether the vm-guest arm is on for the guest's OS.
+    - [ ] =sc31_in_vm_default_agentharborfs_mode_is_os_gated= and =sc31_parse_agentharborfs_request_recognises_canonical_values= removed with the functions they pinned, by whichever of WA3m.Linux, WA3m.Windows and WA3m.macOS lands last (until then they pin the mapping the other OSes still use).
+
+*** Verification
+    - test_name: e2e_vm_guest_auto_selects_btrfs_branch
+      description: Privileged fs-tests lane. vm-guest marker on a loop-mounted Btrfs tempdir with the snapshots daemon allowlisted: the agent's cwd is a Btrfs branch; with the daemon absent the launch fails naming the image requirement, and the agent is not spawned.
+      status: pending
+    - test_name: just test-guest-images-provider-gates (Linux)
+      description: WA3j's Linux image build gates, run against the dispatcher with the arm on for Linux.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/CLI-FS-Snapshot-Provider-Selection.md
+      sections: Inside a VM guest; Notes
+      summary: In a VM guest auto selects the guest OS's configured provider and fails rather than falling back; interpose only when named; this replaces the 85445786f4a2 rule that Linux and Windows guests resolve to interpose. Delivered per OS by WA3m.Linux, WA3m.Windows and WA3m.macOS (the split was decided by Zahary Karadjov on 2026-11-23; the spec text is unchanged by it).
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/AgentHarborFS/AgentHarborFS.md
+      sections: In-VM coverage
+      summary: A devcontainer serves interpose from container start; a VM guest serves the image's configured provider; a provider that cannot be prepared fails the launch instead of falling back to the raw checkout.
+      commits: ca25b55699a2
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+
+** WA3m.Windows: The VM-guest arm of the selector on Windows: =auto= picks AgentHarborFS over WinFsp
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3m.Linux WA3k
+   :complexity: small
+   :requires: os.windows
+   :END:
+
+   The Windows part of the WA3m split (Zahary Karadjov, 2026-11-23; see
+   WA3m.Linux). In a Windows guest with the =vm-guest= marker, =auto= and a
+   bare =agentharborfs= select AgentHarborFS over WinFsp, the image's
+   boot-time host on its persistent store, and a launch in an image that
+   lacks it fails naming the image defect, with no fallback to interpose or
+   Git.
+
+   Blocker: the republished Windows images (WA3k), which wait for AH9.5, the
+   step that verifies a persistent WinFsp store on a real Windows host
+   (=specs/AgentHarborFS/AgentHarborFS-Persistence.md= § Which hosts serve
+   persistent stores).
+
+*** Deliverables
+    - [ ] The per-OS switch of WA3m.Linux turned on for Windows guests: =auto= and =agentharborfs= in a marked Windows guest select the WinFsp transport for the session's workspace and the branch commands, in the dispatcher, the local CLI and the branch commands.
+    - [ ] The launch error and =ah health= of WA3m.Linux carry the WinFsp provider's notes (the WinFsp registry key, the host service, the mount's control file).
+    - [ ] If this is the last of the three to land, the two =sc31_= tests and the functions they pinned are removed (WA3m.Linux, third deliverable).
+
+*** Verification
+    - test_name: e2e_vm_guest_auto_selects_winfsp_branch
+      description: Windows. vm-guest marker with the AgentHarborFS WinFsp host running on a persistent store: the agent's cwd is a WinFsp branch under C:\Users\agent; with the host service stopped the launch fails naming the image requirement, and the agent is not spawned.
+      status: pending
+    - test_name: just test-guest-images-provider-gates (Windows)
+      description: WA3k's Windows image build gates, run against the dispatcher with the arm on for Windows.
+      status: pending
+
+*** Spec Changes
+    None beyond WA3m.Linux's entries, which cover every guest OS.
+
+** WA3m.macOS: The VM-guest arm of the selector on macOS: =auto= picks FSKit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3m.Linux WA3l
+   :complexity: small
+   :requires: os.macos
+   :END:
+
+   The macOS part of the WA3m split (Zahary Karadjov, 2026-11-23; see
+   WA3m.Linux). In a macOS guest with the =vm-guest= marker, =auto= and a
+   bare =agentharborfs= select AgentHarborFS over FSKit through the image's
+   =ah-fs-snapshots-daemon=, and a launch in an image that lacks it fails
+   naming the image defect. FSKit never falls back to interpose in a guest
+   (D10-b, D10-c).
+
+   Blocker: the republished macOS image (WA3l), which waits for P8, enabling
+   FSKit with nobody present (WA3i, on the approved O1 route).
+
+*** Deliverables
+    - [ ] The per-OS switch of WA3m.Linux turned on for macOS guests: =auto= and =agentharborfs= in a marked macOS guest select FSKit for the session's workspace and the branch commands, in the dispatcher, the local CLI and the branch commands.
+    - [ ] The launch error and =ah health= of WA3m.Linux carry the FSKit provider's notes (the extension's enablement, the snapshots daemon's socket).
+    - [ ] If this is the last of the three to land, the two =sc31_= tests and the functions they pinned are removed (WA3m.Linux, third deliverable).
+
+*** Verification
+    - test_name: e2e_vm_guest_auto_selects_fskit_branch
+      description: macOS. vm-guest marker with the FSKit extension enabled and the snapshots daemon running: the agent's cwd is an FSKit branch under /Users/agent; with the extension disabled the launch fails naming the image requirement, does not fall back to interpose, and the agent is not spawned.
+      status: pending
+    - test_name: just test-guest-images-provider-gates (macOS)
+      description: WA3l's macOS image build gate, run against the dispatcher with the arm on for macOS.
+      status: pending
+
+*** Spec Changes
+    None beyond WA3m.Linux's entries, which cover every guest OS.

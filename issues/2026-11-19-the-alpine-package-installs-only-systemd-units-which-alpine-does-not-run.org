@@ -69,7 +69,25 @@
     =rc-service ah-fs-snapshots-daemon restart= (draft D3 asks the operator to
     accept or schedule it).
 
+* 2026-11-22: release dry run 44977765846 does not test it
+
+  The close condition is not met. "Verify Linux packages in containers"
+  (job 137223116242) of dry run 44977765846 (=agents= @ =d5682cdb09ca=,
+  which contains =16098066f38=) runs only =scripts/verify-deb-install.sh= on
+  =agent-harbor-fs= (Ubuntu) and =scripts/verify-rpm-install.sh= on its .rpm
+  (Fedora). Nothing in the run installs an .apk on Alpine or starts an
+  OpenRC service: the only Alpine step is =just verify-musl-alpine= in "Build
+  Linux packages", which runs the musl =ah --version= in =alpine:latest=.
+  The Alpine repository install of IS-M9 (=scripts/verify-alpine-repo.sh=)
+  is in =build-and-upload-repos=, which a dry run skips, and it checks =ah=
+  and =oq=, not the service.
+
+  The built =agent-harbor= and =agent-harbor-cli= .apk passed
+  =just check-nfpm-packages= in the same run, which allows the OpenRC script
+  as the one apk-only entry (=packager: apk=), but no check there requires
+  it to be present.
+
 * Related
 
-  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org= (resolved, in git history)
     (the same =apk:= section).

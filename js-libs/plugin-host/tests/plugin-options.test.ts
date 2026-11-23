@@ -457,6 +457,102 @@ describe('option declarations and values', () => {
     expect(planInstall(hostContractV1(), manifest()).pluginId).toBe('ided');
   });
 
+  it("a catastrophic pattern runs in linear time over a tenant's value", () => {
+    // `^(a+)+$` backtracks exponentially in a `RegExp` on "aaa…a!": 2^30 paths
+    // here, many seconds on the host's main thread (it would stall every
+    // tenant). The host's linear-time engine answers at once.
+    const manifest = {
+      id: 'redos',
+      version: '0.1.0',
+      options: [
+        {
+          key: 'names',
+          type: 'json',
+          schema: { type: 'array', items: { type: 'string', pattern: '^(a+)+$' } },
+          default: ['a'],
+        },
+      ],
+    };
+    expect(planInstall(hostContractV1(), manifest).pluginId).toBe('redos');
+    const { decls, errors } = parseOptionDecls('redos', manifest);
+    expect(errors).toEqual([]);
+    const evil = `${'a'.repeat(30)}!`;
+    // Vacuity guard: the pattern really is the catastrophic shape (the engine
+    // matches what RegExp would, on inputs RegExp answers quickly).
+    expect(checkOptionValue(decls[0]!, ['aaaa'])).toEqual({ ok: true, value: ['aaaa'] });
+    expect(checkOptionValue(decls[0]!, ['aa!']).ok).toBe(false);
+    const started = performance.now();
+    const { options, diagnostics } = resolvePluginOptions(
+      'redos',
+      decls,
+      { names: [evil] },
+      'tenant:t1',
+    );
+    const elapsedMs = performance.now() - started;
+    expect(options['names']).toEqual(['a']);
+    expect(diagnostics.map(d => d.code)).toEqual([PLUGIN_OPTION_INVALID]);
+    // Generous for a loaded host; the backtracking engine takes far longer.
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  it('install refuses a pattern only a backtracking engine runs', () => {
+    const host = hostContractV1();
+    for (const pattern of ['^(a)\\1$', '^(?=a)a$', '^(?!b)a$', '(?<=a)b']) {
+      const manifest = {
+        id: 'backtracking',
+        version: '0.1.0',
+        options: [{ key: 'k', type: 'json', schema: { type: 'string', pattern } }],
+      };
+      expect(() => planInstall(host, manifest), pattern).toThrow(InstallRejected);
+      expect(parseOptionDecls('backtracking', manifest).errors[0], pattern).toMatch(
+        /option `k` has an invalid `schema`/,
+      );
+    }
+    // The same holds for patternProperties keys; a plain pattern installs.
+    const keyed = {
+      id: 'keys',
+      version: '0.1.0',
+      options: [
+        {
+          key: 'k',
+          type: 'json',
+          schema: { type: 'object', patternProperties: { '^(x)\\1': {} } },
+        },
+      ],
+    };
+    expect(() => planInstall(host, keyed)).toThrow(InstallRejected);
+    const plain = {
+      id: 'plain',
+      version: '0.1.0',
+      options: [
+        { key: 'k', type: 'json', schema: { type: 'string', pattern: '^[a-z]+\\/\\d{2,4}$' } },
+      ],
+    };
+    expect(planInstall(host, plain).pluginId).toBe('plain');
+    const { decls } = parseOptionDecls('plain', plain);
+    expect(checkOptionValue(decls[0]!, 'abc/123').ok).toBe(true);
+    expect(checkOptionValue(decls[0]!, 'abc/1').ok).toBe(false);
+    // Two patterns in one schema are each their own (the engine's patterns
+    // must not share one compiled entry).
+    const two = parseOptionDecls('two', {
+      id: 'two',
+      version: '0.1.0',
+      options: [
+        {
+          key: 'k',
+          type: 'json',
+          schema: {
+            type: 'object',
+            properties: { a: { pattern: '^a+$' }, b: { pattern: '^b+$' } },
+          },
+        },
+      ],
+    }).decls[0]!;
+    expect(checkOptionValue(two, { a: 'aa', b: 'bb' }).ok).toBe(true);
+    expect(checkOptionValue(two, { a: 'aa', b: 'aa' }).ok).toBe(false);
+    expect(checkOptionValue(two, { a: 'bb', b: 'bb' }).ok).toBe(false);
+  });
+
   it('the plugin/options and hello_options goldens validate', () => {
     for (const name of ['plugin_options', 'hello_options']) {
       const golden = loadGolden(name) as { method: string; params: Record<string, unknown> };

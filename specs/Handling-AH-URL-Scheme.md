@@ -419,6 +419,33 @@ Delivery comes first and never depends on focus: the daemon sends the dashboard
 `OpenTarget{…}` (it navigates its view and, for tasks, selects the follow view);
 focus is then a best effort whose outcome is reported.
 
+**Delivery as implemented (M11).** The handler runs `ah tui open --task <id>`,
+`--shared <id> --st <token> [--host <origin>]` or `--portal <page>` (an argument
+vector, never a shell line), which sends the daemon an `open` operation on the
+control socket; an attested, unsandboxed client of the user's uid only, as for
+registration. The daemon checks the target against closed alphabets before any
+dashboard sees it: ids are ASCII letters, digits, `.`, `_`, `-` and `:` (at most
+128, starting with a letter or digit), a share token is the URL-safe base64/JWT
+alphabet (at most 1024), a host is a bare `http(s)` origin, and a page must have
+the `tui` flag in the page table. It then pushes the target to the primary
+dashboard on that dashboard's registration connection and answers `delivered`
+(naming the dashboard) or `no-primary`; a primary whose connection has gone is
+deregistered and the next live dashboard is tried. No daemon running is
+`no-primary` (the handler starts no daemon to learn that). A dashboard sixteen
+targets behind is refused `busy`. The dashboard shows each target as follows:
+
+- `task/<id>`: the task's card is selected and its window in the dashboard's
+  multiplexer is brought forward (the dashboard's own "open task window",
+  `tmux switch-client`/`select-pane`), which is the follow view; outside tmux
+  the status bar says it cannot.
+- `task/<id>?feedback=<fid>`: **not in the TUI yet** (the dashboard has no
+  feedback view); the handler opens it in the app with the notice (decision
+  L4).
+- `shared/<id>?st=…`: a new tmux window runs `ah session join` with the link
+  rebuilt from the validated fields; outside tmux the status bar says it cannot.
+- `portal/account-limits`: the limits page (AL43). The page table now marks it
+  `tui`.
+
 The dashboard records, at registration, what it can learn cheaply about its
 host: its process ancestry, its tty, the multiplexer pane (`TMUX`, `TMUX_PANE`)
 and the terminal hints above, and sets a **title beacon** (`ah:<id>` placed in

@@ -1,0 +1,22 @@
+{
+  "description": "The objects a review page shows, with their data-ah-ref references: the resolver the replay validates refs against. A ref is resolvable only on its own session and page.",
+  "sessions": {
+    "sess-fixture-1": {
+      "pages": {
+        "review/task-42": {
+          "objects": [
+            { "ref": "crates/ah-voice/src/call.rs:120-134", "kind": "code", "label": "call.rs 120-134", "lines": 15 },
+            { "ref": "hunk:7c1e", "kind": "diff_hunk", "label": "call.rs hunk 3", "lines": 10 },
+            { "ref": "specs/Eye-Tracking.md#the-gaze-record", "kind": "spec_section", "label": "Eye-Tracking: The gaze record", "lines": 30 },
+            { "ref": "report:summary-p2", "kind": "report", "label": "report, paragraph 2", "lines": 3 },
+            { "ref": "ui:approve", "kind": "ui_element", "label": "Approve button" },
+            { "ref": "crates/ah-voice/src/call.rs:1-60", "kind": "code", "label": "call.rs 1-60", "lines": 60 }
+          ]
+        },
+        "review/task-43": {
+          "objects": [{ "ref": "hunk:91aa", "kind": "diff_hunk", "label": "lib.rs hunk 1", "lines": 4 }]
+        }
+      }
+    }
+  }
+}

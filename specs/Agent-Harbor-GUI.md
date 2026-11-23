@@ -811,14 +811,14 @@ The rules apply only when `app.isPackaged` is true and the app is in normal
 mode, which is where the app already calls `ensureBackgroundProcessRunning`
 with `registerAutostart: true`. They cover every packaged layout:
 
-| Platform | Packaged builds                                                                                                                | Expected path                                                                                        | Login registration (B6)                     |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)                         | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
-| Linux    | AppImage, `.deb`, `.rpm` (electron-builder). The Nix Linux packages have no GUI; they install `ah-background` beside `ah` (B2) | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
-| Windows  | electron-builder installers                                                                                                    | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
+| Platform | Packaged builds                                                                                                                                                                                                                                                                        | Expected path                                                                                        | Login registration (B6)                     |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)                                                                                                                                                                                 | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
+| Linux    | AppImage (electron-builder) and the `agent-harbor` package (`.deb`, `.rpm`, Arch), which carries the same unpacked app in the activated payload ([Packaging.md](Packaging.md) §_Package Hierarchy_). The Nix Linux packages have no GUI; they install `ah-background` beside `ah` (B2) | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
+| Windows  | electron-builder installers                                                                                                                                                                                                                                                            | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
 
 The expected path is the one `getBackgroundProcessBinaryPath` returns. These
-rules do not add a second resolver. The Linux electron-builder packages ship
+rules do not add a second resolver. The Linux packages ship
 the binary from BPP-M2 on: `resources/cli/ah-background` is a launcher that runs
 the helper and its bundled runtime in `resources/lib/ah-background/`
 ([Packaging.md](Packaging.md) §_Linux_ binary verification). A Linux packaged
@@ -1337,7 +1337,7 @@ fi
 exec "$self.bin" "$@"
 ```
 
-The `.deb` and `.rpm` are built from the same `linux-unpacked/` tree, so they
+The `agent-harbor` packages carry the same `linux-unpacked/` tree, so they
 get the dispatcher too. Nothing registers the flag there, so it only passes
 the arguments on. The three other
 ways to get a dispatching `AppRun` are worse. A Yarn patch to app-builder-lib

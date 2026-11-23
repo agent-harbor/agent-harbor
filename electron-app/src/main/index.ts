@@ -35,6 +35,8 @@ import {
   type WebuiConfig,
 } from './config';
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
+import { execFile } from 'node:child_process';
+import { deliverToDashboard, deliveryNotice, type AhRunner } from './tui-delivery';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
@@ -804,6 +806,51 @@ function openFeedbackInApp(link: string): void {
 function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
+  // A link that asks for the TUI goes to the user's primary dashboard when one
+  // runs (AUL-AREQ2). The parser is first asked as if a dashboard were
+  // available; `ah tui open` then finds out whether one is, and when none is
+  // (or the dashboard cannot show the target) the link opens in the app with a
+  // notice, as below.
+  const asTui = parseAgentHarborUrl(url, { tuiAvailable: true });
+  if (asTui.success && asTui.surface === 'tui') {
+    void deliverToDashboard(asTui.action, runAh).then(delivery => {
+      if (delivery?.kind === 'delivered') {
+        console.log(`[main] Deep link delivered to the dashboard ${delivery.beacon}`);
+        showLinkNotice(deliveryNotice(delivery));
+        return;
+      }
+      if (delivery !== null) {
+        console.log(`[main] Deep link not delivered to a dashboard (${delivery.kind})`);
+        showLinkNotice(deliveryNotice(delivery));
+        openLinkInApp(url, { noticeShown: true });
+        return;
+      }
+      openLinkInApp(url, { noticeShown: false });
+    });
+    return;
+  }
+  openLinkInApp(url, { noticeShown: false });
+}
+
+/** Runs the bundled `ah` with an argument vector, bounded to 10 s. */
+const runAh: AhRunner = args =>
+  new Promise(resolve => {
+    execFile(
+      getAhBinaryPath(),
+      [...args],
+      { timeout: 10_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        const code = error && typeof error.code === 'number' ? error.code : error ? null : 0;
+        resolve({ exitCode: code, stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+
+/**
+ * Opens a link in the app's window (the app surface). `noticeShown` is set
+ * when the caller already told the user why a TUI link opened here.
+ */
+function openLinkInApp(url: string, { noticeShown }: { noticeShown: boolean }): void {
   const result = parseAgentHarborUrl(url);
   if (!result.success) {
     // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
@@ -833,8 +880,8 @@ function handleDeepLink(url: string): void {
   }
 
   // A link that asked for the TUI opens in the app with a notice (AUL-AREQ2,
-  // fail-soft). The notice is shown, never dropped.
-  if (result.notice) {
+  // fail-soft). The notice is shown, never dropped, and only once.
+  if (result.notice && !noticeShown) {
     console.log(`[main] Deep link opened in ${result.surface} instead: ${result.notice.message}`);
     showLinkNotice(result.notice.message);
   }

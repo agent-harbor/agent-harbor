@@ -3413,6 +3413,7 @@ else:
             rw_paths: vec!["/home/user/project".to_string()],
             overlay_paths: vec!["/usr/local".to_string()],
             blacklist_paths: vec!["/home/user/.ssh".to_string()],
+            ro_paths: Vec::new(),
             tmpfs_size: Some("256m".to_string()),
             limits: Some(SandboxLimits {
                 pids_max: Some(1024),

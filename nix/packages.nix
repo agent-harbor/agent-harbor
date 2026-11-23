@@ -529,6 +529,17 @@
         # only the table: the per-agent measurement logs beside it are not
         # build inputs.
         ../agent-credential-switching/strategy.toml
+        # ah-named-starting-points embeds the files that turn a plain machine
+        # into a session guest with `include_bytes!`
+        # (crates/ah-named-starting-points/src/session_guest.rs,
+        # PROVISIONING_FILES). Select the four files: the rest of the
+        # sc27-base-images tree and of infra/packer is not a build input, and
+        # without them the source filter drops the files and rustc fails with
+        # "couldn't read ...".
+        ../infra/packer/scripts/install-ah.sh
+        ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
+        ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
+        ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -659,13 +670,13 @@
 
       # The scheduled cleanup of the shared cargo-target root (#692;
       # specs/Cargo-Target-Lifetime.md CTL-AREQ6..9): scripts/prune-cargo-target-root.sh
-      # and the two scripts and two libraries it runs, wrapped so that a
+      # and the two scripts and three libraries it runs, wrapped so that a
       # systemd user timer or a launchd agent can call `ah-cargo-target-prune`
       # with no checkout and no dev shell. The scripts need GNU coreutils,
       # findutils, grep, sed and awk (`stat -c`, `find -printf`, `mv -T`,
-      # `rm --one-file-system`, `date -d`) and util-linux's flock(1) on both
-      # systems. Holders are read from /proc on Linux; procps and lsof are
-      # there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
+      # `rm --one-file-system`, `date -d`, `timeout`) and util-linux's
+      # flock(1) on both systems. Holders are read from /proc on Linux; procps
+      # and lsof are there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
       # the lsof backend uses the system's lsof, ps and mount, which the
       # wrapper appends to PATH: they are the ones written against its
       # kernel (and the ones the backend's ps flags were chosen for).
@@ -677,6 +688,7 @@
         cp ${../scripts/prune-cargo-target-units.sh} $dir/prune-cargo-target-units.sh
         cp ${../scripts/lib/cargo-target-holders.sh} $dir/lib/cargo-target-holders.sh
         cp ${../scripts/lib/cargo-target-root.sh} $dir/lib/cargo-target-root.sh
+        cp ${../scripts/lib/cargo-target-run-bound.sh} $dir/lib/cargo-target-run-bound.sh
         chmod +x $dir/*.sh
       '';
       cargo-target-prune = pkgs.writeShellApplication {
@@ -1979,7 +1991,8 @@
       # one to more than three hours on the macOS release runners, which ran
       # `build-macos` past GitHub's six-hour limit in dry run 44565465437.
       # Operator decision C1 (a), Zahary Karadjov, 2026-11-20
-      # (issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+      # (resolved issue, in git history:
+      # issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
       # The bundle and the dev shell now also run the same codex. One
       # derivation serves every system, so Linux Nix consumers of this
       # package (`agent-harbor-ai-tools`, the `ai-tools` component) get the
@@ -2240,6 +2253,12 @@
             ];
           };
         };
+
+      # The release-channel musl `ah` of the static tarball, built by
+      # `just build-musl-ah` when AH_BUILD_CHANNEL=release
+      # (scripts/build-channel-output.sh). The same derivation as the `ah` in
+      # `ah-portable-release`; `withReleaseChannel` refuses a dirty tree.
+      ah-musl-release = withReleaseChannel (releaseOutputName "ah-musl-release") ah-musl;
 
       # Build ah-rest-server binary from the workspace
       # This is the REST API server for agent-harbor with multi-tenant support
@@ -2769,77 +2788,13 @@
           };
         };
 
-      # Docker image for server deployments and CI pipelines.
-      # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
-      # Built with `dockerTools.buildImage` which produces a tarball that can
-      # be loaded with `docker load`. The image targets Linux regardless of
-      # the build host. Multi-arch support (amd64/arm64) is provided by the
-      # flake's `systems` list — each system produces its own image tarball.
-      #
-      # Note: sandbox-tools are intentionally excluded because they are
-      # macOS-specific; Docker containers run on Linux.
-      #
-      # M3: Includes ah-lib standard library at /usr/share/agent-harbor/ah-lib/
-      #
-      # See: https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-dockerTools
-      docker-image =
-        let
-          ah-lib-docker = pkgs.runCommand "ah-lib-docker" { } ''
-            mkdir -p $out/usr/share/agent-harbor
-            cp -r ${../ah-lib} $out/usr/share/agent-harbor/ah-lib
-          '';
-        in
-        pkgs.dockerTools.buildImage {
-          name = "ghcr.io/agent-harbor/agent-harbor";
-          tag = "latest";
-
-          extraCommands = ''
-            mkdir -m 1777 -p tmp
-            chmod 1777 tmp
-          '';
-
-          copyToRoot = pkgs.buildEnv {
-            name = "image-root";
-            paths = [
-              ah-binary
-              ah-fs-snapshot-daemon-binary
-              # Provide TLS/SSL certificate authority bundle so that outbound
-              # HTTPS connections (e.g. to cloud APIs) work out of the box.
-              pkgs.cacert
-              # M3: ah-lib standard library
-              ah-lib-docker
-            ];
-            pathsToLink = [
-              "/bin"
-              "/etc"
-              "/usr"
-            ];
-          };
-
-          config = {
-            # Use Entrypoint (not Cmd) so that `docker run <image> --version`
-            # appends --version as an argument to /bin/ah rather than replacing
-            # the entire command. With Cmd, Docker would try to execute
-            # "--version" as the command itself, producing "executable not found".
-            Entrypoint = [ "/bin/ah" ];
-            ExposedPorts = {
-              "3000/tcp" = { };
-            };
-            Env = [
-              "PATH=/bin"
-              "AH_LIB_DIR=/usr/share/agent-harbor/ah-lib"
-              # Standard location for the CA bundle provided by pkgs.cacert
-              "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-            ];
-          };
-        };
-
       # Docker image for the Admin API server.
       # Contains the ah-admin-api binary for tenant management, quotas, API keys,
       # usage statistics, and audit logs in multi-tenant deployments.
       #
-      # This image is typically deployed alongside the main agent-harbor image
-      # but can run on a separate host (doesn't require Kubernetes autoscaling).
+      # It was deployed alongside the end-user agent-harbor image, which is
+      # discontinued (specs/Packaging.md, "Discontinued: the Docker image"); it
+      # can run on a separate host (doesn't require Kubernetes autoscaling).
       #
       # Build: nix build .#docker-image-admin-api
       # Load: docker load < result-docker-image-admin-api
@@ -3554,7 +3509,6 @@
         agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
         inherit agent-harbor-release;
-        docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
         docker-image-admin-api = docker-image-admin-api;
         # M17: Portable AI tool binaries for lightweight packaging
@@ -3566,6 +3520,7 @@
         # Musl static builds - fully static, no glibc dependency
         agentharborfs-fuse-musl = agentharborfs-fuse-musl;
         ah-musl = ah-musl;
+        inherit ah-musl-release;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
         ah-migrate = ah-migrate-binary;

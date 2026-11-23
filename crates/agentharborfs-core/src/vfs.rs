@@ -633,11 +633,19 @@ thread_local! {
     static SERVES_VFS_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A new core's overlay backstore, and the private directory that holds it
+/// when the core made one ([`FsCore::new_core_backstore`]).
+type CoreBackstore = (Option<Box<dyn Backstore>>, Option<tempfile::TempDir>);
+
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
     backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
-    lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
+    /// The private directory an interpose core with an InMemory backstore
+    /// keeps its upper in; removed with the core. See
+    /// [`Self::new_core_backstore`].
+    _interpose_upper_dir: Option<tempfile::TempDir>,
+    lower_fs: Option<Box<dyn LowerFs>>, // Lower filesystem provider for overlay
     overlay_visible_subdir: Option<PathBuf>,
     nodes: Arc<Mutex<crate::node_tables::NodeTables>>,
     pub(crate) snapshots: Arc<Mutex<HashMap<SnapshotId, Snapshot>>>,
@@ -781,15 +789,7 @@ impl FsCore {
         };
 
         // Initialize backstore for overlay operations or standalone backstore modes
-        let backstore = if config.overlay.enabled
-            || matches!(
-                config.backstore,
-                crate::config::BackstoreMode::RamDisk { .. }
-            ) {
-            Some(crate::storage::create_backstore(&config.backstore)?)
-        } else {
-            None
-        };
+        let (backstore, interpose_upper_dir) = Self::new_core_backstore(&config)?;
 
         // Initialize lower filesystem if overlay is enabled
         let (lower_fs, overlay_visible_subdir) = if config.overlay.enabled {
@@ -807,6 +807,7 @@ impl FsCore {
             config,
             storage,
             backstore,
+            _interpose_upper_dir: interpose_upper_dir,
             lower_fs,
             nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
             snapshots: Arc::new(Mutex::new(HashMap::new())),
@@ -1027,17 +1028,43 @@ impl FsCore {
         }
     }
 
-    pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
-        // Initialize backstore for overlay operations or standalone backstore modes
-        let backstore = if config.overlay.enabled
+    /// The backstore a new core keeps its overlay upper in, for overlay
+    /// operations or a standalone backstore mode.
+    ///
+    /// An interpose core forwards real descriptors and keeps its upper on
+    /// disk; an InMemory backstore has no root on disk, so an interpose
+    /// core configured with one gets a private directory for its upper,
+    /// removed with the core. Without it, creates and copy-ups would land
+    /// on the workspace path, which is the baseline (`AgentHarborFS.md` §
+    /// Interpose Mode: Critical Requirements, "Read-only baseline").
+    fn new_core_backstore(config: &FsConfig) -> FsResult<CoreBackstore> {
+        if !(config.overlay.enabled
             || matches!(
                 config.backstore,
                 crate::config::BackstoreMode::RamDisk { .. }
-            ) {
-            Some(crate::storage::create_backstore(&config.backstore)?)
-        } else {
-            None
-        };
+            ))
+        {
+            return Ok((None, None));
+        }
+        if config.interpose.enabled
+            && matches!(config.backstore, crate::config::BackstoreMode::InMemory)
+        {
+            let dir = tempfile::Builder::new()
+                .prefix("agentharborfs-interpose-upper-")
+                .tempdir()
+                .map_err(FsError::Io)?;
+            let backstore = crate::storage::HostFsBackstore::new(dir.path().to_path_buf(), false)?;
+            return Ok((Some(Box::new(backstore)), Some(dir)));
+        }
+        Ok((
+            Some(crate::storage::create_backstore(&config.backstore)?),
+            None,
+        ))
+    }
+
+    pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
+        // Initialize backstore for overlay operations or standalone backstore modes
+        let (backstore, interpose_upper_dir) = Self::new_core_backstore(&config)?;
 
         // Initialize lower filesystem if overlay is enabled
         let (lower_fs, overlay_visible_subdir) = if config.overlay.enabled {
@@ -1055,6 +1082,7 @@ impl FsCore {
             config,
             storage,
             backstore,
+            _interpose_upper_dir: interpose_upper_dir,
             lower_fs,
             nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
             snapshots: Arc::new(Mutex::new(HashMap::new())),
@@ -1929,9 +1957,17 @@ impl FsCore {
         self.backstore_path_for_vfs_path(&vfs_path)
     }
 
+    /// `vfs_path`'s copy under the backstore root on disk. `None` for a
+    /// backstore with no root on disk (InMemory): joining the empty root
+    /// would give a relative path, which the daemon resolves against its own
+    /// working directory, and a removal or rename there can reach the
+    /// baseline.
     fn backstore_path_for_vfs_path(&self, vfs_path: &Path) -> Option<PathBuf> {
-        let backstore = self.backstore.as_ref()?;
-        Some(backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(vfs_path)))
+        let root = self.backstore.as_ref()?.root_path();
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        Some(root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path)))
     }
 
     #[cfg(unix)]
@@ -1952,11 +1988,13 @@ impl FsCore {
             }
         }
 
+        // Only the upper's copy (made now if the object has none): the
+        // workspace path is the baseline, which a session never changes
+        // (`interpose_upper_copy`).
         let mut candidates = Vec::new();
-        if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
+        if let Some(upper_path) = self.interpose_upper_copy(path) {
             candidates.push(upper_path);
         }
-        candidates.push(path.to_path_buf());
 
         use std::os::unix::fs::PermissionsExt;
         for candidate in candidates {
@@ -1969,6 +2007,36 @@ impl FsCore {
                 return;
             }
         }
+    }
+
+    /// The upper's on-disk copy of the workspace object at `path` in a
+    /// scratch interpose core, made now from the lower layer when the object
+    /// has none: a metadata change that must persist copies the object up
+    /// first (`AgentHarborFS.md` § Overlay Mode, "Kernel-Backstore Proxy":
+    /// "On first data mutation or metadata change that must persist, the
+    /// core performs copy-up"), and is applied to the copy, never to the
+    /// workspace path, which is the baseline. `None` outside a scratch
+    /// interpose core, for a symbolic link, or when no copy can be made.
+    #[cfg(unix)]
+    fn interpose_upper_copy(&self, path: &Path) -> Option<PathBuf> {
+        let upper = self.interpose_upper_path(path).ok().flatten()?;
+        match fs::symlink_metadata(&upper) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(_) => return Some(upper),
+            Err(_) => {}
+        }
+        let lower = fs::symlink_metadata(path).ok()?;
+        if let Some(parent) = upper.parent() {
+            make_dir_all(parent).ok()?;
+        }
+        if lower.is_dir() {
+            make_dir_all(&upper).ok()?;
+        } else if lower.is_file() {
+            self.fd_open_copy_up(path, &upper, lower.len(), false).ok()?;
+        } else {
+            return None;
+        }
+        Some(upper)
     }
 
     fn remove_backstore_file_for_path(&self, path: &Path) -> bool {
@@ -3243,6 +3311,16 @@ impl FsCore {
         None
     }
 
+    /// The branch `pid` is bound to under interpose, explicitly or by
+    /// inheriting its parent's binding when it registered; `None` for a
+    /// process that is not bound (it uses [`BranchId::DEFAULT`]).
+    ///
+    /// The daemon confines a connection from a bound process to that
+    /// branch's scope (`agentharborfs-daemon`'s `bound_scope`).
+    pub fn interpose_bound_branch(&self, pid: u32) -> Option<BranchId> {
+        self.process_branches.lock().unwrap().get(&pid).copied()
+    }
+
     pub(crate) fn branch_for_process(&self, pid: &PID) -> BranchId {
         let process_branches = self.process_branches.lock().unwrap();
         *process_branches.get(&pid.0).unwrap_or(&BranchId::DEFAULT)
@@ -3935,6 +4013,16 @@ impl FsCore {
         }
     }
 
+    /// Whether this core serves interposed processes from a path-mirrored
+    /// upper (a scratch interpose core: a `HostFs` or `InMemory` backstore,
+    /// no store). Such a core writes file content and parent directories
+    /// through to the workspace path, so it keeps the baseline unchanged
+    /// only where a sandbox has bound the upper over the workspace
+    /// (`AgentHarborFS-Persistence.md` § The interpose transport, item 2).
+    pub fn serves_interpose_from_a_path_mirrored_upper(&self) -> bool {
+        self.config.interpose.enabled && self.persistence.is_none()
+    }
+
     /// Whether interposed content lives in the path-mirrored upper
     /// directory: only in a scratch interpose core. A persistent core keeps
     /// it in the store like every transport, and routes every operation
@@ -3979,6 +4067,11 @@ impl FsCore {
         let Some(backstore) = &self.backstore else {
             return Ok(None);
         };
+        // An InMemory backstore has no root on disk; see
+        // `backstore_path_for_vfs_path`.
+        if backstore.root_path().as_os_str().is_empty() {
+            return Ok(None);
+        }
 
         let vfs_path = self.effective_vfs_path(path)?;
         Ok(Some(
@@ -9580,54 +9673,25 @@ impl FsCore {
                     .as_deref()
                     .ok_or("Path outside workspace unexpectedly resolved in upper layer")?;
 
-                // File exists in upper layer - open directly from backstore.
-                //
-                // Interpose mode writes new files/dirs to BOTH the backstore
-                // upper layer (via this fd_open's create branch) AND the
-                // workspace lower_dir (for `mkdir` via the new mkdir-to-disk
-                // fix, and historically for `write_at` flush paths). When the
-                // backstore upper file doesn't exist on disk — e.g. a dir
-                // created by `mkdir` lands only on the lower_dir, not the
-                // backstore — fall back to opening the same path on the
-                // lower_dir host fs. The VFS already vouches for the entry's
-                // existence (resolve_path succeeded); we just need to find
-                // SOMEWHERE on the host that holds the actual file.
-                //
-                // Without this fallback GNU `mkdir -p`'s walk-and-
-                // `open(O_DIRECTORY)` pattern fails because the daemon-
-                // created dir is on lower_dir but the daemon tries backstore
-                // upper first and propagates ENOENT.
+                // File exists in upper layer - open directly from backstore:
+                // the upper's copy, or (below) the lower layer's object when
+                // the upper has none.
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
 
-                    // Pick the upper-layer host path symmetric with the
-                    // create branch: HostFs backstores get
-                    // `backstore.root_path()/vfs_path`; InMemory backstores
-                    // declare themselves with an empty root_path and fall
-                    // back to the workspace `path` so the open lands on the
-                    // same kernel inode that the create branch left for
-                    // the SCM_RIGHTS twin + cached `MetadataOnlyFd`.
-                    //
-                    // Without this fallback, joining the empty backstore
-                    // root with the vfs_path produces a *relative* path
-                    // like `metadata_test.txt` which the daemon's
-                    // `open(2)` resolves against its own CWD — a different
-                    // inode (or no inode at all) than the cached fd from
-                    // the create branch.  Truncates/writes through that
-                    // bogus fd land on the wrong file, and the cached
-                    // fd's `fstat(2)` keeps reporting the original 21-byte
-                    // size after `truncate(2)` to 10 returns 0 — exactly
-                    // the `truncate verification failed: expected size=10,
-                    // got 21` failure seen in
-                    // `interpose_end_to_end_metadata_operations::case_1`
-                    // (InMemory mode).
-                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
-                        path.to_path_buf()
-                    } else {
-                        backstore.root_path().join(
-                            effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path),
-                        )
-                    };
+                    // A backstore with no root on disk (InMemory) has no
+                    // upper copy to open; an interpose core never has one,
+                    // because `new_core_backstore` gives it a private on-disk
+                    // upper. Refused rather than opened on the workspace
+                    // path, which is the baseline (`AgentHarborFS.md` §
+                    // Interpose Mode: Critical Requirements, "Read-only
+                    // baseline").
+                    if backstore.root_path().as_os_str().is_empty() {
+                        return Err("Backstore has no on-disk upper to open".to_string());
+                    }
+                    let upper_path = backstore
+                        .root_path()
+                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path));
 
                     let mut open_options = std::fs::OpenOptions::new();
                     open_options.read(read);
@@ -9645,15 +9709,38 @@ impl FsCore {
                     match open_options.open(&upper_path) {
                         Ok(file) => Ok(file.into_raw_fd() as i64),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            // Backstore doesn't have it — try the lower_dir
-                            // host path (the original incoming `path`, which
-                            // is the absolute workspace path).
-                            match open_options.open(path) {
+                            // The upper has no copy: the node is still the
+                            // lower layer's object (a branch link or a
+                            // copied-up node whose content was never
+                            // opened). A read may be served from the lower
+                            // copy; an open that may write is copied up
+                            // into the upper first and served there, never
+                            // from the workspace path, which is the
+                            // baseline (`AgentHarborFS.md` § Interpose Mode:
+                            // Critical Requirements, "Read-only baseline").
+                            if !(write || truncate || append) {
+                                return match open_options.open(path) {
+                                    Ok(file) => Ok(file.into_raw_fd() as i64),
+                                    Err(e2) => Err(format!(
+                                        "Failed to open upper file: {} (lower: {})",
+                                        e, e2
+                                    )),
+                                };
+                            }
+                            let lower_len = fs::metadata(path)
+                                .map_err(|e2| {
+                                    format!("Failed to open upper file: {} (lower: {})", e, e2)
+                                })?
+                                .len();
+                            if let Some(parent) = upper_path.parent() {
+                                make_dir_all(parent)
+                                    .map_err(|e2| format!("Failed to create upper parent: {e2}"))?;
+                            }
+                            self.fd_open_copy_up(path, &upper_path, lower_len, true)
+                                .map_err(|e2| format!("{e2:?}"))?;
+                            match open_options.open(&upper_path) {
                                 Ok(file) => Ok(file.into_raw_fd() as i64),
-                                Err(e2) => Err(format!(
-                                    "Failed to open upper file: {} (lower fallback: {})",
-                                    e, e2
-                                )),
+                                Err(e2) => Err(format!("Failed to open upper file: {}", e2)),
                             }
                         }
                         Err(e) => Err(format!("Failed to open upper file: {}", e)),
@@ -9944,65 +10031,13 @@ impl FsCore {
                                 // `register_fd_copyup_node` (which recurses up the
                                 // chain) and retry.
                                 //
-                                // Belt and braces: if the parent doesn't exist on the
-                                // host workspace either (genuinely new path like git's
-                                // `.git/logs/HEAD` whose `.git/logs/` was never
-                                // explicitly mkdir'd), eagerly create the parent chain
-                                // on workspace lower_dir so the subsequent
-                                // lower_fs.stat probe finds it. This is symmetric with
-                                // the fd_open create branch lower-dir writethrough
-                                // that lands the file itself on workspace, and matches
-                                // POSIX `open(O_CREAT)` semantics for callers who
-                                // expect parent-dir materialization (git's
-                                // `safe_create_leading_directories` callers often
-                                // skip the explicit mkdir step assuming the file open
-                                // will fail loudly otherwise).
-                                //
-                                // Chown each newly-created parent component to the
-                                // caller's uid — std::fs::create_dir_all leaves the
-                                // new dirs owned by the daemon (root) which then
-                                // fails the daemon's own `O_CREAT in parent
-                                // directory` permission check when the caller is
-                                // a non-root sandboxed user.
-                                if let Some(lower_root) = self.config.overlay.lower_root.as_ref() {
-                                    let (uid, gid) = self
-                                        .user_for_process(&pid_struct)
-                                        .map(|u| (u.uid, u.gid))
-                                        .unwrap_or((
-                                            self.config.security.default_uid,
-                                            self.config.security.default_gid,
-                                        ));
-                                    let chown_path = |p: &Path| {
-                                        if let Ok(c) =
-                                            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
-                                        {
-                                            unsafe {
-                                                libc::chown(
-                                                    c.as_ptr(),
-                                                    uid as libc::uid_t,
-                                                    gid as libc::gid_t,
-                                                );
-                                            }
-                                        }
-                                    };
-                                    // Walk down from lower_root, creating any
-                                    // missing component and chown'ing it.
-                                    if let Ok(rel) = parent_host_path.strip_prefix(lower_root) {
-                                        let mut cur = lower_root.to_path_buf();
-                                        for comp in rel.components() {
-                                            cur.push(comp);
-                                            if !cur.exists() && std::fs::create_dir(&cur).is_ok() {
-                                                chown_path(&cur);
-                                            }
-                                        }
-                                    } else {
-                                        // Path not under lower_root — fall back to
-                                        // std::fs::create_dir_all without chown.
-                                        let _ = std::fs::create_dir_all(parent_host_path);
-                                    }
-                                } else {
-                                    let _ = std::fs::create_dir_all(parent_host_path);
-                                }
+                                // A parent that exists in neither the branch nor
+                                // the lower layer is `ENOENT`, as `open(O_CREAT)`
+                                // answers on every file system and over every
+                                // other transport. It is never created on the
+                                // workspace, which is the baseline
+                                // (`AgentHarborFS.md` § Interpose Mode: Critical
+                                // Requirements, "Read-only baseline").
                                 let parent_node_id = match self
                                     .resolve_path(&pid_struct, parent_host_path)
                                 {
@@ -10180,26 +10215,24 @@ impl FsCore {
                                     // backstore_root over the workspace path — see
                                     // `linux_sandbox_agentharborfs_interpose_does_not_leak_writes`).
                                     //
-                                    // For InMemory backstores (development /
-                                    // `shared_fs_tests`'s `case_1_interpose` matrix)
-                                    // `root_path()` is the empty path: there is no
-                                    // host disk path to receive the create.  Fall
-                                    // back to the workspace lower_dir path so the
-                                    // create still hits a real inode and the kernel
-                                    // fd we ship over SCM_RIGHTS is meaningful.
-                                    // That fallback is *only* taken when the
-                                    // backstore declared itself non-disk; it does
-                                    // not weaken the HostFs isolation contract
-                                    // (HostFs is what production sandboxed interpose
-                                    // uses, and HostFs root_path is non-empty).
-                                    let upper_path = if backstore.root_path().as_os_str().is_empty()
-                                    {
-                                        path.to_path_buf()
-                                    } else {
-                                        backstore
-                                            .root_path()
-                                            .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path))
-                                    };
+                                    // A backstore with no root on disk (InMemory)
+                                    // has no host path to receive the create; an
+                                    // interpose core never has one, because
+                                    // `new_core_backstore` gives it a private
+                                    // on-disk upper. The create is refused rather
+                                    // than made on the workspace path, which is
+                                    // the baseline (`AgentHarborFS.md` §
+                                    // Interpose Mode: Critical Requirements,
+                                    // "Read-only baseline").
+                                    if backstore.root_path().as_os_str().is_empty() {
+                                        return Err(
+                                            "Backstore has no on-disk upper for the create"
+                                                .to_string(),
+                                        );
+                                    }
+                                    let upper_path = backstore
+                                        .root_path()
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
 
                                     if let Some(parent) = upper_path.parent() {
                                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -12555,12 +12588,18 @@ impl FsCore {
         // pattern hits `open(O_DIRECTORY)` for a path that mkdir just
         // created — landing in that window means ENOENT.
         //
-        // Synchronously persist the directory to the host filesystem so the
-        // next syscall sees it, then chown to the caller's uid so processes
-        // running as the sandboxed user can write into it.  Linux sandboxes
-        // bind-mount the workspace path onto the AgentHarborFS overlay BEFORE the
-        // sandboxed process starts, so a `create_dir(<workspace>/foo)` call
-        // here lands on the overlay, not on the host underneath the mount.
+        // Synchronously persist the directory to the session's path-mirrored
+        // upper (the HostFs backstore) so the next syscall sees it, then chown
+        // to the caller's uid so processes running as the sandboxed user can
+        // write into it.  Where a Linux sandbox binds that upper over the
+        // workspace, the sandboxed process sees it at the workspace path.
+        // Never the workspace path itself: the daemon runs outside the
+        // sandbox's mount namespace, so `create_dir(<workspace>/foo)` lands
+        // in the baseline on the host, and with no sandbox there is nothing
+        // over the workspace at all (`AgentHarborFS.md` § Interpose Mode:
+        // Critical Requirements, "Read-only baseline").  An interpose core
+        // with an InMemory backstore keeps this upper in a private
+        // directory (`new_core_backstore`).
         //
         // WINDOWS DOES NOT HAVE THAT BIND MOUNT.  The interpose-mode path
         // delivered to the daemon IS the literal host-side workspace path
@@ -12574,19 +12613,10 @@ impl FsCore {
         // is routed back through the shim and finds the entry in the VFS
         // tree without ever touching the host.  Skip the host-side write.
         #[cfg(unix)]
-        if self.interpose_upper() {
-            let host_path = self
-                .config
-                .overlay
-                .lower_root
-                .as_ref()
-                .and_then(|lower_root| {
-                    self.effective_vfs_path(path).ok().map(|vfs_path| {
-                        lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
-                    })
-                })
-                .unwrap_or_else(|| path.to_path_buf());
-
+        if let Some(host_path) = self.interpose_upper_path(path).ok().flatten() {
+            if let Some(parent) = host_path.parent() {
+                let _ = make_dir_all(parent);
+            }
             if let Err(e) = std::fs::create_dir(&host_path) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     // Log via event — actual error reporting is too aggressive
@@ -15401,19 +15431,22 @@ impl FsCore {
             }
             return;
         };
-        if let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) {
-            if let Ok(lower_attrs) = lower_fs.stat(&lower_path) {
-                attrs.len = lower_attrs.len;
-                attrs.times = lower_attrs.times;
-                return;
-            }
-        }
+        // The upper's copy, when there is one, is the object (a copy-up for
+        // a write or a metadata change lands there, never on the lower
+        // copy, which is the baseline); the lower copy otherwise.
         if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
             if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
                 .map(|m| Self::attributes_from_host_metadata(&m))
             {
                 attrs.len = upper_attrs.len;
                 attrs.times = upper_attrs.times;
+                return;
+            }
+        }
+        if let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) {
+            if let Ok(lower_attrs) = lower_fs.stat(&lower_path) {
+                attrs.len = lower_attrs.len;
+                attrs.times = lower_attrs.times;
             }
         }
     }
@@ -16003,11 +16036,9 @@ impl FsCore {
         //      auto-updated wall-clock time.
         //   2. Otherwise (no cached fd, or `AT_SYMLINK_NOFOLLOW` so we
         //      must operate on the symlink rather than the cached fd's
-        //      target inode), fall back to
-        //      `propagate_times_to_disk(path, ...)`.  This covers
-        //      pre-existing lower-layer files reached via
-        //      `lower_fs.stat` (they live on the workspace path), and
-        //      symlinks where the cached fd would be the target.
+        //      target inode), the upper's copy, made now from the lower
+        //      layer when the object has none (`interpose_upper_copy`),
+        //      never the workspace path, which is the baseline.
         //
         // `utimensat` failures here are non-fatal: a daemon-restart
         // between create and update, an EACCES against a read-only
@@ -16035,8 +16066,13 @@ impl FsCore {
                     // fallback below.
                 }
             }
+            // Without a cached fd, the upper's copy (made now if the object
+            // has none), never the workspace path, which is the baseline
+            // (see `interpose_upper_copy`).
             if !handled_via_cached_fd {
-                self.propagate_times_to_disk(path, times_for_disk, flags);
+                if let Some(upper_path) = self.interpose_upper_copy(path) {
+                    self.propagate_times_to_disk(&upper_path, times_for_disk, flags);
+                }
             }
         }
         Ok(())
@@ -17370,40 +17406,21 @@ impl FsCore {
             }
         }
 
-        // Create a hard link on the host fs so fd_open can find the file at
-        // the new path.  Linux-only — see the rationale on the matching
-        // `#[cfg(unix)]` block in `FsCore::mkdir`.  On Windows the
-        // workspace path is the literal host path (no bind-mount), so
-        // doing `std::fs::hard_link` here would leak the linked entry
-        // to the host workspace tempdir, breaking interpose isolation.
-        // The shim's `CreateHardLinkW` hook covers the in-workspace
-        // link case via `Request::link`; the cross-fs case returns
-        // `ERROR_NOT_SAME_DEVICE` so the caller falls back to copy,
-        // which routes through the in-workspace `CreateFileW` /
-        // `WriteFile` hooks and the daemon's backstore.
-        //
-        // In interpose+HostFs mode the source file may live on the
-        // workspace lower_dir (via fd_open's create-through, mkdir-to-
-        // disk, etc.) rather than the backstore root, so try BOTH:
-        //
-        //   1. workspace path (the original `old_path`/`new_path` are
-        //      absolute workspace paths) — this is where files written
-        //      through fd_open's create branch end up
-        //   2. backstore root + vfs_path — legacy path-style backstore
-        //      entries, for files that predate the workspace-first writes
+        // Link the copy in the backstore (the path-mirrored upper) so
+        // fd_open finds the file at the new path. Never the workspace path:
+        // the daemon runs outside any sandbox's mount namespace, so a
+        // `hard_link(old_path, new_path)` there links the baseline's own
+        // file into the baseline, where a later write through either name
+        // changes the baseline (`AgentHarborFS.md` § Interpose Mode:
+        // Critical Requirements, "Read-only baseline").
         //
         // git's index-pack does `link(tmp_pack_XXX, pack-HASH.pack)` then
-        // `unlink(tmp_pack_XXX)`. Without the workspace-side link the
-        // unlink takes the only on-disk copy and the next fd_open of
-        // pack-HASH.pack falls into the backstore-miss-lower-miss path.
-        #[cfg(unix)]
-        if self.interpose_upper() {
-            if let Some(new_parent) = new_path.parent() {
-                let _ = std::fs::create_dir_all(new_parent);
-            }
-            let _ = std::fs::hard_link(old_path, new_path);
-        }
-        if let Some(backstore) = &self.backstore {
+        // `unlink(tmp_pack_XXX)`; the backstore link below keeps the
+        // content reachable at the new name. Not for a backstore with no
+        // root on disk (InMemory), whose joined paths would be relative.
+        if let Some(backstore) =
+            self.backstore.as_ref().filter(|b| !b.root_path().as_os_str().is_empty())
+        {
             let to_backstore = |p: &Path| -> PathBuf {
                 let vfs_path = if self.interposed() {
                     if let Some(ref lower_root) = self.config.overlay.lower_root {
@@ -17420,6 +17437,12 @@ impl FsCore {
                 };
                 backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
             };
+            // A file only the lower layer has is copied up first, so both
+            // names share the upper's inode: a write through either name is
+            // seen through the other, as for any hard link, and the new name
+            // has content to open (`interpose_upper_copy`).
+            #[cfg(unix)]
+            let _ = self.interpose_upper_copy(old_path);
             let old_bs = to_backstore(old_path);
             let new_bs = to_backstore(new_path);
             if old_bs.exists() {

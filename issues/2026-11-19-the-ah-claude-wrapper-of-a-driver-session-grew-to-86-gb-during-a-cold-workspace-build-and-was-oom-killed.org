@@ -56,6 +56,48 @@
   The wrapper's own code is what to measure; the manager does not touch another manager's
   session.
 
+* Update (2026-11-21, 15:55): the second session was killed by the kernel too
+
+  The wrapper of =credacq-m11@subs-mgr= on nixos-ci-bare-002 (pid 1753852) was killed
+  by the kernel at 15:44 EET (=global_oom=, =task=.ah-wrapped=, anon-rss 76.5 GB,
+  total-vm 153 GB), about 3 h 15 min after the 12:25 sample (50 GB, peak 68.7 GB) and
+  4 h 10 min after it started. Between those two points it had fallen to 8.6 GB, so the
+  wrapper grows and releases in steps of tens of GB and the last growth went past what
+  the host could give. It is the second wrapper killed this way in three days (the
+  first: sup-core, 86 GB, 2026-11-19 04:04) and both ran =ah claude= for a long
+  agentic session with long prompts and builds. The host was also loaded (load 95,
+  other sessions compiling), so the kill landed on the largest process, as the kernel
+  does. A per-session memory cap (the =systemctl --user set-property --runtime=
+  scope limit sup-core runs under) would have confined the failure to the wrapper's own
+  scope; credacq-m11 had none.
+
+* Update (2026-11-21, 17:00): a third wrapper, killed by the kernel within 70 minutes of the second
+
+  =passkey-importer-land@subs-mgr= on nixos-ci-bare-002 (pid 3051136, uncapped scope,
+  2 h after its start) read 4 GB at 15:55 and 76 GB at 16:57, growing 76 to 82 GB in 30
+  seconds, with memory pressure =some avg10=80=, 9 GB available, a load average of 79
+  and every other session on the host slowed. The kernel killed it a few minutes later
+  (one more =Out of memory= entry after 16:50). That is three wrappers killed in
+  three days on the same host (sup-core 2026-11-19, credacq-m11 15:44 and this one
+  about 17:00 on 2026-11-21); the two killed today were uncapped, and the one that was
+  capped (sup-core, 50 GB) survived its recovery. The growth is fast (tens of GB in
+  minutes), so a monitor that samples every few minutes cannot act in time; only a
+  scope limit set at launch can. Whether the cap belongs to the =ah claude= launch
+  itself is for the specification of the supervisor's launch capsule.
+
+* Decision (2026-11-23): the memory cap is the RunQuota campaign's
+
+  Asked whether the launch itself should cap every agent session's memory, the
+  operator answered that the RunQuota campaign (=rq-reform-gmr=) is going to solve
+  this. So the supervision plan does not add a memory cap to the launch capsule or
+  to M4; its part stays the OOM evidence (M4, M4w, M4m: the cgroup memory events and
+  the kernel's kill record, read by =classify_termination=). The four kills
+  recorded above (2026-11-19 sup-core 86 GB; 2026-11-21 credacq-m11 76 GB,
+  passkey-importer-land and credacq-land2 about 63 GB) are the evidence to hand to
+  that campaign, together with the observation that the growth takes minutes and
+  that the only session that survived a recovery was the one whose scope was
+  capped by hand.
+
 * Expected
 
   The wrapper's memory is bounded by something that does not scale with the files a build

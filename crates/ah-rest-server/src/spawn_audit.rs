@@ -10,7 +10,7 @@
 //!
 //! The per-site tests (`command_is_scrubbed`, and the ones that read a real
 //! child's environment) prove each scrub works; this scan only proves that no
-//! site was forgotten. Codetracer-pm Threat-Model.md C-AH-12.
+//! site was forgotten.
 
 #[cfg(test)]
 mod tests {
@@ -21,12 +21,11 @@ mod tests {
     const SCRUB_WINDOW: usize = 10;
 
     /// The files outside this crate that hold spawn sites a running server
-    /// reaches in practice, each found by the L0 dispatch gate's exec trace
-    /// (codetracer-observability-e2e, every exec of the server's tree with its
-    /// environment) or beside one (HS-M4 unit U5), as paths under `crates/`.
+    /// reaches in practice, each found by an end-to-end dispatch test's exec trace
+    /// (every exec of the server's tree with its environment) or beside one,
+    /// as paths under `crates/`.
     /// They are audited as this crate's sources are. The other crates the
-    /// server links hold about 400 more unscrubbed spawns, which are HS-M4
-    /// unit U7's (agent-harbor issue
+    /// server links hold about 400 more unscrubbed spawns (agent-harbor issue
     /// 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org).
     const AUDITED_FILES: &[&str] = &[
         "ah-badge-attribution/src/git.rs",
@@ -86,42 +85,42 @@ mod tests {
             "the caller scrubs the returned command before it spawns the plugin host \
              (`the_plugin_host_inherits_no_server_secret`)",
         ),
-        // Known gaps, owned by HS-M4 unit U7: agent-harbor issue
+        // Known gaps: agent-harbor issue
         // 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org.
         (
             "ah-rest-server/src/agentharborfs_snapshots.rs",
             "git_diff",
-            "Git in a session workspace (issue 2026-10-31, U7)",
+            "Git in a session workspace (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/agentharborfs_snapshots.rs",
             "git_name_status",
-            "Git in a session workspace (issue 2026-10-31, U7)",
+            "Git in a session workspace (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/agentharborfs_snapshots.rs",
             "git_numstat",
-            "Git in a session workspace (issue 2026-10-31, U7)",
+            "Git in a session workspace (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/sub_session_workspace.rs",
             "read_head",
-            "Git in a session workspace (issue 2026-10-31, U7)",
+            "Git in a session workspace (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/switch_os_wiring.rs",
             "run_git",
-            "Git in a session workspace (issue 2026-10-31, U7)",
+            "Git in a session workspace (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/practice_resources/scopes.rs",
             "committed_file",
-            "Git in a registered repository (issue 2026-10-31, U7)",
+            "Git in a registered repository (issue 2026-10-31)",
         ),
         (
             "ah-rest-server/src/mock_dependencies.rs",
             "provision_workspace",
-            "the mock dependencies' `ah branch create` (issue 2026-10-31, U7)",
+            "the mock dependencies' `ah branch create` (issue 2026-10-31)",
         ),
     ];
 
@@ -471,14 +470,14 @@ FILLER
         seen
     }
 
-    /// The inventory HS-M4 unit U7 starts from (agent-harbor issue
+    /// The inventory of the remaining work (agent-harbor issue
     /// 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org): every
     /// production `Command::new` in the crates `ah-rest-server` links that this
     /// audit's rules would flag, counted per crate. Not a gate: run it with
     /// `just test-rust-package ah-rest-server --lib --run-ignored only -E
     /// 'test(inventory_of_unscrubbed_spawns_in_linked_crates)' --no-capture`.
     #[test]
-    #[ignore = "an inventory for HS-M4 unit U7, not a gate"]
+    #[ignore = "an inventory, not a gate"]
     fn inventory_of_unscrubbed_spawns_in_linked_crates() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

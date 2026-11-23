@@ -41,14 +41,25 @@ const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct GitCli;
 
-fn run_git(workspace: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
+/// The `git` command for `args` in `workspace`. It runs the workspace's own
+/// repository configuration (hooks, filters, credential and diff helpers), so
+/// it inherits none of the server's secrets (`server_secrets::scrub_std`; the
+/// spawn audit in `spawn_audit.rs` checks every server spawn does this).
+fn git_command(workspace: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    ah_core::server_secrets::scrub_std(&mut command);
+    command
         .arg("-C")
         .arg(workspace)
         .args(["-c", "core.quotepath=off", "--no-pager"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+fn run_git(workspace: &Path, args: &[&str]) -> Result<std::process::Output> {
+    git_command(workspace, args)
         .reliable_output()
         .with_context(|| format!("running git {args:?}"))
 }
@@ -213,6 +224,17 @@ impl BranchGit for GitCli {
 mod tests {
     use super::*;
     use crate::review_record::ChangeStatus;
+
+    /// The `git` a branch review runs inherits none of the server's secrets:
+    /// it runs the workspace's own hooks, filters and helpers. The built
+    /// command removes every listed name (`command_is_scrubbed`), so dropping
+    /// the scrub goes red without a running server.
+    #[test]
+    fn a_branch_review_git_command_inherits_no_server_secret() {
+        let command = git_command(Path::new("/srv/workspace"), &["log", "--oneline"]);
+        assert!(ah_core::server_secrets::command_is_scrubbed(&command));
+        assert_eq!(command.get_program(), "git");
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")

@@ -18,6 +18,10 @@ export {
   type LiveMode,
 } from './AccountLimitsDashboard';
 export { CredentialsManager, type CredentialsManagerProps } from './CredentialsManager';
+export {
+  ConfigureCredentialsWizard,
+  type ConfigureCredentialsWizardProps,
+} from './ConfigureCredentialsWizard';
 export { PortalApiKeyManager, type PortalApiKeyManagerProps } from './PortalApiKeyManager';
 export { PortalUsageChart, type PortalUsageChartProps } from './PortalUsageChart';
 export { PortalDocs, type PortalDocsProps } from './PortalDocs';

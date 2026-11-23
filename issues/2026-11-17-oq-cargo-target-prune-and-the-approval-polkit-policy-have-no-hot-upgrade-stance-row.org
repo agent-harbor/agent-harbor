@@ -66,6 +66,47 @@
   policy file as stateless in =classify_component=, then map the new names in
   =requirement_for=.
 
+* Still failing (2026-11-21)
+
+  On origin/agents the inventory also names =agentharborfs-fuse-host= (its
+  =nix/packages.nix= build) and =codex-code-mode-host= (shipped beside
+  =codex= in the macOS app's =cli/= payload since 6065450cabc). Neither needs
+  a new decision, and both are fixed on =fix-upgrade-doc-lints=:
+
+  - =agentharborfs-fuse-host= already has a row
+    (=`agentharborfs-fuse` / `agentharborfs-fuse-host`=); only
+    =requirement_for= lacked the name.
+  - =codex-code-mode-host= joins the "Bundled AI tools" row: Agent Harbor
+    never starts it, =codex= spawns it from the directory of its own
+    executable (Packaging.md § "macOS App Bundle Structure", "Bundled AI
+    agents"), so it is part of the =codex= payload and takes =codex='s
+    stance. The row's component cell names it and its stance says why.
+
+  =oq= and =ah-cargo-target-prune= remain, and the test keeps failing for
+  them. Their stance is a new decision, not a consequence of an existing row:
+
+  - =oq=: =ah= names the =oq= beside its own executable in =AH_OQ_BIN=, so a
+    daemon or runner still on an older version keeps starting its own
+    version's =oq= after an upgrade. Whether that pinning is the intended
+    stance, or such children should resolve the activated =oq=, is not
+    settled anywhere.
+  - =ah-cargo-target-prune=: a host-maintenance tool exported only by the Nix
+    flake (#692, Cargo-Target-Lifetime.md). Whether it is a packaged
+    component with a row, or out of the runtime inventory like the test
+    harnesses, is a decision.
+
+  Exact proposed rows and the matching =requirement_for= /
+  =stateless_or_out_of_scope_reason= entries await the operator's approval.
+
+  The polkit policy =org.agentharbor.approval.policy= also remains, in both
+  =agent-harbor= and =agent-harbor-cli=. No row covers system authorization
+  policy, so a row for it, or its classification as stateless as suggested
+  above, is a decision too.
+
+  After the fix the test reports only these three:
+  =ah-cargo-target-prune= (Nix), =oq= / =oq-portable= / =oq.exe= (Nix,
+  nFPM, Electron, portable) and =org.agentharbor.approval.policy= (nFPM).
+
 * Related
 
   None.

@@ -2036,6 +2036,16 @@ fn check_volume_mount_assets() {
     ] {
         assert!(unit.contains(must), "unit lacks {must}");
     }
+    // The unit is written outside /etc/systemd/system: NixOS keeps that
+    // directory generated and read-only, so a write there fails and fails
+    // cloud-init's first stage with it (observed booting the OSS Hub appliance,
+    // nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix). The
+    // directory below is on systemd's search path on Ubuntu and writable on
+    // NixOS, where the image's own unit of the same name takes precedence.
+    assert_eq!(
+        VOLUME_MOUNT_UNIT_PATH,
+        "/usr/local/lib/systemd/system/ah-hub-volume-mount.service"
+    );
     assert_eq!(
         data_volume_discovery_glob(Platform::Hetzner),
         Some("/dev/disk/by-id/scsi-0HC_Volume_*")
@@ -2060,6 +2070,34 @@ fn check_volume_mount_assets() {
     let guard = s.find("if has_signature \"$device\"").expect("format guard");
     assert!(guard < mkfs, "the signature check precedes mkfs");
     assert!(s.contains("blkid --probe") && s.contains("2) return 1"));
+    // The volume can be mounted by someone else while the script waits for the
+    // device or formats it: on the NixOS appliance systemd mounts the `ah-data`
+    // label as soon as it appears (observed booting the appliance: two stacked
+    // mounts of one device). So the mount state is checked again after the wait
+    // and again after the format, and never only at the start.
+    let waited = s.find("device=$(wait_for_device)").expect("waits for the device");
+    let formatted = s.find("mkfs.ext4").unwrap();
+    let mount_point_check = "findmnt --noheadings --mountpoint \"$MOUNTPOINT\"";
+    assert!(
+        s[waited..formatted].contains(mount_point_check),
+        "the mount point is checked again after the device appeared"
+    );
+    // Where systemd has a mount unit for the mount point (the NixOS image's
+    // own mount of the label) the script asks it to mount instead of mounting
+    // beside it: systemd starts that unit by itself when the label appears, and
+    // two mounters stacked the volume twice (observed booting the appliance on
+    // a blank Hetzner-style volume). A start of a unit is idempotent and
+    // serialised with the automatic one; elsewhere (Ubuntu) there is no such
+    // unit and the script mounts directly.
+    assert!(
+        s.contains("systemd-escape") && s.contains("systemctl start \"$unit\""),
+        "the script defers to a systemd mount unit when there is one"
+    );
+    let last_mount = s.rfind("mount -o nosuid,nodev \"$device\" \"$MOUNTPOINT\"").unwrap();
+    assert!(
+        s[formatted..last_mount].contains(mount_point_check),
+        "the mount point is checked again after formatting"
+    );
     assert!(s.contains("-L \"$LABEL\"") && s.contains("LABEL=ah-data"));
     assert!(s.contains("MOUNTPOINT=/var/lib/ah") && s.contains("nosuid,nodev"));
     assert!(
@@ -2752,6 +2790,406 @@ fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
     }
 }
 
+/// The provider constraint of every Terraform module and the oldest release
+/// `tofu validate` accepted it against (`validate-offline.sh
+/// --minimum-providers`, run 2026-11-21: each module validated with its
+/// provider pinned to exactly this minimum). Lowering a constraint, adding a
+/// provider or changing the floor without re-running that command and updating
+/// this table fails the test below, so an unvalidated minimum cannot slip in.
+const PROVIDER_MINIMUMS: &[(&str, &str, &str)] = &[
+    ("aws", "hashicorp/aws", ">= 5.0"),
+    ("gcp", "hashicorp/google", ">= 5.0"),
+    ("azure", "hashicorp/azurerm", ">= 4.0"),
+    ("oci", "oracle/oci", ">= 6.0"),
+    ("hetzner", "hetznercloud/hcloud", ">= 1.62.0"),
+    ("digitalocean", "digitalocean/digitalocean", ">= 2.40"),
+];
+
+#[test]
+fn test_cloud_launcher_provider_minimums_are_the_validated_ones() {
+    for cloud in ["aws", "gcp", "azure", "oci", "hetzner", "digitalocean"] {
+        let body = tf::parse(&format!("terraform/{cloud}/versions.tf"));
+        let terraform = tf::blocks(&body, "terraform");
+        assert_eq!(terraform.len(), 1, "{cloud}: one terraform block");
+        let required = tf::blocks(terraform[0].body(), "required_providers");
+        assert_eq!(required.len(), 1, "{cloud}: one required_providers block");
+        let mut declared = BTreeMap::new();
+        for attr in required[0].body().attributes() {
+            let hcl::Expression::Object(fields) = attr.expr() else {
+                panic!("{cloud}: provider {} is not an object", attr.key());
+            };
+            let field = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| tf::key_text(k) == name)
+                    .map(|(_, v)| tf::text(v))
+                    .unwrap_or_else(|| panic!("{cloud}: provider {} has no {name}", attr.key()))
+            };
+            declared.insert(field("source"), field("version"));
+        }
+        let recorded: BTreeMap<String, String> = PROVIDER_MINIMUMS
+            .iter()
+            .filter(|(c, _, _)| *c == cloud)
+            .map(|(_, source, constraint)| (source.to_string(), constraint.to_string()))
+            .collect();
+        assert_eq!(
+            declared, recorded,
+            "{cloud}: the declared provider constraints differ from the minimums validated with \
+             `validate-offline.sh --minimum-providers`; re-run it, then update PROVIDER_MINIMUMS"
+        );
+    }
+}
+
+/// The command lines of a file as logical lines (backslash continuations
+/// joined). Comment lines are skipped unless `comments`, in which case their
+/// leading `#` is dropped (a command quoted in a YAML header comment).
+fn logical_lines(text: &str, comments: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.starts_with('#') {
+            if !comments {
+                continue;
+            }
+            line = line.trim_start_matches('#').trim();
+        }
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                cur.push_str(head);
+                cur.push(' ');
+            }
+            None => {
+                cur.push_str(line);
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    out
+}
+
+/// The `--flag` names (without `=value`) used on a command line.
+fn flag_names(line: &str) -> BTreeSet<String> {
+    line.split_whitespace()
+        .filter_map(|w| w.strip_prefix("--"))
+        .map(|f| f.split('=').next().unwrap().trim_end_matches(['"', '\'', ')']).to_string())
+        .collect()
+}
+
+/// Every provider-CLI command line of the launcher files, with the exact set of
+/// flags it passes. Each was checked on 2026-11-21 against the real CLI's
+/// `--help` AND by running the command with a closed endpoint or no credentials
+/// (the CLI parses and validates its arguments first; a bad flag fails at that
+/// stage, a good command reaches the network or the login), with these builds:
+/// hcloud 1.70.2, hcloud-upload-image 1.5.0, doctl 1.125.1, aws-cli 2.27.2 and
+/// 1.44.21, Google Cloud SDK 565.0.0, azure-cli 2.72.0, oci-cli 3.55.0. A later
+/// edit that renames, drops or adds a flag fails here until it is re-checked.
+/// (file, quoted in comments?, command prefix, flags)
+const CLI_COMMANDS: &[(&str, bool, &str, &[&str])] = &[
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud firewall create",
+        &["name", "rules-file", "label"],
+    ),
+    // No assignee-type: the flag is absent before hcloud 1.62, ignored with
+    // --location, and its default is deprecated from 1.64.
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud primary-ip create",
+        &["name", "type", "location", "auto-delete", "label"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud primary-ip describe",
+        &["output"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud image list",
+        &["type", "selector", "architecture", "sort", "output"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud volume create",
+        &["name", "size", "location", "label"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud server create",
+        &[
+            "name",
+            "type",
+            "image",
+            "location",
+            "firewall",
+            "primary-ipv4",
+            "volume",
+            "user-data-from-file",
+            "label",
+        ],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud volume delete",
+        &[],
+    ),
+    ("release/publish-images.sh", false, "aws s3 cp", &[]),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ec2 import-image",
+        &["disk-containers", "boot-mode"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ssm put-parameter",
+        &["name", "type", "data-type", "overwrite", "value"],
+    ),
+    (
+        "release/build_release_artifacts.py",
+        false,
+        "aws ssm put-parameter",
+        &["name", "type", "data-type", "overwrite", "value"],
+    ),
+    ("release/publish-images.sh", false, "gcloud storage cp", &[]),
+    (
+        "release/publish-images.sh",
+        false,
+        "gcloud compute images create",
+        &[
+            "project",
+            "family",
+            "source-uri",
+            "architecture",
+            "guest-os-features",
+        ],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "gcloud compute images add-iam-policy-binding",
+        &["project", "member", "role"],
+    ),
+    (
+        "gcp/deployment.yaml",
+        true,
+        "gcloud deployment-manager deployments create",
+        &["config"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "az sig image-version create",
+        &[
+            "gallery-name",
+            "gallery-image-definition",
+            "gallery-image-version",
+            "resource-group",
+            "os-vhd-uri",
+            "os-vhd-storage-account",
+        ],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "oci os object put",
+        &["bucket-name", "file", "name"],
+    ),
+    // `--namespace` is required by `oci compute image import from-object`.
+    (
+        "release/publish-images.sh",
+        false,
+        "oci compute image import from-object",
+        &[
+            "compartment-id",
+            "namespace",
+            "bucket-name",
+            "name",
+            "display-name",
+            "source-image-type",
+            "launch-mode",
+        ],
+    ),
+    // A separate tool (apricote/hcloud-upload-image): architecture is x86|arm,
+    // and the compression is not detected from the file name.
+    (
+        "release/publish-images.sh",
+        false,
+        "hcloud-upload-image upload",
+        &["image-path", "compression", "architecture", "labels"],
+    ),
+    (
+        "digitalocean/README.md",
+        false,
+        "doctl compute volume create",
+        &["region", "size"],
+    ),
+    (
+        "digitalocean/README.md",
+        false,
+        "doctl compute droplet create",
+        &[
+            "image",
+            "size",
+            "region",
+            "volumes",
+            "user-data-file",
+            "ssh-keys",
+        ],
+    ),
+];
+
+#[test]
+fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
+    for (file, comments, prefix, flags) in CLI_COMMANDS {
+        let text = read(file);
+        let uses: Vec<String> = logical_lines(&text, *comments)
+            .into_iter()
+            .filter_map(|l| l.find(prefix).map(|i| l[i..].to_string()))
+            .collect();
+        assert!(!uses.is_empty(), "{file} no longer contains `{prefix}`");
+        let want: BTreeSet<String> = flags.iter().map(|f| f.to_string()).collect();
+        for line in uses {
+            assert_eq!(
+                flag_names(&line),
+                want,
+                "{file}: `{prefix}` flags differ from the checked set: {line}"
+            );
+        }
+    }
+    // Value syntax the CLI help shows, which a flag-name table cannot pin.
+    let hcloud = read("hetzner/launch-hcloud.sh");
+    assert!(
+        hcloud.contains("--auto-delete=false"),
+        "boolean flag spelled with =false"
+    );
+    assert!(
+        hcloud.contains("hcloud primary-ip describe \"$name-ipv4\" --output format='{{.IP}}'"),
+        "describe -o format= template over the API schema's IP field"
+    );
+    assert!(hcloud.contains("--architecture \"$hc_arch\""));
+    assert!(
+        hcloud.contains("hc_arch=x86") && hcloud.contains("hc_arch=arm\n"),
+        "hcloud architectures are x86|arm"
+    );
+    let publish = read("release/publish-images.sh");
+    assert!(publish.contains("gcp_arch=X86_64") && publish.contains("gcp_arch=ARM64"));
+    assert!(publish.contains("hc_arch=x86") && publish.contains("hc_arch=arm\n"));
+    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK.
+    assert!(publish.contains("Format=raw,UserBucket={S3Bucket="));
+    assert!(
+        !publish.contains("vmdk"),
+        "the AWS plan imports raw, not vmdk"
+    );
+}
+
+/// SHA-256 of the DigitalOcean Packer plugin binary, per platform, as pinned in
+/// `validate-offline.sh` (taken 2026-11-21 from the v1.4.2 release zips, each
+/// verified against that release's SHA256SUMS).
+const PACKER_PLUGIN_SHA256: &[(&str, &str)] = &[
+    (
+        "linux_amd64",
+        "bcc5cf9909e1903a96e728ab62866c57b45d877e16712307b40c222b635b54a7",
+    ),
+    (
+        "linux_arm64",
+        "532d8481df7629a48031bbef9480d6d5ab38ffed4ff0ee13297f19805c288695",
+    ),
+    (
+        "darwin_amd64",
+        "1f83c93c0f6f1b8d390effca3326e172e0478c3b417fe97269f009116edc4829",
+    ),
+    (
+        "darwin_arm64",
+        "8438c12a8678988a08b2e46e5ed824e533b73df20a172b609dda8960862b0c79",
+    ),
+];
+
+/// Every Packer plugin the template requires is pinned to one exact release
+/// (`= x.y.z`, never `>=`, `~>` or absent), and the checksum of the installed
+/// binary is pinned in `validate-offline.sh` (Packer 1.15 has no lock file and
+/// cannot state a checksum in the template; `packer init` only checks the zip
+/// against the release's own SHA256SUMS). The version in the template, the one
+/// the script names and its hashes must agree.
+#[test]
+fn test_cloud_launcher_packer_plugin_is_pinned_with_a_checksum() {
+    let body = tf::parse("digitalocean/packer.pkr.hcl");
+    let packer = tf::blocks(&body, "packer");
+    assert_eq!(packer.len(), 1);
+    let required = tf::blocks(packer[0].body(), "required_plugins");
+    assert_eq!(required.len(), 1);
+    let mut versions = BTreeMap::new();
+    for attr in required[0].body().attributes() {
+        let hcl::Expression::Object(fields) = attr.expr() else {
+            panic!("plugin {} is not an object", attr.key());
+        };
+        let version = fields
+            .iter()
+            .find(|(k, _)| tf::key_text(k) == "version")
+            .map(|(_, v)| tf::text(v))
+            .unwrap_or_else(|| panic!("plugin {} has no version", attr.key()));
+        let exact = version.strip_prefix("= ").unwrap_or("");
+        let parts: Vec<&str> = exact.split('.').collect();
+        assert!(
+            parts.len() == 3
+                && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+            "plugin {} must be pinned to one exact release (`= x.y.z`), not {version:?}",
+            attr.key()
+        );
+        versions.insert(attr.key().to_string(), exact.to_string());
+    }
+    assert_eq!(
+        versions,
+        BTreeMap::from([("digitalocean".to_string(), "1.4.2".to_string())]),
+        "a plugin was added or re-pinned: update validate-offline.sh and PACKER_PLUGIN_SHA256"
+    );
+
+    let script = read("validate-offline.sh");
+    assert!(
+        script.contains("PACKER_PLUGIN_VERSION=1.4.2\n"),
+        "the script names the pinned version"
+    );
+    for (platform, hash) in PACKER_PLUGIN_SHA256 {
+        assert_eq!(hash.len(), 64);
+        assert!(
+            script.contains(&format!("echo \"{platform} {hash}\"")),
+            "validate-offline.sh does not pin {platform} {hash}"
+        );
+    }
+    assert_eq!(
+        script.matches("echo \"linux_").count() + script.matches("echo \"darwin_").count(),
+        PACKER_PLUGIN_SHA256.len(),
+        "a pinned platform is missing from the test table"
+    );
+    assert!(
+        script.contains("verify_packer_plugin &&"),
+        "the checksum is enforced before validate"
+    );
+    // The default plugin directory must not depend on XDG_CACHE_HOME:
+    // scripts/run-test-suite.sh points it at a fresh directory per run, so a
+    // default under it is a cold download in every test run, and that hits the
+    // anonymous GitHub rate limit (the image-ids test failed this way).
+    assert!(
+        script.contains("PACKER_PLUGIN_PATH:-$HOME/.cache/agent-harbor/packer-plugins}"),
+        "the default plugin directory is a persistent one under $HOME"
+    );
+    assert!(
+        !script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("XDG_CACHE_HOME")),
+        "no code line of validate-offline.sh may depend on XDG_CACHE_HOME"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M6: release pipeline and documentation launch buttons
 // ---------------------------------------------------------------------------
@@ -3078,6 +3516,42 @@ fn check_release_assembly() {
     }
 }
 
+/// The extension of each provider's published image file, read from the
+/// `extensions` table of `nix/image-formats.nix` (the one place the Nix
+/// outputs, the release directory and the publication plan take names from).
+#[cfg(unix)]
+fn nix_image_extensions() -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(repo_root().join("nix/image-formats.nix")).unwrap();
+    let table = text
+        .split("extensions = {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("nix/image-formats.nix has an `extensions` table");
+    let map: BTreeMap<String, String> = table
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            Some((
+                k.trim().to_string(),
+                v.trim().trim_end_matches(';').trim_matches('"').to_string(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        map.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["aws", "azure", "gce", "hetzner", "oci"],
+        "{map:?}"
+    );
+    map
+}
+
+/// The provider key of nix/image-formats.nix for a launcher provider name
+/// (`gcp` is `gce` there, after the image kind).
+#[cfg(unix)]
+fn nix_provider(provider: &str) -> &str {
+    if provider == "gcp" { "gce" } else { provider }
+}
+
 /// `publish-images.sh` prints a plan per provider and refuses everything else.
 #[cfg(unix)]
 fn check_publish_plans() {
@@ -3129,6 +3603,51 @@ fn check_publish_plans() {
             "oci" => Some(row.image_ref),
             _ => None,
         };
+        // Spellings the real CLIs demand (see test_cloud_launcher_cli_spellings_match_the_real_clis):
+        // gcloud names the image architecture, `oci ... import from-object`
+        // requires the namespace, and hcloud-upload-image takes x86|arm and does
+        // not detect the compression from the file name.
+        match provider {
+            "gcp" => {
+                let want = if arch == "arm64" {
+                    "--architecture=ARM64"
+                } else {
+                    "--architecture=X86_64"
+                };
+                assert!(out.contains(want), "{provider}/{arch}: {out}");
+            }
+            "oci" => assert!(out.contains("--namespace $AH_IMAGE_NAMESPACE"), "{out}"),
+            "hetzner" => {
+                let want = if arch == "arm64" {
+                    "--compression xz --architecture arm --labels"
+                } else {
+                    "--compression xz --architecture x86 --labels"
+                };
+                assert!(out.contains(want), "{provider}/{arch}: {out}");
+            }
+            _ => {}
+        }
+        // The plan names the file `nix build .#ah-oss-hub-images-release`
+        // produces for the provider (`ah-oss-hub-<arch>.<ext>`, the extension
+        // from nix/image-formats.nix), and no other format.
+        // (DigitalOcean builds its image with Packer and has no disk file.)
+        if provider != "digitalocean" {
+            let file = format!(
+                "ah-oss-hub-{arch}.{}",
+                nix_image_extensions()[nix_provider(provider)]
+            );
+            assert!(
+                out.contains(&file),
+                "{provider}/{arch} plan does not name {file}: {out}"
+            );
+        }
+        assert!(
+            !out.contains("vmdk"),
+            "{provider}/{arch} plan names a vmdk: {out}"
+        );
+        if provider == "aws" {
+            assert!(out.contains("Format=raw,"), "{out}");
+        }
         if let Some(n) = needle {
             let n = if provider == "hetzner" {
                 n.rsplit('=').next().unwrap()
@@ -3293,12 +3812,26 @@ fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
     targets
 }
 
-/// The browser-button URLs of the docs name only artifacts the release builds.
+/// The browser-button URLs of the docs name only artifacts the release builds,
+/// and each follows the console format the provider documents (retrieved
+/// 2026-11-21; none of them was followed, see the milestone's Verification):
+/// - AWS: <https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html>
+///   (`#/stacks/create/review?templateURL=<S3 URL>&stackName=`; the template
+///   must be in S3, so it is NOT a GitHub release URL).
+/// - Google: <https://docs.cloud.google.com/shell/docs/open-in-cloud-shell>
+///   (`shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=`,
+///   `cloudshell_git_branch` (default master), `cloudshell_workspace`).
+/// - Azure: <https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deploy-to-azure-button>
+///   (`portal.azure.com/#create/Microsoft.Template/uri/<URL-encoded ARM JSON>`).
+/// - Oracle: <https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Tasks/deploybutton.htm>
+///   (`cloud.oracle.com/resourcemanager/stacks/create?zipUrl=<zip URL>`).
 #[cfg(unix)]
 fn check_button_urls(doc_rel: &str) {
-    let text = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
+    let original = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
+    // Percent-encoded and plain spellings of the same URL are scanned alike.
+    let text = original.replace("%2F", "/");
     let mut seen = BTreeSet::new();
-    for part in text.split("releases%2Flatest%2Fdownload%2F").skip(1) {
+    for part in text.split("releases/latest/download/").skip(1) {
         let name: String =
             part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
         assert!(
@@ -3307,12 +3840,29 @@ fn check_button_urls(doc_rel: &str) {
         );
         seen.insert(name);
     }
-    // AWS, Azure and OCI have a button that loads a release artifact.
+    // Azure and OCI load a GitHub release artifact; AWS loads an S3 mirror of
+    // cloudformation.yaml (the pipeline does not publish that mirror yet).
     assert_eq!(
         seen,
-        BTreeSet::from(["cloudformation.yaml", "azuredeploy.json", "stack.zip"].map(String::from)),
+        BTreeSet::from(["azuredeploy.json", "stack.zip"].map(String::from)),
         "{doc_rel}"
     );
+    for expected in [
+        "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub",
+        "https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp",
+        "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json",
+        "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip",
+    ] {
+        assert!(
+            original.contains(expected),
+            "{doc_rel} lacks the documented link {expected}"
+        );
+    }
+    assert!(
+        !original.contains("#/stacks/quickcreate"),
+        "{doc_rel}: the pre-2025 quick-create fragment is not the documented one"
+    );
+    assert!(repo_root().join("packaging/cloud-launchers/terraform/gcp").is_dir());
     // The links that cannot work before the first release say so.
     assert!(
         text.contains("provisional"),

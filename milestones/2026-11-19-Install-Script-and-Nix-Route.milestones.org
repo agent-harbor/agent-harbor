@@ -6,7 +6,7 @@
   :current_milestone: IS-M3
   :executive_summary: install.agent-harbor.com serves a bash bundle of install/ that fails under `curl | sh` on Debian, Ubuntu and Alpine, installs nothing on Alpine, Arch, Fedora/RHEL or derivative distributions, and offers a Nix route that cannot install anything and never installed the system services Agent Harbor needs. A second installer, scripts/install.sh, is not served but is the only one CI's end-to-end test runs. IS-M1 makes install/ the one installer, with a POSIX sh entry and one dispatcher, and moves the tests onto it. IS-M2 retires the Nix route: NixOS hosts are pointed at the agent-harbor/nixpkgs fork's NixOS module, and every other Linux host gets the native packages. IS-M3 makes the native path work on every listed distribution, upgrade on re-run, verify each variant and print its commands with --dry-run.
   :status: active
-  :next_steps: IS-M4 (Arch and Alpine signing, decided Q1 (a)) and the DNF gpgcheck change (draft item 24); IS-M11 (the PowerShell installer at install.agent-harbor.com/windows, an operator priority of 2026-11-21): in progress; the installer, its tests, the release's signing gate and channel 3 upload and the gated /windows route are written, and no release is installable until the signing certificate exists; IS-M6's OpenRC-side hot upgrade (spec text for approval); IS-M5 and IS-M7 (aarch64 packages, the macOS launcher), whose spec text comes back for approval; IS-M9's release run (its fixes and spec text have landed); the operator's approval of S12b, S13 and S14 and an answer to Q13; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes. IS-M10 tracks two open Windows items that await operator answers.
+  :next_steps: IS-M4 (Arch and Alpine signing, decided Q1 (a)) and the DNF gpgcheck change (draft item 24); IS-M11 (the PowerShell installer at install.agent-harbor.com/windows, an operator priority of 2026-11-21): in progress; the installer, its tests, the release's signing gate and channel 3 upload and the gated /windows route are written, and no release is installable until the signing certificate exists; IS-M6's OpenRC-side hot upgrade (spec text for approval); IS-M5 and IS-M7 (aarch64 packages, the macOS launcher), whose spec text comes back for approval; IS-M9's four repository installs on a release run (release dry run 44977765846 proved the rest; a dry run skips that job); the operator's approval of S12b, S13 and S14 and an answer to Q13; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes. IS-M10 tracks two open Windows items that await operator answers.
   :END:
 
 * Introduction
@@ -432,7 +432,7 @@
       allowed_mocks: The stand-in daemon is a shell loop; the real daemon needs root ZFS/Btrfs access, and the property is OpenRC's handling of the script.
     - test_name: Alpine end-to-end (ci.yml verify-install-script alpine:latest, or a real Alpine host)
       description: The real .apk installed on Alpine, the service started with the real daemon, and `ah` reaching it as a member of agent-harbor.
-      status: pending (not run: needs the release packages and IS-M4's signed Alpine repository, or a local unsigned repository)
+      status: pending (not run: needs the release packages and IS-M4's signed Alpine repository, or a local unsigned repository. Release dry run 44977765846 (agents @ d5682cdb09ca, containing 16098066f38) built the .apk and passed check-nfpm-packages, but none of its jobs installs an .apk on Alpine or starts an OpenRC service: "Verify Linux packages in containers" (job 137223116242) installs only agent-harbor-fs on Ubuntu and Fedora)
 
 *** Outstanding Tasks
     - [X] Operator approval of the spec draft D1 to D3 (S4 steps 5 and 7, Linux Hot-Upgrade Requirements): Approved by Zahary Karadjov, 2026-11-21.
@@ -521,7 +521,7 @@
    :landed: agent-harbor agents: becde4386d2 (the fixes, reviewed 2026-11-21); 0c356f681a9 (the approved spec text)
    :complexity: medium
    :requires: linux, docker
-   :next_steps: A release run to show the release-channel ah in the packages and the new release checks on real packages; then mark IS-M9 completed. The combined agent-harbor package that retires agent-harbor-cli (G1, operator direction of 2026-11-21) goes for approval as its own proposal.
+   :next_steps: Release dry run 44977765846 proved everything but the four repository installs of G5, which no dry run runs (build-and-upload-repos is skipped when dry_run is set); a release run or a republish_tag run that passes them completes IS-M9. The combined agent-harbor package that retires agent-harbor-cli was approved on 2026-11-21 and is BPP-M2p (Background-Process-Packaging plan); it deletes this milestone's variant switch.
    :END:
 
    Operator answer of 2026-11-20, item 8: file each gap and fix it in this plan,
@@ -546,13 +546,13 @@
     - [X] G2: an upgrade through pacman or apk activates the new version, as APT and DNF upgrades do.
           =packaging/nfpm/agent-harbor.yaml= wires =postinstall.sh= to =archlinux.scripts.postupgrade= and
           =apk.scripts.postupgrade=, as =agent-harbor-cli.yaml= already did. Issue:
-          =issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=.
+          =issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org= (resolved, in git history).
     - [X] G3 to G5: a test that the nFPM formats carry the same files (format parity), and the oq tests running in CI and at release.
           - G3: =tests/nfpm_format_parity_test.py=; issue
-            =issues/2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org=.
+            =issues/2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org= (resolved, in git history).
           - G4: five nFPM test steps in =ci.yml='s =lint= job and the =m5_platform_package_matrix= Rust
             integration test in the Linux unit-test job, required by =tests/install-script-ci-contract-test=; issue
-            =issues/2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=.
+            =issues/2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org= (resolved, in git history).
           - G5: at release, =scripts/check_nfpm_packages.py= checks the sixteen built packages in =build-linux=
             (parity, =ah= and =oq= on PATH with payloads, upgrade hooks, =ah='s channel), and
             =build-and-upload-repos= installs from all four built repositories and runs =ah --version= and
@@ -563,7 +563,8 @@
           =agent-harbor= takes =agent-harbor-fs='s files over (deb =Replaces:=, apk =replaces=; Arch =conflicts=). No RPM
           =Obsoletes= or Arch =replaces=, and nothing versioned, so the combined package of G1 (proposed, not approved)
           can replace them. Issue:
-          =issues/2026-11-21-the-agent-harbor-and-agent-harbor-cli-packages-own-the-same-usr-bin-files-but-declare-no-conflict.org=.
+          =issues/2026-11-21-the-agent-harbor-and-agent-harbor-cli-packages-own-the-same-usr-bin-files-but-declare-no-conflict.org=
+          (resolved, in git history).
     - [X] The installer still switches variant with the conflicts declared (found in review, 2026-11-21).
           Re-run with another =--variant=, DNF, pacman =--noconfirm= and apk refused the conflicting package (on Arch
           also =agent-harbor-fs= then =--variant agent-harbor=). The plan replaces the installed variant after the
@@ -617,7 +618,7 @@
       status: passing (fail first, pass ("ok: 60 checks"); a docker smoke run of the Arch and Alpine scripts against repositories of stand-in packages passed and failed as intended)
     - test_name: a release run
       description: The packaged ah reports channel release; the new release checks pass on the real packages and repositories.
-      status: pending (no release run)
+      status: pending (the packages pass, the repository installs have not run. Release dry run 44977765846 (agents @ d5682cdb09ca, containing becde4386d2) passed every Linux job. In "Build Linux packages" (job 137120347269) `just check-nfpm-packages dist --ah-channel=release` passed on the sixteen built packages: "nFPM packages in dist: four formats each, identical files, oq on PATH, upgrade hooks, ah channel release". The relations of agent-harbor and agent-harbor-cli read back from the run's linux-packages artifact match the G1 table (deb Conflicts/Replaces, rpm Conflicts with no Obsoletes, Arch conflict, apk !oq !<other variant> and agent-harbor's replaces=agent-harbor-fs). The four repository installs did not run: build-and-upload-repos is skipped on a dry run (release.yml, its `if:` starts with `!inputs.dry_run`). Issues closed on this evidence: G2, G3, G4 and the package overlap; the G5 issue stays open for the repository installs)
 
 ** IS-M10: Windows: two features behind a temporary build gate await operator answers
    :PROPERTIES:

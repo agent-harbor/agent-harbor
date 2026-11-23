@@ -286,6 +286,21 @@ same shared registry as macOS:
    by counting the objects that export `__STACKABLE_PROPAGATION_REGISTRY`;
    with one copy the resolution is `dlsym(RTLD_NEXT)` alone, as before.
 
+   The copy that owns the registry resolves it **in the constructor that
+   registers its hook**, not on the hook's first call
+   (`preresolve_original`). `dlsym` (and `dladdr1`/`dlopen(RTLD_NOLOAD)`)
+   take glibc's `GL(dl_load_lock)`, which `dlopen` holds for the whole of a
+   library's constructors: a thread such a constructor starts and waits for
+   (LTTng-UST's listener threads, loaded by CoreCLR) deadlocked on its first
+   call to a function no thread had called before, and a child forked while
+   another thread held the lock never sees it released. A constructor runs
+   with the lock free (copies loaded at start-up) or held by its own thread
+   (a copy loaded with `dlopen`; the lock is recursive). A function the C
+   library lacks is left unresolved there (the lookup's `dlerror` message
+   is discarded), and its first call fails as before. A copy whose registry
+   is an earlier copy's leaves it to that copy's resolver (see the
+   limitations below).
+
 3. **A later copy's exported hook**: the resolver that runs is the first
    copy's (`__stackable_call_real_<symbol>` is interposed like the
    dispatcher). When the first copy is an older library without the

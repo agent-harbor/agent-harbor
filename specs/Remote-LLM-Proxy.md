@@ -316,6 +316,7 @@ only once every OpenAI account is really exhausted.
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                             |
 | [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                   |
+| [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)             | Token counts by type, list-price dollars and rate-limit headroom as Prometheus series (RUM-AREQ1-5); proposed                                              |
 | [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62   |
 | [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                                 |
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24           |
@@ -570,7 +571,8 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
 names, window kinds and scopes, request outcomes, health states, switch
-reasons, shim outcomes, pass-on causes and backend names; no token, token
+reasons, shim outcomes, pass-on causes, backend names and the closed
+selection, admission and limit-event sets below; no token, token
 digest, credential, device id or capture session id is exported.
 
 | Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
@@ -589,6 +591,9 @@ digest, credential, device id or capture session id is exported.
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
+| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17)                                                                                          | counter        | serve-remote |
+| `account_max_concurrent_sessions{agent,account}` (OBS-AREQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
+| `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-AREQ17)                                                                                                               | counter        | serve-remote |
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
@@ -597,6 +602,10 @@ digest, credential, device id or capture session id is exported.
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
+`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are proposed in
+[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and not exported yet.
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -654,6 +663,108 @@ gap. `account_refusal_resolved_timestamp_seconds` (`cause` is what ended it,
 restart, as any counter does; the record's own `rechecks` is the episode's count.
 No label holds free text: an operator's note, the provider's message and the
 HTTP status of a re-check are in the status document and the record only.
+
+#### Selection and admission counters
+
+The families below measure whether account selection meets its objectives
+(`MAS-AREQ7` (a), `MAS-AREQ2`, `MAS-AREQ9` in `specs/Credentials-Management.md`);
+their names, labels and semantics come from the operator-approved requirement
+OBS-AREQ17 (metacraft-pm `infrastructure/fleet-observability.md` § 4.9, "New
+proxy counters"), which also defines the recording rules and the dashboard
+built on them in infra. They report the selection and never change it. Every
+counter is exported at `0` for its whole closed label set from the first scrape,
+for every agent (and, per account, every account) the proxy serves, so that
+`increase()` sees the first event and an absent series means "not exported";
+a series, once exported, is never removed while the process runs, and the
+counters start again at zero with a restart. The `account` label is written
+exactly as every other `account_*` family writes it, so the families join on
+`(agent, account)`. `agent` is the bound account's agent for the binding
+families (the agent `account_bindings_total` carries), the opening's agent for
+`admission_decisions_total` (a deferred opening binds no account), and the
+account's agent for the per-account families and `account_limit_events_total`. No label carries a
+session id, prompt, model or path.
+
+- `account_reset_order_bindings_total{agent,outcome}` counts each new binding
+  once, at the point `account_bindings_total` counts it, so the four outcomes add
+  up to that family's count per agent. A binding is applicable when its reason is
+  `policy`, `load_fallback`, `five_hour_override`, `weekly_override` or
+  `cap_override` (scored selection, the load fallback or an override the library
+  chose, never a named account, a session or native-session affinity, an
+  associated account, an only account or a switch) and at least two candidates
+  that passed the hard exclusions (limited, unhealthy, refused, inactive,
+  expired, outside the repository policy) each hold at least 10% unspent weekly
+  quota with weekly resets at least 6 hours apart: the population of `MAS-AREQ7`
+  measure (a). Of those, `earliest` is bound to the candidate with the earliest
+  weekly reset, `blocked` bound elsewhere because admission denied that candidate
+  or it was at its concurrency bound (the spill the spec allows), and `other`
+  bound elsewhere with no such refusal (a miss). Every other binding is
+  `not_applicable`. Candidates whose resets fall within 6 hours of the earliest
+  are not told apart from it: binding any of them is `earliest`, and a binding
+  outside that group is `blocked` only when every one of them was refused. A
+  share read from a percentage holds exactly 10% at 90% used (the comparison
+  allows for the floating-point rounding of `1 - 0.90`).
+- `admission_decisions_total{agent,decision,cause}` counts one decision per
+  capture-session opening that reaches the admission stage; runtime switches are
+  not openings, and named, affinity and associated bindings are bound without
+  admission (`MAS-INV5`) and not counted. `deferred` is the
+  `409 remote_proxy_admission_deferred` answer, with `cause` `five_hour` or
+  `weekly` from its wait, or `max_concurrent` for the `concurrency_cap` wait of an
+  opening whose every account is at its bound. `overridden` is a binding as
+  `five_hour_override` or `weekly_override` (`cause` the override's window), a
+  binding as `cap_override` (`cause` `max_concurrent`, the fail-safe cap it goes
+  above), or a `load_fallback` binding of an account at or above its cap, with
+  `cause` `max_concurrent`.
+  `unavailable` is a binding whose account's gate could not decide (`cause` its
+  window), `admitted` one the gate admitted (`cause` `none`), and `denied` an
+  unnamed opening refused with no account and no wait (`cause` `max_concurrent`
+  when every candidate past the hard exclusions was at its bound, `other`
+  otherwise). A `load_fallback` binding below the cap (every candidate limited or
+  backed off) is `overridden` with `cause` `other`. Two pairs belong to the closed
+  set and are exported at `0` although no code path produces them yet:
+  `entitlement_unknown` (no entitlement check refuses an account today), and
+  `denied` with `max_concurrent` (an opening whose candidates are all at their cap
+  is bound as `cap_override` or waits, so the cap never refuses one).
+- `account_max_concurrent_sessions{agent,account}` is the per-account cap in
+  force: the bound the admission stage applied at the account's latest selection,
+  else the configured `max-concurrent-per-account`, for every account the proxy
+  host serves, so
+  `account_live_sessions > on (agent, account) account_max_concurrent_sessions`
+  finds accounts over their cap.
+  `account_over_cap_bindings_total{agent,reason}` counts a new binding made while
+  the account's live sessions on this proxy host (the sessions
+  `account_live_sessions` counts) were already at or above that cap, by the
+  binding's `reason` (the `account_bindings_total` spelling, every reason exported
+  at `0`), which shows how an account goes over its cap.
+- `account_limit_events_total{agent,window,cause}` counts one event when an
+  account's window goes from not limited to limited (a provider `429` that marks
+  it, or a header reading whose status becomes `limited`; the repeats while it
+  stays limited count nothing). `window` is `weekly`, `rolling_5h` or `other` (a
+  `429` that names no window). `cause` is the split `MAS-AREQ2` asks for, read
+  from the sessions live on the account at that instant: `placed` when at least
+  one of them was bound by Agent Harbor's choice (`policy`, `only_account`,
+  `load_fallback`, `switched`, `session_affinity`, `native_session_affinity`,
+  `associated_account`), `forced` when all of them are bound as `named` or as an
+  override, `five_hour_override`, `weekly_override` or `cap_override` (the named
+  account and the explicit override after a warning that `MAS-AREQ2`'s measure
+  lists; the two later overrides are launched with a warning as the first is),
+  `outside` when none is live (spending outside Agent Harbor). Affinity and
+  associated bindings count as placed because they continue a placement Agent
+  Harbor made or follow its repository policy; counting them as forced would make
+  the selection look better in the measure that audits it. A request detoured to
+  the account (decision Q95) counts as one placed session on it. Only account-wide
+  windows count (a scoped window, one model's, does not hold the account back),
+  and the overage window never does: a successful response to an account without
+  extra usage carries `-overage-status: rejected`, which says extra usage is not
+  available, not that the account is limited. The sessions are mapped to accounts as `account_live_sessions` maps them.
+  The proxy sees a limit only in the answer to a request, whose session is then
+  live, so `outside` is exported at `0` and stays there while the proxy is the
+  only observer; spending outside Agent Harbor is measured elsewhere.
+- `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`
+  adds, when an account's account-wide weekly window enters a limit, the number of
+  sessions live on the account at that instant. `five_hour_state` (`present`,
+  `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
+  snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
+  `five_hour_state="absent"`.
 
 ## Decisions
 

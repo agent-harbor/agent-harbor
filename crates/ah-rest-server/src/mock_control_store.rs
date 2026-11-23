@@ -666,6 +666,26 @@ impl SessionStore for MockControlSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // The ACP bridge ends a session with its terminal status event alone
+        // (`acp_bridge`'s execution end): nothing updates the stored session,
+        // so `session_git::record_session` never saw it end, its inspection
+        // was never finalized, and its files, file and diff refused with "no
+        // captured ending snapshot". The end is recorded here, before the
+        // event that makes the session read as ended, so a client that lists
+        // a finished session's files at once finds them. A recorder that
+        // publishes its terminal status after the event records it again,
+        // which `record_end` answers with the end already published.
+        if let SessionEvent::Status(status) = &event {
+            if status.status.is_terminal() {
+                if let Ok(Some(session)) = self.get_session(session_id).await {
+                    if !session.session.status.is_terminal() {
+                        let mut ended = session.session;
+                        ended.status = status.status.clone();
+                        crate::session_git::record_session(self, &ended).await;
+                    }
+                }
+            }
+        }
         self.push_event(session_id, event)
     }
 

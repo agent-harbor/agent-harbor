@@ -57,7 +57,7 @@ Never mix content written for different audiences or lifecycle stages on the sam
 
 ### 2.1 Surface Voice, Audience Frame, and Temporal Stance
 
-Content boundaries specify *what topics* belong on each surface, yet two authors following the same boundary table can still write mismatched copy if they do not define **audience frame**, **tone of voice**, and **temporal stance** per resource. Before authoring or rewriting public surfaces, define four attributes for each resource in the project's positioning specification:
+Content boundaries specify _what topics_ belong on each surface, yet two authors following the same boundary table can still write mismatched copy if they do not define **audience frame**, **tone of voice**, and **temporal stance** per resource. Before authoring or rewriting public surfaces, define four attributes for each resource in the project's positioning specification:
 
 1. **Audience Mindset & Time Budget**: Name who reads the surface and how long they spend (e.g., a 15–60 second executive and staff-engineer scan on the product website; a 2–5 minute code-first evaluation in the root `README.md`; a 15-minute task lookup in `docs/`; or a token-budgeted tool call reading `/llms.txt`).
 2. **Tone of Voice & Register**:
