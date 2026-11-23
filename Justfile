@@ -3307,6 +3307,12 @@ test-fs-snapshots-unit:
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
 
+# Verify that the native-tree cleanup reuses an empty, childless ZFS test tree
+# instead of failing on a destroy another mount namespace keeps busy, and still
+# destroys a tree holding data, a snapshot or an extra dataset.
+test-zfs-cleanup-empty-tree:
+    scripts/tests/test-zfs-cleanup-empty-tree.sh
+
 # Verify that umount-fuse.sh stops only the FUSE host serving the mount point it
 # was given, never every agentharborfs-fuse-host on the machine (Linux only).
 test-umount-fuse-scope:
