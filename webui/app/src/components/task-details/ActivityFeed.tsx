@@ -1,0 +1,943 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The agent activity feed of the task page and of a shared session
+ * (specs/Design-System/WebUI/activity-feed-gui.md): the session's events —
+ * the REST batch, then the live stream — presented by the shared
+ * `ActivityFeedView` in the viewer's GUI style.
+ *
+ * This component owns the session's event stream: hydration of the initial
+ * events, the subscription and its terminal status, the agent questions'
+ * lifecycle and the activity cards the view draws for the rows it does not
+ * draw itself (`renderCard`: an open question, a plan, a sub-agent's or a
+ * delegation's events), the fork point, and the running session's Stop.
+ * Following the bottom, Jump to latest and a seek to a moment are the
+ * scroller's.
+ */
+
+import {
+  Show,
+  createMemo,
+  createRenderEffect,
+  createSignal,
+  on,
+  onCleanup,
+  onMount,
+  untrack,
+  type Accessor,
+  type JSX,
+} from 'solid-js';
+import { isServer } from 'solid-js/web';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
+
+import { ActivityFeedView } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
+import { StickyMessage } from '@agent-harbor/webui-shared/components/activity-feed/StickyMessage';
+import { createExpansion } from '@agent-harbor/webui-shared/components/activity-feed/expansion';
+import type { FeedSpacing } from '@agent-harbor/webui-shared/components/activity-feed/types';
+import type { LinkedText } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
+import type { LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import { renderCardContent } from '@agent-harbor/webui-shared/components/task-details/cards/render-card';
+import { BranchInsertionPoint } from '@agent-harbor/webui-shared/components/task-details/BranchInsertionPoint';
+import type { OpenFileLinkHandler } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
+import {
+  toFeedItems,
+  type FeedItem,
+} from '@agent-harbor/webui-shared/lib/activity-feed/feed-items';
+import {
+  ITEMS_VERBOSITY_FOR_STYLE,
+  STYLE_FOR_VERBOSITY,
+} from '@agent-harbor/webui-shared/lib/activity-feed/gui-style';
+import {
+  DEFAULT_VERBOSITY,
+  type Verbosity,
+} from '@agent-harbor/webui-shared/lib/activity-presentation';
+import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
+
+import {
+  activityCardDedupKey,
+  applyActivitySpansToCard,
+  convertSessionEventToCard,
+  createPendingActivityLinkSpansSlot,
+  initialEventsForSession,
+  isActivityTextCard,
+  pairIntoExistingCard,
+  planActivityLinkSpansHydration,
+  sessionEventTimestampOrderKey,
+  type SSEConnectionState,
+} from '../../hooks/useActivityTimeline';
+import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
+import { ActivityTimelineVM, type ActivityCard } from '../../viewmodel/activity-timeline-vm';
+import { HeroCardVM } from '../../viewmodel/hero-card-vm';
+import { subscribeToSession } from '../../lib/sse-manager.js';
+import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
+// Import the runtime guard from the package directly (not the app's `lib/api`
+// re-export) so tests that mock `lib/api` still see the real, pure guard.
+import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
+import type { AgentQuestionAnswer, SessionEvent, SessionStatus } from '../../lib/api';
+import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
+
+export interface ActivityFeedProps {
+  /** The agent's display name (the session's model, else its agent). */
+  agentName?: string | undefined;
+  /** The session's model id. */
+  agentModel?: string | undefined;
+  /** Session ID to subscribe to for SSE events; explicit undefined clears route ownership. */
+  sessionId?: string | undefined;
+  /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
+  sessionStatus?: SessionStatus;
+  /** Initial REST-provided events to render before live SSE events arrive. */
+  initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
+  /** Authoritative owner of the current initial-event batch. */
+  initialEventsOwnerSessionId?: string | undefined | Accessor<string | undefined>;
+  /** Host-provided SSE subscription bridge. */
+  subscribeToSessionEvents?: SessionEventSubscriber;
+  /** Callback when an event card is selected. */
+  onEventSelect?: (eventId: string) => void;
+  /** The running session's Stop. */
+  onHeroStop?: () => void;
+  /** Reports a terminal status received from the live event stream to the route owner. */
+  onSessionTerminal?: (status: SessionStatus) => void;
+  /** A branch insertion point was chosen. */
+  onBranch?: (position: number, momentId?: string) => void;
+  /** A human answered an inline agent question (AQA M6). */
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
+  /** A detected file-path link in a card's text was clicked. */
+  onOpenFileLink?: OpenFileLinkHandler;
+  /** Open the LLM view at a moment (Unix ms), at an exchange when known (FST-B-12). */
+  onOpenInRawLlm?: (atMs: number, exchangeId?: string) => void;
+  /** Optional class name for the container. */
+  class?: string;
+  /** Kept for the page's props; the feed renders every row (activity-feed-gui.md FST-B-55). */
+  enableVirtualScroll?: boolean;
+  virtualScrollThreshold?: number;
+  /** Bring the first row at or after this moment (Unix ms) to the top (TDP-AREQ7). */
+  focusTimestampMs?: number | undefined;
+  /** The verbosity the GUI style maps to (AFP-AREQ4, FST-B-25). */
+  verbosity?: Verbosity;
+  /** An event that leads the feed (the starting point). */
+  leading?: JSX.Element;
+  /** A follower's read-only view: no branch, stop or answer. */
+  readOnly?: boolean;
+  /** FST-B-52: the current GUI style's spacing; default `comfortable`. */
+  spacing?: FeedSpacing;
+  /** The viewer: user inputs with this id or name are "you" (FST-1). */
+  self?: { id?: string; name?: string };
+}
+
+/** The card types the feed draws as the page's cards, not as its own rows (FST-B-54). */
+const CARD_ROWS = new Set<ActivityCard['type']>([
+  'agent-question',
+  'plan',
+  'sub-agent',
+  'delegation',
+]);
+
+function initialEventsFrom(props: ActivityFeedProps): SessionEvent[] {
+  const configured = props.initialEvents;
+  return typeof configured === 'function' ? configured() : (configured ?? []);
+}
+
+function initialEventsOwnerSessionIdFrom(props: ActivityFeedProps): string | undefined {
+  const configured = props.initialEventsOwnerSessionId;
+  return typeof configured === 'function' ? configured() : configured;
+}
+
+function eventKey(event: SessionEvent): string {
+  return JSON.stringify(event);
+}
+
+export function ActivityFeed(props: ActivityFeedProps) {
+  const [isLoading, setIsLoading] = createSignal(true);
+  const [error, setError] = createSignal<Error | null>(null);
+  const [connectionState, setConnectionState] = createSignal<SSEConnectionState>('disconnected');
+  const [updateTrigger, setUpdateTrigger] = createSignal(0);
+  const [isAutoFollowPaused, setIsAutoFollowPaused] = createSignal(false);
+  const [heroElapsedMs, setHeroElapsedMs] = createSignal(0);
+  const [heroCardId, setHeroCardId] = createSignal<string | null>(null);
+  const [heroIsRunning, setHeroIsRunning] = createSignal(false);
+  const [streamTerminalStatus, setStreamTerminalStatus] = createSignal<SessionStatus | null>(null);
+  const questionLifecycle = new AgentQuestionLifecycle(sessionEventTimestampOrderKey);
+  const hydratedInitialEventKeys = new Set<string>();
+  let unsubscribe: (() => void) | null = null;
+  let connectedTimer: ReturnType<typeof setTimeout> | null = null;
+  let subscribedSessionId: string | null = null;
+  let observedSessionId: string | undefined;
+  const renderedCardKeys = new Set<string>();
+  // The session's events in arrival order and the card each made or joined:
+  // the feed presents them at the verbosity (specs/Activity-Feed-Presentation.md).
+  const [presentedEvents, setPresentedEvents] = createSignal<SessionEvent[]>([]);
+  const presentedEventKeys = new Set<string>();
+  let presentedCardIds: Array<string | undefined> = [];
+  let pendingEvents: SessionEvent[] = [];
+  const recordEvent = (event: SessionEvent, card: ReturnType<typeof convertSessionEventToCard>) => {
+    const key = eventKey(event);
+    if (presentedEventKeys.has(key)) return;
+    presentedEventKeys.add(key);
+    presentedCardIds.push(card && timelineVM.getCard(card.id) ? card.id : undefined);
+    pendingEvents.push(event);
+  };
+  const flushEvents = () => {
+    if (pendingEvents.length === 0) return;
+    const added = pendingEvents;
+    pendingEvents = [];
+    setPresentedEvents(list => [...list, ...added]);
+  };
+  // Most recent activity-text card id; a `link_spans` event applies to it.
+  let lastActivityCardId: string | null = null;
+  let lastLiveActivityCardId: string | null = null;
+  // The session event stream and initial REST activity load independently. On
+  // a fast replay, a source map can arrive before the card it annotates.
+  const pendingActivityLinkSpans = createPendingActivityLinkSpansSlot();
+
+  const triggerUpdate = () => setUpdateTrigger(value => value + 1);
+
+  const createTimelineVM = () =>
+    new ActivityTimelineVM({
+      onCardSelect: triggerUpdate,
+      onScrollRequest: triggerUpdate,
+      onAutoFollowChange: isFollowing => {
+        setIsAutoFollowPaused(!isFollowing);
+        triggerUpdate();
+      },
+      onForkChange: triggerUpdate,
+      onSearchChange: triggerUpdate,
+    });
+
+  let timelineVM = createTimelineVM();
+
+  // A signal holding the session's VM, not a memo over it: the View dereferences it while it
+  // renders (`timeline.hasFork`), and a memo can be read before it has run or after its owner
+  // went. A signal always answers a VM, and readers are told when the VM is replaced (a new
+  // session), as the memo did; card changes reach the View through `updateTrigger`.
+  const [timeline, setTimeline] = createSignal<ActivityTimelineVM>(timelineVM);
+
+  const heroVM = new HeroCardVM({
+    onStop: () => {
+      props.onHeroStop?.();
+    },
+  });
+
+  const retainPendingActivityLinkSpans = (event: LinkSpansEvent) => {
+    pendingActivityLinkSpans.retain(event);
+  };
+
+  const addCardIfNew = (
+    card: ReturnType<typeof convertSessionEventToCard>,
+    source: 'hydration' | 'live',
+  ): boolean => {
+    if (!card) return false;
+    if (source === 'live' && isActivityTextCard(card)) {
+      // REST can win the card race while the stream still supplies its source
+      // map. Preserve the live ordering even when this card is deduplicated.
+      lastActivityCardId = card.id;
+      lastLiveActivityCardId = card.id;
+    }
+    const key = activityCardDedupKey(card, props.sessionId);
+    if (renderedCardKeys.has(key)) return pairIntoExistingCard(timelineVM, card);
+    renderedCardKeys.add(key);
+    timelineVM.addCard(card);
+    return true;
+  };
+
+  // Attach a click-to-open source-map batch to the most recent activity-text
+  // card so its detected file paths render as links. If REST hydration has not
+  // created that card yet, retain the early SSE batch instead of dropping it.
+  const applyLinkSpansEvent = (
+    event: LinkSpansEvent,
+    targetCardId: string | null = lastActivityCardId,
+  ): boolean => {
+    if (event.source !== SPAN_ACTIVITY) return false;
+    if (targetCardId === null) {
+      retainPendingActivityLinkSpans(event);
+      return false;
+    }
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) {
+      if (targetCardId === lastActivityCardId) lastActivityCardId = null;
+      retainPendingActivityLinkSpans(event);
+      return false;
+    }
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
+  };
+
+  const applyHydratedLinkSpansEvent = (event: LinkSpansEvent, targetCardId: string): boolean => {
+    if (event.source !== SPAN_ACTIVITY) return false;
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
+  };
+
+  const cleanupSubscription = () => {
+    if (connectedTimer) {
+      clearTimeout(connectedTimer);
+      connectedTimer = null;
+    }
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+    subscribedSessionId = null;
+    setConnectionState('disconnected');
+  };
+
+  const sessionIsTerminal = () =>
+    isTerminalStatus(streamTerminalStatus() ?? props.sessionStatus ?? '');
+
+  const enterTerminalState = (status: SessionStatus) => {
+    setStreamTerminalStatus(status);
+    cleanupSubscription();
+    setIsLoading(false);
+    if (heroVM.state === 'active') {
+      heroVM.complete();
+      setHeroElapsedMs(heroVM.elapsedMs);
+    }
+    setHeroIsRunning(false);
+    triggerUpdate();
+    props.onSessionTerminal?.(status);
+  };
+
+  const hydrateInitialEvents = (events: SessionEvent[]) => {
+    const scopedEvents = initialEventsForSession(
+      events,
+      props.sessionId,
+      initialEventsOwnerSessionIdFrom(props),
+    );
+    if (scopedEvents.length === 0) return;
+
+    let changed = false;
+    const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
+    for (const event of scopedEvents) {
+      questionLifecycle.observe(event);
+      const key = eventKey(event);
+      const alreadyHydrated = hydratedInitialEventKeys.has(key);
+
+      if (isLinkSpansEvent(event)) {
+        if (event.source !== SPAN_ACTIVITY && !alreadyHydrated) {
+          hydratedInitialEventKeys.add(key);
+        }
+        continue;
+      }
+
+      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
+
+      const card = convertSessionEventToCard(event);
+      if (!alreadyHydrated && addCardIfNew(card, 'hydration')) {
+        changed = true;
+      }
+      recordEvent(event, card);
+    }
+
+    for (const { event, targetCardId } of hydrationPlan.assignments) {
+      const key = eventKey(event);
+      if (hydratedInitialEventKeys.has(key)) continue;
+      if (applyHydratedLinkSpansEvent(event, targetCardId)) {
+        hydratedInitialEventKeys.add(key);
+        changed = true;
+      }
+    }
+
+    // Correlate only after the complete REST batch is available so transport
+    // arrival order cannot move a source map across its timestamp boundary.
+    if (
+      pendingActivityLinkSpans.replayForActivityEvents(
+        hydrationPlan.activityEvents,
+        applyLinkSpansEvent,
+      )
+    ) {
+      changed = true;
+    }
+    lastActivityCardId =
+      lastLiveActivityCardId !== null && timelineVM.getCard(lastLiveActivityCardId)
+        ? lastLiveActivityCardId
+        : hydrationPlan.latestActivityCardId;
+
+    changed = questionLifecycle.apply(timelineVM) || changed;
+    flushEvents();
+    setIsLoading(false);
+    if (changed) {
+      triggerUpdate();
+    }
+  };
+
+  const handleSessionEvent = (sourceSessionId: string, event: SessionEvent) => {
+    // An unsubscribe cannot recall a callback that is already queued. Ignore it
+    // when the route has moved to another focused session so stale activity or
+    // a stale terminal event cannot mutate the new session's ViewModels.
+    if (sourceSessionId !== props.sessionId) return;
+
+    if (questionLifecycle.observe(event) && questionLifecycle.apply(timelineVM)) triggerUpdate();
+
+    if (event.type === 'status' && isTerminalStatus(event.status)) {
+      enterTerminalState(event.status as SessionStatus);
+      return;
+    }
+
+    if (sessionIsTerminal()) return;
+
+    if (connectionState() !== 'connected') {
+      setConnectionState('connected');
+      setIsLoading(false);
+    }
+
+    if (isLinkSpansEvent(event)) {
+      if (applyLinkSpansEvent(event)) {
+        triggerUpdate();
+      }
+      return;
+    }
+
+    const card = convertSessionEventToCard(event);
+    const added = addCardIfNew(card, 'live');
+    recordEvent(event, card);
+    flushEvents();
+    if (added) {
+      if (card?.type === 'agent-question') questionLifecycle.apply(timelineVM);
+      triggerUpdate();
+    }
+  };
+
+  const subscribe = (sessionId: string) => {
+    if (unsubscribe && subscribedSessionId === sessionId) {
+      return;
+    }
+
+    cleanupSubscription();
+    subscribedSessionId = sessionId;
+    setError(null);
+    setIsLoading(!timelineVM.hasCards);
+    setConnectionState('connecting');
+
+    const subscriber = props.subscribeToSessionEvents ?? subscribeToSession;
+    try {
+      const nextUnsubscribe = subscriber(sessionId, event => handleSessionEvent(sessionId, event), {
+        replayRecentEvents: true,
+      });
+      // A host-provided subscriber may synchronously deliver its current
+      // terminal status before returning the close handle. In that case
+      // enterTerminalState() has already invalidated this subscription, so
+      // close the returned handle immediately and never arm the timer.
+      if (subscribedSessionId !== sessionId || sessionIsTerminal()) {
+        nextUnsubscribe();
+        return;
+      }
+      unsubscribe = nextUnsubscribe;
+      connectedTimer = setTimeout(() => {
+        if (connectionState() === 'connecting') {
+          setConnectionState('connected');
+          setIsLoading(false);
+        }
+      }, 1000);
+    } catch (err) {
+      subscribedSessionId = null;
+      const nextError = err instanceof Error ? err : new Error(String(err));
+      setError(nextError);
+      setConnectionState('error');
+      setIsLoading(false);
+      console.error('[ActivityTimeline] SSE error:', nextError);
+    }
+  };
+
+  const resetForSession = (sessionId: string | undefined) => {
+    if (sessionId === observedSessionId) return;
+
+    cleanupSubscription();
+    observedSessionId = sessionId;
+    setStreamTerminalStatus(null);
+    hydratedInitialEventKeys.clear();
+    questionLifecycle.clear();
+    renderedCardKeys.clear();
+    presentedEventKeys.clear();
+    presentedCardIds = [];
+    pendingEvents = [];
+    setPresentedEvents([]);
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+    timelineVM = createTimelineVM();
+    setTimeline(timelineVM);
+    setIsAutoFollowPaused(false);
+    heroVM.clearCard();
+    setHeroCardId(null);
+    setHeroElapsedMs(0);
+    setHeroIsRunning(false);
+    setError(null);
+    setIsLoading(true);
+    triggerUpdate();
+  };
+
+  createRenderEffect(() => {
+    if (isServer) return;
+    resetForSession(props.sessionId);
+    hydrateInitialEvents(initialEventsFrom(props));
+  });
+
+  createRenderEffect(() => {
+    if (isServer) return;
+    const sessionId = props.sessionId;
+    resetForSession(sessionId);
+
+    if (sessionId && !sessionIsTerminal()) {
+      subscribe(sessionId);
+    } else {
+      cleanupSubscription();
+      setIsLoading(false);
+    }
+  });
+
+  onCleanup(() => {
+    cleanupSubscription();
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+  });
+
+  const heroInterval = setInterval(() => {
+    if (heroVM.state === 'active') {
+      heroVM.tick(Date.now());
+      setHeroElapsedMs(heroVM.elapsedMs);
+    }
+  }, 1000);
+  onCleanup(() => clearInterval(heroInterval));
+
+  createRenderEffect(() => {
+    if (isServer) return;
+    updateTrigger();
+    const cards = timelineVM.cards;
+    const state = connectionState();
+    const isActive = !sessionIsTerminal() && (state === 'connected' || state === 'connecting');
+
+    if (isActive && cards.length > 0) {
+      const lastCard = cards[cards.length - 1]!;
+      if (lastCard.id !== heroCardId()) {
+        heroVM.setCard(lastCard.id, lastCard.type, lastCard.timestamp.getTime());
+        setHeroCardId(lastCard.id);
+        setHeroElapsedMs(heroVM.elapsedMs);
+        setHeroIsRunning(true);
+      }
+      return;
+    }
+
+    if (!isActive && heroCardId() !== null && heroVM.state === 'active') {
+      heroVM.complete();
+      setHeroElapsedMs(heroVM.elapsedMs);
+      setHeroIsRunning(false);
+      triggerUpdate();
+    }
+  });
+
+  const handleHeroStop = () => {
+    if (sessionIsTerminal()) return;
+    if (heroVM.canStop) {
+      heroVM.stop();
+      setHeroIsRunning(false);
+      return;
+    }
+    props.onHeroStop?.();
+  };
+
+  const handleEventSelect = (eventId: string) => {
+    timelineVM.selectCard(eventId);
+    triggerUpdate();
+    props.onEventSelect?.(eventId);
+  };
+
+  const handleJumpToLatest = () => {
+    timelineVM.enableAutoFollow();
+    setIsAutoFollowPaused(false);
+    triggerUpdate();
+  };
+
+  // The scroll position is only recorded: whether the feed follows the bottom
+  // is the View's follow-the-bottom (createStickToBottom, TDP-AREQ25), which
+  // tells the user's scroll up from the feed's own scrolls and its growth. A
+  // position test here paused it whenever a smooth scroll to the bottom was
+  // overtaken by new content.
+  const handleScroll = (scrollTop: number, scrollHeight: number, clientHeight: number) => {
+    // Recorded only: a scroll changes no row (no update of the feed's cards).
+    timelineVM.recordScrollPosition(scrollTop, scrollHeight - clientHeight);
+  };
+  const handleFollowChange = (following: boolean) => {
+    if (following) timelineVM.enableAutoFollow();
+    else timelineVM.disableAutoFollow();
+    setIsAutoFollowPaused(!following);
+  };
+
+  const handleBranch = (position: number, momentId?: string) => {
+    const forkPosition = Math.max(0, position - 1);
+    timelineVM.setForkPosition(forkPosition);
+    triggerUpdate();
+
+    // BranchInsertionPoint only reports its position. Recover the durable
+    // timeline moment from the selected card so route-level branching never
+    // loses the snapshot identity when the shared view invokes this adapter.
+    props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
+  };
+
+  // ---------------------------------------------------------------------------
+  // The feed (activity-feed-gui.md)
+  // ---------------------------------------------------------------------------
+
+  const verbosity = () => props.verbosity ?? DEFAULT_VERBOSITY;
+  const guiStyle = () => STYLE_FOR_VERBOSITY[verbosity()];
+  const live = () => !sessionIsTerminal();
+  // The rows: Executive builds them at Default so a turn expands in the
+  // Compact form (FST-B-19).
+  const items = createMemo(() =>
+    toFeedItems(presentedEvents(), ITEMS_VERBOSITY_FOR_STYLE[guiStyle()], {
+      live: live(),
+      ...(props.self ? { self: props.self } : {}),
+    }),
+  );
+  const source = createMemo(() => ({
+    sessionId: props.sessionId ?? '',
+    events: presentedEvents(),
+    agentModel: props.agentModel,
+  }));
+  // One expansion per session and style: what the reader opened stays open
+  // as events arrive.
+  const expansion = createMemo(() => {
+    void props.sessionId;
+    void guiStyle();
+    return createExpansion();
+  });
+
+  /** The cards by id, rebuilt when a card changes (not per row). */
+  const cardsById = createMemo(() => {
+    void updateTrigger();
+    return new Map(timeline().cards.map(card => [card.id, card]));
+  });
+  /** The activity card an item's main event made or joined. */
+  const cardOf = (item: FeedItem): ActivityCard | undefined => {
+    const id = presentedCardIds[item.row.primary];
+    return id === undefined ? undefined : cardsById().get(id);
+  };
+  const questionsResolved = () =>
+    sessionIsTerminal() &&
+    !['stopped', 'interrupted'].includes(streamTerminalStatus() ?? props.sessionStatus ?? '');
+  /**
+   * FST-B-54: the rows the feed draws as the page's cards — an agent
+   * question (its choices, answer field and lifecycle: pending, submitted,
+   * resolved, the chosen option), a plan, a sub-agent's or a delegation's
+   * events.
+   */
+  const renderCard = (item: FeedItem): JSX.Element | undefined => {
+    if (item.kind === 'group' || item.kind === 'hidden' || item.kind === 'summary')
+      return undefined;
+    const card = untrack(() => cardOf(item));
+    if (!card) return undefined;
+    if (!CARD_ROWS.has(card.type)) return undefined;
+    return (
+      <div class="af-page-card" data-card-type={card.type}>
+        {(() => {
+          // The card follows its updates (the question's lifecycle) and the
+          // session's status: drawn again when either changes.
+          const current = createMemo(
+            () => ({ card: cardOf(item) ?? card, resolved: questionsResolved() }),
+            undefined,
+            { equals: (a, b) => a.card === b.card && a.resolved === b.resolved },
+          );
+          return (
+            <Show when={current()} keyed>
+              {({ card: c, resolved }) =>
+                renderCardContent(
+                  c,
+                  isDimmedCard(c.id),
+                  handleEventSelect,
+                  !props.readOnly && props.onAnswerQuestion ? handleAnswerQuestion : undefined,
+                  props.onOpenFileLink,
+                  resolved,
+                  {
+                    agentName: props.agentName,
+                    agentModel: props.agentModel,
+                    onOpenInRawLlm: props.onOpenInRawLlm,
+                  },
+                )
+              }
+            </Show>
+          );
+        })()}
+      </div>
+    );
+  };
+
+  /**
+   * An answer is delivered (AQA M6): the POST acknowledges transport only,
+   * so the question shows the answer as sent; the lifecycle resolves it on
+   * the agent's resume, even when the stream beats the HTTP response.
+   */
+  const handleAnswerQuestion = async (request: string, answer: AgentQuestionAnswer) => {
+    const deliver = props.onAnswerQuestion;
+    if (!deliver) throw new Error('Answer delivery is no longer available.');
+    await deliver(request, answer);
+    for (const card of timelineVM.cards) {
+      const content = card.content as Record<string, unknown>;
+      if (card.type === 'agent-question' && content['request'] === request) {
+        timelineVM.updateCard({
+          ...card,
+          content: {
+            ...content,
+            submittedAnswer: answer,
+            answer: content['answerConfirmed'] === true ? answer : content['answer'],
+          },
+        });
+      }
+    }
+    triggerUpdate();
+  };
+
+  // M6 click-to-open: a message's or thought's detected file paths (the
+  // daemon's link_spans, applied to the row's card) are links.
+  const linked = (item: FeedItem): LinkedText | undefined => {
+    if (item.kind !== 'message' && item.kind !== 'thought' && item.kind !== 'completed')
+      return undefined;
+    const card = cardOf(item);
+    const content = card?.content as Record<string, unknown> | undefined;
+    const spans = content?.['linkSpans'] as LinkSpan[] | undefined;
+    const text = content?.['text'];
+    return spans?.length && typeof text === 'string' ? { text, spans } : undefined;
+  };
+
+  // The fork point (M8): rows after it are dimmed; a branch insertion point
+  // sits between top-level rows, at the position of the row's first card.
+  const dimmed = createMemo(() => {
+    void updateTrigger();
+    return timeline().dimmedCardIds;
+  });
+  const isDimmedCard = (cardId: string) => dimmed().has(cardId);
+  const cardPosition = (item: FeedItem): number | undefined => {
+    const card = untrack(() => cardOf(item));
+    if (!card) return undefined;
+    const index = timeline().cards.findIndex(c => c.id === card.id);
+    return index > 0 ? index : undefined;
+  };
+  const beforeRow = (item: FeedItem): JSX.Element => {
+    if (props.readOnly || !props.onBranch) return null;
+    const position = cardPosition(item);
+    if (position === undefined) return null;
+    return <BranchInsertionPoint position={position} onBranch={handleBranch} />;
+  };
+  const isDimmed = (item: FeedItem) => {
+    const card = cardOf(item);
+    return card !== undefined && isDimmedCard(card.id);
+  };
+
+  // Following the bottom (the operator, 2026-11-19): only the user's scroll up
+  // turns it off, the very bottom turns it on (the shared createStickToBottom).
+  const [scroller, setScroller] = createSignal<HTMLDivElement>();
+  const stick = createStickToBottom({ onChange: handleFollowChange });
+  createRenderEffect(() => {
+    if (isServer) return;
+    const element = scroller();
+    if (element) onCleanup(stick.attach(element));
+  });
+  let content: HTMLDivElement | undefined;
+  onMount(() => {
+    if (typeof ResizeObserver === 'undefined' || !content) return;
+    const observer = new ResizeObserver(() => stick.contentChanged('auto'));
+    observer.observe(content);
+    onCleanup(() => observer.disconnect());
+  });
+  createRenderEffect(
+    on(
+      () => presentedEvents().length,
+      () => {
+        if (!isServer) requestAnimationFrame(() => stick.contentChanged('auto'));
+      },
+      { defer: true },
+    ),
+  );
+  const jumpToLatest = () => {
+    handleJumpToLatest();
+    stick.resume('smooth');
+  };
+
+  // `?at=<ms>` and the activity strip's seek (TDP-AREQ7): the view brings the
+  // first top-level row at or after the moment to the top, outlined briefly.
+  // A seek stops following the bottom; no moment any more returns to where
+  // the reader was (the bottom when following); the same moment again seeks
+  // again.
+  const [seek, setSeek] = createSignal<{ at: number } | undefined>();
+  let focusedMoment: number | undefined;
+  let beforeSeek: { following: boolean; scrollTop: number } | undefined;
+  createRenderEffect(() => {
+    if (isServer) return;
+    const moment = props.focusTimestampMs;
+    const count = items().length;
+    const element = untrack(scroller);
+    if (moment === undefined) {
+      focusedMoment = undefined;
+      const before = beforeSeek;
+      beforeSeek = undefined;
+      if (!before) return;
+      if (before.following) stick.resume('auto');
+      else if (element) element.scrollTop = before.scrollTop;
+      return;
+    }
+    if (focusedMoment === moment || count === 0) return;
+    focusedMoment = moment;
+    beforeSeek ??= { following: stick.following(), scrollTop: element?.scrollTop ?? 0 };
+    stick.pause();
+    setIsAutoFollowPaused(true);
+    setSeek({ at: moment });
+  });
+
+  // New rows are announced politely (the latest row's title).
+  const [announcement, setAnnouncement] = createSignal('');
+  createRenderEffect(
+    on(
+      () => items().length,
+      (count, previous) => {
+        if (previous === undefined || count <= previous) return;
+        const latest = items()[count - 1];
+        if (latest) setAnnouncement(`New activity: ${latest.title}`);
+      },
+    ),
+  );
+
+  const empty = () => presentedEvents().length === 0;
+  const elapsed = () => {
+    const seconds = Math.floor(heroElapsedMs() / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  };
+
+  return (
+    <div
+      class={`relative flex h-full min-w-0 flex-col overflow-hidden ${props.class ?? ''}`}
+      data-testid="activity-timeline"
+      data-session-id={props.sessionId ?? ''}
+      data-loading={String(isLoading())}
+      data-gui-style={guiStyle()}
+      data-connection-state={connectionState()}
+      data-event-count={presentedEvents().length}
+      data-card-count={(() => {
+        void updateTrigger();
+        return timeline().cards.length;
+      })()}
+    >
+      <div
+        ref={setScroller}
+        class="min-h-0 flex-1 overflow-y-auto text-primary"
+        data-testid="activity-timeline-scroll-container"
+        data-activity-feed
+        role="feed"
+        aria-label="Agent activity"
+        aria-busy={isLoading()}
+        tabindex={-1}
+        onScroll={event => {
+          const target = event.currentTarget;
+          handleScroll(target.scrollTop, target.scrollHeight, target.clientHeight);
+        }}
+      >
+        <Show when={scroller()}>
+          {element => (
+            <StickyMessage
+              scroller={element}
+              items={items()}
+              expansion={expansion}
+              onJump={() => stick.pause()}
+            />
+          )}
+        </Show>
+        <div ref={content} class="flex flex-col">
+          {props.leading}
+          <Show
+            when={!empty()}
+            fallback={
+              <Show when={!isLoading()}>
+                <p class="px-4 py-6 text-sm text-secondary" data-testid="activity-feed-empty">
+                  No activity yet.
+                </p>
+              </Show>
+            }
+          >
+            <ActivityFeedView
+              items={items()}
+              verbosity={verbosity()}
+              expansion={expansion()}
+              source={source()}
+              guiStyle={guiStyle()}
+              spacing={props.spacing ?? 'comfortable'}
+              renderCard={renderCard}
+              beforeRow={beforeRow}
+              isDimmed={isDimmed}
+              cardIdOf={item => cardOf(item)?.id}
+              scroller={scroller}
+              seek={seek()}
+              linked={linked}
+              onOpenFileLink={props.onOpenFileLink}
+              onOpenInRawLlm={props.onOpenInRawLlm}
+              onOpenExchange={
+                props.onOpenInRawLlm
+                  ? (exchangeId: string) => props.onOpenInRawLlm?.(Date.now(), exchangeId)
+                  : undefined
+              }
+            />
+          </Show>
+          {/* The running session's Stop (the former hero card's), at the end of the feed. */}
+          <Show when={heroCardId() !== null && heroIsRunning() && !props.readOnly}>
+            <div class="af-running" data-testid="activity-running">
+              <span class="af-running-dot" aria-hidden="true" />
+              <span>Working · {elapsed()}</span>
+              <button
+                type="button"
+                class="af-running-stop"
+                data-testid="hero-stop-button"
+                aria-label="Stop the agent"
+                onClick={() => handleHeroStop()}
+              >
+                Stop
+              </button>
+            </div>
+          </Show>
+        </div>
+      </div>
+      <Show when={isLoading() && empty()}>
+        <div
+          class="absolute inset-0 z-10 flex items-center justify-center"
+          role="status"
+          aria-label="Loading activity"
+          data-testid="loading-indicator"
+        >
+          <span class="text-sm text-secondary">Loading activity…</span>
+        </div>
+      </Show>
+      <Show when={error()}>
+        {err => (
+          <div
+            class="absolute right-2 top-2 z-10 rounded bg-red-900/50 px-2 py-1 text-xs text-red-400"
+            role="status"
+            data-testid="connection-status-badge"
+          >
+            Connection error: {err().message}
+          </div>
+        )}
+      </Show>
+      <Show when={isAutoFollowPaused() && !empty()}>
+        <button
+          type="button"
+          class="af-jump"
+          data-testid="jump-to-latest-button"
+          onClick={jumpToLatest}
+        >
+          Jump to latest ↓
+        </button>
+      </Show>
+      <div
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        data-testid="activity-timeline-announcer"
+      >
+        {announcement()}
+      </div>
+    </div>
+  );
+}
+
+export default ActivityFeed;

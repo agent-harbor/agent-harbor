@@ -323,11 +323,17 @@ describe('TaskDetails durable activity timeline integration', () => {
       );
     });
 
+    // The durable record is a technical event: the feed holds it behind its
+    // hidden marker (activity-feed-gui.md FST-B-5), one card in the model.
     await waitFor(() => {
-      expect(screen.getByTestId('activity-timeline').textContent, `log: ${logPath}`).toContain(
-        'Durable route timeline activity rendered',
-      );
+      expect(
+        screen.getByTestId('activity-timeline').getAttribute('data-event-count'),
+        `log: ${logPath}`,
+      ).toBe('1');
     });
+    expect(screen.getByTestId('activity-timeline').textContent, `log: ${logPath}`).toContain(
+      '1 hidden event',
+    );
     const activityTimeline = screen.getByTestId('activity-timeline');
     expect(activityTimeline.getAttribute('data-session-id'), `log: ${logPath}`).toBe(
       'implementation-session',
@@ -395,7 +401,7 @@ describe('TaskDetails durable activity timeline integration', () => {
     render(() => <TaskDetailsPage />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('command-display'), `log: ${logPath}`).toBeTruthy();
+      expect(screen.getAllByTestId('command-display')[0], `log: ${logPath}`).toBeTruthy();
     });
     expect(
       screen.getByTestId('task-details').getAttribute('data-session-status'),

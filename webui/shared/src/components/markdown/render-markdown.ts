@@ -242,6 +242,12 @@ function renderPlainText(source: string): string {
     .join('');
 }
 
+/** The id prefix the cache renders with, replaced by each document's own. */
+const CACHE_PREFIX = 'mdcachepfx7f3a';
+/** The most recent documents (a feed remounts its rows as it scrolls). */
+const cache = new Map<string, string>();
+const CACHE_MAX = 400;
+
 /**
  * Render untrusted GitHub-flavoured Markdown to sanitized HTML.
  *
@@ -254,11 +260,24 @@ export function renderMarkdownToSafeHtml(
   source: string,
   options: RenderMarkdownOptions = {},
 ): string {
+  const idPrefix = (options.idPrefix ?? 'md-').replace(/[^\w-]/g, '');
+  const key = typeof source === 'string' ? source : '';
+  // Without a sanitizer (server-side rendering): escaped plain text, uncached.
+  if (!getPurifier()) return renderPlainText(stripProviderMarkers(key));
+  let html = cache.get(key);
+  if (html === undefined) {
+    html = renderUncached(key, CACHE_PREFIX);
+    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
+    cache.set(key, html);
+  }
+  return html.split(CACHE_PREFIX).join(idPrefix);
+}
+
+function renderUncached(source: string, idPrefix: string): string {
   const text = stripProviderMarkers(typeof source === 'string' ? source : '');
   const purify = getPurifier();
   if (!purify) return renderPlainText(text);
 
-  const idPrefix = (options.idPrefix ?? 'md-').replace(/[^\w-]/g, '');
   const marked = new Marked({ gfm: true, breaks: true, async: false });
   marked.use(
     markedFootnote({

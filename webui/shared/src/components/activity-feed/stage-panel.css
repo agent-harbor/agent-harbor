@@ -27,12 +27,12 @@
 
 /* ---- The line ------------------------------------------------------------ */
 
-.pl {
+.af-pipe {
   min-width: 0;
   color: inherit;
 }
 
-.pl > [data-testid='command-display'] {
+.af-pipe > [data-testid='command-display'] {
   align-items: flex-start;
 }
 
@@ -43,18 +43,18 @@
  * wider than the column, between tokens only (no break after the hyphen of
  * `-l`), and a token wider than the column still wraps inside.
  */
-.pl [data-pipe-segment] {
+.af-pipe [data-pipe-segment] {
   display: inline-block;
   max-width: 100%;
   vertical-align: top;
 }
 
 /* The first stage shares its line with the header's meta: it never leaves `$` alone. */
-.af-line.af-pipe-head .pl [data-pipe-segment='0'] {
+.af-line.af-pipe-head .af-pipe [data-pipe-segment='0'] {
   max-width: calc(100% - var(--af-pipe-reserve, 0px));
 }
 
-.pl [data-testid='command-display'] [data-token-type]:not([data-token-type='whitespace']) {
+.af-pipe [data-testid='command-display'] [data-token-type]:not([data-token-type='whitespace']) {
   display: inline-block;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -274,7 +274,7 @@
 }
 
 /* 20 px lines; the first centred in the 24 px header. */
-.af-line.af-pipe-head > .pl {
+.af-line.af-pipe-head > .af-pipe {
   padding-top: 2px;
   flex: 1 1 0;
   margin-right: calc(-1 * var(--af-pipe-overlap, 0px));
@@ -293,7 +293,7 @@
   min-width: 0;
 }
 
-.af-line.af-pipe-head > .pl > [data-testid='command-display'] > div:first-child::before {
+.af-line.af-pipe-head > .af-pipe > [data-testid='command-display'] > div:first-child::before {
   content: '';
   float: right;
   width: var(--af-pipe-reserve, 0px);

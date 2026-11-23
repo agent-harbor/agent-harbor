@@ -2,12 +2,12 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The feed style's row actions (activity-feed-gui.md FST-B-12, FST-B-27,
+ * The activity feed's row actions (activity-feed-gui.md FST-B-12, FST-B-27,
  * FEED-47): no hover toolbar — the row's context menu (right click, or the
  * context-menu key / Shift+F10 on a focused entry) on the shared popup
- * surface offers "Open in LLM" (`data-af-raw-llm` on that item), and
- * the prototype's toast stands in for the jump to LLM ("Would open
- * exchange <id> in LLM").
+ * surface offers "Open in LLM" (`data-af-raw-llm` on that item) when the
+ * page can open the LLM view, Expand / Collapse and Copy text; a short
+ * toast confirms a copy.
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
@@ -136,7 +136,7 @@ export function RowMenu(props: { state: RowMenuState | undefined; onClose: () =>
   );
 }
 
-/** The prototype's stand-in for the jump to LLM: a short-lived toast (no console output). */
+/** A short-lived status toast ("Copied"), announced politely. */
 export function createToast() {
   const [text, setText] = createSignal('');
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -151,9 +151,6 @@ export function createToast() {
       <div class="af-toast-host" role="status" aria-live="polite">
         <Show when={text()}>
           <div class="af-toast" data-af-toast>
-            <span class="af-toast-icon">
-              <RawLlmIcon />
-            </span>
             {text()}
           </div>
         </Show>

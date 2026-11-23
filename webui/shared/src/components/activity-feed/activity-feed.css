@@ -149,7 +149,7 @@
 
 /* ---- Rows ---------------------------------------------------------------- */
 
-.cr {
+.af {
   position: relative;
   display: flow-root;
   min-width: 0;
@@ -160,15 +160,15 @@
   transition: background-color var(--af-d-fade) ease-out;
 }
 
-.cr:hover:not(:has(.cr:hover)) {
+.af:hover:not(:has(.af:hover)) {
   background: var(--af-hover);
 }
 
-.cr .cr {
+.af .af {
   margin-inline: -8px;
 }
 
-.cr:focus-visible {
+.af:focus-visible {
   outline: 2px solid var(--af-d-focus);
   outline-offset: 2px;
   border-radius: 6px;
@@ -808,16 +808,16 @@
  * edge (--af-text-right in from the column's right), like the bubbles and
  * prose; its time and avatar stay outside it, in their slots.
  */
-.cr:not([data-af-level='0']) > .af-strip > .af-card,
-.cr:not([data-af-level='0']) > .af-card {
+.af:not([data-af-level='0']) > .af-strip > .af-card,
+.af:not([data-af-level='0']) > .af-card {
   position: relative;
   isolation: isolate;
   padding-bottom: 8px;
   margin-bottom: 4px;
 }
 
-.cr:not([data-af-level='0']) > .af-strip > .af-card::before,
-.cr:not([data-af-level='0']) > .af-card::before {
+.af:not([data-af-level='0']) > .af-strip > .af-card::before,
+.af:not([data-af-level='0']) > .af-card::before {
   content: '';
   position: absolute;
   inset: 0 var(--af-text-right) 0 0;
@@ -1146,7 +1146,7 @@ button.af-divider-label:hover {
  */
 
 @container (max-width: 520px) {
-  .cr {
+  .af {
     --af-meta: 112px;
   }
 }
@@ -1165,7 +1165,7 @@ button.af-divider-label:hover {
  */
 
 @container (min-width: 640px) {
-  .cr {
+  .af {
     --af-meta: 184px;
   }
 }
@@ -1181,8 +1181,8 @@ button.af-divider-label:hover {
 [data-feed-row]:hover > * > * > .af-line,
 [data-feed-row]:focus-within > * > .af-line,
 [data-feed-row]:focus-within > * > * > .af-line,
-.cr:not([data-af-level='0']) > .af-card > .af-line,
-.cr:not([data-af-level='0']) > .af-strip > .af-card > .af-line {
+.af:not([data-af-level='0']) > .af-card > .af-line,
+.af:not([data-af-level='0']) > .af-strip > .af-card > .af-line {
   color: var(--text-primary);
 }
 
@@ -1193,7 +1193,7 @@ button.af-divider-label:hover {
 
 [data-feed-row]:hover > * .af-line .af-lead,
 [data-feed-row]:focus-within > * .af-line .af-lead,
-.cr:not([data-af-level='0']) .af-line .af-lead {
+.af:not([data-af-level='0']) .af-line .af-lead {
   color: var(--text-secondary);
 }
 
@@ -1225,12 +1225,12 @@ button.af-divider-label:hover {
   border-bottom-left-radius: 4px;
 }
 
-.af-out .cl {
+.af-out .af-code {
   color: var(--af-output);
 }
 
-.cr:not([data-af-level='0']) > .af-card .af-out .cl,
-.cr:not([data-af-level='0']) > .af-strip > .af-card .af-out .cl {
+.af:not([data-af-level='0']) > .af-card .af-out .af-code,
+.af:not([data-af-level='0']) > .af-strip > .af-card .af-out .af-code {
   color: var(--text-primary);
 }
 
@@ -1240,11 +1240,11 @@ button.af-divider-label:hover {
  * numbers the code starts at about the subject's x; the gutter's hairline
  * carries the "under this line" structure.
  */
-.af-out:has(> .cl) {
+.af-out:has(> .af-code) {
   padding-left: 0;
 }
 
-.af-out:has(> .cl)::before {
+.af-out:has(> .af-code)::before {
   content: none;
 }
 
@@ -1262,7 +1262,7 @@ button.af-divider-label:hover {
   line-height: 18px;
 }
 
-.af-diff-out .cl {
+.af-diff-out .af-code {
   border: 1px solid var(--af-edge);
   border-radius: 6px;
   overflow: hidden;
@@ -1433,7 +1433,7 @@ button.af-divider-label:hover {
   margin-top: 10px;
 }
 
-.cr[data-executive] .af-prose--exec .ah-markdown > h3 {
+.af[data-executive] .af-prose--exec .ah-markdown > h3 {
   margin: 0 0 4px;
   font-size: 15px;
   line-height: 24px;
@@ -1502,8 +1502,8 @@ button.af-divider-label:hover {
 }
 
 /* A nested open row inside an open group: a tint, not a second frame. */
-.af-members .cr:not([data-af-level='0']) > .af-card::before,
-.af-members .cr:not([data-af-level='0']) > .af-strip > .af-card::before {
+.af-members .af:not([data-af-level='0']) > .af-card::before,
+.af-members .af:not([data-af-level='0']) > .af-strip > .af-card::before {
   background: var(--af-surface-2);
   box-shadow: none;
 }
@@ -1630,4 +1630,104 @@ button.af-divider-label:hover {
 .af-sub-io .af-prose--sub,
 .af-sub-io .af-prose--sub .ah-markdown {
   color: var(--text-primary);
+}
+
+/* ---- The page's cards and the fork ---------------------------------------- */
+
+/* A row drawn as the page's production card (an open question, a plan, a
+   sub-agent's events): the card's own surface, the feed's rhythm around it. */
+.af[data-card] {
+  padding-block: 2px;
+}
+
+/* Rows after a chosen fork point (the branch insertion points). */
+.af[data-dimmed] {
+  opacity: 0.45;
+}
+
+/* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
+.af-page-card {
+  min-width: 0;
+}
+
+/* The running session's Stop at the end of the feed (the hero card's). */
+.af-running {
+  display: flex;
+  padding-inline: 12px;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.af-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--status-running, var(--brand-primary));
+  animation: af-pulse 1.6s ease-in-out infinite;
+}
+
+.af-running-stop {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--af-edge-strong);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.af-running-stop:hover {
+  border-color: var(--status-error);
+  color: var(--status-error);
+}
+
+.af-running-stop:focus-visible {
+  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
+@keyframes af-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-running-dot {
+    animation: none;
+  }
+}
+
+/* Jump to latest, over the feed's bottom edge while the reader is scrolled up. */
+.af-jump {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 10;
+  transform: translateX(-50%);
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-popup);
+  background: var(--surface-popup);
+  color: var(--text-primary);
+  font-size: 12px;
+  box-shadow: var(--shadow-popup, 0 4px 12px rgb(0 0 0 / 0.25));
+}
+
+/* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */
+.af[data-seek] {
+  outline: 2px solid color-mix(in oklch, var(--brand-primary) 60%, transparent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+/* Text with clickable file paths (M6): the raw text, its line breaks kept. */
+.af-linked {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: var(--af-line-height, 1.55);
 }

@@ -14,7 +14,7 @@
  * 3.9:1 light — secondary, non-essential (≥ 3:1); the hairline ≈ 1.4:1.
  */
 
-.cl {
+.af-code {
   position: relative;
   display: flex;
   min-width: 0;
@@ -106,15 +106,15 @@
 }
 
 /* "More this way": a 32 px fade on a clipped edge (alpha only; no colour). */
-.cl[data-fade-right] .af-code-scroll {
+.af-code[data-fade-right] .af-code-scroll {
   mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
 }
 
-.cl[data-fade-left] .af-code-scroll {
+.af-code[data-fade-left] .af-code-scroll {
   mask-image: linear-gradient(to right, transparent, black 32px);
 }
 
-.cl[data-fade-left][data-fade-right] .af-code-scroll {
+.af-code[data-fade-left][data-fade-right] .af-code-scroll {
   mask-image: linear-gradient(
     to right,
     transparent,
@@ -166,16 +166,16 @@
  * the last one before the tail's reserved slot. The glyphs keep their x / y,
  * so opening only reveals (FST-B-24).
  */
-.cl[data-tone='rest'] .af-code-scroll {
+.af-code[data-tone='rest'] .af-code-scroll {
   overflow: hidden;
   mask-image: none;
 }
 
-.cl[data-tone='rest'] .af-code-body {
+.af-code[data-tone='rest'] .af-code-body {
   width: auto;
 }
 
-.cl[data-tone='rest'] .af-code-text {
+.af-code[data-tone='rest'] .af-code-text {
   display: block;
   flex: 1 1 auto;
   min-width: 0;
@@ -183,11 +183,11 @@
   text-overflow: ellipsis;
 }
 
-.cl[data-tone='rest'][data-has-tail] .af-code-line:last-child {
+.af-code[data-tone='rest'][data-has-tail] .af-code-line:last-child {
   padding-right: var(--af-code-tail-slot, 92px);
 }
 
-.cl[data-tone='rest'] .af-code-tail {
+.af-code[data-tone='rest'] .af-code-tail {
   padding-left: 8px;
   background: none;
 }
@@ -197,7 +197,7 @@
  * a hanging indent under itself, the gutter cells only on the first visual
  * line; no sideways scroll.
  */
-.cl[data-wrap] {
+.af-code[data-wrap] {
   display: block;
 }
 
@@ -211,7 +211,7 @@
   user-select: none;
 }
 
-.cl[data-wrap] .af-code-text {
+.af-code[data-wrap] .af-code-text {
   flex: 1 1 auto;
   min-width: 0;
   white-space: pre-wrap;

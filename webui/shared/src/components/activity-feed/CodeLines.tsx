@@ -53,7 +53,7 @@ function WrappedLines(props: CodeLinesProps) {
   const err = (i: number) => props.stderr?.has(i) ?? false;
   return (
     <div
-      class={`cl${props.class ? ` ${props.class}` : ''}`}
+      class={`af-code${props.class ? ` ${props.class}` : ''}`}
       data-code-lines=""
       data-wrap=""
       data-tone={props.tone ?? 'open'}
@@ -92,7 +92,10 @@ export function CodeLines(props: CodeLinesProps) {
     setEdges({ left: scrollLeft > 1, right: scrollLeft + clientWidth < scrollWidth - 1 });
   };
   onMount(() => {
-    measure();
+    // Absent where nothing lays out (the server, jsdom): measured once.
+    if (typeof ResizeObserver === 'undefined') return measure();
+    // The observer's first report (after layout) measures: reading the box
+    // here would lay the page out once per mounted block.
     const observer = new ResizeObserver(measure);
     if (scroller) {
       observer.observe(scroller);
@@ -107,7 +110,7 @@ export function CodeLines(props: CodeLinesProps) {
   const err = (i: number) => props.stderr?.has(i) ?? false;
   return (
     <div
-      class={`cl${props.class ? ` ${props.class}` : ''}`}
+      class={`af-code${props.class ? ` ${props.class}` : ''}`}
       data-code-lines=""
       data-tone={props.tone ?? 'open'}
       data-has-stderr={anyStderr() ? '' : undefined}

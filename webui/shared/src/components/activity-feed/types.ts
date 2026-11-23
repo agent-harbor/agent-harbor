@@ -11,6 +11,8 @@ import type { Verbosity } from '../../lib/activity-presentation.js';
 import type { FeedItem } from '../../lib/activity-feed/feed-items.js';
 import type { GuiStyle } from '../../lib/activity-feed/gui-styles.js';
 import type { Expansion } from './expansion.js';
+import type { LinkedText } from './ActivityFeedView.js';
+import type { OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
 
 /** The session a feed shows. */
 export interface FeedSource {
@@ -53,6 +55,23 @@ export interface ActivityFeedViewProps {
    * undefined draws the feed's own row.
    */
   renderCard?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
-  /** Rendered before the first row (the starting point). */
-  leading?: JSX.Element;
+  /** Before every top-level row but the first (the branch insertion points). */
+  beforeRow?: ((item: FeedItem, index: number) => JSX.Element) | undefined;
+  /** A row after the fork point: dimmed. */
+  isDimmed?: ((item: FeedItem) => boolean) | undefined;
+  /** The id of the page's activity card a row's main event made (`data-card-id`). */
+  cardIdOf?: ((item: FeedItem) => string | undefined) | undefined;
+  /** A row's text with its detected file-path links (M6 click-to-open). */
+  linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
+  /** A file-path link was clicked. */
+  onOpenFileLink?: OpenFileLinkHandler | undefined;
+  /**
+   * The scroll container. With it, a long session is a virtual list (only
+   * the rows near the viewport render, FST-B-55) and `seek` scrolls.
+   */
+  scroller?: (() => HTMLElement | undefined) | undefined;
+  /** A seek to a moment (a new object per seek): the row at or after it goes to the top. */
+  seek?: { at: number } | undefined;
+  /** The row a seek landed on. */
+  onSeeked?: ((rowId: string) => void) | undefined;
 }

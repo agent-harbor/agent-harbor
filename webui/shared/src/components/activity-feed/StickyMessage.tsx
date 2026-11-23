@@ -120,13 +120,14 @@ export function StickyMessage(props: StickyMessageProps) {
     if (!scroller) return;
     scroller.style.scrollPaddingTop = `${SCROLL_PAD}px`;
     scroller.addEventListener('scroll', schedule, { passive: true });
-    const observer = new ResizeObserver(schedule);
-    observer.observe(scroller);
-    if (scroller.lastElementChild) observer.observe(scroller.lastElementChild);
+    const observer =
+      typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule);
+    observer?.observe(scroller);
+    if (scroller.lastElementChild) observer?.observe(scroller.lastElementChild);
     schedule();
     onCleanup(() => {
       scroller.removeEventListener('scroll', schedule);
-      observer.disconnect();
+      observer?.disconnect();
       cancelAnimationFrame(frame);
       clearTimeout(leaveTimer);
       scroller.style.scrollPaddingTop = '';

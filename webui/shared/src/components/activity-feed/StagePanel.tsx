@@ -107,6 +107,8 @@ export function reserveHeaderSpace(el: HTMLElement): void {
       );
       el.style.setProperty('--af-pipe-overlap', `${Math.ceil(overlap)}px`);
     };
+    // Absent where nothing lays out (the server, jsdom): nothing to reserve.
+    if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
     const watch = () => {
       observer.disconnect();

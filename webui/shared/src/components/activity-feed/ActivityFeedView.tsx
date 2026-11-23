@@ -35,8 +35,11 @@ import {
   Match,
   Show,
   Switch,
+  createEffect,
   createMemo,
   createSignal,
+  on,
+  untrack,
   onCleanup,
   onMount,
   type JSX,
@@ -45,6 +48,8 @@ import {
 import { CommandLine } from '../task-details/cards/RanCard.js';
 
 import { Markdown } from '../markdown/Markdown.js';
+import { LinkifiedText, type OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
+import type { LinkSpan } from '../../lib/hit-test.js';
 import { RowMenu, createToast, type RowActionsApi, type RowMenuState } from './RowMenu.js';
 import {
   callFailed,
@@ -57,6 +62,7 @@ import {
   type GuiStyle,
 } from '../../lib/activity-feed/gui-styles.js';
 import { CodeLines, digitsOf } from './CodeLines.js';
+import { createRowVirtualizer } from '../../hooks/createRowVirtualizer.js';
 import { FeedDisclosure, feedRowProps, hasOpenContent } from './Disclosure.js';
 import { FeedTime } from './FeedTime.js';
 import {
@@ -103,6 +109,17 @@ interface Ctx {
   oneLine?: boolean;
   /** FST-B-36/37: the time / avatar treatment (`t1` unless a story picks another). */
   timeVariant: TimeVariant;
+  /** A row the page draws as its production card (an open question, a plan…). */
+  renderCard?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
+  /** Before a top-level row (the branch insertion points). */
+  beforeRow?: ((item: FeedItem, index: number) => JSX.Element) | undefined;
+  /** A row after the fork point (dimmed). */
+  isDimmed?: ((item: FeedItem) => boolean) | undefined;
+  /** The id of the page's activity card a row's main event made (`data-card-id`). */
+  cardIdOf?: ((item: FeedItem) => string | undefined) | undefined;
+  /** The text a row's file-path links index into, and the links (link_spans). */
+  linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
+  onOpenFileLink?: OpenFileLinkHandler | undefined;
 }
 
 // =============================================================================
@@ -567,7 +584,7 @@ function Output(props: {
           gutterDigits={digitsOf(lastNumber())}
           stderr={errs()}
           tone={open() ? 'open' : 'rest'}
-          class="af-code"
+          class="af-out-code"
           tail={
             more() > 0 ? <MoreButton item={props.item} ctx={props.ctx} more={more()} /> : undefined
           }
@@ -647,6 +664,8 @@ interface RowProps {
   stripPrev: boolean;
   /** Inside an open group / hidden run (its container draws the guide). */
   nested: boolean;
+  /** The row's element (the virtual list measures top-level rows). */
+  ref?: ((element: HTMLDivElement) => void) | undefined;
 }
 
 /** A gap between rows, plus the spacing knob's extra (FST-B-52); none stays none. */
@@ -654,19 +673,25 @@ const rowGap = (px: number) => (px > 0 ? `calc(${px}px + var(--af-row-gap, 0px))
 
 function Row(props: RowProps) {
   const item = () => props.item;
-  const strip = () => isStrip(item()) && !props.nested;
+  // A row the page draws as its production card (renderCard): no strip.
+  const card = untrack(() => props.ctx.renderCard?.(props.item));
+  const strip = () => card === undefined && isStrip(item()) && !props.nested;
   const insideGap = () => (strip() && props.stripPrev ? props.gap : 0);
   return (
     <div
+      ref={element => props.ref?.(element)}
       {...feedRowProps(item(), props.ctx.expansion)}
       data-author={item().author.role}
       data-turn-start={props.ctx.turnStart(item()) ? '' : undefined}
       data-group-kinds={groupKindsOf(item())?.join(',')}
       data-executive={executiveOf(item()) ? '' : undefined}
       data-work={strip() ? '' : undefined}
+      data-card={card !== undefined ? '' : undefined}
+      data-dimmed={props.ctx.isDimmed?.(item()) ? '' : undefined}
+      data-card-id={props.nested ? undefined : props.ctx.cardIdOf?.(item())}
       title={props.ctx.timeVariant === 't3' ? item().timeTitle : undefined}
       tabindex={canOpen(item(), props.ctx) ? undefined : 0}
-      class="cr"
+      class="af"
       style={{
         // FST-B-52: every gap between rows grows by the spacing's `--af-row-gap`.
         'margin-top': rowGap(props.gap - insideGap()),
@@ -694,7 +719,7 @@ function Row(props: RowProps) {
         props.ctx.actions.openMenu(item(), r.right, r.top + 24, event.target as HTMLElement);
       }}
     >
-      <Show when={strip()} fallback={<RowBody item={item()} ctx={props.ctx} />}>
+      <Show when={strip()} fallback={card ?? <RowBody item={item()} ctx={props.ctx} />}>
         <div
           class="af-strip"
           data-sub={
@@ -790,7 +815,53 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
 }
 
 /** FST-B-2: the agent's prose on the page, the rail floated; FEED-34: the completion says "Completed". */
+/** A row's text with its detected file-path links (the daemon's link_spans). */
+export interface LinkedText {
+  /** The raw text the spans index into. */
+  text: string;
+  spans: LinkSpan[];
+}
+
+/**
+ * Text with clickable file paths (M6 click-to-open): the raw text, its line
+ * breaks kept, the paths as links. Markdown is not rendered here — the
+ * spans index into the raw text.
+ */
+function LinkedProse(props: { linked: LinkedText; ctx: Ctx; variant?: 'sub' | 'thought' }) {
+  return (
+    <div
+      class="af-prose af-linked"
+      classList={{
+        'af-prose--sub': props.variant === 'sub',
+        'af-prose--thought': props.variant === 'thought',
+      }}
+      data-testid="thought-content"
+    >
+      <LinkifiedText
+        text={props.linked.text}
+        spans={props.linked.spans}
+        {...(props.ctx.onOpenFileLink ? { onOpenFileLink: props.ctx.onOpenFileLink } : {})}
+      />
+    </div>
+  );
+}
+
+/** The first line of linked text, with the links inside it. */
+function firstLineOf(linked: LinkedText): LinkedText {
+  const start = linked.text.search(/\S/);
+  const from = Math.max(0, linked.text.lastIndexOf('\n', start) + 1);
+  const end = linked.text.indexOf('\n', start);
+  const to = end < 0 ? linked.text.length : end;
+  return {
+    text: linked.text.slice(from, to),
+    spans: linked.spans
+      .filter(span => span.start >= from && span.end <= to)
+      .map(span => ({ ...span, start: span.start - from, end: span.end - from })),
+  };
+}
+
 function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
+  const linked = () => props.ctx.linked?.(props.item);
   const shown = () => shownLines(props.item, props.ctx.expansion);
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
   const sub = () => props.item.author.role === 'subagent';
@@ -813,8 +884,19 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
             Completed
           </span>
         </Show>
-        <Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />
-        <Show when={props.item.moreLines > 0}>
+        <Show
+          when={linked()}
+          fallback={<Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />}
+        >
+          {l => (
+            <LinkedProse
+              linked={l()}
+              ctx={props.ctx}
+              {...(sub() ? { variant: 'sub' as const } : {})}
+            />
+          )}
+        </Show>
+        <Show when={props.item.moreLines > 0 && !linked()}>
           <div class="flex h-6 items-center">
             <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
           </div>
@@ -826,6 +908,7 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
 
 /** FEED-21: a one-line stub; open, the whole thought in muted italic prose. */
 function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
+  const linked = () => props.ctx.linked?.(props.item);
   const full = () => props.ctx.expansion.isFull(props.item.id);
   const first = () => props.item.allLines.find(line => line.trim()) ?? '';
   const multi = () => !full() && props.item.outputLines.length > 1;
@@ -843,15 +926,36 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
         right={<Detail parts={[{ text: !full() && rest() > 0 ? `+${rest()} lines` : '' }]} />}
       >
         <span class="min-w-0 truncate italic" title={first()}>
-          {full() ? 'Thinking' : first()}
+          <Show when={!full()} fallback="Thinking">
+            <Show when={linked()} fallback={first()}>
+              {l => (
+                <span data-testid="thought-content">
+                  <LinkifiedText
+                    text={firstLineOf(l()).text}
+                    spans={firstLineOf(l()).spans}
+                    {...(props.ctx.onOpenFileLink
+                      ? { onOpenFileLink: props.ctx.onOpenFileLink }
+                      : {})}
+                  />
+                </span>
+              )}
+            </Show>
+          </Show>
         </span>
       </Line>
       <Show when={full() || multi()}>
         <div class="pb-1 pl-5">
-          <Prose
-            source={(full() ? props.item.allLines : props.item.outputLines.slice(1)).join('\n')}
-            variant="thought"
-          />
+          <Show
+            when={full() && linked()}
+            fallback={
+              <Prose
+                source={(full() ? props.item.allLines : props.item.outputLines.slice(1)).join('\n')}
+                variant="thought"
+              />
+            }
+          >
+            {l => <LinkedProse linked={l()} ctx={props.ctx} variant="thought" />}
+          </Show>
         </div>
       </Show>
     </div>
@@ -1012,7 +1116,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
             </span>
           }
         >
-          <div class="pl" ref={reserveHeaderSpace} data-pipeline-line="">
+          <div class="af-pipe" ref={reserveHeaderSpace} data-pipeline-line="">
             <CommandLine
               command={
                 item().command ??
@@ -1135,7 +1239,7 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
             signs={shown().map(line => line.type)}
             gutterDigits={digitsOf(lines().length)}
             tone={open() ? 'open' : 'rest'}
-            class="af-code af-diff"
+            class="af-out-code af-diff"
           />
           <Show when={more() > 0}>
             <div class="af-out-more">
@@ -1208,6 +1312,30 @@ function TitleView(props: { segments: TitleSegment[] }) {
   );
 }
 
+/** The document's fonts loaded (read once: `document.fonts.ready` is costly per call). */
+let fontsPromise: Promise<unknown> | undefined;
+const fontsLoaded = () =>
+  (fontsPromise ??=
+    typeof document !== 'undefined' && document.fonts ? document.fonts.ready : Promise.resolve());
+
+/**
+ * Title measurements queued for the next frame: every read first (one
+ * layout), then every write — a scroll of the virtual list mounts a few
+ * group rows at once.
+ */
+let measureQueue: (() => () => void)[] = [];
+function measureSoon(read: () => () => void) {
+  if (typeof requestAnimationFrame !== 'function') return read()();
+  measureQueue.push(read);
+  if (measureQueue.length > 1) return;
+  requestAnimationFrame(() => {
+    const queued = measureQueue;
+    measureQueue = [];
+    const writes = queued.map(job => job());
+    for (const write of writes) write();
+  });
+}
+
 /**
  * FST-B-48: the group row's title, the most detailed candidate of the ladder
  * that fits the line. Each candidate's natural width is measured once (an
@@ -1221,17 +1349,18 @@ function FitTitle(props: { candidates: TitleCandidate[] }) {
   let host: HTMLSpanElement | undefined;
   const [widths, setWidths] = createSignal<number[]>([]);
   const [room, setRoom] = createSignal(Number.POSITIVE_INFINITY);
-  const remeasure = () => {
-    if (!measure) return;
-    setWidths(
-      [...measure.children].map(child =>
-        Math.ceil((child as HTMLElement).getBoundingClientRect().width),
-      ),
+  const remeasure = (): (() => void) => {
+    if (!measure) return () => {};
+    const measured = [...measure.children].map(child =>
+      Math.ceil((child as HTMLElement).getBoundingClientRect().width),
     );
+    return () => setWidths(measured);
   };
   onMount(() => {
-    remeasure();
-    void document.fonts?.ready.then(remeasure);
+    // Measured with every title that mounted this frame, in one pass of reads
+    // (a scroll of the virtual list mounts a few rows at once).
+    measureSoon(remeasure);
+    void fontsLoaded().then(() => measureSoon(remeasure));
     const box = host?.parentElement;
     if (!box || typeof ResizeObserver === 'undefined') return;
     const disclosure = () => box.querySelector<HTMLElement>(':scope > .af-disclosure');
@@ -1671,21 +1800,34 @@ function TimeDivider(props: { item: FeedItem; previous: FeedItem | undefined }) 
   );
 }
 
+/** A user message that answers a question is shown inside that question (once). */
+const foldedIn = (ctx: Ctx, item: FeedItem) =>
+  item.answerOf !== undefined && ctx.byId.get(item.answerOf)?.question?.answerItemId === item.id;
+
+/** The rows a list shows: not hidden by the level, not folded into a question. */
+const visibleIn = (ctx: Ctx, items: readonly FeedItem[]) =>
+  items.filter(item => !invisible(item) && !foldedIn(ctx, item));
+
 function RowList(props: {
   items: FeedItem[];
   ctx: Ctx;
   nested?: boolean;
   /** `t3` time dividers between entries (the top-level list only). */
   dividers?: boolean;
+  /** The virtual list's window over the visible rows (the top-level list only). */
+  window?: { start: number; end: number } | undefined;
+  /** A rendered row's element, for the virtual list's measurement. */
+  measure?: ((id: string, element: HTMLElement) => void) | undefined;
 }) {
-  /** A user message that answers a question is shown inside that question (once). */
-  const folded = (item: FeedItem) =>
-    item.answerOf !== undefined &&
-    props.ctx.byId.get(item.answerOf)?.question?.answerItemId === item.id;
-  const visible = () => props.items.filter(item => !invisible(item) && !folded(item));
+  const visible = createMemo(() => visibleIn(props.ctx, props.items));
+  const start = () => props.window?.start ?? 0;
+  const shown = createMemo(() =>
+    props.window ? visible().slice(props.window.start, props.window.end + 1) : visible(),
+  );
   return (
-    <For each={visible()}>
-      {(item, i) => {
+    <For each={shown()}>
+      {(item, shownIndex) => {
+        const i = () => shownIndex() + start();
         const previous = () => (i() > 0 ? visible()[i() - 1] : undefined);
         const divided = () => {
           if (!props.dividers || !item.timeLabel) return false;
@@ -1694,12 +1836,16 @@ function RowList(props: {
         };
         return (
           <>
+            <Show when={!props.nested && i() > 0 && props.ctx.beforeRow}>
+              {before => before()(item, i())}
+            </Show>
             <Show when={divided()}>
               <TimeDivider item={item} previous={previous()} />
             </Show>
             <Row
               item={item}
               ctx={props.ctx}
+              ref={element => props.measure?.(item.id, element)}
               gap={gapBefore(item, previous())}
               stripPrev={previous() !== undefined && isStrip(previous()!) && isStrip(item)}
               nested={props.nested ?? false}
@@ -1767,11 +1913,53 @@ function ExecutiveSummary(props: {
   );
 }
 
+/** From this many top-level rows the list renders only the rows near the viewport. */
+const VIRTUAL_FROM = 150;
+
+/** What a row shows, as a string: equal signatures render the same (rows memo). */
+const signatures = new WeakMap<FeedItem, string>();
+function rowSignature(item: FeedItem): string {
+  const known = signatures.get(item);
+  if (known !== undefined) return known;
+  const signature = [
+    item.id,
+    item.kind,
+    item.state,
+    item.title,
+    item.detail,
+    item.subject,
+    item.text.length,
+    item.endMs,
+    item.failed,
+    item.moreLines,
+    item.allLines.length,
+    item.showMark,
+    item.model?.id ?? '',
+    item.question ? `${item.question.answered}|${item.question.answerItemId ?? ''}` : '',
+    item.pipeline?.stages.map(stage => `${stage.status}:${stage.outputBytes}`).join(',') ?? '',
+    groupKindsOf(item)?.join(',') ?? '',
+    executiveOf(item)?.markdown ?? '',
+    item.children.map(rowSignature).join(';'),
+  ].join('\u0001');
+  signatures.set(item, signature);
+  return signature;
+}
+
 export function ActivityFeedView(props: ActivityFeedViewProps) {
   /** FST-B-25: read defensively (undefined outside the GUI stories: Compact). */
   const guiStyle = (): GuiStyle | undefined =>
     (props as { guiStyle?: GuiStyle }).guiStyle ?? undefined;
-  const rows = createMemo(() => rowsFor(props.items, guiStyle()));
+  // The rows, the same object for a row that did not change, so a live
+  // update re-renders only the rows it touched (a question being answered
+  // keeps its input; an open row keeps its state).
+  const rows = createMemo<FeedItem[]>(previous => {
+    const next = rowsFor(props.items, guiStyle());
+    const before = new Map((previous ?? []).map(row => [row.id, row]));
+    return next.map(row => {
+      const old = before.get(row.id);
+      return old && rowSignature(old) === rowSignature(row) ? old : row;
+    });
+  });
   const newestId = createMemo(() => newestItemId(rows()));
   const byId = createMemo(() => {
     const map = new Map<string, FeedItem>();
@@ -1781,10 +1969,7 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
   const exchanges = createMemo(() => exchangeIndex(props.source?.events ?? []));
   const [menu, setMenu] = createSignal<RowMenuState | undefined>();
   const toast = createToast();
-  const openExchange = (id: string) => {
-    if (props.onOpenExchange) props.onOpenExchange(id);
-    else toast.show(`Would open exchange ${id} in LLM`);
-  };
+  const openExchange = (id: string) => props.onOpenExchange?.(id);
   const actions: RowActionsApi = {
     exchangeOf: item => (fromExchange(item) ? exchangeIdOf(item, exchanges()) : undefined),
     openExchange,
@@ -1797,7 +1982,9 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
         y,
         returnTo: returnTo ?? (document.activeElement as HTMLElement | null),
         items: [
-          { label: 'Open in LLM', hint: id, rawLlm: true, run: () => openExchange(id) },
+          ...(props.onOpenExchange
+            ? [{ label: 'Open in LLM', hint: id, rawLlm: true, run: () => openExchange(id) }]
+            : []),
           ...(openable(item)
             ? [
                 {
@@ -1871,6 +2058,7 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     return { marks, starts, quiet };
   });
   const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
+
   const ctx: Ctx = {
     marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
     turnStart: item => turns().starts.has(item.id),
@@ -1897,8 +2085,93 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     get timeVariant() {
       return props.timeVariant ?? 't1';
     },
+    get renderCard() {
+      return props.renderCard;
+    },
+    get beforeRow() {
+      return props.beforeRow;
+    },
+    get isDimmed() {
+      return props.isDimmed;
+    },
+    get linked() {
+      return props.linked;
+    },
+    get cardIdOf() {
+      return props.cardIdOf;
+    },
+    get onOpenFileLink() {
+      return props.onOpenFileLink;
+    },
     actions,
   };
+  /**
+   * TDP-AREQ25 / FST-B-55: a long session is a virtual list — only the
+   * top-level rows near the viewport are in the DOM, between two spacers,
+   * measured as they render (createRowVirtualizer); a seek is an index
+   * lookup and a scroll, not a layout of the whole session.
+   */
+  const visibleTop = createMemo(() => visibleIn(ctx, rows()));
+  const [listRef, setListRef] = createSignal<HTMLElement>();
+  const virtualized = () => props.scroller !== undefined && visibleTop().length > VIRTUAL_FROM;
+  const virtual = createRowVirtualizer({
+    keys: createMemo(() => visibleTop().map(item => item.id)),
+    container: () => props.scroller?.(),
+    list: listRef,
+    enabled: virtualized,
+    estimate: 48,
+  });
+  createEffect(() => {
+    const element = props.scroller?.();
+    if (!element) return;
+    const update = () => virtual.update();
+    element.addEventListener('scroll', update, { passive: true });
+    update();
+    onCleanup(() => element.removeEventListener('scroll', update));
+  });
+  // A seek (TDP-AREQ7): the first top-level row at or after the moment goes to
+  // the top, outlined briefly.
+  let outlineTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(outlineTimer));
+  createEffect(
+    on(
+      () => props.seek,
+      seek => {
+        if (!seek) return;
+        const list = visibleTop();
+        let index = list.findIndex(item => item.startMs >= seek.at);
+        if (index < 0) index = list.length - 1;
+        if (index < 0) return;
+        const id = list[index]!.id;
+        const land = () => {
+          virtual.scrollToIndex(index);
+          const row = listRef()?.querySelector<HTMLElement>(
+            `:scope > * [data-feed-row][data-row-id="${CSS.escape(id)}"], :scope > [data-feed-row][data-row-id="${CSS.escape(id)}"]`,
+          );
+          if (row && !virtualized()) {
+            const scroller = props.scroller?.();
+            if (scroller)
+              scroller.scrollTop +=
+                row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+          }
+          return row;
+        };
+        land();
+        // The rows it brought into view are measured on the next frame: land again.
+        requestAnimationFrame(() => {
+          const row = land();
+          listRef()?.setAttribute('data-seek-row', id);
+          row?.setAttribute('data-seek', '');
+          clearTimeout(outlineTimer);
+          outlineTimer = setTimeout(() => {
+            row?.removeAttribute('data-seek');
+            listRef()?.removeAttribute('data-seek-row');
+          }, 1500);
+        });
+        props.onSeeked?.(id);
+      },
+    ),
+  );
   return (
     <div
       class="af-feed"
@@ -1907,7 +2180,21 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
       data-time-variant={ctx.timeVariant}
       data-spacing={(props as { spacing?: string }).spacing ?? 'comfortable'}
     >
-      <RowList items={rows()} ctx={ctx} dividers={ctx.timeVariant === 't3'} />
+      <div
+        ref={setListRef}
+        data-row-count={visibleTop().length}
+        data-window={`${virtual.range().start}-${virtual.range().end}`}
+      >
+        <div style={{ height: `${virtual.topPad()}px` }} aria-hidden="true" />
+        <RowList
+          items={rows()}
+          ctx={ctx}
+          dividers={ctx.timeVariant === 't3'}
+          window={virtualized() ? virtual.range() : undefined}
+          measure={virtualized() ? virtual.measure : undefined}
+        />
+        <div style={{ height: `${virtual.bottomPad()}px` }} aria-hidden="true" />
+      </div>
       <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
       <toast.Toast />
     </div>

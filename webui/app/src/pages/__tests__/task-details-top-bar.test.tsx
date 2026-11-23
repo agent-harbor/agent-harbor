@@ -315,8 +315,8 @@ describe('the task details top bar', () => {
   });
 });
 
-describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
-  it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
+describe('the activity feed (activity-feed-gui.md)', () => {
+  it("marks the agent's turns with its model by name, the full id in the tooltip", async () => {
     const fixture = defaultTaskDetailsFixture();
     renderPage({ ...fixture, centerView: 'activity' });
     // The sender is the recorded session's model, by its name ("GPT 5.1 Codex").
@@ -324,34 +324,15 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     const sender = modelDisplayName(sessionModel);
     expect(sender).not.toBe('');
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
-    await waitFor(() =>
-      expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
-    );
-    // No gaps between the rows: a transcript, not separate cards.
-    expect(feed.className).not.toMatch(/space-y-/);
-    // The feed's rows (the starting point leads them, outside the rows).
-    const cards = [
-      ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
-    ].filter(card => !card.parentElement?.closest('[data-testid="activity-card"]'));
-    const senders = cards.map(
-      card => card.querySelector('[data-testid="card-sender"]')?.textContent,
-    );
-    expect(senders).toContain(sender);
-    // The fallback type label (EDITED · …) is gone from the agent's rows.
-    for (const card of cards) {
-      if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
-        const head = card.querySelector('[data-testid="card-sender"]');
-        expect(head?.textContent).toBe(sender);
-        // The full id is the tooltip.
-        expect(head?.getAttribute('title')).toBe(sessionModel);
-      }
-    }
-    // Alternating tint (as in c09a6c019): by the card's index in the
-    // timeline, which also counts the rows drawn without an activity card, so
-    // over a recorded run both kinds of row show.
-    const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
-    expect(tinted).toContain(true);
-    expect(tinted).toContain(false);
+    await waitFor(() => expect(feed.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(3));
+    const marks = [
+      ...feed.querySelectorAll<HTMLElement>(
+        '[data-author="agent"] [data-testid="activity-model-mark"]',
+      ),
+    ];
+    expect(marks.map(mark => mark.getAttribute('aria-label'))).toContain(sender);
+    const mark = marks.find(m => m.getAttribute('aria-label') === sender)!;
+    expect(mark.getAttribute('title')).toContain(sessionModel);
   });
 
   it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
@@ -1034,7 +1015,7 @@ describe('the Terminal view download', () => {
   });
 });
 
-describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
+describe('the GUI style control on the GUI choice (activity-feed-gui.md FST-B-25)', () => {
   it('sits in the view switch beside GUI, cycles with Alt+V and leaves GUI switching views', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal'));
     const tabs = await screen.findByTestId('center-view-tabs');
@@ -1042,25 +1023,32 @@ describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
     // No separate control after the switch.
     expect(screen.queryByTestId('activity-verbosity-select')).toBeNull();
     expect(screen.getAllByTestId('activity-verbosity')).toHaveLength(1);
-    // The glyph opens the menu without switching views.
+    expect(glyph.textContent).toBe('C');
+    // The box opens the menu without switching views.
     fireEvent.click(glyph);
     expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
       'true',
     );
-    // Choosing a level from the TUI switches to GUI.
-    fireEvent.click(screen.getByTestId('activity-verbosity-level-2'));
+    // Choosing a style from the TUI switches to GUI.
+    fireEvent.click(
+      screen
+        .getByTestId('gui-style-menu')
+        .querySelector<HTMLElement>('[data-gui-style-item="detailed"]')!,
+    );
     await waitFor(() =>
       expect(screen.getByTestId('center-view-tab-activity').getAttribute('aria-selected')).toBe(
         'true',
       ),
     );
     expect(glyph.getAttribute('data-level')).toBe('2');
+    expect(glyph.textContent).toBe('D');
     fireEvent.keyDown(document.body, { key: 'v', code: 'KeyV', altKey: true });
     await waitFor(() => expect(glyph.getAttribute('data-level')).toBe('3'));
+    expect(glyph.textContent).toBe('F');
     // GUI itself switches views and opens no menu.
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
-    expect(screen.queryByTestId('activity-verbosity-menu')).toBeNull();
+    expect(screen.queryByTestId('gui-style-menu')).toBeNull();
   });
 });
 

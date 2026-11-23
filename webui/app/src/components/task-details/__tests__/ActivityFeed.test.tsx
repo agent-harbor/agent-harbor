@@ -11,7 +11,7 @@ import { Show, createSignal } from 'solid-js';
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ActivityTimeline } from '../ActivityTimeline';
+import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
 import { ActivityTimelineVM } from '~/viewmodel/activity-timeline-vm';
 
@@ -52,7 +52,7 @@ function createActivityLinkSpansEvent(path: string, timestamp: number | string):
   };
 }
 
-describe('ActivityTimeline WebUI wrapper', () => {
+describe('ActivityFeed WebUI wrapper', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -72,10 +72,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [sessionId, setSessionId] = createSignal('');
 
     render(() => (
-      <ActivityTimeline
-        sessionId={sessionId()}
-        subscribeToSessionEvents={subscribeToSessionEvents}
-      />
+      <ActivityFeed sessionId={sessionId()} subscribeToSessionEvents={subscribeToSessionEvents} />
     ));
 
     expect(subscribeToSessionEvents, `log: ${logPath}`).not.toHaveBeenCalled();
@@ -96,7 +93,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       'activity-timeline-wrapper-late-initial-events',
       [
         'initial_events=empty',
-        'late_event=orchestration/session_metadata',
+        'late_event=thought (an agent message)',
         'expected=activity feed renders durable REST timeline activity',
       ].join('\n'),
     );
@@ -105,7 +102,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-live-1"
         initialEvents={initialEvents()}
         initialEventsOwnerSessionId="session-live-1"
@@ -115,10 +112,9 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     setInitialEvents([
       {
-        type: 'orchestration',
-        kind: 'session_metadata',
-        targetSessionId: 'session-live-1',
-        description: 'Dogfood timeline activity is available from REST',
+        type: 'thought',
+        sessionId: 'session-live-1',
+        thought: 'Dogfood timeline activity is available from REST',
         timestamp: Date.now(),
       } as SessionEvent,
     ]);
@@ -143,7 +139,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       [
         'route_guard=Show when session id resolves',
         'initial_events=empty',
-        'late_event=orchestration/session_metadata',
+        'late_event=thought (an agent message)',
         'expected=guarded activity feed still renders durable REST timeline activity',
       ].join('\n'),
     );
@@ -154,7 +150,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     render(() => (
       <Show when={sessionId()}>
-        <ActivityTimeline
+        <ActivityFeed
           sessionId={sessionId()}
           initialEvents={initialEvents()}
           initialEventsOwnerSessionId="session-live-1"
@@ -174,10 +170,9 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     setInitialEvents([
       {
-        type: 'orchestration',
-        kind: 'session_metadata',
-        targetSessionId: 'session-live-1',
-        description: 'Guarded dogfood timeline activity is available from REST',
+        type: 'thought',
+        sessionId: 'session-live-1',
+        thought: 'Guarded dogfood timeline activity is available from REST',
         timestamp: Date.now(),
       } as SessionEvent,
     ]);
@@ -198,7 +193,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       'activity-timeline-wrapper-initial-events-accessor',
       [
         'initial_events=accessor',
-        'late_event=orchestration/session_metadata',
+        'late_event=thought (an agent message)',
         'expected=connected wrapper unwraps the accessor before hydrating the feed',
       ].join('\n'),
     );
@@ -207,7 +202,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-live-1"
         initialEvents={initialEvents}
         initialEventsOwnerSessionId="session-live-1"
@@ -217,10 +212,9 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     setInitialEvents([
       {
-        type: 'orchestration',
-        kind: 'session_metadata',
-        targetSessionId: 'session-live-1',
-        description: 'Accessor-backed dogfood timeline activity is available from REST',
+        type: 'thought',
+        sessionId: 'session-live-1',
+        thought: 'Accessor-backed dogfood timeline activity is available from REST',
         timestamp: Date.now(),
       } as SessionEvent,
     ]);
@@ -278,7 +272,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-link-race"
         initialEvents={initialEvents}
         subscribeToSessionEvents={subscribeToSessionEvents}
@@ -366,7 +360,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-link-boundary"
         initialEvents={initialEvents}
         subscribeToSessionEvents={subscribeToSessionEvents}
@@ -395,9 +389,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       ).toBe('2');
     });
 
-    const cards = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
-    );
+    const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-feed-row]'));
     const cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
     const cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
     const linkA = cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
@@ -449,7 +441,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-link-interleaved-rest"
         initialEvents={initialEvents}
         subscribeToSessionEvents={subscribeToSessionEvents}
@@ -465,9 +457,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     let targetA: string | undefined;
     let targetB: string | undefined;
     await waitFor(() => {
-      const cards = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
-      );
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-feed-row]'));
       const cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
       const cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
       targetA = cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
@@ -524,7 +514,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-link-rest-ahead"
         initialEvents={initialEvents}
         subscribeToSessionEvents={subscribeToSessionEvents}
@@ -540,9 +530,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     let cardA: HTMLElement | undefined;
     let cardB: HTMLElement | undefined;
     await waitFor(() => {
-      const cards = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
-      );
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-feed-row]'));
       cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
       cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
       expect(
@@ -562,7 +550,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     await waitFor(() => {
       const currentCardB = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
+        document.querySelectorAll<HTMLElement>('[data-feed-row]'),
       ).find(card => card.textContent?.includes('src/b.rs'));
       expect(
         currentCardB?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
@@ -590,7 +578,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       [
         'initial_event=durable timeline log projected as orchestration/session_log_info',
         'live_event=SSE log replay with the same session, timestamp, and message',
-        'expected=activity feed keeps one visible card for the same recorded activity',
+        'expected=the activity view model keeps one card for the same recorded activity',
       ].join('\n'),
     );
     const message = 'Agent process failed: agent process exited unsuccessfully: exit status: 1';
@@ -604,7 +592,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-live-1"
         initialEvents={[
           {
@@ -622,9 +610,11 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     await waitFor(() => {
       expect(
-        document.querySelectorAll('[data-testid="activity-card"]').length,
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
         `log: ${logPath}`,
-      ).toBe(1);
+      ).toBe('1');
     });
     expect(emit, `log: ${logPath}`).toBeDefined();
 
@@ -638,9 +628,11 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     await waitFor(() => {
       expect(
-        document.querySelectorAll('[data-testid="activity-card"]').length,
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
         `log: ${logPath}`,
-      ).toBe(1);
+      ).toBe('1');
     });
   });
 
@@ -657,7 +649,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const subscribeToSessionEvents = vi.fn(() => () => undefined);
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-live-1"
         sessionStatus="running"
         initialEvents={[
@@ -699,7 +691,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       const subscribeToSessionEvents = vi.fn(() => () => undefined);
 
       render(() => (
-        <ActivityTimeline
+        <ActivityFeed
           sessionId={`session-${status}`}
           sessionStatus={status}
           initialEvents={[
@@ -746,7 +738,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [status, setStatus] = createSignal<'running' | 'completed'>('running');
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-transition"
         sessionStatus={status()}
         initialEvents={[
@@ -806,7 +798,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [status, setStatus] = createSignal<'running' | undefined>();
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-loading"
         {...(status() === undefined ? {} : { sessionStatus: status()! })}
         initialEvents={[
@@ -867,7 +859,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-sync-terminal"
         sessionStatus="running"
         initialEvents={[
@@ -934,7 +926,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     ]);
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId()}
         sessionStatus="running"
         initialEvents={events}
@@ -1053,7 +1045,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [sessionId, setSessionId] = createSignal<string | undefined>('session-a');
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId()}
         initialEvents={[
           {
@@ -1120,7 +1112,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const [ownerSessionId, setOwnerSessionId] = createSignal<string | undefined>('session-a');
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId()}
         initialEvents={events}
         initialEventsOwnerSessionId={ownerSessionId}
@@ -1198,7 +1190,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-status-event"
         sessionStatus="running"
         initialEvents={[
@@ -1252,7 +1244,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     const onBranch = vi.fn();
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="session-branch-moment"
         sessionStatus="completed"
         initialEvents={[
@@ -1272,6 +1264,8 @@ describe('ActivityTimeline WebUI wrapper', () => {
           } as SessionEvent,
         ]}
         subscribeToSessionEvents={() => vi.fn()}
+        // Detailed: one row per call, a branch point between them.
+        verbosity={2}
         onBranch={onBranch}
       />
     ));
@@ -1305,7 +1299,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
   });
 
   it('starts route-owned timeline hydration and SSE subscriptions from client render effects', () => {
-    const sourcePath = resolve(process.cwd(), 'src/components/task-details/ActivityTimeline.tsx');
+    const sourcePath = resolve(process.cwd(), 'src/components/task-details/ActivityFeed.tsx');
     const source = readFileSync(sourcePath, 'utf8');
 
     const logPath = writeTestLog(
