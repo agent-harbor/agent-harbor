@@ -11,7 +11,7 @@ cspell:words ALPM libalpm noconfirm pacman scriptlet scriptlets
 
 This proof is the Pacman/Arch package-manager rollback slice for the
 `agent-harbor-ai-tools` split package. It builds real `agent-harbor-fs`,
-`agent-harbor-cli`, and `agent-harbor-ai-tools` Arch packages for versions N
+`agent-harbor-ai-tools`, and `agent-harbor` Arch packages for versions N
 and N+1 with production nFPM manifests, generated `.INSTALL` hooks, production
 stable launchers, real portable Nix binaries for the core payload, and
 deterministic AI-tool payload fixtures for `codex`, `codex-acp`, and
@@ -70,8 +70,8 @@ In `before-adoption` mode, the faulted upgrade runs:
 ```text
 env AH_DAEMON_UPGRADE_FAULT=before-adoption pacman -U --noconfirm \
   agent-harbor-fs-N+1.pkg.tar.zst \
-  agent-harbor-cli-N+1.pkg.tar.zst \
-  agent-harbor-ai-tools-N+1.pkg.tar.zst
+  agent-harbor-ai-tools-N+1.pkg.tar.zst \
+  agent-harbor-N+1.pkg.tar.zst
 ```
 
 The production nFPM Arch package emits `.INSTALL` hooks whose
@@ -93,8 +93,8 @@ In `after-successor-before-publication` mode, the faulted upgrade runs:
 ```text
 env AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication pacman -U --noconfirm \
   agent-harbor-fs-N+1.pkg.tar.zst \
-  agent-harbor-cli-N+1.pkg.tar.zst \
-  agent-harbor-ai-tools-N+1.pkg.tar.zst
+  agent-harbor-ai-tools-N+1.pkg.tar.zst \
+  agent-harbor-N+1.pkg.tar.zst
 ```
 
 That mode injects the failure after N+1 successor daemon takeover but before
@@ -135,8 +135,8 @@ reinstalling the same N+1 package files with Pacman:
 ```text
 pacman -U --noconfirm \
   agent-harbor-fs-N+1.pkg.tar.zst \
-  agent-harbor-cli-N+1.pkg.tar.zst \
-  agent-harbor-ai-tools-N+1.pkg.tar.zst
+  agent-harbor-ai-tools-N+1.pkg.tar.zst \
+  agent-harbor-N+1.pkg.tar.zst
 ```
 
 This is a package-manager repair path. It reruns the generated N+1
@@ -150,7 +150,7 @@ The proof verifies:
 
 - Version N installs through Pacman and publishes current metadata for N.
 - The N managed root contains `codex`, `codex-acp`, and `claude-code-acp`.
-- The generated Arch `.INSTALL` hooks for `agent-harbor-cli` and
+- The generated Arch `.INSTALL` hooks for `agent-harbor` and
   `agent-harbor-ai-tools` contain `post_install()`, `post_upgrade()`, and
   installed-version activation wiring.
 - Pacman preserves `AH_DAEMON_UPGRADE_FAULT=before-adoption` into
@@ -208,3 +208,19 @@ execution, macOS, Windows, decoded real third-party adapter package-manager
 sessions with a mocked LLM, broader package-manager/container/VM rollback
 coverage, AI-tools post-takeover release-gate coverage, or full M6/M7 release
 gates.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

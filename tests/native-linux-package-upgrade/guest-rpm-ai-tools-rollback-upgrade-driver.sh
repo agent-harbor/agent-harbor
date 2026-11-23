@@ -372,7 +372,7 @@ dnf_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     dnf install -y \
     "$PACKAGES_DIR/$version"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.rpm \
+    "$PACKAGES_DIR/$version"/agent-harbor-[0-9]*.rpm \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.rpm
 }
 
@@ -386,7 +386,7 @@ dnf_upgrade_with_fault() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       dnf install -y \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm \
       >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
@@ -398,7 +398,7 @@ dnf_upgrade_with_fault() {
       AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
       dnf install -y \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm \
       >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
@@ -414,19 +414,19 @@ dnf_upgrade_with_fault() {
   rpm_query_all >"$EVIDENCE_DIR/rpm-query-after-fault-command.txt" 2>&1 || true
   assert_scriptlet_failure_evidence
 
-  local fs_version cli_version ai_tools_version
+  local fs_version core_version ai_tools_version
   fs_version=$(rpm_installed_version agent-harbor-fs)
-  cli_version=$(rpm_installed_version agent-harbor-cli)
+  core_version=$(rpm_installed_version agent-harbor)
   ai_tools_version=$(rpm_installed_version agent-harbor-ai-tools)
   {
     printf 'dnf_status=%s\n' "$faulted_dnf_status"
     printf 'agent_harbor_fs_version=%s\n' "$fs_version"
-    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+    printf 'agent_harbor_version=%s\n' "$core_version"
     printf 'agent_harbor_ai_tools_version=%s\n' "$ai_tools_version"
   } >"$EVIDENCE_DIR/rpm-fault-transaction-result.txt"
 
   if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] &&
-    [ "$cli_version" = "$VERSION_N_PLUS_ONE" ] &&
+    [ "$core_version" = "$VERSION_N_PLUS_ONE" ] &&
     [ "$ai_tools_version" = "$VERSION_N_PLUS_ONE" ]; then
     rpm_recorded_n_plus_one_after_fault=true
     printf 'true\n' >"$EVIDENCE_DIR/rpm-recorded-n-plus-one-after-fault.txt"
@@ -451,7 +451,7 @@ rpm_repair_after_fault() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     rpm -Uvh --replacepkgs \
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm \
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm
   copy_package_logs after-repair-command
 }
@@ -539,7 +539,7 @@ assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
 assert_ai_tools_present "$VERSION_N"
 assert_rpm_installed_version agent-harbor-fs "$VERSION_N"
-assert_rpm_installed_version agent-harbor-cli "$VERSION_N"
+assert_rpm_installed_version agent-harbor "$VERSION_N"
 assert_rpm_installed_version agent-harbor-ai-tools "$VERSION_N"
 run_logged ah-version-n /usr/bin/ah --version
 run_logged codex-direct-n /usr/bin/codex
@@ -603,7 +603,7 @@ copy_evidence_snapshot before-repair
 
 rpm_repair_after_fault
 assert_rpm_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_rpm_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_rpm_installed_version agent-harbor "$VERSION_N_PLUS_ONE"
 assert_rpm_installed_version agent-harbor-ai-tools "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 assert_ai_tools_present "$VERSION_N_PLUS_ONE"
