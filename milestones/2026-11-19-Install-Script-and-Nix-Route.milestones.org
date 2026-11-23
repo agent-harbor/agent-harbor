@@ -648,7 +648,7 @@
    :complexity: large
    :requires: linux, windows
    :depends_on: the Windows signing secrets and one signed release (no certificate exists yet); a real arm64 build, for arm64 only
-   :next_steps: The operator obtains the signing certificate; the secrets are added per docs/contributors/how-to-add-windows-signing-secrets.md; a release dry run proves signing; the first signed release publishes the x64 MSI on channel 3 and gives the identity EKU, which is set in install/install.ps1; /windows then goes live by itself. Meanwhile: the Windows CI job against fixture MSIs (verify-install-script-windows), F1 to F3 on a Windows host, the channel-probe rows, publish-release.yml's Windows upload, and the remaining deliverables below.
+   :next_steps: The operator obtains the signing certificate; the secrets are added per docs/contributors/how-to-add-windows-signing-secrets.md; a release dry run proves signing; the first signed release publishes the x64 MSI on channel 3 and gives the identity EKU, which is set in install/install.ps1; /windows then goes live by itself. Meanwhile: the Windows CI job against fixture MSIs (verify-install-script-windows), F1 to F3 and F6 (the WQ8 user Path) on a Windows host, RL1 (Repository-Layout.md, awaiting the operator), the channel-probe rows, publish-release.yml's Windows upload, and the remaining deliverables below.
    :END:
 
    Operator, 2026-11-21, verbatim: "I'd like to have the windows installer
@@ -696,6 +696,20 @@
    checks no DMG checksum; nothing registers the per-user startup service on
    Windows.
 
+   Review decisions, Approved by Zahary Karadjov, 2026-11-23
+   (bpp-is-m11-review-question.md; bpp-answers-2026-11-23.md, Part 2): R1, a
+   release tag with only some of the six signing secrets fails at once; R2, a
+   tag with none builds unsigned, warns and publishes nothing on channel 3,
+   instead of W10's "fails when the endpoint is unset"; R4, the Hosting
+   paragraph (previews always carry /windows, production waits for
+   SHA256SUMS and the identity EKU); R5, the temp directory's ACL grants this
+   user, SYSTEM and Administrators (step 6). R3 (a): a WinFsp download that
+   fails, as when GitHub is unreachable, exits 1 before anything is
+   installed, rather than warn and continue. R1, R2, R4 and R5 were already
+   the landed text (11f97c48338, 36c9a6f80a6); the approvals are now recorded
+   beside it in specs/Packaging.md, and R3's text is added to step 5 and
+   Error Handling.
+
 *** Deliverables
     - [X] install/install.ps1 as specs/Packaging.md "Windows Install Script" specifies: Windows PowerShell 5.1 and PowerShell 7.2+ (TLS 1.2 added on 5.1 and restored), x64 and arm64 (arm64 stops with "no arm64 build is published yet" while SHA256SUMS names none), the SHA256SUMS release resolution, SHA-256 then Authenticode (O=, identity EKU, timestamp) before any msiexec, the per-user MSI with /qn /norestart /l*v, the WinFsp offer with its own pinned SHA-256 and publisher, the rerun prompt "Agent Harbor <version> is installed. Upgrade? [y/N]" and WQ10, -Version/-Yes/-DryRun/-Verbose/-Help and the AH_INSTALL_ variables with exit statuses 0, 1 and 2, the completion message (WQ8), logging, the proxy, and no exit or leftover definition under iex.
     - [X] release.yml: the signing gate (scripts/windows-signing-gate.sh) in build-windows-x64 and build-windows-arm64: a release tag with the six secrets signs and must verify every installer Valid and timestamped (scripts/verify-windows-installer-signatures.ps1), a tag with only some fails, none warns and leaves the installers off channel 3; dry runs as before. Switches on when the secrets exist.
@@ -708,24 +722,34 @@
     - [ ] ci.yml verify-install-script-windows: the script under powershell.exe 5.1 and pwsh 7 against fixture MSIs signed in the job, served from 127.0.0.1, on [self-hosted, windows, x64], path-filtered to the script's files. Not written: it needs a Windows host to develop (WiX fixtures, a job certificate, signtool) and one of the two Windows slots per run; later step.
     - [ ] scripts/check-public-channels.sh: the channel 3 Windows paths and the /windows content check (W2, W3). Left until the first signed release, or the probe would report LAGS on every release.
     - [ ] .github/workflows/publish-release.yml (manual promotion) uploads the Windows MSIs too, once it can tell they are signed.
-    - [ ] scripts/collect-windows-artifacts.ps1 collects only the top-level installers (issue 2026-11-12, collect-windows-artifacts).
-    - [ ] The POSIX bundle under MINGW/MSYS points at the PowerShell line.
+    - [X] R3 (a): a failed WinFsp download (no answer, or an HTTP error, after the retries) stops with exit status 1 before any msiexec, naming the URL, the reason (no longer "HTTP 0" for an unreachable host) and https://winfsp.dev/. 2026-11-23.
+    - [X] scripts/collect-windows-artifacts.ps1 collects only the top-level installers (*.msi, "* Setup *.exe"), refuses a dist/ holding anything else and a release directory with no installer; closes issues/2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org. 2026-11-23.
+    - [X] The POSIX bundle under Git Bash, MSYS2 or Cygwin (uname -s MINGW*, MSYS*, CYGWIN*) stops with exit status 1 before any change, with or without bash, and prints "On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex" (install/posix-entry.sh). 2026-11-23.
     - [ ] Once live: the irm line returns to README.md and the docs site's pages, tests/public_pages_stale_routes_test.py drops its entry, install/README.md names install.ps1.
     - [ ] arm64 (gated on the release dependency above): the arm64 MSI built only by build-windows-arm64, a PE-machine check of every file in it, its SHA256SUMS line (--include-arm64).
-    - [ ] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook, with its contract test.
-    - [ ] Spec text not covered by W1 to W11, for approval: specs/Repository-Layout.md's install/ tree gains install.ps1.
+    - [X] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook (a component of ProductFeature in APPLICATIONFOLDER with an HKCU key path and a fixed GUID, whose <Environment> appends [APPLICATIONFOLDER]resources\cli to the per-user PATH and is removed on uninstall), with its contract test (windows_packaging_contract_tests.rs msi_hook_puts_the_cli_on_the_user_path) and tests/msi_user_path_hook_test.py. 2026-11-23. Not yet confirmed on Windows: that WiX compiles the fragment and that a new terminal finds `ah` (outstanding task F6).
+    - [ ] Spec text not covered by W1 to W11, for approval: specs/Repository-Layout.md's install/ tree gains install.ps1. Drafted 2026-11-23 for the operator as RL1 (~/.local/state/voice-mgr/bpp-is-m11-repository-layout-question.md); not landed.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Overview (platform table); Public Release Channels rows 3 and 9; Not a public channel (Windows); Install Script Specification (intro, Installation Method Selection, new Windows Install Script, Error Handling, Testing); Windows Packaging (Code Signing, Distribution Formats); Installation Methods Summary
+      commits: 11f97c48338, 36c9a6f80a6
       summary: The PowerShell installer at /windows installs the signed per-user MSI from channel 3 after SHA-256 and Authenticode checks; arm64 is supported and installs once an arm64 build is published, stopping with "no arm64 build is published yet" until then; a release tag with the signing secrets must sign, and no release is installable until the certificate exists; SHA256SUMS is published, latest last; /windows goes live with the first signed release.
-      approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-is-m11-powershell-installer-spec-draft.md W1 to W11; WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md)
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr; bpp-is-m11-powershell-installer-spec-draft.md W1 to W11, WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md; review decisions R1, R2, R4 and R5, already this landed text, approved 2026-11-23 by Zahary Karadjov, bpp-is-m11-review-question.md)
+    - spec: specs/Packaging.md
+      sections: Windows Install Script step 5 and Error Handling (R3); Windows Packaging, Distribution Formats and Key Source Files (WQ8)
+      summary: A WinFsp download that cannot be fetched exits 1 before anything is installed (R3 (a)); the MSI appends resources\cli to the user Path and its uninstall removes it (WQ8, the decision approved 2026-11-21, written as spec text).
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; R3 (a) of bpp-is-m11-review-question.md; WQ8 approved 2026-11-21)
+    - spec: specs/Packaging.md
+      sections: Installation Method Selection (the POSIX script on Git Bash, MSYS2 or Cygwin)
+      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added.
+      approval: pending operator review (amendment found during implementation, reported 2026-11-23)
 
 *** Verification
     - test_name: just test-install-script-windows-unit
       file: tests/install-script-windows/
       description: Pester 5 under pwsh on Linux, written first: arguments and exit statuses, the AH_INSTALL_ variables, the -Version check, host detection (PowerShell edition and version, language mode, SYSTEM, build, native architecture, arm64 with and without an arm64 line), TLS 1.2 on 5.1 restored, SHA256SUMS parsing, checksum, retries and signature decisions with real X509 certificates, the fail-closed empty EKU, the existing-installation decisions and the exact POSIX prompt, WQ10, WinFsp, msiexec exit codes, -DryRun's ordered command list, the completion message (WQ8), and iex leaving the caller's session alive and unchanged; plus scripts/verify-windows-installer-signatures.ps1.
-      status: passing (written first: 153 of 154 failed against a skeleton script; 158 of 158 pass)
+      status: passing (written first: 153 of 154 failed against a skeleton script; 158 of 158 pass). R3 (a), 2026-11-23: two cases (GitHub unreachable; HTTP 404) written first failed on the message only (the exit status was already 1, "HTTP 0", no winfsp.dev pointer); 160 of 160 pass. Falsifying mutation (run and reverted 2026-11-23): Install-AhWinFsp returning with WinFspMissing on a failed download, i.e. warn and continue, fails both.
       vacuity_guard: A fresh install runs the whole flow with every check passing and reaches the mocked msiexec; each refusal changes one thing in that set-up.
       falsifying_mutation: Removing the SHA-256 comparison (3 fail), accepting any publisher (3 fail), exiting under iex (2 fail), dropping the arm64 stop (1 fails).
       allowed_mocks: The registry, Get-AuthenticodeSignature, msiexec, the network, the console and ServicePointManager, each behind one function of the script; justified in the test file's header. Get-FileHash, the files and the certificates are real; the iex cases run the unmodified script in a child pwsh.
@@ -737,6 +761,21 @@
       file: tests/windows-release-publishing-test
       description: The signing gate's four cases, and the channel 3 upload's order (MSI, versioned SHA256SUMS, latest last), cache headers, SHA256SUMS from the uploaded file, arm64 left out without --include-arm64, and its refusals, with a fake rclone.
       status: passing (20 checks; 15 of 20 failed with the scripts absent)
+    - test_name: just test-collect-windows-artifacts
+      file: tests/collect-windows-artifacts-test
+      description: The real script under pwsh with only pwsh on PATH, on a fixture of the observed release tree (both unpacked apps with the seven loose files of v0.6.17, an installer-looking file inside win-unpacked/, the top-level x64 and arm64 MSIs and the NSIS installer, latest.yml and a blockmap): dist/ gets exactly the three installers; a dist/ holding ah.exe is refused, naming it; a release directory with no installer is refused; a package.json without a version is refused.
+      status: passing (written first 2026-11-23: against the recursive script it collected the eleven files the release published; passes with the change); ci.yml runs it
+      allowed_mocks: As before: the electron-app tree is a fixture, because the real one exists only after a multi-hour Windows build.
+    - test_name: just test-msi-user-path-hook
+      file: tests/msi_user_path_hook_test.py
+      description: The real msiWinFsp.cjs under node on a project.wxs written to app-builder-lib 26.18.1's MSI template, parsed as XML: one component in APPLICATIONFOLDER whose <Environment> sets PATH, per user, appended, not permanent, to [APPLICATIONFOLDER]resources\cli; an HKCU registry key path; a fixed GUID that is a constant of the hook; a ComponentRef in ProductFeature; the WinFsp check still injected; idempotent; a project without ProductFeature refused and left unchanged; electron-builder.yml installs ah.exe to cli/ and install.ps1 runs it from \resources\cli.
+      status: passing (written first 2026-11-23: 5 of 7 failed against the hook without the Path entry; 7 of 7 pass); ci.yml runs it. Rust contract test msi_hook_puts_the_cli_on_the_user_path: failed against the old hook, passes (just test-rust-package-focused ah-sandbox-windows-e2e-tests msi_, 3 of 3).
+      allowed_mocks: The project.wxs is a fixture, because the real one exists only inside an electron-builder MSI build on Windows; justified in the test's header. WiX compilation and the Path on a real Windows host are F6.
+    - test_name: just test-install-script-posix-entry (Windows shells)
+      file: tests/install-script-posix-entry-test
+      description: With uname -s answering MINGW64_NT, MINGW32_NT, MSYS_NT and CYGWIN_NT, the bundle under dash and bash, with --yes and --dry-run and without bash, exits 1, prints the PowerShell line, never "Unsupported operating system" or "needs bash", and changes nothing.
+      status: passing (written first 2026-11-23: 48 of 114 checks failed, --dry-run even exited 0; 114 of 114 pass)
+      allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh): the fake uname.
     - test_name: tests/install-script-ci-contract-test
       description: ci.yml runs the three recipes above; the bundler and both deployments ship and check /windows; release.yml runs the gate and the upload.
       status: passing (76 checks)
@@ -752,3 +791,5 @@
     - [ ] The signing certificate (operator), then the secrets per docs/contributors/how-to-add-windows-signing-secrets.md, a dry run, the first signed release, and $AhPublisherIdentityEku from it (F5).
     - [ ] Confirm on a Windows host: F1 (the MSI is per user, under %LOCALAPPDATA%\Programs\Agent Harbor), F2 (a stable UpgradeCode and a MajorUpgrade), F3 (InstallLocation in the uninstall entry; the script falls back to %LOCALAPPDATA%\Programs\Agent Harbor). F4 was confirmed on Linux on 2026-11-21: winfsp-2.1.25156.msi has SHA-256 073a70e0...db9f7a and a DigiCert EV signature by O=NAVIMATICS LLC, timestamped (osslsigncode verify).
     - [ ] The arm64 release dependency above.
+    - [ ] F6, on a Windows host: an MSI built with the WQ8 hook compiles, a per-user install puts <install dir>\resources\cli on HKCU\Environment Path (a new terminal runs `ah --version`), an upgrade keeps one entry, and uninstall removes it.
+    - [ ] ci.yml verify-install-script-windows: not written on 2026-11-23 either. It needs a Windows host to develop and verify (WiX fixture MSIs, a job certificate and signtool, powershell.exe 5.1), which this Linux session could not provide; nothing short of a run on [self-hosted, windows, x64] would show it works.

@@ -103,6 +103,35 @@ expect_rc "ubuntu no-bash" 1
 expect_contains "ubuntu no-bash" "$out" "needs bash"
 expect_no_changes "ubuntu no-bash"
 
+# --- Windows shells: Git Bash, MSYS2 and Cygwin point at PowerShell ---------
+# IS-M11: the POSIX bundle installs nothing on Windows. Under Git Bash
+# (MINGW64_NT-...), MSYS2 (MSYS_NT-...) or Cygwin (CYGWIN_NT-...) it stops with
+# exit status 1 before any change, with or without bash, and names the
+# PowerShell line instead of "Unsupported operating system".
+for uname_s in MINGW64_NT-10.0-22631 MINGW32_NT-10.0-19045 MSYS_NT-10.0-22631 CYGWIN_NT-10.0-22631; do
+  ISH_ENV=("FAKE_UNAME_S=${uname_s}")
+  for shell in dash bash; do
+    ish_run "$with_bash" "$ubuntu" "stdin:${shell}" "$bundle" --yes
+    expect_rc "${uname_s} ${shell}" 1
+    expect_contains "${uname_s} ${shell}" "$out" "On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex"
+    expect_lacks "${uname_s} ${shell}" "$out" "Unsupported operating system"
+    expect_lacks "${uname_s} ${shell}" "$out" "needs bash"
+    expect_no_changes "${uname_s} ${shell}"
+  done
+  ish_run "$with_bash" "$ubuntu" "stdin:dash" "$bundle" --dry-run
+  expect_rc "${uname_s} dry-run" 1
+  expect_contains "${uname_s} dry-run" "$out" "irm https://install.agent-harbor.com/windows | iex"
+  expect_no_changes "${uname_s} dry-run"
+  rm -rf "${no_bash:?}"
+  ish_make_bin "$no_bash" bash
+  ish_run "$no_bash" "$ubuntu" "stdin:dash" "$bundle" --yes
+  expect_rc "${uname_s} no-bash" 1
+  expect_contains "${uname_s} no-bash" "$out" "irm https://install.agent-harbor.com/windows | iex"
+  expect_lacks "${uname_s} no-bash" "$out" "needs bash"
+  expect_no_changes "${uname_s} no-bash"
+done
+ISH_ENV=()
+
 # --- the bundler refuses a body that would end the here-document early ------
 copy="${work}/tree"
 mkdir -p "${copy}/scripts"
