@@ -76,7 +76,6 @@ import {
 import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
-import { useTopBarLayout } from '../../contexts/TopBarLayoutContext';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
@@ -351,9 +350,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
   // Likewise (FST-B-25), the GUI choice's verbosity trigger.
   const VerbosityTrigger = useContext(GuiChoiceTriggerOverrideContext) ?? VerbosityMenuButton;
-  // The breadcrumb's layout (TOP-60..TOP-63): `workspace-counts` puts the title
-  // before the pie and the priority (and the workspace's counters in its crumb).
-  const topBarLayout = useTopBarLayout();
   const {
     api,
     answerQuestion,
@@ -651,97 +647,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   let terminalHost: HTMLDivElement | undefined;
   // The top bar pie's box: the progress popup's anchor.
   let progressAnchor: HTMLDivElement | undefined;
-
-  // The breadcrumb's pie, priority and title, placed by the top-bar layout.
-  const crumbProgress = () => (
-    <>
-      <Present when={breadcrumbProgress()}>
-        {progress => (
-          <div class="relative flex-none" ref={progressAnchor}>
-            <button
-              type="button"
-              onClick={() => setShowTaskProgress(!showTaskProgress())}
-              aria-expanded={showTaskProgress()}
-              class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-              title={`${progress().completed} of ${progress().total} milestones${
-                progress().current ? ` · now ${progress().current}` : ''
-              } — milestones and sessions`}
-              aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
-              data-testid="breadcrumb-progress"
-            >
-              <ProgressDot
-                tone={progressDotTone(focusedSessionStatus())}
-                fraction={progress().total > 0 ? progress().completed / progress().total : 0}
-                size={10}
-                title={`${progress().completed} of ${progress().total} milestones`}
-                testId="breadcrumb-progress-dot"
-              />
-            </button>
-            {/* The milestones and the sessions, a popup under the pie
-            like the bar's other popups (the operator, 2026-11-19);
-            its top row is the branch with a copy button. */}
-            <TaskProgressViewer
-              anchored
-              anchor={progressAnchor}
-              isOpen={showTaskProgress()}
-              onClose={() => setShowTaskProgress(false)}
-              branch={branchName()}
-              {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
-              branchCopy={branchCopy()}
-              milestones={progressMilestones()}
-              {...(milestoneProgress().files[0]?.currentMilestone
-                ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
-                : {})}
-              sessions={sessionInfos()}
-              currentSessionId={focusedSessionId() ?? ''}
-              onNavigate={id => {
-                setShowTaskProgress(false);
-                navigate(`/tasks/${encodeURIComponent(id)}`);
-              }}
-            />
-          </div>
-        )}
-      </Present>
-    </>
-  );
-  const crumbPriority = () => (
-    <>
-      <Present when={focusedSessionId()}>
-        {sessionId => (
-          <TaskPriorityLight
-            compact
-            sessionId={sessionId()}
-            priority={task()?.priority}
-            active={active()}
-            state={priority}
-          />
-        )}
-      </Present>
-    </>
-  );
-  const crumbTitle = () => (
-    <>
-      <div class="min-w-0">
-        <SessionBreadcrumbs
-          sessionPath={[
-            {
-              id: focusedSessionId() ?? taskId() ?? 'task',
-              // A fork's name is part of its title (operator, 2026-11-21).
-              name: forkDisplayTitle(
-                promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
-                forkTitleName(),
-              ),
-              isActive: true,
-            },
-          ]}
-          sessions={sessionInfos()}
-          sessionGraph={sessionGraph()}
-          currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-          onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-        />
-      </div>
-    </>
-  );
   createEffect(
     on(
       centerView,
@@ -1262,29 +1167,98 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 fallbackName={workspaceName()}
                 separator
               />
-              {/* Ring › priority › title (the operator, 2026-11-19), then the live
+              {/* Title › ring › priority (the operator, 2026-11-24), then the live
                   agents, a divider and the session's icons (share, open in IDE).
                   The ring, the priority and the icons sit outside the crumbs' nav,
                   which clips sideways to truncate a long title, so that their menus
                   are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
-                <Show
-                  when={topBarLayout() === 'workspace-counts'}
-                  fallback={
-                    <>
-                      {crumbProgress()}
-                      {crumbPriority()}
-                      {crumbTitle()}
-                    </>
-                  }
-                >
-                  {/* Title › pie › priority (operator, 2026-11-24: "We can also
-                      move the title before the progress bar circle and the
-                      priority setter"; TOP-63). */}
-                  {crumbTitle()}
-                  {crumbProgress()}
-                  {crumbPriority()}
-                </Show>
+                {/* Title › pie › priority (operator, 2026-11-24: "We can also
+                    move the title before the progress bar circle and the
+                    priority setter"; TOP-63). */}
+                <div class="min-w-0">
+                  <SessionBreadcrumbs
+                    sessionPath={[
+                      {
+                        id: focusedSessionId() ?? taskId() ?? 'task',
+                        // A fork's name is part of its title (operator, 2026-11-21).
+                        name: forkDisplayTitle(
+                          promptDisplayTitle(
+                            task()?.prompt,
+                            `Task ${focusedSessionId() ?? taskId()}`,
+                            160,
+                          ),
+                          forkTitleName(),
+                        ),
+                        isActive: true,
+                      },
+                    ]}
+                    sessions={sessionInfos()}
+                    sessionGraph={sessionGraph()}
+                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
+                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+                  />
+                </div>
+                <Present when={breadcrumbProgress()}>
+                  {progress => (
+                    <div class="relative flex-none" ref={progressAnchor}>
+                      <button
+                        type="button"
+                        onClick={() => setShowTaskProgress(!showTaskProgress())}
+                        aria-expanded={showTaskProgress()}
+                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                        title={`${progress().completed} of ${progress().total} milestones${
+                          progress().current ? ` · now ${progress().current}` : ''
+                        } — milestones and sessions`}
+                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                        data-testid="breadcrumb-progress"
+                      >
+                        <ProgressDot
+                          tone={progressDotTone(focusedSessionStatus())}
+                          fraction={
+                            progress().total > 0 ? progress().completed / progress().total : 0
+                          }
+                          size={10}
+                          title={`${progress().completed} of ${progress().total} milestones`}
+                          testId="breadcrumb-progress-dot"
+                        />
+                      </button>
+                      {/* The milestones and the sessions, a popup under the pie
+                        like the bar's other popups (the operator, 2026-11-19);
+                        its top row is the branch with a copy button. */}
+                      <TaskProgressViewer
+                        anchored
+                        anchor={progressAnchor}
+                        isOpen={showTaskProgress()}
+                        onClose={() => setShowTaskProgress(false)}
+                        branch={branchName()}
+                        {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
+                        branchCopy={branchCopy()}
+                        milestones={progressMilestones()}
+                        {...(milestoneProgress().files[0]?.currentMilestone
+                          ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
+                          : {})}
+                        sessions={sessionInfos()}
+                        currentSessionId={focusedSessionId() ?? ''}
+                        onNavigate={id => {
+                          setShowTaskProgress(false);
+                          navigate(`/tasks/${encodeURIComponent(id)}`);
+                        }}
+                      />
+                    </div>
+                  )}
+                </Present>
+                <Present when={focusedSessionId()}>
+                  {sessionId => (
+                    <TaskPriorityLight
+                      compact
+                      sessionId={sessionId()}
+                      priority={task()?.priority}
+                      active={active()}
+                      state={priority}
+                    />
+                  )}
+                </Present>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
                 <Show when={managerFollowup.activeAgents().length > 0}>

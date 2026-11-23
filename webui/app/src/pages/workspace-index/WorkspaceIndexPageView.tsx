@@ -44,7 +44,7 @@ import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-detail
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { Markdown } from '../../components/markdown/Markdown';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
@@ -523,16 +523,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </Show>
           </>
         }
-        crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {TAB_TITLES[vm.tab()]}
-            </h1>
-          </div>
-        }
+        crumbs={<PageTitleCrumbs services={vm.workspaceSwitcher} title={TAB_TITLES[vm.tab()]} />}
         actions={
           // The task page's global search, its own control and behaviour.
           <TopBarSearch
