@@ -87,8 +87,13 @@ export interface TextView {
 export interface HexLine {
   /** `00000010`. */
   offset: string;
-  /** Up to 16 bytes. */
+  /**
+   * Up to 16 bytes; empty on the closing line (the total length's offset,
+   * as `hexdump -C` ends) and on a `*` line.
+   */
   bytes: number[];
+  /** `*`: the lines up to the next one repeat the line before (`hexdump -C`, `xxd -a`). */
+  repeat?: true;
 }
 
 export interface HexView {
@@ -112,7 +117,12 @@ export type HexWidth = 16 | 8;
 /** Characters a hex line takes: offset, two groups, the ASCII column (78 at 16, 44 at 8). */
 export const hexLineChars = (perLine: HexWidth) => 14 + 4 * perLine;
 
-/** The hex dump's lines of the first `limit` bytes, `perLine` bytes each. */
+/**
+ * The hex dump's lines of the first `limit` bytes, `perLine` bytes each.
+ * Runs of lines identical to the one before collapse into one `*` line; when
+ * the whole content is shown, a closing line gives its length's offset
+ * (both as `hexdump -C`).
+ */
 export function hexLines(
   bytes: Uint8Array,
   limit = PIPE_PREVIEW_BYTES,
@@ -120,12 +130,26 @@ export function hexLines(
 ): HexLine[] {
   const end = Math.min(bytes.length, limit);
   const out: HexLine[] = [];
+  const offset = (at: number) => at.toString(16).padStart(8, '0');
+  let previous: number[] | null = null;
+  let starred = false;
   for (let at = 0; at < end; at += perLine) {
-    out.push({
-      offset: at.toString(16).padStart(8, '0'),
-      bytes: Array.from(bytes.subarray(at, Math.min(at + perLine, end))),
-    });
+    const row = Array.from(bytes.subarray(at, Math.min(at + perLine, end)));
+    const same =
+      previous !== null &&
+      row.length === perLine &&
+      previous.length === perLine &&
+      row.every((b, k) => b === previous![k]);
+    previous = row;
+    if (same) {
+      if (!starred) out.push({ offset: offset(at), bytes: [], repeat: true });
+      starred = true;
+      continue;
+    }
+    starred = false;
+    out.push({ offset: offset(at), bytes: row });
   }
+  if (end === bytes.length && end > 0) out.push({ offset: offset(end), bytes: [] });
   return out;
 }
 
@@ -136,6 +160,8 @@ export function hexLines(
  * column aligned.
  */
 export function formatHexLine(line: HexLine, perLine: HexWidth = 16): string {
+  if (line.repeat) return '*';
+  if (line.bytes.length === 0) return line.offset;
   const cells: string[] = [];
   for (let i = 0; i < perLine; i++) {
     const b = line.bytes[i];

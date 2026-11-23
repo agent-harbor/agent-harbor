@@ -107,7 +107,7 @@ function GuiStyleButton(props: VerbosityMenuButtonProps & { store: GuiStyleStore
           testId="gui-style-menu"
           align="left"
           above
-          class="w-[27rem]"
+          class="gsc-menu w-[27rem]"
         >
           <div class="flex items-center justify-between px-3 pb-1 pt-0.5 text-[11px] uppercase tracking-wide text-muted">
             <span>GUI style</span>
@@ -165,7 +165,9 @@ function GuiStyleButton(props: VerbosityMenuButtonProps & { store: GuiStyleStore
               button.focus();
             }}
           >
-            <span class="w-[18px] flex-none" />
+            <span class="w-[18px] flex-none text-center" aria-hidden="true">
+              {props.level === props.saved ? '✓' : ''}
+            </span>
             {props.level === props.saved ? 'Saved as default' : 'Save as default'}
           </button>
         </PopupMenu>

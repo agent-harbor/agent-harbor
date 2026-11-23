@@ -91,6 +91,16 @@
 /* ---- The feed ------------------------------------------------------------ */
 
 .cr-feed {
+  /*
+   * --ch-text-right: how far the TEXT EDGE sits in from the feed column's
+   * right (the rail: time slot + avatar column + gap). Prose, bubbles, open
+   * surfaces, code blocks and panels end there (margin-right / inset-right
+   * from a box spanning the column); only times and actions live in the
+   * time slot, only avatars in the avatar column.
+   */
+  --ch-text-right: calc(var(--cr-rail) + var(--cr-rail-gap));
+  /* The same edge under the name PIPE's panels (.pl-panel) read. */
+  --ch-text-right-inset: var(--ch-text-right);
   /* The tail of a clipped preview fades into the feed's own surface. */
   --cl-tail-bg: var(--surface-section);
   display: flex;
@@ -558,12 +568,29 @@
 }
 
 /* FST-B-9: an open line is one contained surface; details and raw nest in it. */
+/*
+ * One right edge (R4 iteration 3): an open line's surface ends at the text
+ * edge (--ch-text-right in from the column's right), like the bubbles and
+ * prose; its time and avatar stay outside it, in their slots.
+ */
 .cr:not([data-fd-level='0']) > .cr-strip > .cr-card,
 .cr:not([data-fd-level='0']) > .cr-card {
-  background: var(--cr-surface);
-  box-shadow: inset 0 0 0 1px var(--cr-edge);
+  position: relative;
+  isolation: isolate;
   padding-bottom: 8px;
   margin-bottom: 4px;
+}
+
+.cr:not([data-fd-level='0']) > .cr-strip > .cr-card::before,
+.cr:not([data-fd-level='0']) > .cr-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 var(--ch-text-right) 0 0;
+  z-index: -1;
+  border-radius: 8px;
+  background: var(--cr-surface);
+  box-shadow: inset 0 0 0 1px var(--cr-edge);
+  pointer-events: none;
 }
 
 /* An open prose row or bubble: its ladder is the one surface. */
@@ -1223,9 +1250,9 @@ button.cr-divider-label:hover {
 /* The summary: its own quiet surface on the agent's rail (FST-B-19). */
 .cr-exec-body {
   padding: 10px 14px 10px 12px;
-  border-left: 2px solid color-mix(in oklch, var(--author-agent) 70%, transparent);
+  border: 1px solid var(--cr-edge);
+  border-left: 2px solid color-mix(in oklch, var(--author-agent) 75%, transparent);
   border-radius: 0 8px 8px 0;
-  background: color-mix(in oklch, var(--author-agent) 6%, transparent);
 }
 
 /* The avatar on the heading's first line (17 px / 24 px, 10 px in). */
@@ -1235,7 +1262,7 @@ button.cr-divider-label:hover {
 
 .cr[data-executive] .cr-prose--exec .ah-markdown > h3 {
   margin: 0 0 4px;
-  font-size: 17px;
+  font-size: 15px;
   line-height: 24px;
   font-weight: 600;
   letter-spacing: -0.005em;
@@ -1251,14 +1278,18 @@ button.cr-divider-label:hover {
 /* "Open the turn in RAW LLM": a quiet secondary link, underlined on hover. */
 .cr-prose--exec .ah-markdown a[href='#raw-llm'] {
   font-size: 13px;
-  color: var(--text-secondary);
+  color: var(--brand-primary);
   text-decoration: none;
+}
+
+.cr-prose--exec .ah-markdown a[href='#raw-llm']::after {
+  content: ' →';
 }
 
 .cr-prose--exec .ah-markdown a[href='#raw-llm']:hover,
 .cr-prose--exec .ah-markdown a[href='#raw-llm']:focus-visible {
-  color: var(--text-primary);
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .cr-prose--exec .ah-markdown table {
@@ -1315,10 +1346,19 @@ button.cr-divider-label:hover {
 }
 
 /* A nested open row inside an open group: a tint, not a second frame. */
-.cr-members .cr:not([data-fd-level='0']) > .cr-card,
-.cr-members .cr:not([data-fd-level='0']) > .cr-strip > .cr-card {
+.cr-members .cr:not([data-fd-level='0']) > .cr-card::before,
+.cr-members .cr:not([data-fd-level='0']) > .cr-strip > .cr-card::before {
   background: var(--cr-surface-2);
   box-shadow: none;
+}
+
+/* Content under a line (code, diffs, stages, thoughts, reports) ends at the text edge. */
+.cr-card > .cr-out,
+.cr-card > .cr-stages,
+.cr-card > pre,
+.cr-card > .pl-5,
+.cr-card > .pb-1 {
+  margin-right: var(--ch-text-right);
 }
 
 .cr-exec-expand {
@@ -1353,17 +1393,25 @@ button.cr-divider-label:hover {
 }
 
 /* The opened turn: indented under a rail, so where it ends is plain. */
+/* The opened turn, above its summary: indented under a rail that runs into the summary's. */
 .cr-exec-entries {
   display: flex;
   flex-direction: column;
-  margin: 4px 0 8px 9px;
-  padding: 4px 0 4px 13px;
+  margin: 0 0 8px 0;
+  padding: 0 0 4px 12px;
   border-left: 2px solid var(--cr-guide);
-  border-bottom-left-radius: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cr-exec-chevron {
     transition: none;
   }
+}
+
+/* A plain command in the shell grammar (ShellLine): one line, an ellipsis at the end. */
+.cr-subject.cr-shell {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }

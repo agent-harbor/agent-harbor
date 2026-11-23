@@ -130,3 +130,34 @@
   padding-left: 24px;
   background: linear-gradient(to right, transparent, var(--cl-tail-bg, var(--surface-page)) 20px);
 }
+
+/*
+ * At rest (FEED-65): no sideways scroll; each line is cut with an ellipsis,
+ * the last one before the tail's reserved slot. The glyphs keep their x / y,
+ * so opening only reveals (FST-B-24).
+ */
+.cl[data-tone='rest'] .cl-scroll {
+  overflow: hidden;
+  mask-image: none;
+}
+
+.cl[data-tone='rest'] .cl-body {
+  width: auto;
+}
+
+.cl[data-tone='rest'] .cl-text {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cl[data-tone='rest'][data-has-tail] .cl-line:last-child {
+  padding-right: var(--cl-tail-slot, 92px);
+}
+
+.cl[data-tone='rest'] .cl-tail {
+  padding-left: 8px;
+  background: none;
+}

@@ -31,6 +31,7 @@
 
 .gsc-box {
   display: inline-flex;
+  font-family: var(--font-jetbrains-mono);
   flex: none;
   align-items: center;
   justify-content: center;
@@ -91,4 +92,14 @@
   .gsc-box {
     transition: none;
   }
+}
+
+/* The popup reads in the UI sans (production's menus); only the initials and
+   the Alt+V shortcut are mono. */
+.gsc-menu {
+  font-family: var(--font-manrope);
+}
+
+.gsc-menu kbd {
+  font-family: var(--font-jetbrains-mono);
 }

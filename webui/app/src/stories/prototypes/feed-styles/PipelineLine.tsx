@@ -76,7 +76,7 @@ export type PipelinePanelState = ReturnType<typeof createPipelinePanel>;
 // Facts
 // =============================================================================
 
-type StageStatusAttr = 'ok' | 'failed' | 'skipped' | 'running' | 'unknown';
+type StageStatusAttr = ShellStatus;
 
 const statusAttr = (stage: FeedPipelineStage): StageStatusAttr =>
   stage.status === 'success'
@@ -162,7 +162,7 @@ const TOKEN_CLASS: Partial<Record<TokenType, string>> = {
   comment: 'pl-t-comment',
 };
 
-/** A stage's tokens; the command name carries the status colour. */
+/** A stage's tokens; the command name carries the status colour (from an ancestor's `data-stage-status`). */
 function StageTokens(props: { command: string }) {
   return (
     <For each={tokenizeCommand(props.command)}>
@@ -176,6 +176,50 @@ function StageTokens(props: { command: string }) {
         )
       }
     </For>
+  );
+}
+
+/**
+ * The shell grammar of the pipeline line for one command (exported, API
+ * stable): its tokens with the syntax classes of pipeline-line.css; the
+ * command name (`.pl-name`) takes the status colour of the nearest
+ * `[data-stage-status]` ancestor. Use `ShellLine` for a self-contained span.
+ */
+export function highlightShell(command: string): JSX.Element {
+  return <StageTokens command={command} />;
+}
+
+/** A command's status for `ShellLine` (the `data-stage-status` values). */
+export type ShellStatus = 'ok' | 'failed' | 'skipped' | 'running' | 'unknown';
+
+export interface ShellLineProps {
+  command: string;
+  /** Colours the command name as the pipeline line does; default `unknown` (plain). */
+  status?: ShellStatus;
+  /** Draw the `$` prompt before it. */
+  prompt?: boolean;
+  class?: string;
+}
+
+/**
+ * One command in the pipeline line's grammar (exported, API stable): an
+ * inline code-font span, syntax-highlighted, the command name in its
+ * status colour (succeeded, failed, not executed, running with a pulse).
+ * Truncation / wrapping is the caller's (it is an inline element).
+ */
+export function ShellLine(props: ShellLineProps): JSX.Element {
+  return (
+    <span
+      class={`pl-shell${props.class ? ` ${props.class}` : ''}`}
+      data-stage-status={props.status ?? 'unknown'}
+    >
+      <Show when={props.prompt}>
+        <span class="pl-prompt" aria-hidden="true">
+          ${' '}
+        </span>
+      </Show>
+      <StageTokens command={props.command} />
+    </span>
   );
 }
 
@@ -406,6 +450,23 @@ function HexRow(props: { line: HexLine; perLine: HexWidth }) {
     }
     return out;
   };
+  if (props.line.repeat) {
+    return (
+      <div
+        class="pl-hex-line pl-hex-repeat"
+        title={`From ${props.line.offset}: the line above, repeated`}
+      >
+        *
+      </div>
+    );
+  }
+  if (props.line.bytes.length === 0) {
+    return (
+      <div class="pl-hex-line" title="End: the total length">
+        <span class="pl-hex-off">{props.line.offset}</span>
+      </div>
+    );
+  }
   return (
     <div class="pl-hex-line">
       <span class="pl-hex-off">{props.line.offset}</span>
@@ -437,6 +498,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
       const ch = probe.getBoundingClientRect().width / 10 || 7.5;
       probe.remove();
       const room = box!.clientWidth - 24; // the scroller's inline padding
+      // 8 bytes a line sets 11 px (FEED-66's floor) with 8 px padding: 11 / 12.5 of the probe's ch.
       setPerLine(room >= hexLineChars(16) * ch ? 16 : 8);
     };
     const observer = new ResizeObserver(fit);
@@ -471,7 +533,13 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
         </Show>
       </Show>
       <Show when={hex().length}>
-        <div class="pl-hex" data-hex-dump="" role="group" aria-label="Hex dump">
+        <div
+          class="pl-hex"
+          data-hex-dump=""
+          data-per-line={perLine()}
+          role="group"
+          aria-label="Hex dump"
+        >
           <div class="pl-hex-scroll" tabindex={0}>
             <For each={hex()}>{line => <HexRow line={line} perLine={perLine()} />}</For>
           </div>

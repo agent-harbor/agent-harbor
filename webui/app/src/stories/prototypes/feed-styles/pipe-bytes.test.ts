@@ -45,6 +45,7 @@ describe('hex dump', () => {
     expect(hexDump(bytes).split('\n')).toEqual([
       '00000000  7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|',
       '00000010  41 0a                                             |A.|',
+      '00000012',
     ]);
   });
 
@@ -53,11 +54,23 @@ describe('hex dump', () => {
     expect(hexDump(bytes, 4096, 8).split('\n')).toEqual([
       '00000000  41 42 43 44  45 46 47 48  |ABCDEFGH|',
       '00000008  49 4a                     |IJ|',
+      '0000000a',
+    ]);
+  });
+
+  it('collapses repeated rows into one * line, as hexdump -C', () => {
+    const bytes = new Uint8Array(64);
+    bytes[0] = 0x41;
+    expect(hexDump(bytes).split('\n')).toEqual([
+      '00000000  41 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |A...............|',
+      '00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|',
+      '*',
+      '00000040',
     ]);
   });
 
   it('shows the first 4 KiB and counts the rest', () => {
-    const bytes = new Uint8Array(5000);
+    const bytes = Uint8Array.from({ length: 5000 }, (_, i) => i % 251);
     const view = pipeView(bytes);
     expect(view.kind).toBe('binary');
     if (view.kind !== 'binary') return;

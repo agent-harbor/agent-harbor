@@ -54,7 +54,7 @@ import { FeedDisclosure, feedRowProps, hasOpenContent } from './FeedLadder';
 import { FeedTime } from './FeedTime';
 import { AuthorMark, PersonMark, authorColor } from './marks';
 import { newestItemId, walkItems, type FeedItem } from './model';
-import { PipelineLine, PipelinePanel, createPipelinePanel } from './PipelineLine';
+import { PipelineLine, PipelinePanel, ShellLine, createPipelinePanel } from './PipelineLine';
 import { PipelineView } from './PipelineView';
 import type { FeedRendererProps } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
@@ -380,8 +380,11 @@ function Subject(props: {
       classList={{ 'cr-mono': props.mono === true }}
       title={props.title ?? props.text}
     >
-      <span class="min-w-0 truncate">{props.text.slice(0, cut())}</span>
-      <span class="shrink-0">{props.text.slice(cut())}</span>
+      {/* `white-space: pre` on both halves: a space at the cut is kept ("harbor-api -- -D"). */}
+      <span class="min-w-0 overflow-hidden text-ellipsis whitespace-pre">
+        {props.text.slice(0, cut())}
+      </span>
+      <span class="shrink-0 whitespace-pre">{props.text.slice(cut())}</span>
     </span>
   );
 }
@@ -878,12 +881,14 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
         <Show
           when={item().pipeline && !multiline()}
           fallback={
-            <Subject
-              text={multiline() && !open() ? `${firstLine()} …` : firstLine()}
-              title={command()}
-              mono
-              middle
-            />
+            // A plain command in the pipeline line's grammar (highlighted, its
+            // name in the status colour), cut with an ellipsis at the end.
+            <span class="cr-subject cr-mono cr-shell" title={command()}>
+              <ShellLine
+                command={multiline() && !open() ? `${firstLine()} …` : firstLine()}
+                status={item().state === 'running' ? 'running' : bad() ? 'failed' : 'ok'}
+              />
+            </span>
           }
         >
           <PipelineLine item={item()} panel={pipePanel} />
@@ -1366,8 +1371,34 @@ function ExecutiveSummary(props: {
 }) {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
   const n = () => props.turn.count;
+  const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
+  /**
+   * The turn's events open ABOVE the summary (chronological; the summary
+   * stays the turn's last message). The feed scrolls by what was added, so
+   * the row the reader clicked stays under the pointer.
+   */
+  const toggle = (event: MouseEvent) => {
+    const button = event.currentTarget as HTMLElement;
+    const before = button.getBoundingClientRect().top;
+    props.ctx.expansion.toggle(props.item.id);
+    let scroller = button.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    const moved = button.getBoundingClientRect().top - before;
+    if (scroller && moved !== 0) scroller.scrollTop += moved;
+  };
   return (
     <div class="cr-exec">
+      <Show when={open()}>
+        <div class="cr-exec-entries" aria-label={`This turn's ${events()}`}>
+          {/* The summary carries the turn's mark; its entries do not repeat it. */}
+          <RowList
+            items={props.turn.entries}
+            ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+          />
+        </div>
+      </Show>
       <div class="cr-grid">
         <div
           class="cr-main cr-exec-body"
@@ -1388,7 +1419,7 @@ function ExecutiveSummary(props: {
         class="cr-exec-expand"
         data-executive-expand
         aria-expanded={open()}
-        onClick={() => props.ctx.expansion.toggle(props.item.id)}
+        onClick={toggle}
       >
         <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" class="cr-exec-chevron">
           <path
@@ -1401,18 +1432,9 @@ function ExecutiveSummary(props: {
           />
         </svg>
         {open()
-          ? `Hide this turn's ${n()} ${n() === 1 ? 'event' : 'events'}`
-          : `Show everything in this turn (${n()} ${n() === 1 ? 'event' : 'events'})`}
+          ? `Hide the turn's ${events()} (above)`
+          : `Show everything in this turn (${events()})`}
       </button>
-      <Show when={open()}>
-        <div class="cr-exec-entries">
-          {/* The summary carries the turn's mark; its entries do not repeat it. */}
-          <RowList
-            items={props.turn.entries}
-            ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
-          />
-        </div>
-      </Show>
     </div>
   );
 }

@@ -8,8 +8,10 @@
  * (`gutterDigits`), so expanding a block never moves a visible line: content
  * only grows downward. Gutter cells carry `data-ln`; numbers are tabular.
  * stderr lines carry a gutter mark (`!`, not colour alone) and the error
- * tint. Long lines scroll sideways inside the block (the gutter stays), never
- * the page; a fade on the clipped edge says there is more.
+ * tint. Open, long lines scroll sideways inside the block (the gutter
+ * stays), never the page, a fade on the clipped edge saying there is more;
+ * at rest (`tone='rest'`) each line ends in an ellipsis instead, before a
+ * reserved slot for the `tail` (FEED-65). Both keep every glyph's x and y.
  */
 
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -70,6 +72,7 @@ export function CodeLines(props: CodeLinesProps) {
       data-code-lines=""
       data-tone={props.tone ?? 'open'}
       data-has-stderr={anyStderr() ? '' : undefined}
+      data-has-tail={props.tail ? '' : undefined}
       data-fade-left={edges().left ? '' : undefined}
       data-fade-right={edges().right ? '' : undefined}
       style={{ '--cl-digits': `${Math.max(1, props.gutterDigits)}` }}

@@ -276,6 +276,13 @@
   }
 }
 
+/* One command in the line's grammar, inline (ShellLine, for other rows). */
+.pl-shell {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  color: inherit;
+}
+
 /* ---- The panel ----------------------------------------------------------- */
 
 /*
@@ -284,7 +291,13 @@
  * entry's output preview while open (Chat.tsx). No elevation, no notch.
  */
 .pl-panel {
-  margin: 2px 0 4px 20px;
+  /*
+   * One right edge (FST-B-13/14): the panel ends where bubbles and prose
+   * do, at the time slot's left edge — CHAT's edge variable when present,
+   * else the rail's width plus its gap.
+   */
+  margin: 2px var(--ch-text-right-inset, calc(var(--cr-rail, 76px) + var(--cr-rail-gap, 8px))) 4px
+    20px;
   padding: 0 0 6px;
   border-radius: 6px;
   background: var(--pl-panel-bg);
@@ -436,11 +449,30 @@
   scrollbar-width: thin;
 }
 
+/* The narrow layout (8 bytes a line) at the 11 px floor, so offset, hex and ASCII fit. */
+.pl-hex[data-per-line='8'] {
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.pl-hex[data-per-line='8'] .pl-hex-scroll {
+  padding: 0 8px;
+}
+
+.pl-hex[data-per-line='8'] .pl-hex-line {
+  gap: 1.5ch;
+}
+
 .pl-hex-line {
   display: flex;
   gap: 2ch;
   width: max-content;
   white-space: pre;
+}
+
+.pl-hex-repeat {
+  padding-left: 0.5ch;
+  color: var(--text-secondary);
 }
 
 .pl-hex-off {

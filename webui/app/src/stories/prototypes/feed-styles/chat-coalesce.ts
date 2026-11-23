@@ -210,20 +210,6 @@ export function executiveOf(item: FeedItem): ExecutiveTurn | undefined {
 }
 
 const isHuman = (item: FeedItem) => item.kind === 'user' && item.answerOf === undefined;
-const isProse = (item: FeedItem) => item.kind === 'message' || item.kind === 'completed';
-
-function firstSentence(text: string, max = 180): string {
-  const plain = text
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\*\*?([^*]+)\*\*?/g, '$1')
-    .replace(/^\s*(done|summary)\s*:\s*/i, '')
-    .replace(/^\s*[-*]\s+/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const m = /^(.+?[.!?])(\s|$)/.exec(plain);
-  const s = m ? m[1]! : plain;
-  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
-}
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -240,90 +226,102 @@ function seconds(ms: number): string {
 const commandOf = (item: FeedItem) =>
   (item.command ?? item.subject ?? item.title).split('\n')[0]!.trim();
 
+const basename = (path: string) => path.split('/').pop() || path;
+
+const listOf = (names: string[]) =>
+  names.length <= 1
+    ? (names[0] ?? '')
+    : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+
+/** `cmd` shortened for a table cell or a sentence. */
+const shortCommand = (item: FeedItem, max = 48) => {
+  const cmd = commandOf(item);
+  return cmd.length > max ? `${cmd.slice(0, max - 1)}…` : cmd;
+};
+
+/**
+ * The placeholder summary (FST-B-19): a short heading, one or two sentences
+ * of outcome, a compact table of what changed and what ran (two rows or
+ * more), and the link to the turn in RAW LLM. Facts only — it never quotes
+ * the agent's own prose.
+ */
 function summarize(entries: readonly FeedItem[]): string {
   const calls: FeedItem[] = [];
   walkItems(entries, item => {
     if (workKindOf(item)) calls.push(item);
   });
-  const prose = entries.filter(isProse);
-  const edited = [
+  const edits = calls.filter(c => workKindOf(c) === 'edit');
+  const files = new Map<string, { added: number; removed: number }>();
+  for (const e of edits) {
+    const path = e.diff?.path || e.subject;
+    if (!path) continue;
+    const f = files.get(path) ?? { added: 0, removed: 0 };
+    f.added += e.diff?.added ?? 0;
+    f.removed += e.diff?.removed ?? 0;
+    files.set(path, f);
+  }
+  const reads = [
     ...new Set(
-      calls
-        .filter(c => workKindOf(c) === 'edit')
-        .map(c => c.diff?.path || c.subject)
-        .filter(Boolean),
+      calls.filter(c => workKindOf(c) === 'read').map(c => basename(c.fullPath ?? c.subject)),
     ),
-  ];
-  const read = calls.filter(c => workKindOf(c) === 'read').length;
+  ].filter(Boolean);
   const searched = calls.filter(c => workKindOf(c) === 'search').length;
   const commands = calls.filter(c => workKindOf(c) === 'command');
   const failed = calls.filter(callFailed);
   const subagents = entries.filter(e => e.kind === 'subagent');
-  const added = calls.reduce((n, c) => n + (c.diff?.added ?? 0), 0);
-  const removed = calls.reduce((n, c) => n + (c.diff?.removed ?? 0), 0);
+  const questions = entries.filter(e => e.kind === 'question' && e.question?.answered);
+  const lastCommand = commands[commands.length - 1];
+  const lastFailed = lastCommand !== undefined && callFailed(lastCommand);
+  const names = [...files.keys()].map(basename);
 
-  const lastCall = calls[calls.length - 1];
   const heading =
-    edited.length > 0
-      ? `Changed ${edited.length === 1 ? edited[0] : plural(edited.length, 'file')}`
-      : lastCall && callFailed(lastCall)
-        ? `Stopped on a failing ${workKindOf(lastCall) === 'command' ? 'command' : 'step'}`
-        : read + searched > 0
-          ? `Explored ${read > 0 ? plural(read, 'file') : 'the code'}${commands.length > 0 ? ` and ran ${plural(commands.length, 'command')}` : ''}`
-          : commands.length > 0
-            ? `Ran ${plural(commands.length, 'command')}`
-            : subagents.length > 0
-              ? 'Delegated a search'
-              : prose.length > 0
-                ? 'Answered'
-                : 'Worked';
+    names.length > 0
+      ? `Updated ${names.length <= 2 ? listOf(names) : plural(names.length, 'file')}`
+      : lastFailed
+        ? `\`${shortCommand(lastCommand, 32)}\` failed`
+        : subagents.length > 0
+          ? `Delegated: ${subagents[0]!.subagentName || subagents[0]!.subject || 'a search'}`
+          : reads.length > 0
+            ? `Looked into ${reads.length <= 2 ? listOf(reads) : plural(reads.length, 'file')}`
+            : commands.length > 0
+              ? `Ran ${plural(commands.length, 'command')}`
+              : 'Replied';
 
   const did: string[] = [];
-  if (read) did.push(`read ${plural(read, 'file')}`);
-  if (searched) did.push(`searched ${plural(searched, 'pattern')}`);
-  if (commands.length) did.push(`ran ${plural(commands.length, 'command')}`);
-  if (edited.length) did.push(`edited ${plural(edited.length, 'file')} (+${added} −${removed})`);
-  if (subagents.length) did.push(`asked ${plural(subagents.length, 'sub-agent')} for help`);
-  const last = prose.length > 0 ? firstSentence(prose[prose.length - 1]!.text) : '';
-  const lastFailed = failed.length > 0 && callFailed(calls[calls.length - 1]!);
-  const outcome =
-    failed.length === 0
-      ? 'Everything it ran succeeded.'
-      : lastFailed
-        ? `${plural(failed.length, 'step')} failed, the last one included — this needs a look.`
-        : `${plural(failed.length, 'step')} failed on the way and ${failed.length === 1 ? 'was' : 'were'} fixed.`;
-  const paragraph = [
-    did.length > 0 ? `The agent ${did.join(', ').replace(/, ([^,]*)$/, ' and $1')}.` : '',
-    outcome,
-    last ? `In its words: “${last}”` : '',
-  ]
+  if (files.size > 0) {
+    const added = [...files.values()].reduce((n, f) => n + f.added, 0);
+    const removed = [...files.values()].reduce((n, f) => n + f.removed, 0);
+    did.push(`edited ${plural(files.size, 'file')} (+${added} −${removed})`);
+  }
+  if (reads.length > 0) did.push(`read ${plural(reads.length, 'file')}`);
+  if (searched > 0) did.push(`ran ${plural(searched, 'search', 'searches')}`);
+  if (commands.length > 0) did.push(`ran ${plural(commands.length, 'command')}`);
+  if (subagents.length > 0) did.push(`delegated to ${listOf(subagents.map(s => s.author.name))}`);
+  if (questions.length > 0) did.push(`asked ${plural(questions.length, 'question')}`);
+  const first = did.length > 0 ? `${did.join(', ').replace(/, ([^,]*)$/, ' and $1')}.` : '';
+  const outcome = lastFailed
+    ? `The last command, \`${shortCommand(lastCommand, 40)}\`, failed — it needs a look.`
+    : failed.length > 0
+      ? `${failed.length === 1 ? 'One step' : `${failed.length} steps`} failed on the way (\`${shortCommand(failed[0]!, 32)}\`) and the next run passed.`
+      : commands.length > 0
+        ? commands.length === 1
+          ? 'The command passed.'
+          : `All ${commands.length} commands passed.`
+        : '';
+  const paragraph = [first.charAt(0).toUpperCase() + first.slice(1), outcome]
     .filter(Boolean)
     .join(' ');
 
-  const lines = [`### ${heading}`, '', paragraph, ''];
-  const checks = commands.slice(-4);
-  if (checks.length > 0) {
-    lines.push('| Command | Result | Time |', '| --- | --- | --: |');
-    for (const c of checks) {
-      const cmd = commandOf(c).replace(/\|/g, '\\|');
-      const result = callFailed(c) ? '✕ failed' : '✓ ok';
-      const short = cmd.length > 56 ? `${cmd.slice(0, 55)}…` : cmd;
-      lines.push(`| \`${short}\` | ${result} | ${seconds(c.durationMs)} |`);
-    }
-    lines.push('');
-  }
-  if (edited.length > 0) {
-    lines.push(...edited.slice(0, 5).map(path => `- [\`${path}\`](#${encodeURIComponent(path)})`));
-    if (edited.length > 5) lines.push(`- and ${edited.length - 5} more`);
-    lines.push('');
-  } else if (subagents.length > 0) {
-    lines.push(
-      ...subagents.map(
-        s => `- ${s.author.name}: ${firstSentence(s.outputLines.join(' ') || s.subject, 120)}`,
-      ),
-      '',
+  const rows: string[] = [];
+  for (const [path, f] of files) rows.push(`| \`${path}\` | +${f.added} −${f.removed} |`);
+  for (const c of commands.slice(-3)) {
+    const cmd = shortCommand(c).replace(/\|/g, '\\|');
+    rows.push(
+      `| \`${cmd}\` | ${callFailed(c) ? '✕ failed' : '✓ passed'} · ${seconds(c.durationMs)} |`,
     );
   }
+  const lines = [`### ${heading}`, '', paragraph, ''];
+  if (rows.length >= 2) lines.push('| Change | Result |', '| --- | --: |', ...rows.slice(0, 6), '');
   lines.push('[Open the turn in RAW LLM](#raw-llm)');
   return lines.join('\n');
 }
@@ -339,8 +337,8 @@ function countEntries(entries: readonly FeedItem[]): number {
 /**
  * Executive: the items with every finished agent turn replaced by one
  * placeholder summary row (`executiveOf(row)` holds the turn). A turn is a
- * run of agent rows between human messages and questions (which stay in
- * view); the last turn of a live session (a running row) stays as it is.
+ * run of agent rows between human messages and open questions (which stay
+ * in view; an answered question folds into its turn); the last turn of a live session (a running row) stays as it is.
  */
 export function executiveRows(items: readonly FeedItem[]): FeedItem[] {
   const out: FeedItem[] = [];
@@ -392,12 +390,10 @@ export function executiveRows(items: readonly FeedItem[]): FeedItem[] {
     turn = [];
   };
   for (const item of items) {
-    if (isHuman(item) || item.kind === 'question') {
+    // Human messages and OPEN questions stay in view; an answered question
+    // (and the answer folded into it) belongs to its turn.
+    if (isHuman(item) || (item.kind === 'question' && !item.question?.answered)) {
       flush(true);
-      out.push(item);
-      continue;
-    }
-    if (item.answerOf !== undefined) {
       out.push(item);
       continue;
     }

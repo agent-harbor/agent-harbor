@@ -448,20 +448,21 @@ const GREP_SORTED = [...new Set(GREP_HITS.split('\n'))].sort().join('\n');
 const WC_OUT = String(GREP_SORTED.split('\n').length);
 
 /**
- * A ustar archive of `files` as `tar -cf -` writes it: a 512-byte header per
- * entry (the `src/` directory first), the data padded to 512, two zero
- * blocks, the whole padded to tar's 10240-byte record. Real binary bytes for
- * a pipe (FST-B-22): NULs, octal fields, the `ustar` magic.
+ * A ustar archive of `files` as `tar -cf - src/*.rs` writes it: per file a
+ * 512-byte header (name, mode, uid/gid, size, mtime, checksum, type,
+ * `ustar` magic, owner names, device numbers) and its text padded to 512;
+ * two zero blocks; the whole padded to tar's 10240-byte record. Real binary
+ * bytes for a pipe (FST-B-22): NULs, octal fields, then readable source.
  */
-function tarOf(dir: string, files: [string, string][], mtime: number): Uint8Array {
+function tarOf(files: [string, string][], mtime: number): Uint8Array {
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
   const oct = (n: number, width: number) => `${n.toString(8).padStart(width - 1, '0')}\0`;
-  const header = (name: string, size: number, type: '0' | '5') => {
+  const header = (name: string, size: number, type: '0') => {
     const h = new Uint8Array(512);
     const put = (at: number, text: string) => h.set(enc.encode(text), at);
     put(0, name);
-    put(100, oct(type === '5' ? 0o755 : 0o644, 8));
+    put(100, oct(0o644, 8));
     put(108, oct(1000, 8));
     put(116, oct(1000, 8));
     put(124, oct(size, 12));
@@ -471,11 +472,12 @@ function tarOf(dir: string, files: [string, string][], mtime: number): Uint8Arra
     put(257, 'ustar\x0000');
     put(265, 'agent');
     put(297, 'agent');
+    put(329, oct(0, 8));
+    put(337, oct(0, 8));
     const sum = h.reduce((a, b) => a + b, 0);
     put(148, `${sum.toString(8).padStart(6, '0')}\0 `);
     return h;
   };
-  parts.push(header(`${dir}/`, 0, '5'));
   for (const [name, text] of files) {
     const data = enc.encode(text);
     parts.push(header(name, data.length, '0'));
@@ -495,8 +497,8 @@ function tarOf(dir: string, files: [string, string][], mtime: number): Uint8Arra
 
 const base64Of = (data: Uint8Array) => btoa(String.fromCharCode(...data));
 
-/** `tar -cf - src`: the archive on the pipe into `wc -c`. */
-const SOURCES_TAR = tarOf('src', SOURCES, Math.floor(T0 / 1000) - 600);
+/** `tar -cf - src/*.rs`: the archive on the pipe into `wc -c`. */
+const SOURCES_TAR = tarOf(SOURCES, Math.floor(T0 / 1000) - 600);
 
 /**
  * `gzip -c CHANGELOG.md` (before the docs pass), real gzip bytes (name and
@@ -948,11 +950,11 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
   ...pipelineCall(
     27.6,
     'fx-bash-tar',
-    'tar -cf - src | wc -c',
+    'tar -cf - src/*.rs | wc -c',
     `${SOURCES_TAR.length}\n`,
     [
       {
-        command: 'tar -cf - src',
+        command: 'tar -cf - src/*.rs',
         exit_code: 0,
         output_bytes: SOURCES_TAR.length,
         skipped: false,
