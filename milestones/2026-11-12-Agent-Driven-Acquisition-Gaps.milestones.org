@@ -1775,6 +1775,152 @@ the first =ah desktop= hands that CLI-started daemon over):
    process runs no =launchctl= (the daemon's log shows the hand-over if one was
    needed).
 
+*** Status (2026-11-23, review agent: verified and committed on =aq7-wt=, not pushed; AQ7 QUESTION open; NEEDS-LIVE pending)
+
+The hermetic implementation is verified, rebased onto =origin/agents=
+(ee6edcef36) and committed on the =aq7-wt= branch: the =feat(daemon)= commit
+of AQ7 (D6, the in-place hand-over of 2026-11-20, "never displace the bundle"
+of 2026-11-21) and the status commits. The work in the status blocks above,
+written while it was uncommitted, is all part of it. It is *not* pushed to
+=agents=: the conflict check below found an active campaign whose macOS
+route differs, and the push waits for the manager's answer to the AQ7
+QUESTION. AQ7 stays =in_progress=: the second deliverable, the NEEDS-LIVE
+operator run, is pending. It runs on m3 after AQ7 lands and AQ6 no longer
+needs the daemon of its sign-in, following the runbook above:
+1. Install =/Applications/Agent Harbor.app= built by
+   =nix build .#agent-harbor-macos-app=. The grant target is
+   =dev.agentharbor.ah=.
+2. In tmux, run =ah desktop tree= and =ah desktop click=, with one
+   Accessibility grant and one Screen Recording grant to Agent Harbor and no
+   grant to the terminal.
+3. Settle M7 with =sudo launchctl procinfo <daemon pid>=.
+4. Do a live hand-over, then a sandboxed request.
+
+Review (2026-11-23):
+- Decisions: D6's own text in =specs/Computer-Use/Computer-Use.md= is
+  unchanged. The decisions of 2026-11-20 and 2026-11-21 are recorded beside
+  it, in =specs/Daemon-Hot-Upgrades.md= and in this entry. The superseded
+  unconditional refusal of a non-bundle build is gone from the specs. Nothing
+  is left as a follow-up.
+- Security, checked in the diff:
+  - Only the listening sockets lose close-on-exec. The probe test lists the
+    new image's descriptors and finds stdio and the two listeners only.
+  - The request, state and record files are 0600, written with =O_EXCL= and
+    a rename, read with =O_NOFOLLOW= and an owner and mode check, honoured
+    once and only while fresh.
+  - No hand-over state travels in the environment; only test hooks and the
+    spawner's readiness token are read from it.
+  - A sandboxed process is refused before any =launchctl= runs.
+  - The exec target is the bundle's binary, checked again just before
+    =execve=.
+- The source guard =every_daemon_start_path_is_a_listed_site= still scans
+  every crate's sources and requires the =cfg(not(target_os = "macos"))=
+  declaration of =upgrade_overlap=.
+- The 20 hot-upgrade tests compiled off macOS
+  (=daemon_hot_upgrade_handover= 11, =daemon_hot_upgrade_m3= 8,
+  =daemon_live_upgrade_m2= 1) each drive the overlapping hand-over that
+  macOS replaces, and still run on Linux. Their macOS coverage, in
+  =ah-cli/tests/daemon_exec_in_place.rs= and
+  =ah-server/tests/exec_handover.rs=, is not one test for each:
+  - Overlap mechanics with no in-place equivalent (prepare budget,
+    force-out, lingering predecessor, backstop, unrecorded commit): none
+    needed.
+  - Covered in place: the hand-over of an activation and the identity the
+    new image publishes, a new build that is slow or fails (fallback), and
+    a request that is refused or not taken.
+  - Not covered in place: session runners surviving the hand-over
+    (=session_runner_survives_the_predecessors_force_termination_and_reconnects=,
+    =e2e_hot_upgrade_multi_session_runner_survival=), REST/SSE/ACP reconnect
+    from cursors, the follower socket, new sessions using the new runner
+    version, the reaping of runner references, the database left untouched
+    by a fallback, and a PID file published before ledger reconciliation.
+    These need macOS end-to-end counterparts before AQ7 closes; until then
+    the live hand-over of step 4 of the operator run is their only macOS
+    check.
+- Fixed in review, at the rebase onto =origin/agents=:
+  - =origin/agents= added a guard that refuses a test process's change to
+    the real host's login registration (=RealHostGuard=, checked by
+    =enable= and =disable=). =AutostartEngine::macos_start_now=, the launchd
+    start, now checks it too, before it writes the plist or runs
+    =launchctl=. Regression test:
+    =a_test_process_cannot_start_a_job_in_the_real_hosts_launchd_domain=
+    (=ah-core= =resident_autostart=). Revert check RG: caught.
+  - The rebase also brought these into the AQ7 code:
+    - =origin/agents= changes in the code AQ7 moved to =upgrade_overlap.rs=:
+      the published-=PATH= fallback of =predecessor_path_env= with its test,
+      and =daemon_discovery_timeout()=.
+    - The new =DaemonPidFile= fields in AQ7's tests and probe.
+    - The binary-identity check of =daemon_runs_installed_version= beside
+      the refused-environment fallback.
+- Verification after the rebase (m3, own target directory):
+  - =ah-agents= builds (=cargo build -p ah-agents=, exit 0).
+  - =ah-core= =resident_autostart= 29/29.
+  - =ah-cli= lib =daemon::= and =health::= 220/220.
+  - =ah-ipc= 24/24.
+  - =ah-server= package: 397/404 (exit 100).
+    - The 11 =lifecycle_resync_gate= and =lifecycle_resync_resume= tests
+      pass after the rebase, as the earlier triage predicted.
+    - The 6 =federated_session_sync= and =session_routing= failures fail
+      identically on a clean =origin/agents= worktree:
+      =issues/2026-11-23-federated-session-sync-and-session-routing-tests-fail-on-macos-at-origin-agents.org=.
+    - =direct_upstream= =test_ni_m7_6_the_origins_deletion_is_the_local_delete_without_a_parent_notice=
+      fails on a SQLite "database is locked" in the session =DELETE=. It
+      fails the same way alone on a clean =origin/agents= worktree:
+      =issues/2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org=
+      (note added).
+  - =ah-cli= (=daemon_exec_in_place=, =desktop_daemon_launchd_handover=,
+    =daemon_deployed_version_activation=, =daemon_hot_upgrade_handover=,
+    =daemon_hot_upgrade_m3=, =daemon_live_upgrade_m2=,
+    =health_desktop_grants=, =desktop_doctor_alias=): 50/65 (exit 100) on
+    a host at load 15 to 35.
+    - =desktop_daemon_launchd_handover=, =daemon_hot_upgrade_handover=,
+      =health_desktop_grants= and =desktop_doctor_alias= passed in full.
+    - =m2_milestone_and_package_docs_track_nix_activation_contract=, the
+      m3 and the m2 failures all fail on a clean =origin/agents= worktree
+      too.
+      - On that worktree m3 fails 13 of 15 and m2 fails 9 of 9: a daemon
+        there takes 15 to 180 s to publish its PID file.
+      - Timed back to back, startup is the same with and without the AQ7
+        change.
+      - Issue:
+        =issues/2026-11-23-daemon-startup-takes-minutes-on-a-loaded-macos-host-and-daemon-tests-time-out.org=.
+      - The two m2 displacement tests also have
+        =issues/2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos.org=.
+    - =daemon_exec_in_place= failed 2 in that run: a client waited past its
+      60 s read timeout while the new image started (no connection was
+      refused). Rerun alone: 5/5.
+- Conflict check (operator rule of 2026-11-23), on =origin/agents=:
+  - =milestones/Daemon-Hot-Upgrades.milestones.org=:
+    - M7 (completed) is the Linux and Home Manager activation. AQ7 keeps the
+      overlapping hand-over off macOS, and the Nix module checks pass.
+    - M10 (planned; no code, no owner) is compatible. Its durable
+      upgrade-transaction record could later wrap the in-place hand-over's
+      =<pid file>.exec-record=: the pid stays the same, so a generation
+      would tell the two images apart, with stages mapping =accepted= to
+      =prepared=, =exec-pending= to =listeners_transferred=, =serving= to
+      =committed=, and =fallen-back= to =rolled_back=.
+  - =milestones/Live-Upgrades.milestones.org= (active: LU-M2 and LU-M7 in
+    progress) and =specs/Live-Upgrades.md= § Daemon replacement, "Which
+    binary a supervisor starts on macOS" (recorded 2026-11-05) describe a
+    different route on the fleet's Macs:
+    - the daemon is started by =ah=;
+    - a rollout's successor is a child of the activation, not of launchd;
+    - the fleet's Macs run the Nix-pinned =ah= for CLI, daemon and hub.
+
+    OD-21 (Local Network access across upgrades, undecided) offers options
+    (a) and (c) that keep that overlapping hand-over. With AQ7, on a Mac:
+    - =ah= starts the daemon only through launchd, registering the
+      LaunchAgent when needed;
+    - an activation execs in place;
+    - where the app bundle is installed, the registration and the start
+      redirect make the daemon run the bundle's binary, not the Nix pin.
+
+    This is the AQ7 QUESTION of this date: held for the manager before
+    the push.
+- Revert checks and mutations rerun one at a time after the rebase, each
+  against its own test binary, each restored from a saved copy and checked
+  identical to =HEAD=: RB1, MB2, MA, RD and RG, all caught.
+
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
 :status: completed
