@@ -31,6 +31,7 @@ pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
 pub mod badge_forge_webhook;
+pub mod badge_periodic_merge;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
 pub mod bootstrap_token;

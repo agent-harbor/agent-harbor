@@ -608,6 +608,53 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)
 
+### 6g. Repository State Fetcher (ah-config-types, ah-repository-fetcher, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`RepositoryFetcherConfig`, its `validate`, and
+`resolve_repository_fetcher`); applied to `ah_repository_fetcher::FetcherConfig` by
+`ah_rest_server::repository_fetcher::apply_repository_fetcher_settings`, which both the REST
+server's TOML file (`[repository-fetcher]`, unknown keys refused) and the daemon's own
+configuration (`ah-cli` `repository_fetcher_config`) go through (milestone RSF-M1 stage 4)
+
+Configuration keys (all security-critical, `TrustedScopesOnly`: a repository's or an
+un-enrolled workspace file's value is ignored and reported by `ah config --explain-security`;
+the daemon reads the section only from the system, managed and user files). Durations are
+strings in the configuration duration syntax and must be positive:
+
+- `repository-fetcher.enabled` (boolean, default `true`) - Background fetching; off, the
+  model keeps its last state and `ah workspace repos` marks it as not being refreshed
+- `repository-fetcher.interval` (duration, default `5m` daemon, `1m` server) - Round interval
+  of an active remote
+- `repository-fetcher.dormant-interval` (duration, default `1h`) - Round interval of a dormant
+  remote
+- `repository-fetcher.active-window` (duration, default `7d`) - How recently a checkout must
+  have been used for its remotes to be active
+- `repository-fetcher.max-concurrent` (integer ≥ 1, default `4`) - Rounds at once
+- `repository-fetcher.max-per-host` (integer ≥ 1, default `2`) - Rounds at once against one
+  host
+- `repository-fetcher.probe-timeout` (duration, default `60s`) - Probe limit; also the longest
+  wait for a Reprobuild pool's lock
+- `repository-fetcher.fetch-timeout` (duration, default `10m`) - Fetch limit
+- `repository-fetcher.max-backoff` (duration, default `1h`) - Longest wait after failures
+- `repository-fetcher.filter` (`blob:none` | `none`, default `blob:none` daemon, `none`
+  server) - Partial-clone filter of daemon-owned mirrors
+- `repository-fetcher.exclude` (array of globs, default empty) - Remotes (canonical form) or
+  local paths never fetched; each glob is compiled when the section is read
+- `repository-fetcher.mirror-retention` (duration, default `30d`) - When an unused mirror, or
+  the fetcher's refs in a Reprobuild pool, is deleted
+- `repository-fetcher.mirror-location` (`daemon` | `reprobuild-clones`, default `daemon`) -
+  Where remotes are fetched; a multi-tenant server refuses to start with `reprobuild-clones`
+- `repository-fetcher.reprobuild-clones-root` (absolute path, default Reprobuild's cache-root
+  resolution) - The `…/reprobuild/clones` directory
+  - **Sources** (every key): Configuration.md §"`[repository-fetcher]` Section",
+    Repository-State-Fetcher.md §"Configuration", §"Reprobuild clone-cache mode"
+
+A malformed or out-of-range value stops the REST server; in the daemon it turns the fetcher
+off (logged with the key) and the rest of the daemon runs.
+
+**Subsystem Config Type**: `RepositoryFetcherConfig` → `RepositoryFetcherSettings` →
+`ah_repository_fetcher::FetcherConfig` (`ServerConfig::repository_fetcher`)
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
