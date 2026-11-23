@@ -4,7 +4,7 @@ status: Draft, Needs-Implementation
 last_updated: 2026-11-23
 ---
 
-<!-- cspell:words uncarded -->
+<!-- cspell:words uncarded preseve accordeon -->
 
 # Workspace Index
 
@@ -16,16 +16,15 @@ The operator, 2026-11-23 (verbatim):
 > of issues per workspace and the number of outstanding/unimplemented AReqs. If I
 > click these counters, I should be taken to a page where I can browse them.
 
-This document specifies those counters, the browse page they lead to, the rules
-that decide what is counted, and the REST endpoints that serve them. The index is
-a **read-only view of the workspace's checkout**: the issue files under
-`issues/` ([Issue-Files.md](../ah-lib/specs/Issue-Files.md)), the AREQ cards in
-`specs/**/*.md`, and the milestones files that plan them. It adds no record store
-and no reporting obligation, for the same reason the
-[Workspace Feed](Workspace-Feed.md) and the
-[AREQ ledger](Manager-Agent.md#fm-areq40-the-ledger-is-level-triggered) add none:
-the files are the source of truth, and recomputing from them gives the same answer
-as keeping an index up to date.
+This document specifies those counters, the browse page they lead to, and the
+rules that decide what is counted. The data comes from **the daemon's in-memory
+index** of the workspace's checkout
+([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](Agentic-Issue-Tracking.md#the-daemons-in-memory-index)):
+the issue files under `issues/` ([Issue-Files.md](../ah-lib/specs/Issue-Files.md)),
+the AREQ cards in `specs/**/*.md`, and the milestones files that cite them,
+served by the workspace index endpoints of
+[REST-Service/API.md → Workspaces](REST-Service/API.md#workspaces). The files
+stay the source of truth; nothing here is a record store.
 
 **Relation to its neighbors.**
 
@@ -41,13 +40,12 @@ as keeping an index up to date.
 
 ## Implementation Status
 
-| Surface                                                 | Status                                                                                          |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Counters in the workspace selector (WSIX-AREQ1, 2)      | ☐ implemented in the WebUI against the client contract, with stand-in data in Storybook         |
-| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ☐ implemented in the WebUI against the client contract, with stand-in data in Storybook         |
-| Issue status rule (WSIX-AREQ5)                          | ☐ implemented by the stand-in generator `webui/app/scripts/generate-workspace-index-fixture.ts` |
-| AREQ status rule (WSIX-AREQ6)                           | ☐ implemented by the stand-in generator; the REST server does not compute it yet                |
-| REST endpoints (WSIX-AREQ7)                             | **NOT IMPLEMENTED**: the client and its types exist; `ah-rest-server` has no route              |
+| Surface                                                 | Status                                                                                                                                             |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Counters in the workspace selector (WSIX-AREQ1, 2)      | ☐ implemented in the WebUI                                                                                                                         |
+| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ☐ implemented in the WebUI                                                                                                                         |
+| Status rules (WSIX-AREQ5, 6)                            | ☐ drafted for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`); not committed: no Rust build below the disk floor on 2026-11-23 |
+| Endpoints (WSIX-AREQ7)                                  | ☐ drafted with `crates/ah-rest-server/tests/workspace_index.rs`; not committed, not compiled or run (the disk floor, 2026-11-23)                   |
 
 ## Requirements
 
@@ -100,34 +98,61 @@ workspace and sees the link's target, the popup closed and no `onSwitch` call.
 
 ### WSIX-AREQ4: The browse page lists, filters, sorts and shows one item in detail `[status:proposed]`
 
-`/workspaces/:id/issues` and `/workspaces/:id/areqs` are one page with two tabs,
-in the standard page shell: the page top bar (hamburger menu, the workspace
-selector as the first crumb, the page title, search) and the page status bar with
-the inbox, as on the home page. It has:
+The operator, 2026-11-23, reviewing the first version (verbatim): "The search in
+the upper right corner should remain global (i.e. the same control and behavior
+we use on the task details page). You can introduce a filter box with the
+typical "Type ? for help" and auto-completion menu for filtering the listings on
+the page. Make sure you are not making up a design that the implementation
+cannot deliver as specified. The metadata for areqs is quite light and they are
+quite short in practice. […] I think we can keep the sidebar with running
+sessions on the pages that list issues and areqs. This will preseve a bit more
+the layout of the top bar (the sidebar buttons won't go away). The central
+column will host the issues/areq and the changes sidebar will host the loaded
+contents. Hiding then sidebars will allow the central column to display larger
+cards in multiple columns. When the sidebar is not shown, the issues and areq
+can expand below their row/card as an accordeon menu."
 
-- **a list** of the tab's items, each row with its status, title and the fields
-  below;
-- **a search box** that filters by substring over the id or file name, the
-  title and the area or spec path;
-- **a status filter** whose options are the statuses present in the list, with
-  their counts; the AREQ tab opens filtered to the outstanding statuses, the
-  issue tab to the live ones;
-- **a sort**: issues by recorded date (newest first, the default), title or
-  status; AREQs by id (the default), spec file or status;
-- **a detail pane** for the selected item: an issue's org text rendered
-  (headings, drawers as a property table, source blocks as code, links), with its
-  path; an AREQ's card text, its spec file and line, the spec section around it,
-  the milestones that plan it and its evidence (WSIX-AREQ6);
-- **keyboard navigation**: `j`/`k` and the arrow keys move the selection, `/`
-  focuses the search, `Escape` clears it, `[` and `]` switch tabs;
+`/workspaces/:id/issues` and `/workspaces/:id/areqs` are one page with two tabs,
+in the task page's shell (TDP-AREQ17):
+
+- **the top bar** of the task page: the two sidebar toggles, the hamburger menu,
+  the workspace selector as the first crumb, the tab's title, and the **global
+  search** (`TopBarSearch`, the same control as the task and home pages; here it
+  completes the Manager conversations and the sessions, as on the home page,
+  WHOME-AREQ7);
+- **the left sidebar**: the running sessions and conversations
+  (`WorkspaceSidebar`), as on the task and home pages;
+- **the centre column**: the tab's items as cards, under the tabs, a **filter
+  box** and a sort. The filter box is the sidebars' (`HistorySearch` over the
+  shared filter language: `key:value`, comma alternatives, `-` negation, the
+  `!` sigil for `status`, the `?` help menu and the value completion). Its keys
+  are only fields the index serves: issues `status`, `area`, `recorded`,
+  `observed` (`:observed_in:`); AREQs `status`, `spec`, `milestone`; free words
+  match the rest (an issue's name, title and `:status:` text, an AREQ's id,
+  title, text and tag). The issue tab opens on `!filed,provisional,open,in_progress`
+  and the AREQ tab on `!proposed,approved,planned`, written in the box. The sort:
+  issues by recorded date (newest first, the default), title or status; AREQs by
+  id (the default), spec file or status;
+- **the right sidebar** (the changes sidebar's place): the selected item's
+  contents, an issue's org file rendered (headings, the drawer as a property
+  table, source blocks as code, links), or an AREQ's card text, its spec file and
+  line, the milestones citing it and the spec section it sits in;
+- with **the right sidebar hidden**, the selected card's contents open under the
+  card's row of cards, as an accordion; with **both sidebars hidden**, the
+  cards flow into as many columns as the width holds (at least 20 rem each);
+- **the keyboard**: `j`/`k` (and `←`/`→`) move the selection one card, `↑`/`↓`
+  one row of cards, `/` focuses the filter box, `Escape` closes the selection,
+  `[` and `]` switch tabs; in both layouts;
 - **both themes**, through the shared tokens only.
 
-The selected item is in the URL (`?item=<name or id>`), so a link to one issue or
-one AREQ can be shared. Issue rows show status, title, area and recorded date;
-AREQ rows show status, id, title and spec file.
+A card shows only what its item carries: an issue its status, title, `:area:`
+and `:recorded:`; an AREQ its status, id, title, the card's short text, its spec
+file and line, and the id and status of each milestone citing it. The selected
+item is in the URL (`?item=<name or id>`).
 
-Observed (☐ not yet): the browse page stories render each tab in both themes;
-unit tests filter, sort and move the selection with the keyboard.
+Observed (☐ not yet): the browse page stories render each tab, the accordion and
+the grid in both themes; unit tests filter, move the selection with the
+keyboard and open the accordion.
 
 ### WSIX-AREQ5: The issue status rule `[status:proposed]`
 
@@ -189,114 +214,32 @@ A milestone cites an AREQ in the ledger's sense: in its introduction or its
 three separately, because a `proposed` AREQ waits on the operator and an
 `approved` one on a plan.
 
-**Evidence** is shown with every AREQ but never changes its status: the files of
-the checkout at `HEAD` outside `specs/`, `milestones/`, `issues/` and `docs/` that
-cite the id (`git grep`), each classified as `test` or `implementation` by the
-Derivation rules' path rule. An outstanding AREQ with evidence is counted in
-`citedOutstanding`, and the page marks it, so the operator can see which
-"outstanding" AREQs code already claims to serve.
-
-What it cannot tell, stated on the page:
+What it cannot tell:
 
 - **Past `implemented`.** Reviewed, merged into agents, landed and shipped need
   branch and release-tag reachability; the ledger computes them, the index does
   not. An `implemented` AREQ may or may not be shipped.
 - **Untagged cards.** Most cards carry no `[status:…]` tag and read as
   `approved`; one that was implemented without a milestone citing it reads as
-  outstanding. Its evidence is the only hint.
+  outstanding.
 - **Cards at other heading levels.** A heading naming an AREQ at a level other
   than `###` is not a card under the Derivation rules, so it is not listed; their
   number is reported as `uncarded`, so the gap is visible instead of silent.
-- **Evidence is a citation, not a test result.** A test naming an id may test
-  something else, and may be failing.
 
-### WSIX-AREQ7: The endpoints read the checkout, bounded and cached `[status:proposed]`
+### WSIX-AREQ7: The counts and listings come from the daemon's in-memory index `[status:proposed]`
 
-The endpoints of § REST API serve a workspace whose checkout the server hosts,
-resolved exactly as the template apply resolves it
-([API.md → Workspaces](REST-Service/API.md#workspaces): a single-user server's
-`workspace_root` whose `.ah-workspace` identity is `{id}`; a hosted workspace's
-executor inspects its own checkout, as `TaskMilestones` does). Any other workspace
-answers `409` with the reason, and the selector shows no counters for it
-(WSIX-AREQ2).
+The selector and the page read the workspace index endpoints
+([REST-Service/API.md → Workspaces](REST-Service/API.md#workspaces)), served
+from the daemon's in-memory index of the hosted checkout
+([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](Agentic-Issue-Tracking.md#the-daemons-in-memory-index)),
+which is never stale and re-parses only changed files. A workspace whose
+checkout the server does not host answers `409`, and the selector shows no
+counters for it (WSIX-AREQ2).
 
-The index is computed once per **fingerprint**: the checkout's `HEAD` commit and
-the newest modification time and entry count of `issues/`, `specs/` and
-`milestones/`. A request whose fingerprint matches the cached one is answered from
-the cache; a stale one recomputes once while concurrent requests wait for it
-(single flight). Bounds: at most 5,000 issue files and 5,000 spec files, each read
-up to 1 MiB; the evidence `git grep` runs once per `HEAD` with a 10 s limit (when it
-hits the limit, `evidenceComplete` is `false`); a detail's text is capped at
-256 KiB and its spec section at 400 lines, with `truncated` set. Nothing a request
-does grows with the number of requests.
-
-Observed (☐ not yet): Rust tests over a fixture checkout check the counts, a
-cache hit with no file read on an unchanged fingerprint, a recompute after an
-issue file is added, and `409` for a workspace the server does not host.
-
-## REST API
-
-The numbers in the examples are this repository's own at `41da0b6356`, as the
-stand-in generator computes them: 453 cards, of which 423 are outstanding and
-245 of those already cited by code or tests; 126 AREQ headings are not cards.
-
-All under `/api/v1/workspaces/{id}`, for any member of the workspace's team;
-another team's workspace is `404`; a workspace whose checkout the server does not
-host is `409` (WSIX-AREQ7). Every response carries the index's `revision` (the
-fingerprint's digest) and `computedAt`.
-
-### `GET /api/v1/workspaces/{id}/index` → `WorkspaceIndexSummary`
-
-```text
-{
-  "workspaceId": "ws_01J...",
-  "revision": "3f2a...",
-  "computedAt": "2026-11-23T10:00:00Z",
-  "issues": {
-    "live": 809,                         // filed + provisional + open + in_progress
-    "total": 1002,                       // every .org file listed
-    "byStatus": { "filed": 13, "provisional": 2, "open": 780, "in_progress": 14, "nonconforming": 193 },
-    "legacyMarkdown": 13
-  },
-  "areqs": {
-    "outstanding": 423,                  // proposed + approved + planned
-    "total": 453,
-    "byStatus": { "proposed": 74, "approved": 230, "planned": 119, "implemented": 30, "rejected": 0, "superseded": 0, "withdrawn": 0 },
-    "citedOutstanding": 245,             // outstanding with evidence
-    "uncarded": 126,                     // AREQ headings at another level
-    "evidenceComplete": true
-  }
-}
-```
-
-### `GET /api/v1/workspaces/{id}/issues` → `WorkspaceIssueList`
-
-`{ revision, computedAt, items: [WorkspaceIssue], truncated }`, every issue,
-newest recorded first. `WorkspaceIssue` is
-`{ name, path, title, status, statusText, area, recorded, observedIn }`: `name` is
-the file stem, `statusText` the `:status:` property as written, `area`,
-`recorded` and `observedIn` the drawer's values or `null`.
-
-### `GET /api/v1/workspaces/{id}/issues/{name}` → `WorkspaceIssueDetail`
-
-A `WorkspaceIssue` plus `text` (the file's org source) and `truncated`. The client
-renders the org text; the server sends no HTML. `404` when no such file exists.
-
-### `GET /api/v1/workspaces/{id}/areqs` → `WorkspaceAreqList`
-
-`{ revision, computedAt, items: [WorkspaceAreq], truncated, evidenceComplete }`,
-every card, in id order. `WorkspaceAreq` is
-`{ id, namespace, number, title, specPath, line, status, statusTag, outstanding, milestones: [{ file, id, title, status }], evidence: [{ path, kind }] }`,
-where `statusTag` is the heading's tag as written or `null`, and `kind` is `test`
-or `implementation`. This list is the checkout's; the ledger's
-`GET /api/v1/areqs` stays the cross-branch view.
-
-### `GET /api/v1/workspaces/{id}/areqs/{areqId}` → `WorkspaceAreqDetail`
-
-A `WorkspaceAreq` plus `text` (the card body, Markdown, without its heading) and
-`section`: `{ heading, startLine, text, truncated }`, the enclosing `##` section
-of the spec file (the nearest heading above the card at a level above `###`),
-whole up to the bound. `404` when no card has that id.
+Observed (☐ not yet): `crates/ah-rest-server/tests/workspace_index.rs`
+checks the counts and listings over a real checkout, that an unchanged checkout
+keeps its revision, that an added and a deleted issue file show at the next
+read, and the `409` and `404` answers.
 
 ## Cross-references
 
