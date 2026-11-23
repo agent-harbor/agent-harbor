@@ -5059,6 +5059,14 @@ test-nfpm-package-relations:
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
+# Install agent-harbor without recommended packages in debian:12 and
+# fedora:41 and check that ah works without the desktop stack and names what
+# browser automation is missing: sway, then a deleted Electron library
+# (BPP-M2p). Opt-in: needs docker, network, a built ah and an Electron runtime;
+# see the test's header (AH_HEADLESS_AH_BIN, AH_HEADLESS_ELECTRON_DIR).
+test-native-linux-package-headless:
+    @AH_NATIVE_LINUX_HEADLESS_TEST=1 python3 "{{root-dir}}/tests/native-linux-package-headless/headless_test.py" -v
+
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
 # before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
