@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs areqs judgeable nonconforming taskdetails workspaceswitcher hiddenInset -->
+<!-- cspell:words AREQ AREQs areqs judgeable nonconforming taskdetails workspaceswitcher hiddenInset visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Workspace index (issues and AREQs) — design brief
@@ -395,6 +395,17 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   a frame of the theme's page background tall enough for the popup (today
   the light capture shows the popup hanging over Storybook's dark canvas
   below a 300 px white frame).
+
+- **WSI-73** **In the breadcrumb (proposed variant).** In the top bar's
+  `workspace-counts` layout ([top-bar.md](top-bar.md) TOP-60..TOP-63;
+  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed))
+  the selected workspace's two counters also show in its breadcrumb crumb,
+  the same component and look as WSI-48..WSI-53, asked for when the page
+  shows the crumb. The operator, 2026-11-24 (verbatim): "I'd like to see a
+  version where the issue counts and the areqs count are visibile right in
+  the breadcrumps for the selected workspace. We can also move the title
+  before the progress bar circle and the priority setter." Not chosen yet:
+  `classic` stays the default.
 
 ## 3. Layout and density
 

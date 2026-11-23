@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox -->
+<!-- cspell:words cardless lightbox visibile breadcrumps -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -43,6 +43,16 @@ time I worked on its design." The row, left to right:
 | 8    | A separator, then the icon buttons: Share (with the downloads), Open in IDE (TDP-AREQ18) | Share: every page; Open in IDE: a branch or a session |
 | 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
 | 10   | Right sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                          | every page                                            |
+
+☐ Proposed variant (operator, 2026-11-24, verbatim): "I'd like to see a
+version where the issue counts and the areqs count are visibile right in the
+breadcrumps for the selected workspace. We can also move the title before the
+progress bar circle and the priority setter." A second layout of the same row,
+`workspace-counts`, offered for comparison (not chosen; the table above stays
+the default): slot 3 also shows the workspace's live-issue and outstanding-AREQ
+counters ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed)),
+and the order is 3, 6, 4, 5, 7, 8: the title before the pie and the priority
+([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-proposed-variant-the-workspace-counts-layout-top-60top-63)).
 
 The session timeline is a thin strip along the top edge of the viewport, above
 the row (TDP-AREQ7). Where the rest went: the inbox's bell and Next in inbox

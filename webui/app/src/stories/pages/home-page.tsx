@@ -1,0 +1,84 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The home page over the home fixture, in the app frame: the one place the
+ * page stories build it (Home.stories.tsx, TopBarLayouts.stories.tsx), so
+ * every story is the same page.
+ */
+
+import { createSignal } from 'solid-js';
+
+import { AppFrame } from '../../components/layout/AppFrame';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import { createFixtureHomeApi } from '../../pages/home/fixture-api';
+import { createHomePageVM } from '../../pages/home/home-page-vm';
+import { HomePageView } from '../../pages/home/HomePageView';
+import type { HomeApi } from '../../pages/home/services';
+import { getAppMenuSections } from '../../lib/nav-registry';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
+import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import { LOCAL_CAPABILITIES } from './task-details-mock-services';
+
+export interface HomePageOptions {
+  conversationId?: string;
+  api?: Partial<HomeApi>;
+  mocked?: string[];
+  notice?: string;
+  /** `null`: no changes service (the placeholder); absent: the changes stand-in. */
+  changes?: ChangesApi | null;
+  /** The sidebar maximized at first; the toggles' double click maximizes and restores either one. */
+  expanded?: 'left' | 'right';
+  /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
+}
+
+/** The page over the fixture; following a conversation link stays in the story. */
+export function page(opts: HomePageOptions = {}) {
+  const [conversationId, setConversationId] = createSignal(opts.conversationId);
+  const navigate = (path: string) => {
+    const match = /^\/c\/(.+)$/.exec(path);
+    if (match) setConversationId(decodeURIComponent(match[1]!));
+    else if (path === '/home' || path === '/') setConversationId(undefined);
+  };
+  // One fixture behind the page and its sidebar: a conversation started shows in the tree.
+  const api = { ...createFixtureHomeApi(), ...opts.api };
+  const vm = createHomePageVM(
+    {
+      api,
+      mocked: () => opts.mocked ?? [],
+      navigate,
+      // The left sidebar's stand-in, the very one the task page's stories inject.
+      sidebar: createStandInWorkspaceSidebarServices({
+        tree: api,
+        navigate,
+        pollMs: 2_000,
+        mocked: () => opts.mocked ?? [],
+      }),
+      pollMs: 2_000,
+      models: () => ['claude-opus', 'gpt-5'],
+      // The same menu the app's top bar shows, over the task page stories' capabilities.
+      menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
+      ...(opts.notice ? { notice: opts.notice } : {}),
+      // The right sidebar's stand-in: the Manager's branches, the ledger, their milestones.
+      ...(opts.changes === null
+        ? {}
+        : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
+      workspaceSwitcher: opts.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
+    },
+    { conversationId, ...(opts.expanded ? { expanded: opts.expanded } : {}) },
+  );
+  return (
+    <StorybookProviders>
+      <FakeInboxProvider>
+        <AppFrame>
+          <HomePageView vm={vm} />
+        </AppFrame>
+      </FakeInboxProvider>
+    </StorybookProviders>
+  );
+}

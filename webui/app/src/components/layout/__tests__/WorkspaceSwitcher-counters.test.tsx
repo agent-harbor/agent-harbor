@@ -11,6 +11,7 @@
  * component's own prop, so no service is replaced.
  */
 
+import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
@@ -125,5 +126,125 @@ describe('workspace selector counters', () => {
     fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
     fireEvent.click(within(row('platform')).getAllByRole('button')[0]!);
     expect(onSwitch).toHaveBeenCalledWith(PLATFORM);
+  });
+});
+
+describe("the crumb's own counters (the workspace-counts top-bar layout, TOP-60..TOP-62)", () => {
+  function crumb(
+    load: (w: Workspace) => Promise<WorkspaceIndexSummary | null>,
+    current: Workspace = HARBOR,
+  ) {
+    const onSwitch = vi.fn();
+    render(() => (
+      <WorkspaceSwitcher
+        compact
+        inlineCounts
+        workspaces={[HARBOR, PLATFORM, LOADING, GONE]}
+        currentWorkspace={current}
+        onSwitch={onSwitch}
+        loadIndexSummary={load}
+      />
+    ));
+    return { onSwitch, counters: () => screen.getByTestId('workspace-crumb-counters') };
+  }
+
+  it('top_60_shows_the_current_workspaces_counts_without_opening_the_popup', async () => {
+    const load = vi.fn(loader);
+    const { counters } = crumb(load);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(HARBOR);
+    const issues = await within(counters()).findByRole('link', {
+      name: `${AGENT_HARBOR_INDEX.summary.issues.live} live issues`,
+    });
+    expect(issues.getAttribute('href')).toBe('/workspaces/ws-agent-harbor/issues');
+    // The tooltip breaks the number down, as in the popup (WSIX-AREQ1).
+    expect(issues.getAttribute('title')).toContain('Click to browse');
+    const areqs = within(counters()).getByRole('link', {
+      name: `${AGENT_HARBOR_INDEX.summary.areqs.outstanding} outstanding AREQs`,
+    });
+    expect(areqs.getAttribute('href')).toBe('/workspaces/ws-agent-harbor/areqs');
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+  });
+
+  it('top_60_the_name_and_the_chevron_open_the_popup_a_counter_does_not', async () => {
+    const { counters } = crumb(loader);
+    const issues = await within(counters()).findByRole('link', { name: /live issues/ });
+    issues.addEventListener('click', event => event.preventDefault()); // jsdom has no navigation
+    fireEvent.click(issues);
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    expect(screen.getByTestId('workspace-switcher-popup')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('workspace-switcher-chevron'));
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+    // The ▾ is not a second tab stop: the name is the trigger.
+    expect(screen.getByTestId('workspace-switcher-chevron').getAttribute('tabindex')).toBe('-1');
+    // The ▾ follows the counters.
+    expect(
+      counters().compareDocumentPosition(screen.getByTestId('workspace-switcher-chevron')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('top_62_loading_is_a_skeleton_unknown_is_nothing_and_a_known_zero_is_shown', async () => {
+    crumb(loader, LOADING);
+    expect(
+      within(screen.getByTestId('workspace-crumb-counters'))
+        .getByTestId('workspace-counters-loading')
+        .getAttribute('aria-busy'),
+    ).toBe('true');
+    cleanup();
+
+    crumb(loader, GONE);
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-crumb-counters').getAttribute('data-state')).toBe(
+        'unavailable',
+      ),
+    );
+    expect(within(screen.getByTestId('workspace-crumb-counters')).queryByRole('link')).toBeNull();
+    cleanup();
+
+    crumb(loader, PLATFORM);
+    expect(
+      await within(screen.getByTestId('workspace-crumb-counters')).findByRole('link', {
+        name: '0 live issues',
+      }),
+    ).toBeTruthy();
+  });
+
+  it('top_60_asks_again_for_the_new_current_workspace_after_a_switch', async () => {
+    const load = vi.fn(loader);
+    const [current, setCurrent] = createSignal(HARBOR);
+    render(() => (
+      <WorkspaceSwitcher
+        compact
+        inlineCounts
+        workspaces={[HARBOR, PLATFORM]}
+        currentWorkspace={current()}
+        onSwitch={setCurrent}
+        loadIndexSummary={load}
+      />
+    ));
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    fireEvent.click(within(row('platform')).getAllByRole('button')[0]!);
+    expect(load).toHaveBeenLastCalledWith(PLATFORM);
+    expect(
+      await within(screen.getByTestId('workspace-crumb-counters')).findByRole('link', {
+        name: '0 live issues',
+      }),
+    ).toBeTruthy();
+  });
+
+  it('without inlineCounts the crumb shows no counters and asks nothing (the classic layout)', () => {
+    const load = vi.fn(loader);
+    render(() => (
+      <WorkspaceSwitcher
+        compact
+        workspaces={[HARBOR, PLATFORM]}
+        currentWorkspace={HARBOR}
+        loadIndexSummary={load}
+      />
+    ));
+    expect(screen.queryByTestId('workspace-crumb-counters')).toBeNull();
+    expect(load).not.toHaveBeenCalled();
   });
 });

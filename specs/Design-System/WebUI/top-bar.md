@@ -1,4 +1,4 @@
-<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs -->
+<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -134,6 +134,61 @@ conversation and the new-conversation page show only the "every page" slots
   a template picker, it opens the Workspace Template Picker modal
   ([modals-and-popups.md](modals-and-popups.md)). ↑/↓/Enter/Escape. Entry
   names in the sans font (today: mono 14 px — fails WUI-HF-3).
+
+### 2.4a Proposed variant: the workspace-counts layout (TOP-60..TOP-63)
+
+☐ **Proposed variant** (operator, 2026-11-24, verbatim, typos kept):
+
+> I'd like to see a version where the issue counts and the areqs count are
+> visibile right in the breadcrumps for the selected workspace. We can also
+> move the title before the progress bar circle and the priority setter.
+
+A second breadcrumb layout, selectable for comparison; the current bar
+(`classic`) stays the default until the operator chooses. The layout is a
+context (`TopBarLayoutProvider`, `webui/app/src/contexts/TopBarLayoutContext.tsx`):
+a story fixes it, the app reads the operator's stored choice
+(`localStorage["agent-harbor-top-bar-layout"] = "workspace-counts"`, read after
+mount), `classic` otherwise.
+
+```text
+classic            [AG workspace ▾] › (pie) (priority) title … agents | share IDE
+workspace-counts   [AG workspace (◎ 809) (▤ 430) ▾] › title (pie) (priority) … agents | share IDE
+```
+
+- **TOP-60 Counters in the crumb.** The selected workspace's live issues and
+  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed))
+  sit between the workspace name and its ▾, drawn by the switcher's own
+  `WorkspaceIndexCounters` (same 24 px counters, glyphs, tabular mono digits,
+  `1.2k` compaction, accessible names and status-breakdown tooltips as the
+  popup rows, WSI-48..WSI-53). Each is a link to `/workspaces/:id/issues` or
+  `/areqs` and does not open the popup; the name (the one tab stop) and the ▾
+  (a pointer target the keyboard skips) open it. They are part of the
+  workspace crumb, before the crumbs' chevron, so this is not a chip "back in
+  the row" (§ 8): it is the variant the operator asked to see.
+- **TOP-61 Width.** The workspace crumb never shrinks; its name yields first:
+  at most 120 px (160 px from 1280 px), and below 1024 px only the initials
+  avatar remains beside the counters (the name stays the trigger's tooltip and
+  accessible name), so the title keeps ≥ 120 px at 900 px (TOP-37), the macOS
+  inset included (TOP-57). Below 640 px the counters hide with the name
+  (TOP-40).
+- **TOP-62 States.** Loading: two skeletons of the counters' size
+  (`aria-busy`), no shift when they arrive; unknown (409, a failure): nothing,
+  the crumb is the classic one; a known zero: `0`. From 1024 px the counters
+  keep the popup's 44 px minimum width; below it they hug their digits.
+- **TOP-63 Title first.** The title follows the workspace crumb's chevron, then
+  the pie and the priority chevrons, then the live agents, the separator and
+  the icons: slots 3, 6, 4, 5, 7, 8 of the header model. The title is still the
+  only element that truncates; the pie and the priority keep their popups and
+  sizes. Pages without a pie or priority (home, conversation, workspace index)
+  differ from `classic` only by the counters.
+
+Stories (`webui/app/src/stories/pages/TopBarLayouts.stories.tsx`, `Pages/Top
+bar layouts`): `pages-top-bar-layouts--task-details-compare` (current above,
+variant below), `--task-details-compare-long-names` (a long title and a long
+workspace name), `--task-details-counter-states` (known, zero, loading,
+unavailable), `--task-details-workspace-counts`, `--home-compare`,
+`--home-workspace-counts`. Capture at 900 and 1600, dark and light, and with
+the `windowControls` global on.
 
 ### 2.5 Pie and the progress popup
 
