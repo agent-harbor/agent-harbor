@@ -1488,6 +1488,7 @@
     - spec: specs/Cloud-VM-Base-Images.md
       sections: 3.2 (macOS, the P8 paragraph and the approval line), 3 (the macOS dev-mode note)
       summary: The open point becomes the decision: O1 (the per-user enabled-modules file written as agent at image build, named as a bypassed consent under PKG-AREQ8) with the loud check (listed, enabled, and a real mount, write, snapshot and branch under /Users/agent on every bake); O4, O3a and O3b are follow-ups only if O1's result calls for them.
+      commits: 0ed1c4c2d53
       approval: decision approved 2026-11-23 by Zahary Karadjov (P8-1); the text records that decision and adds nothing beyond it
 
 *** Verification
