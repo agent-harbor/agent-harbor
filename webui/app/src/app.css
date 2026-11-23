@@ -828,6 +828,88 @@ h3 {
 }
 
 /* =============================================================================
+ * Buttons
+ * =============================================================================
+ * The one look of a text button (WUI-HF-5/7/8): `.btn` plus one role —
+ * `.btn-primary` (the one main action of a surface: Go, Apply, Submit,
+ * Approve, Create), `.btn-secondary` (a bordered action: Cancel, Stop,
+ * Share, Reject), `.btn-ghost` (a quiet action in a dense row) or
+ * `.btn-danger` (a destructive action) — and `.btn-sm` in dense rows (24 px,
+ * the minimum target). Sans, 13 px (12 px small), no glow. In the components
+ * layer, so a call site's utilities (a width, a margin) still apply.
+ */
+@layer components {
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border: 1px solid transparent;
+    border-radius: 0.375rem;
+    font-family: var(--font-manrope);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 120ms,
+      border-color 120ms,
+      color 120ms;
+  }
+  .btn:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+  }
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .btn-sm {
+    height: 1.5rem;
+    padding: 0 0.5rem;
+    font-size: 12px;
+  }
+  .btn-primary {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-inverse);
+    font-weight: 600;
+  }
+  .btn-primary:not(:disabled):hover {
+    background-color: var(--brand-hover);
+    border-color: var(--brand-hover);
+  }
+  .btn-secondary {
+    background-color: transparent;
+    border-color: var(--border-interactive);
+    color: var(--text-primary);
+  }
+  .btn-secondary:not(:disabled):hover {
+    background-color: var(--surface-hover);
+  }
+  .btn-ghost {
+    background-color: transparent;
+    color: var(--text-secondary);
+  }
+  .btn-ghost:not(:disabled):hover {
+    background-color: var(--surface-hover);
+    color: var(--text-primary);
+  }
+  .btn-danger {
+    background-color: transparent;
+    border-color: color-mix(in oklab, var(--status-error) 55%, transparent);
+    color: var(--status-error);
+  }
+  .btn-danger:not(:disabled):hover {
+    background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
+  }
+}
+
+/* =============================================================================
  * Popup surface
  * =============================================================================
  * The one look of every popup, popover, menu, dropdown, completion list and
