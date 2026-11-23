@@ -69,10 +69,11 @@ import { parseRepo } from './github-graphql.mjs';
  * }} PanelState
  *   `nextRefreshAt` is when the live panel reads again (null when it does not
  *   poll, as for a snapshot). `sessionsKnown` is false while owning sessions are
- *   not read at all (the live panel while the plugin has no sessions source, or
- *   when reading them failed), so the renderers show the session as unknown
- *   ("—") rather than as "no session", and the inbox raises no item that needs
- *   the owner (stale-stabilising with no owning session, awaiting input).
+ *   not known (the live panel before its first sessions read succeeds, after a
+ *   failed one, or on a host with no session source), so the renderers show the
+ *   session as unknown ("—") rather than as "no session", and the inbox raises
+ *   no new item that needs the owner (stale-stabilising with no owning session,
+ *   awaiting input) and keeps those it holds.
  */
 
 /** The panel statuses a state can carry. */

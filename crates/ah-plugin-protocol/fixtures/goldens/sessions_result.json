@@ -1,0 +1,23 @@
+{
+  "method": "sessions/result",
+  "params": {
+    "requestId": "promotion-monitor:t1:1",
+    "plugin": "promotion-monitor",
+    "sessions": [
+      {
+        "id": "25afcec4-3b1e-4d6a-9c2f-7e0d1a2b3c4d",
+        "description": "promote-ct-core@promotions",
+        "status": "running",
+        "awaitingInput": true,
+        "updatedAt": "2026-11-22T09:14:03Z",
+        "host": "high-mem-server"
+      },
+      {
+        "id": "0f9d2c1e-7a1b-4c55-9e0a-5b1c2d3e4f60",
+        "status": "running",
+        "awaitingInput": false,
+        "updatedAt": "2026-11-22T08:02:41Z"
+      }
+    ]
+  }
+}

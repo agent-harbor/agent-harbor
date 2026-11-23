@@ -193,6 +193,8 @@ are in
 [CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](../CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer).
 What a definition must provide for this, and for running both under Agent
 Harbor and in VS Code, is in § Requirements on a devcontainer definition.
+Forking a session into a new container of its own is specified in
+[Devcontainer-Forking.md](../Devcontainer-Forking.md).
 `ah health` in a devcontainer reports:
 
 - the environment it detected and its source (marker or fallback);

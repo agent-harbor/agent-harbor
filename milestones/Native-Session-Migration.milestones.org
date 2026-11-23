@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: None: the campaign is complete (M0–M5). Native-Session-Migration.md is Implemented; the remaining work it names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
-:last_updated: 2026-10-17
+:last_updated: 2026-11-23
 :current_milestone: M5
 :executive_summary: Complete (M0–M5). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
 :END:
@@ -32,6 +32,27 @@ code is mostly =crates/ah-cli/src/session_file_cmd.rs= (input discovery,
 Do not copy real conversations from =~/.gemini= into fixtures or test logs:
 they contain private history. Build fixtures synthetically from the
 documented layout.
+
+Follow-ups handed over or blocked (2026-11-23, campaign manager). M0 to M5
+are complete. Work that reached this campaign afterwards and that it does
+not finish:
+- *Chroot into the FSKit overlay* (=specs/Sandboxing/Local-Sandboxing-on-macOS.md=
+  MACSB-AREQ4,
+  [[file:../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org][its issue]]):
+  blocked on Background Process Packaging BPP-M4, which delivers the signed
+  app with the AgentHarborFS FSKit extension its tests need. Not built
+  around it.
+- *Fleet-pin signing, its storage and the Electron move* (=specs/Packaging.md=
+  PKG-AREQ9, PKG-AREQ7): Background Process Packaging's (BPP-M4, which
+  delivers PKG-AREQ8), not this campaign's.
+- *Leftover =ps= at ACP-client teardown*: checked and closed on 2026-11-23
+  (campaign manager). It was carried in a work queue from 2026-11-13 as "an
+  intermittent ACP-client teardown failure: an orphaned =ps= from
+  ah-rest-server polling" with no log, no failing run and no reproduction
+  kept. No issue, milestone or commit records it, and the code it points at
+  (=agent_record_ps_command= in =crates/ah-rest-server/src/handlers/sessions.rs=)
+  runs =ps= synchronously and waits for it, so no defect can be shown.
+  Dropped; a new failure would be recorded as an issue with its log.
 
 * Milestones
 
