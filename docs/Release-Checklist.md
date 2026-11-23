@@ -40,7 +40,7 @@ When a `v*` tag is pushed to the repository, the release workflow
 3. **Verify all packages** in containers
 4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
 5. **Publish GitHub Release** with all artifacts
-6. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the formula
+6. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
 
 ## Pre-Release Checklist
 
