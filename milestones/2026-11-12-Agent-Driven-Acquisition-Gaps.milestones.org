@@ -1227,7 +1227,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :requires: os.macos desktop.automation
 :external_prereqs: milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org GA7
@@ -1243,10 +1243,12 @@ through it. Issue:
 =issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=.
 
 *** Deliverables
-- [ ] =ensure_daemon_running= on macOS starts the daemon only through launchd
+- [X] =ensure_daemon_running= on macOS starts the daemon only through launchd
   (registering the LaunchAgent if needed) and hands over a CLI-child daemon
   before serving a desktop request; the =daemon-not-eligible= code and health
-  issue are removed.
+  issue are removed; on macOS an activation hands the daemon over in place
+  (exec of the new build under the same pid; operator decision 2026-11-20).
+  (Hermetic; see the 2026-11-19 and 2026-11-20 status blocks below.)
 - [ ] GA7's NEEDS-LIVE checks on a Mac: a tmux-hosted =ah desktop click= and
   =tree= succeed with one grant to Agent Harbor and no terminal grant; M7
   settled.
@@ -1254,10 +1256,524 @@ through it. Issue:
 *** Verification
 - test_name: desktop_request_to_cli_child_daemon_hands_over_to_launchd
   description: With a fake launchd, a desktop request to a daemon running as a CLI child is served by a launchd-started successor; no daemon-not-eligible error exists.
-  status: pending
+  file: crates/ah-cli/tests/desktop_daemon_launchd_handover.rs
+  status: passing
+- test_name: exec_in_place_keeps_the_pid_passes_only_the_listeners_and_refuses_no_connection
+  description: The in-place hand-over (operator decision 2026-11-20) keeps the pid, passes only the listening sockets (the new image inherits stdio and the listeners only, though the old one held inheritable descriptors), and a client looping on both listeners is never refused.
+  file: crates/ah-server/tests/exec_handover.rs
+  status: passing
+- test_name: a_new_build_that_dies_before_ready_is_restarted_once_into_the_previous_build
+  description: A new build that dies before it is ready is restarted once by the (fake) KeepAlive supervisor, which runs the previous build; a second failure is an ordinary start, no ping-pong.
+  file: crates/ah-server/tests/exec_handover.rs
+  status: passing
+- test_name: the_daemon_execs_in_place_keeping_its_pid_and_refusing_no_connection
+  description: The real daemon, started from an app bundle's binary updated in place, execs the new build under the same pid (on macOS through `ah server activate-installed-version`, which forks nothing); control-socket and REST clients across the exec are never refused.
+  file: crates/ah-cli/tests/daemon_exec_in_place.rs
+  status: passing
 - test_name: ah desktop click (live, m3, inside tmux)
   description: NEEDS-LIVE on a Mac: click and tree from a tmux window succeed after one Accessibility and Screen Recording grant to Agent Harbor.
   status: pending
+
+*** Status (2026-11-19, AQ7 implementation and follow-up, uncommitted in the =aq7-wt= worktree)
+
+Coordinated through GA7's file (dated note in its status block). Built and
+verified on m3 (macOS) hermetically; the live check is still to run, so AQ7
+stays in progress.
+
+Design:
+- =ah_server::launchd_start= holds the route, shared by every process that can
+  start the daemon. The production spawner of =ah_server::client=
+  (=production_spawn=: =ensure_daemon_running= of the =ah= CLI, =ah-background=,
+  =ah_server::port=, the recorder's own client) and the recorder's answer to a
+  session (=spawn_daemon_for_session_tree_via=) ask launchd on macOS, after the
+  in-session route and before any fork; with no route (Linux, Windows, the test
+  harness) they fork as before. =ah_core::server_lifecycle='s port-based start
+  is refused on macOS; =ah task --execution server= then uses the
+  launchd-started daemon's REST endpoint. A launchd refusal is an error naming
+  launchd's answer and =ah server autostart status=; nothing falls back to a
+  fork.
+- The launchctl sequence is =AutostartEngine::macos_start_now= (=ah-core=):
+  register the plist if missing (the CLI passes =daemon_autostart_spec= in
+  =EnsureDaemonOptions::launchd_registration=; other callers start the
+  registration on disk, or get an error naming the command that writes one),
+  rewrite an AH-owned stale one of the same profile (refuse another profile's),
+  =bootstrap gui/<uid>= when not loaded, =kickstart=.
+- The registered service runs =--at-startup=. The asker writes
+  =<pid file>.launchd-request= (fresh for 120 s, consumed once); =ah server
+  start --at-startup= then runs whatever "run at startup" says, and starts as the
+  hot-upgrade successor (=--upgrade-from=) when the request names the live owner
+  of the PID file.
+- Hand-over before a desktop request is daemon-side: the macOS desktop service
+  carries =LaunchdIdentity=. A daemon whose pid is not launchd's job asks launchd
+  for a successor once, after the caller is admitted, and answers the request
+  (and a grant prompt) with the retry hint =handing-over=. The client
+  (=desktop_request_with_handover=; the grant fix's request) waits for the PID
+  file to name another live daemon and sends once more. The successor takes over
+  through =daemon::upgrade::commit_and_drain=, shared with =runtime.rs=. A
+  refused hand-over is =hand-over-failed= with launchd's answer; nothing is
+  performed. The client never runs =launchctl= for this.
+- Inside an agent's sandbox (decided by the manager: no launchctl runs in a
+  sandbox; the daemon hands itself over; a launchd start from a sandbox errors
+  naming the operator action): the macOS session
+  profile (=crates/ah-cli/src/sandbox.rs=,
+  =create_macos_sandbox=) has =(deny default)=, =(deny mach-lookup)=,
+  =(deny process-exec)= outside its allowances and no write to =~/Library=, so
+  =launchctl bootstrap/kickstart= cannot work there. A desktop request from a
+  session reaches the daemon over the control socket and the daemon hands
+  itself over; a cold start is the recorder's (outside the sandbox); a
+  =LaunchdRoute::start= in a sandboxed process (=sandbox_check= on itself) is
+  refused before any =launchctl= with the operator's action named.
+- =ah health fix-daemon= hands a current-build daemon launchd did not start
+  over to one it starts (same hand-over; no stop, no question); grant fixes
+  ready the daemon before each request.
+- =daemon-not-eligible= is gone (wire constant, =GrantSnapshot.eligible=, the
+  health finding, grant-fix refusal, =fix-daemon='s =eligible_before=, the
+  scripted fake's key, the electron fixture). Spec text: =CLI/desktop.md=,
+  =CLI/repo.md=. No proposed marker flipped (nothing GA7 names is complete
+  before the live check).
+- A source guard (=ah-server/tests/daemon_launchd_start.rs=,
+  =every_daemon_start_path_is_a_listed_site=) lists every file that may start a
+  process detached or put a daemon argv next to =Command::new=, with its reason.
+  Listed exceptions: =ah-cli/src/daemon/footprint.rs= (a measurement
+  daemon on temporary paths), =ah-core/src/server_lifecycle.rs= (refused on
+  macOS). The activation coordinator is no longer an exception (2026-11-20
+  status below): its overlapping fork lives in
+  =ah-cli/src/daemon/upgrade_overlap.rs=, which the guard requires to be
+  declared =#[cfg(not(target_os = "macos"))]=.
+- Lint fix in this change: =ah-rest-server/src/handlers/sessions.rs= imported
+  =std::process::Command= under =cfg(not(linux))= and never used it, which fails
+  =clippy -D warnings= on macOS (verified on a clean =origin/agents= worktree,
+  47e81b908b). Removed; a lint fix, no regression test.
+
+Verification (m3, macOS, own target dir, 2026-11-19):
+- =ah-cli= =desktop_daemon_launchd_handover= (file-backed fake launchd shared by
+  the client and the daemons): the required test, cold start through launchd,
+  launchd failure (cold start and hand-over), non-desktop client reconnecting,
+  plus the daemon entry: 5/5. The required test asserts every launchd command of
+  the hand-over came from the old daemon, none from the client.
+- =ah-server=: =daemon_launchd_start= 5/5 (production spawner and recorder start
+  ask launchd and fork nothing; without a route both fork; sandboxed refusal;
+  source guard), with =desktop_rpc_authorization= and the readiness and reaping
+  tests 49/49; lib =launchd_start desktop_input client::= 22/22.
+- =ah-core= =resident_autostart= 24/24 and lib filters 60/60; =ah-background= lib
+  129/129; =ah-tui= lib =record= 229/229.
+- =ah-cli= lib =launchd_start health desktop_input task::= 224/225: the one failure,
+  =task::tests::integration_test_codex_sandbox= ("failed to load configuration:
+  Failed to synchronize managed preferences"), fails on a clean =origin/agents=
+  worktree too, where the same filter gave 87/109 with 21 =integration_*=
+  failures and one timeout (an earlier AQ7 run showed the same 21 + 1; those
+  pass when the helper binaries are built).
+- =ah-cli= integration (the new test, =desktop_daemon_boundary=,
+  =health_desktop_grants= incl. =fix_daemon_hands_over_a_current_daemon_launchd_did_not_start=,
+  =desktop_doctor_alias=, =daemon_discovery=, =daemon_hot_upgrade_handover=,
+  =daemon_live_upgrade_m2=): 60/62; the two =daemon_live_upgrade_m2=
+  displacement failures fail on =origin/agents= too:
+  =issues/2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos.org=.
+- Electron unit (=just electron-test-unit=): =health.test.ts= 32/32; 15 failures
+  in untouched files. On a clean =origin/agents= worktree the same target gave
+  19 failures, 12 of them the same tests; the other 3 of mine (two provider
+  adapter tests and one provider-session test) pass on a rerun here, as base's
+  other 7 voice-timing failures are flaky.
+- Mutations (applied, run, restored with fresh mtimes so cargo rebuilds; an
+  earlier round restored old mtimes and is superseded): 13/13 caught: the
+  production spawner and the recorder start ignoring the route, the daemon's
+  launch check always ready, the service skipping it, the client not retrying,
+  fix-daemon ignoring a non-launchd daemon, the route under the harness, no
+  drain signal, a stale request honoured, another profile started, the grant fix
+  not readying, a new direct spawn site, a sandboxed process asking launchd.
+
+*** Status (2026-11-20, in-place activation hand-over, uncommitted in the =aq7-wt= worktree)
+
+Decision (operator, 2026-11-20, authoritative; replaces AQ7 QUESTION 1 on the
+activation coordinator): on macOS an activation hands over by exec in place.
+The launchd-started daemon drains in-flight requests and execs the new build
+under the same pid, so it stays launchd's job with the identity its grants
+follow; Linux and other platforms keep the overlapping hand-over unchanged.
+Recorded in =specs/Daemon-Hot-Upgrades.md= § "In-place hand-over (macOS)", in
+=specs/Computer-Use/Computer-Use.md= beside D6, and in =specs/CLI/server.md=.
+
+Built:
+- =ah_server::exec_handover= (any Unix): request (=<pid file>.exec-request=,
+  signal =SIGWINCH=, ignored by older daemons), state across the exec
+  (=<pid file>.exec-state=: listener descriptors by role, fallback flag) and the
+  durable record (=<pid file>.exec-record=: previous build and stage). The three
+  are private files through =ah_server::private_request= (=0600=, owner =
+  effective user, =O_NOFOLLOW=, fresh, consumed once), which the launchd start
+  request now shares. Nothing goes through the environment; the exec drops the
+  old image's payload stamp and readiness token.
+- Daemon side (=ah-cli/src/daemon/exec_in_place.rs=, =runtime.rs=): the
+  per-user daemon (=server start --no-access-point-loop= without a fleet
+  listener) checks the target (=--version=; on macOS also an in-place update of
+  its own bundle binary), records =accepted= or =refused=, stops accepting
+  (the accept loops' descriptors are replaced by unbound sockets, so accepted
+  connections finish and new ones queue), drains, runs the shutdown sequence
+  keeping its sockets and PID file, preserves its own running executable (held
+  open since startup; an APFS clone), clears close-on-exec only on duplicates
+  of its listeners (control, task-manager, ACP sockets, REST and session
+  listeners) and execs. The new image adopts them by role; =main= runs the
+  startup step before anything else.
+- Fallback, once: target not running is refused before the drain; =execve=
+  failing execs the preserved copy with the listeners; a new image that fails
+  to start or is not ready in time execs the previous build with the listeners;
+  one that dies is restarted by launchd's =KeepAlive=, whose first step finds
+  the record =exec-pending= and execs the previous build. The record moves to
+  =fallen-back= before a fallback exec, so there is no ping-pong.
+- Coordinator (=activate.rs=): on macOS =activate_in_place= refuses a daemon
+  binary in the activation store, the Nix store or outside an app bundle with
+  the operator action (install or update the signed app bundle, then rerun;
+  narrowed on 2026-11-21 to a running bundle daemon, see below),
+  publishes the pointer, asks for the in-place hand-over and restores the
+  pointer if it fails. The activation keeps a daemon only when its binary
+  identity (path and file) is the target's, so an in-place bundle update is
+  handed over. The overlapping fork moved to =daemon/upgrade_overlap.rs=,
+  declared =#[cfg(not(target_os = "macos"))]=; the source guard no longer lists
+  the coordinator and checks that declaration. On macOS, the overlapping
+  activation tests of =daemon_hot_upgrade_handover= (11), =daemon_hot_upgrade_m3=
+  (8) and =daemon_live_upgrade_m2= (1) are compiled off macOS only, since that
+  hand-over no longer exists there.
+
+Verification (m3, macOS, own target dir, 2026-11-21):
+- =ah-server= =exec_handover= (helper binary =exec_handover_probe=, a
+  KeepAlive-like supervisor in the test): the pid kept with only stdio and the
+  listeners inherited and no refused connection; =execve= failing after the
+  drain; a new build failing or hanging before ready; one dying before ready
+  (one restart into the previous build, then an ordinary start); a target that
+  does not run refused: 5/5. With the lib tests of =exec_handover=,
+  =private_request= (request, state: wrong owner, mode, symlink, stale,
+  consumed once; the macOS target rules) and =launchd_start= and
+  =daemon_launchd_start= (source guard): 24/24. Whole =ah-server= package:
+  363/363.
+- =ah-cli= =daemon_exec_in_place= (real daemon, bundle updated in place): the
+  macOS activation execs in place keeping the pid, REST port and sockets with
+  no client refused; a new build failing to start runs the previous build in
+  place and the activation reports it; an activation-store binary is refused
+  with the operator action and the daemon untouched: 3/3.
+- =ah-cli= selection (=daemon_exec_in_place=, =desktop_daemon_launchd_handover=,
+  =health_desktop_grants=, =daemon_hot_upgrade_handover=,
+  =daemon_live_upgrade_m2=, =daemon_hot_upgrade_m3=, =daemon_discovery=,
+  =desktop_doctor_alias=, =desktop_daemon_boundary=,
+  =daemon_deployed_version_activation=, lib filters): 406/412. The 6 fail
+  without this change too: the two =daemon_live_upgrade_m2= displacement tests
+  (=issues/2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos.org=),
+  =e2e_hot_upgrade_old_runner_compatibility_window= and
+  =e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption= ("event count
+  must be exact", 3 vs 2) and the lib test
+  =native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path=, all
+  three failing the same way on a clean worktree of 47e81b908b (the current
+  =origin/agents= tip, aebe244f32, does not build =ah-agents= on macOS:
+  =notify::FsEventWatcher=), and
+  =m2_milestone_and_package_docs_track_nix_activation_contract=, whose expected
+  sentence is absent from =specs/Daemon-Hot-Upgrades.md= on =origin/agents=.
+- =ah-core= =resident_autostart= 24/24; =ah-ipc= 24/24. Clippy =-D warnings=
+  (all targets) on =ah-ipc ah-server ah-cli ah-core ah-background
+  ah-rest-server ah-tui=: clean. The non-macOS build of =ah-cli= was checked by
+  compiling it with its macOS =cfg= blocks swapped out: clean.
+- Revert checks and mutations, 17/17 caught: no in-process fallback, no
+  restart-path fallback, no fallback after a failed =execve=, no
+  =fallen-back= marker before a fallback exec, listeners not passed, no
+  close-on-exec sweep, any descriptor adopted, the private-file mode, owner,
+  =O_NOFOLLOW= and freshness checks each removed, the bundle rule and the
+  daemon's own-binary rule removed, the socket cleanup ignoring the retained
+  endpoints, the coordinator skipping the bundle rule, the overlapping fork
+  compiled on macOS, and a direct fork in the coordinator (the last two fail
+  the source guard).
+
+*** Status (2026-11-21, review fixes of the in-place hand-over, uncommitted in the =aq7-wt= worktree)
+
+A review found three defects in the in-place hand-over. All three are fixed
+(=ah_server::exec_handover=, the daemon side in =exec_in_place.rs=, the
+coordinator in =activate.rs=, the client in =ah_server::client=), and
+=specs/Daemon-Hot-Upgrades.md= § "In-place hand-over (macOS)", steps 1, 3, 5
+and 6, now says what happens, including the residuals:
+1. A crash or a reboot after a fallback ran the failed build again: launchd
+   restarts the bundle path, and after the in-place update that path holds the
+   new build. The fix: a fallback records the failed build in
+   =<pid file>.exec-known-bad= (its file identity: dev, ino, size, mtime) with
+   the preserved previous build, which is now retained in the owner-only
+   =<pid file>.exec-previous/= (=0700=, used only when it is a directory of
+   this user, never through a link). The first step of every start, which
+   comes before the =--at-startup= decision, checks that record. A start
+   whose own executable is the failed build execs the retained build in its
+   place: one exec per start, and the retained build execs nothing, so
+   nothing ping-pongs. Installing a different build at the bundle path clears
+   the record, at the first start that finds it there or when an activation of
+   it serves. The coordinator and the daemon refuse to hand over to the
+   failed file again.
+2. =AH_BIN= after a fallback named a deleted copy. The retained copy now stays
+   on disk while an image runs from it (=mark_ready= removes it only when a
+   new build serves), and =AH_BIN= names it. The daemon running it stands in
+   for the bundle path, so a later activation of a good bundle build is
+   accepted. A strict client of the failed build keeps that daemon
+   (=serves_in_place_of_known_bad=) instead of replacing it in a loop.
+3. The target could change between its check and the exec. =preflight= now
+   records the target's identity (dev, ino, size, mtime, mode, owner, the same
+   before and after =--version=) and compares it again immediately before
+   =execve=. On a mismatch nothing is exec'd: the record says =aborted=, the
+   drained daemon execs its preserved copy of its own build with the listeners
+   (same pid, no refused connection), nothing is recorded as known bad, and
+   the coordinator reports the error. macOS has no =fexecve=, so the instant
+   between that comparison and =execve= remains; a failure there is handled
+   as a failed start.
+
+Tests (new or extended):
+- =ah-server= =exec_handover=:
+  =after_a_fallback_the_failed_build_never_runs_again_until_another_build_is_installed=,
+  =a_target_replaced_between_its_check_and_the_exec_is_not_execd_and_the_daemon_serves_on=,
+  =a_new_build_that_dies_before_ready_is_restarted_once_into_the_previous_build=
+  (it now also asserts that the second restart runs the retained build), and
+  =an_exec_that_fails_after_the_drain_runs_the_previous_build_in_place=
+  (=execve= failure injected after the identity check,
+  =AH_TEST_EXEC_HANDOVER_EXECVE_FAILS=).
+- Lib tests:
+  =a_client_of_the_known_bad_build_keeps_the_previous_build_serving_in_its_place=,
+  =the_file_identity_of_a_payload_version_is_read_back=,
+  =the_retained_build_directory_must_be_private_and_not_a_link=,
+  =a_start_clears_an_obsolete_known_bad_record_and_the_retained_build_keeps_it=,
+  and in =client.rs=
+  =a_client_of_a_build_that_failed_in_place_keeps_the_previous_build_serving=.
+- =ah-cli= =daemon_exec_in_place=:
+  =a_failed_build_left_by_a_fallback_never_serves_after_a_crash_or_at_startup=
+  (the real daemon: =AH_BIN= copy runs, same-file activation refused, crash
+  restart and =--at-startup= start run the retained build, later activation
+  succeeds).
+- Verification so far, on m3 with a private target directory: the =ah-server=
+  selection (=binary(exec_handover)=, the =exec_handover::tests= lib tests and
+  the client test) passed 18/18. Revert check R1 (no known-bad exec at start):
+  2 tests caught it. =cargo check -p ah-cli --lib --bins --tests= with these
+  changes: exit 0. Still to run: =daemon_exec_in_place= (including the new
+  real-daemon test), =desktop_daemon_launchd_handover=, =daemon_launchd_start=,
+  =daemon_installed_version_activation=, the three hot-upgrade files, the
+  whole =ah-server= package, revert checks R2 (retained copy deleted on a
+  fallback), R2b (no client keep) and R3 (no identity check before =execve=),
+  mutations M3 (identity checked before the hold point), M4 (record cleared on
+  fallback-ready) and M5 (no known-bad record written), clippy =-D warnings=
+  on =ah-server= and =ah-cli=, and prek. Two attempts stopped on disk: the
+  host's free space fell below the 30 GB stop line (22 GB, then 17 GB) while
+  =ah-cli= was linking, with other jobs on the machine using space too, and
+  it stayed at about 31 GB afterwards. No test of the stopped run had
+  started. Every mutation was reverted, and both source files match their
+  backups byte for byte.
+
+*** Status (2026-11-21, operator decision "never displace the bundle", uncommitted in the =aq7-wt= worktree)
+
+Decision (operator, 2026-11-21, authoritative; settles the AQ7 QUESTION on the
+activation-store and Nix refusal): option 2, "never displace the bundle". The
+earlier unconditional refusal of a non-bundle build was the manager's
+over-specification and is replaced. Recorded in
+=specs/Computer-Use/Computer-Use.md= beside D6 (D6's text unchanged),
+=specs/Daemon-Hot-Upgrades.md= (in-place hand-over, step 1),
+=specs/CLI/server.md= and =specs/CLI/desktop.md=. The manager's ruling on a Mac
+without the app bundle is part of the same rule.
+- A (activation): a non-bundle build is refused only when it would hand over a
+  daemon that runs the app bundle's daemon binary (or the retained copy
+  standing in for one) (=activate_in_place=, =daemon_bundle_program=). The
+  daemon side applies the same rule (=daemon_exec_target_refusal=: only a
+  daemon that runs a bundle binary refuses). Otherwise the activation
+  proceeds, so nix-darwin and Home Manager switches keep working.
+- B1 (clients): on macOS a client of a non-bundle build keeps a live daemon
+  that runs the bundle's daemon binary instead of replacing it
+  (=app_bundle_keep_reason=, used in =ah_server::client=).
+- B2 (registration): with the bundle installed, the LaunchAgent is never
+  written or rewritten to name another program. =AutostartEngine::keep_app_bundle=
+  is applied in =enable= (which covers =ah server autostart= and the
+  daemon-start self-heal) and in =macos_start_now= (the launchd route). A
+  registration that names an existing bundle daemon binary keeps it. One
+  written while the bundle is installed (=/Applications= or =~/Applications=,
+  =AutostartPaths::macos_app_bundle_dirs=) names the bundle's daemon binary.
+  An installer's registration (nix-darwin's) stays the installer's.
+- B3 (installer LaunchAgents): =nix/darwin-module.nix:156-191= installs
+  =com.agent-harbor.daemon=, which runs
+  =/run/current-system/sw/bin/ah server start --no-access-point-loop --at-startup=
+  (=launchAgentAh=, line 113) with =AH_BIN= set to the same path. That starts
+  a daemon from the Nix profile. =nix/darwin-modules/ah-user-daemon.nix:160=
+  installs only the run-once =com.agent-harbor.activate-installed-version=
+  agent, which A covers. =nix/home-manager-module.nix= installs a systemd user
+  unit and no LaunchAgent. The fix is daemon-side, and no module changed: at
+  the first step of a fresh start, =exec_handover::startup= checks whether
+  the daemon is a non-bundle build on a Mac where the bundle is installed (the
+  same discovery as B2). If it is, the daemon execs the bundle's daemon binary
+  in place (=redirect_to_installed_bundle=, =bundle_redirect_target=) before
+  anything is bound: same pid, still launchd's job. A bundle binary never
+  redirects, nor does a retained copy standing in for one, and nothing execs
+  a known-bad build. With no bundle installed nothing changes. Tests:
+  =a_non_bundle_start_execs_the_installed_app_bundle_in_place_and_only_then=
+  (probe) and =the_bundle_redirect_goes_to_an_installed_bundle_only_when_it_may=
+  (lib).
+- Without the bundle: the registration names the Nix-store or
+  activation-store build and the daemon still starts through launchd (D6). A
+  desktop request or a grant prompt to such a daemon is refused with the new
+  code =app-bundle-required= (=ah_core::desktop_input::CODE_APP_BUNDLE_REQUIRED=),
+  whose message names the action (install the Agent Harbor app bundle).
+  =GrantSnapshot.app_bundle_required= carries it to =ah health=, which reports
+  one finding, =desktop.app-bundle-required=. This is an explicit, actionable
+  refusal; =daemon-not-eligible= stays removed.
+- Tests:
+  - ah-core =resident_autostart=:
+    =with_the_app_bundle_installed_a_registration_never_names_another_build=
+    and =without_the_app_bundle_the_registration_names_the_build_that_asks=.
+  - ah-server lib: =only_a_bundle_daemon_refuses_a_non_bundle_target=,
+    =a_bundle_daemon_is_kept_against_a_non_bundle_client_and_only_then=,
+    =a_client_of_a_non_bundle_build_keeps_the_app_bundle_daemon= (client) and
+    =launchds_job_of_a_non_bundle_build_is_refused_naming_the_app_bundle=.
+  - ah-cli: =without_the_app_bundle_launchd_starts_the_daemon_and_desktop_requests_name_the_bundle=
+    (=desktop_daemon_launchd_handover=; the other tests of that file now
+    register the test binary at an app bundle's daemon path),
+    =macos_activation_of_an_activation_store_build_hands_over_a_non_bundle_daemon=
+    (=daemon_exec_in_place=), and the health lib test
+    =a_daemon_without_the_app_bundle_is_one_finding_naming_the_app_bundle=.
+- Verification so far (m3, own target directory):
+  - =cargo check -p ah-core -p ah-server -p ah-cli --lib --bins --tests=:
+    exit 0.
+  - =ah-cli= run (=daemon_exec_in_place=, =desktop_daemon_launchd_handover=,
+    =daemon_deployed_version_activation=, the three hot-upgrade files and the
+    health lib test): 48 run, 39 passed, 9 failed. 5 of the 9 are the known
+    pre-existing failures (=m2_milestone_and_package_docs_track_nix_activation_contract=,
+    =e2e_hot_upgrade_old_runner_compatibility_window=,
+    =e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption= and the two
+    =daemon_live_upgrade_m2= displacement tests).
+  - The other 4 were test bugs, since fixed but not yet rerun. Three
+    =desktop_daemon_launchd_handover= tests ran the fake daemon from a copy at
+    a bundle path, which the unsigned build's peer attestation (path
+    equality) refuses; the fake daemon now runs from the test binary and
+    states the program it stands for through
+    =LaunchdIdentity::with_program=. In
+    =a_failed_build_left_by_a_fallback_never_serves_after_a_crash_or_at_startup=
+    the test compared =/tmp= paths with canonical =/private/tmp= identities.
+  - Passed in that run:
+    =macos_activation_of_an_activation_store_build_hands_over_a_non_bundle_daemon=,
+    =without_the_app_bundle_launchd_starts_the_daemon_and_desktop_requests_name_the_bundle=,
+    the health test, and the two activation tests the decision keeps
+    (=daemon_activate_installed_version_external_immutable_updates_current=,
+    =..._managed_updates_current_version=).
+  - Not run yet: the rerun of the 4 fixed tests, the B3 redirect tests, the
+    whole =ah-server= package, =ah-core= =resident_autostart=, the revert
+    checks and mutations (16 scripted, with RD and MD for B3; none applied),
+    clippy and prek.
+  - =scripts/check-darwin-user-activation.sh=: =check-darwin-user-activation:
+    ok=, exit 0. =just test-nix-home-manager-module= (the two
+    =tests/nix-home-manager-module= scripts): both ok, exit 0. The nix modules
+    are unchanged.
+  - Disk-gated runs of one test binary each (=test-rust-package-focused=,
+    2026-11-21 21:39-23:32, the chunk stopped below 30 GB free and rerun):
+    - =daemon_exec_in_place= 5/5 (exit 0), with
+      =a_failed_build_left_by_a_fallback_never_serves_after_a_crash_or_at_startup=
+      and =macos_activation_of_an_activation_store_build_hands_over_a_non_bundle_daemon=.
+      =a_daemon_build_that_fails_to_start_runs_the_previous_build_in_place=
+      failed once in the run stopped for disk: one control request in about
+      290,000 timed out (60 s) while the host was saturated. It passed in
+      the rerun.
+    - =desktop_daemon_launchd_handover= 6/6 (exit 0), including the three
+      fixed tests and
+      =without_the_app_bundle_launchd_starts_the_daemon_and_desktop_requests_name_the_bundle=.
+    - =daemon_deployed_version_activation= 18/19 (exit 100). The failure is
+      the known pre-existing
+      =m2_milestone_and_package_docs_track_nix_activation_contract=; the two
+      activation tests the decision keeps passed.
+    - =daemon_hot_upgrade_handover= 2/2 (exit 0).
+    - =daemon_hot_upgrade_m3= 5/7 (exit 100); the 2 failures are the known
+      pre-existing e2e tests.
+    - =daemon_live_upgrade_m2= 6/8 (exit 100); the 2 failures are the known
+      displacement tests (issue 2026-11-18).
+  - Completed 2026-11-22/23 (m3, target directory
+    =~/.cache/ah/cargo-target/aq7-wt=):
+    - Health lib test 1/1. =ah-core= =resident_autostart= 26/26.
+    - =ah-server= package: 363/376. One failure was in new code:
+      =a_new_build_that_dies_before_ready_is_restarted_once_into_the_previous_build=.
+      Its root causes:
+      - The test's KeepAlive supervisor kept the ended child's pid as
+        current until the next spawn, so =wait_ready= could accept the dead
+        process's PID file. The harness now clears it when the child exits.
+      - A real defect, seen while stress-testing. The first exec of a freshly
+        cloned previous build took longer than the exec state's 60 s
+        freshness on a loaded host. That image started as the retained
+        substitute without the state, and =mark_ready= left the record at
+        =fallen-back=, so the coordinator timed out. =mark_ready= now
+        records =fallback-serving= for that case. Regression test:
+        =a_retained_build_started_without_the_exec_state_records_the_fallback_serving=;
+        revert check R6 caught. The spec (in-place hand-over, step 6)
+        describes it, including the dropped listen queue in that case.
+      - The test's setup bounds were raised for slow first launches; the
+        assertions are unchanged.
+      After the fix the test passed 30/30 in a nextest stress run
+      (=--stress-count 30=).
+    - The other 12 ah-server failures are in =lifecycle_resync_gate=,
+      =lifecycle_resync_resume=, =federated_session_sync= and
+      =session_routing=:
+      - A quiet rerun on the worktree reproduced all 12.
+      - On a clean =origin/agents= worktree (=e18208f97c=), the resync gate
+        and resume tests pass 11/11. =federated_session_sync= fails 2 there
+        (1 on the worktree) and =session_routing= fails 4 (1 on the
+        worktree): failures in =origin/agents= itself.
+      - On a clean worktree of the AQ7 base =47e81b908b=, without the AQ7
+        changes, the resync tests fail 11/11. They are failures of that
+        base: a 14 s SQLite pool acquire in the test hub, which current
+        =origin/agents= no longer shows. The AQ7 change to =lifecycle.rs=
+        only acts on an adopted socket or an in-place exec.
+    - Revert checks and mutations, 17 in all (the 16 planned and R6), every one caught:
+      - R2, R2b, R3, M3, M4, M5, RB1, MB1, RB2, MB2, RN, MA, RD, MD, MN, RA, R6.
+      - M3 was first not caught: the swap test swapped the target on seeing
+        =exec-pending=, which raced the mutated early identity read. The
+        hold seam now writes =<hold>.entered=, and the test swaps only once
+        the daemon is inside the hold; M3 is then caught.
+      - M4's first revert failed: its replacement line also occurs in a unit
+        test. M4 stayed applied from 02:29 on 2026-11-22 until the tree was
+        restored from the backup. The variant script now restores the exact
+        saved file, and M5 was rerun on its own and caught.
+      - RA's first run failed on a 15 s =--version= timeout of a freshly
+        copied binary, not on the refusal. The test now warms the copied
+        binaries first; it passes unmutated (1/1) and RA is caught on the
+        refusal.
+    - All sources match the backups; no mutation is applied.
+    - Clippy =-D warnings= on all targets of =ah-background ah-cli ah-core
+      ah-ipc ah-rest-server ah-server ah-tui=: exit 0.
+    - prek on every changed and untracked file: every hook passed except
+      prettier, which reformatted two specs. prek on those two specs and on
+      this file afterwards: exit 0.
+  - Two further =ah-cli= runs were stopped by PID when free disk fell to
+    29 GB. The first (all of =ah-cli='s test binaries, started at 88 GB)
+    stopped before any test ran. The second (=test-rust-package-focused=,
+    limited to the six test targets and the health lib test, started at
+    83 GB) stopped after 14 of its 48 tests. The only failure among those 14
+    is the known pre-existing
+    =m2_milestone_and_package_docs_track_nix_activation_contract=; nextest
+    names only failures, so which tests passed is not recorded. The host's free disk stayed at
+    about 60 GB, then from 13:28 to 14:25 between 19 and 44 GB, below the
+    80 GB start threshold. An earlier attempt was
+    stopped by PID at 29 GB, while another checkout's jobs took the disk down
+    to 5 GB.
+
+NEEDS-LIVE runbook (m3, only after the AQ6 sign-in no longer needs its daemon:
+the first =ah desktop= hands that CLI-started daemon over):
+1. Build the app from this revision: =nix build .#agent-harbor-macos-app=, and
+   install =result/Applications/Agent Harbor.app= as
+   =/Applications/Agent Harbor.app= (or a Developer-ID-signed DMG of the same
+   revision). The grant target is that bundle, =dev.agentharbor.ah=; the daemon
+   executable is =/Applications/Agent Harbor.app/Contents/Resources/cli/ah=.
+   The Nix build is ad-hoc signed: the grant holds until the next rebuild only.
+2. In a tmux window, use that =ah= (PATH or =/usr/local/bin/ah= pointing at it).
+   Run =ah server autostart status=; the registration
+   (=~/Library/LaunchAgents/com.agent-harbor.daemon.plist=) must name the bundle
+   executable after the first =ah= command (it is rewritten in place).
+3. =ah desktop tree --json=. Expect exit 0, or =grant-missing= naming Agent
+   Harbor. Then =launchctl print gui/$(id -u)/com.agent-harbor.daemon= shows a
+   =pid= equal to the PID in =ah daemon status=.
+4. =ah health fix-accessibility= and =ah health fix-screen-recording=: one
+   prompt each, listing "Agent Harbor"; switch it on in System Settings. No
+   grant to iTerm, Terminal or tmux.
+5. In tmux: =ah desktop click <x> <y>= on a test window and =ah desktop tree=:
+   exit 0, the click lands, the daemon's =ah_audit= line names the verb.
+6. M7: =launchctl procinfo <daemon pid>= (needs sudo, so the operator runs it)
+   shows the responsible process; settled if it is the daemon itself, and step
+   5 passing without any terminal grant settles it in practice. If step 5 fails
+   with the grant given, record M7 as failed: the spec's fallback (a separate
+   launchd helper of the same bundle) applies.
+7. Hand-over live: start a daemon as a CLI child of an older build (or
+   =ah daemon serve --daemon-child= from a shell), then =ah desktop tree=: the PID
+   changes to launchd's job and the old daemon exits.
+8. Sandbox: from an agent session (=ah agent start= with the macOS sandbox) run
+   =ah desktop tree --json=: it succeeds through the daemon, and the agent's
+   process runs no =launchctl= (the daemon's log shows the hand-over if one was
+   needed).
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
