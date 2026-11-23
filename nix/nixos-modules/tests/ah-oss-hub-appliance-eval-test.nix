@@ -27,7 +27,31 @@
 #   6. the firewall opens 22/tcp, 80/tcp, 443/tcp and 9443/udp and nothing
 #      else, sshd refuses passwords, and the boot loader is systemd-boot;
 #   7. the public address the launcher writes to /etc/ah/hub-tls.env reaches
-#      the hub as its executor gateway URL.
+#      the hub as its executor gateway URL;
+#   8. the first-boot access and payload settings the boot test proves on a
+#      booted system (nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix):
+#      no root login, the `admin` account, the payload consumer, a dormant
+#      enrollment daemon, the discovery unit ordered after cloud-init's config
+#      stage and cloud-init leaving the ssh host keys alone;
+#   9. the appliance polish found by the first boot check (milestone M6): the
+#      EC2 udev rules (`amazon-ec2-utils`, which name an NVMe volume `/dev/sdf`
+#      on AWS Nitro), `cloud-init` on the system PATH, the ESP mounted without
+#      world access (`umask=0077`) and the payload consumer told not to start
+#      the enrollment daemon (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`);
+#  10. the provider disk formats (nix/image-formats.nix, milestone M6): for
+#      both architectures `packages.<system>` carries the AWS raw disk, the
+#      Azure fixed VHD, the GCE tarball, the OCI qcow2, the Hetzner raw.xz and
+#      the release directory, each named `ah-oss-hub-<x86_64|arm64>.<ext>`
+#      (the names publish-images.sh prints); their derivations are evaluated
+#      only (aarch64-linux is never built on an x86_64 host). Their conversions
+#      are run by checks.ah-oss-hub-image-formats-test.
+#  11. runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection
+#      of TLS Mode and Database, stage 2): the appliance turns
+#      `services.agent-harbor.fleet-hub.runtimeSelection.enable` on, so the
+#      selection oneshot exists and the hub, the first-boot token, nginx, the
+#      payload consumer and the gateway-environment unit require it and start
+#      after it; the PostgreSQL-profile configuration (retired by a later stage)
+#      keeps the build-time path and has no selection unit.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -45,6 +69,8 @@
   pkgs ? import <nixpkgs> { },
   # The flake's nixosConfigurations (attribute name -> nixosSystem).
   configurations ? { },
+  # The flake's `packages` (system -> attribute name -> derivation).
+  packages ? { },
 }:
 
 let
@@ -62,6 +88,58 @@ let
     profile: system: "ah-oss-hub-${lib.optionalString (profile != "sqlite") "${profile}-"}${system}";
 
   check = name: ok: lib.optional (!ok) name;
+
+  imageFormats = import ../../image-formats.nix { inherit lib pkgs; };
+
+  # -- 10: package attribute -> provider (the release directory is checked
+  # separately).
+  formatPackages = {
+    ah-oss-hub-image-aws = "aws";
+    ah-oss-hub-image-azure = "azure";
+    ah-oss-hub-image-gce = "gce";
+    ah-oss-hub-image-oci = "oci";
+    ah-oss-hub-image-hetzner = "hetzner";
+  };
+  # The published file name each provider's file must have, spelled out here
+  # (not computed by image-formats.nix) so that a rename there is noticed.
+  expectedFiles = {
+    x86_64-linux = {
+      aws = "ah-oss-hub-x86_64.raw";
+      azure = "ah-oss-hub-x86_64.vhd";
+      gce = "ah-oss-hub-x86_64.tar.gz";
+      oci = "ah-oss-hub-x86_64.qcow2";
+      hetzner = "ah-oss-hub-x86_64.raw.xz";
+    };
+    aarch64-linux = {
+      aws = "ah-oss-hub-arm64.raw";
+      azure = "ah-oss-hub-arm64.vhd";
+      gce = "ah-oss-hub-arm64.tar.gz";
+      oci = "ah-oss-hub-arm64.qcow2";
+      hetzner = "ah-oss-hub-arm64.raw.xz";
+    };
+  };
+
+  perSystemFormats =
+    system:
+    let
+      pk = packages.${system} or { };
+      p = msg: "${system}: ${msg}";
+    in
+    check (p "the packages of the system do not exist") (packages ? ${system})
+    ++ check (p "ah-oss-hub-image (the qcow2 every format derives from) is missing") (
+      pk ? ah-oss-hub-image
+    )
+    ++ check (p "ah-oss-hub-images-release is missing") (pk ? ah-oss-hub-images-release)
+    ++ lib.concatMap (
+      attr:
+      let
+        provider = formatPackages.${attr};
+      in
+      check (p "${attr} is missing") (pk ? ${attr})
+      ++ check (p "${attr}: the published file name is not ${expectedFiles.${system}.${provider}}") (
+        imageFormats.fileName system provider == expectedFiles.${system}.${provider}
+      )
+    ) (lib.attrNames formatPackages);
 
   perConfiguration =
     profile: system:
@@ -168,6 +246,94 @@ let
       ++ check (p "sshd allows passwords") (
         config.services.openssh.enable && config.services.openssh.settings.PasswordAuthentication == false
       )
+      # -- 8: first-boot access and payload (milestone M6, "Known limits of the
+      # image"): the break-glass account, no root login, the payload consumer,
+      # and the dormant enrollment daemon the import of its module must leave
+      # dormant.
+      ++ check (p "sshd permits root login") (config.services.openssh.settings.PermitRootLogin == "no")
+      ++ check (p "the admin account is not a key-only wheel user with passwordless sudo") (
+        config.users.users.admin.isNormalUser
+        && config.users.users.admin.hashedPassword == "!"
+        && lib.elem "wheel" config.users.users.admin.extraGroups
+        && !config.security.sudo.wheelNeedsPassword
+      )
+      ++
+        check (p "the payload consumer ah-bootstrap-from-carrier is missing or does not require the mount")
+          (
+            services ? ah-bootstrap-from-carrier
+            && mountsData services.ah-bootstrap-from-carrier
+            && lib.elem "ah-fleet-hub.service" services.ah-bootstrap-from-carrier.before
+          )
+      ++ check (p "the enrollment daemon is not dormant (imported only for its account)") (
+        !config.services.agent-harbor.enrollment-daemon.enable
+        && (services.ah-enrollment-daemon.wantedBy or [ ]) == [ ]
+        && (services.ah-enrollment-daemon.unitConfig.RefuseManualStart or false) == true
+        && config.users.users ? ah-enroll
+      )
+      ++ check (p "the discovery unit does not wait for the config stage (disk_setup)") (
+        lib.elem "cloud-config.service" services.ah-hub-volume-mount.after
+      )
+      ++ check (p "cloud-init regenerates the ssh host keys") (
+        config.services.cloud-init.settings.ssh_deletekeys == false
+        && config.services.cloud-init.settings.ssh_genkeytypes == [ ]
+      )
+      # -- 9: appliance polish. The udev rules are what makes `/dev/sdf` exist on
+      # a Nitro instance (the volume is `/dev/nvme1n1` to the kernel); only a
+      # real instance proves the symlink, here the rules' presence is pinned.
+      ++ check (p "the EC2 udev rules (amazon-ec2-utils) are not installed") (
+        lib.any (pkg: (pkg.pname or "") == "amazon-ec2-utils") config.services.udev.packages
+      )
+      ++ check (p "cloud-init is not on the system PATH") (
+        lib.any (pkg: (pkg.pname or "") == "cloud-init") config.environment.systemPackages
+      )
+      ++ check (p "/boot (the ESP) is not mounted umask=0077") (
+        lib.elem "umask=0077" (config.fileSystems."/boot".options or [ ])
+      )
+      ++ check (p "the payload consumer does not skip the enrollment daemon trigger") (
+        (services.ah-bootstrap-from-carrier.environment.AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER or "") == "1"
+      )
+      # -- 11: runtime selection
+      ++ check (p "runtime selection is ${if pg then "on" else "off"}") (
+        hubCfg.runtimeSelection.enable == !pg
+      )
+      ++ check (p "the selection unit ${if pg then "exists" else "is missing"}") (
+        (services ? ah-hub-selection) == !pg
+      )
+      ++ lib.optionals (!pg) (
+        let
+          sel = "ah-hub-selection.service";
+          follows = unit: lib.elem sel (unit.requires or [ ]) && lib.elem sel (unit.after or [ ]);
+        in
+        lib.concatMap
+          (unit: check (p "${unit} does not require and follow the selection") (follows services.${unit}))
+          [
+            "ah-fleet-hub"
+            "ah-hub-first-boot"
+            "ah-hub-tls-internal"
+            "ah-hub-sqlite-backup"
+            "nginx"
+            "ah-bootstrap-from-carrier"
+            "ah-enrollment-daemon"
+            "ah-hub-gateway-env"
+          ]
+        ++ check (p "the selection does not run after the volume mount and the config stage") (
+          lib.all (u: lib.elem u services.ah-hub-selection.after) [
+            "ah-hub-volume-mount.service"
+            "cloud-init.service"
+            "cloud-config.service"
+          ]
+        )
+        ++ check (p "the hub does not read the selection's environment file") (
+          lib.elem "-/run/ah-hub/selection/hub.env" (
+            services.ah-fleet-hub.serviceConfig.EnvironmentFile or [ ]
+          )
+        )
+        ++ check (p "nginx is not conditional on the internal-ca marker") (
+          lib.elem "/run/ah-hub/selection/tls-internal-ca" (
+            lib.toList (services.nginx.unitConfig.ConditionPathExists or [ ])
+          )
+        )
+      )
       # -- 7: the public address reaches the hub
       ++ check (p "the hub does not read the generated gateway environment") (
         lib.elem "-/run/ah-hub-gateway/gateway.env" (
@@ -178,9 +344,9 @@ let
         hubCfg.gatewayUrl == "https://127.0.0.1:9443"
       );
 
-  evalProblems = lib.concatMap (
-    system: lib.concatMap (profile: perConfiguration profile system) profiles
-  ) systems;
+  evalProblems =
+    lib.concatMap (system: lib.concatMap (profile: perConfiguration profile system) profiles) systems
+    ++ lib.concatMap perSystemFormats systems;
 in
 pkgs.runCommand "ah-oss-hub-appliance-eval-test"
   {

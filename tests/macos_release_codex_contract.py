@@ -7,8 +7,8 @@
 Release dry run 44565465437 lost its macOS job to GitHub's default 360-minute
 limit while it built `codex-0.128.0` (nixpkgs' `pkgs.codex`) from source: that
 derivation is not on cache.nixos.org, release jobs cannot push to Attic, and
-the build took one to more than three hours
-(issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+the build took one to more than three hours (resolved issue, in git history:
+issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
 The operator decided (C1 (a), Zahary Karadjov, 2026-11-20) that the bundle
 takes upstream's prebuilt codex at 0.154.0, today's `codex-default`, through
 `mkCodexVersionEntry` (nix/package-sets/tools.nix), and that `build-macos`
@@ -32,7 +32,8 @@ This contract checks:
    `--static-only` skips this part, for hosts without Nix.
 
 It also checks that the files the bundle ships run without Nix
-(issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
+(resolved issue, in git history:
+issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
 In the Nix package `bin/codex` is a `makeBinaryWrapper` wrapper that execs an
 absolute /nix/store path, and codex >= 0.143.0 needs `codex-code-mode-host`
 beside its real executable:
@@ -111,6 +112,19 @@ def static_violations(workflow: dict, packages_nix: str) -> list[str]:
         found.append(
             f"{JOB}: timeout-minutes must be an integer of at least {MIN_TIMEOUT_MINUTES}, is {timeout!r}"
         )
+    setup_nix = [
+        step
+        for step in job.get("steps") or []
+        if "setup-nix" in str(step.get("uses", ""))
+    ]
+    if not setup_nix:
+        found.append(f"{JOB}: no setup-nix step")
+    elif (setup_nix[0].get("with") or {}).get("nix-github-token") != "${{ steps.submodule-token.outputs.token }}":
+        found.append(
+            f"{JOB}: Setup Nix must pass `nix-github-token: ${{{{ steps.submodule-token.outputs.token }}}}`; "
+            "without it Nix fetches the private platform input anonymously and gets a 404 "
+            "whenever the pin is not already in the runner's store"
+        )
     paths = ai_coding_agents_paths(packages_nix)
     if paths is None:
         found.append("nix/packages.nix: no `ai-coding-agents = pkgs.symlinkJoin { ... paths = [ ... ]; }`")
@@ -131,6 +145,11 @@ def static_mutations(workflow: dict, packages_nix: str):
     default = copy.deepcopy(workflow)
     default["jobs"][JOB]["timeout-minutes"] = 360
     yield f"{JOB} at GitHub's default 360 minutes", default, packages_nix
+    anonymous = copy.deepcopy(workflow)
+    for step in anonymous["jobs"][JOB].get("steps") or []:
+        if "setup-nix" in str(step.get("uses", "")):
+            (step.get("with") or {}).pop("nix-github-token", None)
+    yield f"{JOB} Setup Nix without nix-github-token", anonymous, packages_nix
     reverted = re.sub(
         r"(ai-coding-agents = pkgs\.symlinkJoin \{.*?paths = \[\s*)\S*codex-default-package",
         r"\1pkgs.codex",
@@ -203,7 +222,7 @@ def staged_violations(target: Path, store_dir: str = "/nix/store") -> list[str]:
         if not path.is_file():
             continue
         data = path.read_bytes()
-        if f"{store_dir}/".encode() in data:
+        if re.search(re.escape(store_dir).encode() + rb"/[0-9a-df-np-sv-z]{32}-", data):
             found.append(f"staged {name} contains a {store_dir} path, so it cannot run without Nix")
         if is_nix_wrapper(data):
             found.append(f"staged {name} is a Nix wrapper, not the executable it wraps")
@@ -233,7 +252,13 @@ def make_fixture(root: Path, store: Path) -> Path:
     (pkg / "bin").mkdir(parents=True)
     (out / "bin").mkdir(parents=True)
     real = pkg / "bin" / ".codex-wrapped"
-    real.write_bytes(b"\x7fELF upstream codex, no store path")
+    # Upstream's release binary has no store path, but its read-only data holds the
+    # literal `/nix/store` right before `/mnt/c/Windows/System32` and other path
+    # literals, so the bytes `<store>/mnt/c/...` occur by adjacency. Modelled here
+    # so the check is held to the real shape: no hash, no store path.
+    real.write_bytes(
+        b"\x7fELF upstream codex, no store path\0" + str(store).encode() + b"/mnt/c/Windows/System32/opt/homebrew/bin\0"
+    )
     (pkg / "bin" / "codex").write_bytes(
         b"\x7fELF makeCWrapper '" + str(real).encode() + b"' --prefix PATH : " + str(store).encode() + b"/rg/bin\0"
     )
@@ -265,6 +290,10 @@ def fixture_violations() -> list[str]:
     def without_code_mode_host(out: Path) -> None:
         (out / "bin" / "codex-code-mode-host").unlink()
 
+    def codex_embedding_a_store_path(out: Path) -> None:
+        pkg = Path(os.readlink(out / "bin" / ".codex-wrapped")).parent.parent
+        (out / "bin" / ".codex-wrapped").write_bytes(b"\x7fELF execv " + str(pkg).encode() + b"/bin/helper\0")
+
     def wrapped_codex_acp(out: Path) -> None:
         (out / "bin" / "codex-acp").unlink()
         (out / "bin" / "codex-acp").write_bytes(b"\x7fELF makeCWrapper '/nix/store/x-codex-acp/bin/.codex-acp-wrapped'")
@@ -272,6 +301,7 @@ def fixture_violations() -> list[str]:
     for name, mutate in (
         ("only the wrapper bin/codex available", without_real_codex),
         ("no codex-code-mode-host", without_code_mode_host),
+        ("a codex embedding a hashed store path", codex_embedding_a_store_path),
         ("a wrapped codex-acp with no .codex-acp-wrapped", wrapped_codex_acp),
     ):
         with tempfile.TemporaryDirectory() as tmp:

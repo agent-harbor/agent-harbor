@@ -11,10 +11,11 @@
 //! at `<root>/<org>/<remote id>.git`, under directories of mode `0700`.
 //!
 //! The Reprobuild clone-cache location (the user's existing pool, with the
-//! fetcher's refs under `refs/agent-harbor/rsf/<fetcher-id>`, the pool's lock
-//! and none of its maintenance) is RSF-M1 stage 3: it implements the same
-//! trait, answers [`MirrorKind::ReprobuildPool`], and returns
-//! [`LockOutcome::Deferred`] when Reprobuild holds the pool.
+//! fetcher's refs under `refs/agent-harbor/rsf/<fetcher-id>/<org>`, the
+//! pool's lock and none of its maintenance) is
+//! [`crate::reprobuild::ReprobuildClones`]: it implements the same trait,
+//! answers [`MirrorKind::ReprobuildPool`] for a remote it found a pool for,
+//! and returns [`LockOutcome::Deferred`] when Reprobuild holds the pool.
 //!
 //! # A daemon-owned mirror
 //!
@@ -39,7 +40,8 @@
 //!   rewritten whole whenever the checkouts' values change.
 //! * **No automatic maintenance.** `gc.auto=0`, `maintenance.auto=false`; the
 //!   fetcher runs `git maintenance run --task=gc` itself at most daily
-//!   ([`DaemonMirrors::maintain_if_due`]), under the mirror's lock.
+//!   ([`DaemonMirrors::maintain_if_due`]), under the mirror's lock, without
+//!   a reachability bitmap (`repack.writeBitmaps=false`).
 //! * **Retention.** A mirror whose remote has not been fetched for
 //!   `mirror-retention` is deleted ([`DaemonMirrors::retire_unused`]): it is
 //!   a cache, and deleting it costs a re-fetch.
@@ -98,6 +100,14 @@ pub struct MirrorLock {
     _file: File,
 }
 
+impl MirrorLock {
+    /// A lock held by keeping `file` open (and, where the primitive needs
+    /// it, locked).
+    pub(crate) fn holding(file: File) -> Self {
+        Self { _file: file }
+    }
+}
+
 /// Whether a round may write the mirror now.
 #[derive(Debug)]
 pub enum LockOutcome {
@@ -114,11 +124,34 @@ pub type TransportSettings = Vec<(String, String)>;
 
 /// Where a remote's mirror is, and how a round prepares, locks, fetches and
 /// maintains it (module documentation). Implementations are the daemon-owned
-/// mirrors ([`DaemonMirrors`]) and, from RSF-M1 stage 3, the Reprobuild clone
-/// cache.
+/// mirrors ([`DaemonMirrors`]) and the Reprobuild clone cache
+/// ([`crate::reprobuild::ReprobuildClones`]).
 pub trait MirrorLocation: Send + Sync + std::fmt::Debug {
-    /// The mirror for `(org_id, remote_id)`.
+    /// The mirror for `(org_id, remote_id)` as last selected
+    /// ([`Self::select`]), for callers that know only the identifiers.
     fn mirror_for(&self, org_id: &str, remote_id: &str) -> anyhow::Result<Mirror>;
+
+    /// Choose the mirror of `remote` now (at every round, so a location that
+    /// depends on what exists — a Reprobuild pool — follows it). Reads only;
+    /// `git` is the fetcher's local runner. By default
+    /// [`Self::mirror_for`].
+    fn select(
+        &self,
+        git: &GitRunner,
+        remote: &crate::fetcher::RemoteSpec,
+    ) -> anyhow::Result<Mirror> {
+        let _ = git;
+        self.mirror_for(&remote.org_id, &remote.remote_id)
+    }
+
+    /// Other mirrors of the remote that may hold commits it keeps (the
+    /// daemon-owned mirror a pool replaced, or the pool a daemon-owned mirror
+    /// replaced), from which a commit `current` lacks is copied. None by
+    /// default.
+    fn keep_sources(&self, org_id: &str, remote_id: &str, current: &Mirror) -> Vec<Mirror> {
+        let _ = (org_id, remote_id, current);
+        Vec::new()
+    }
 
     /// Take the mirror's write lock, waiting at most `wait`.
     fn lock(&self, mirror: &Mirror, wait: Duration) -> anyhow::Result<LockOutcome>;
@@ -148,8 +181,10 @@ pub trait MirrorLocation: Send + Sync + std::fmt::Debug {
     /// Retire what the location holds for `org_id`'s remotes that are not in
     /// `keep` and were last used longer than `retention` ago, and answer
     /// their identifiers (§ "Daemon-owned mirrors", `mirror-retention`).
+    /// `git` is the fetcher's local runner.
     fn retire_unused(
         &self,
+        git: &GitRunner,
         org_id: &str,
         keep: &BTreeSet<String>,
         retention: Duration,
@@ -175,7 +210,7 @@ pub struct DaemonMirrors {
 }
 
 /// Seconds since the Unix epoch, now.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -192,7 +227,7 @@ pub fn write_stamp(path: &Path, seconds: u64) -> anyhow::Result<()> {
 
 /// Create `dir` and its missing parents, private to the user (`0700`) on
 /// Unix: mirrors hold the user's repositories (§ "Privacy").
-fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -285,9 +320,22 @@ impl DaemonMirrors {
         if !due {
             return Ok(false);
         }
+        // No reachability bitmap: nobody clones from a mirror, and in a
+        // blob-less mirror a commit kept from a checkout (outside the
+        // promisor packs) has promisor parents, so the non-promisor pack has
+        // no full closure and writing its bitmap fails the whole repack
+        // (measured on Git 2.54.0;
+        // https://git-scm.com/docs/git-config#Documentation/git-config.txt-repackwriteBitmaps).
         git.text(
             Some(&mirror.path),
-            &["maintenance", "run", "--task=gc", "--quiet"],
+            &[
+                "-c",
+                "repack.writeBitmaps=false",
+                "maintenance",
+                "run",
+                "--task=gc",
+                "--quiet",
+            ],
         )?;
         write_stamp(&stamp, unix_now())?;
         Ok(true)
@@ -475,6 +523,7 @@ impl MirrorLocation for DaemonMirrors {
     /// running) is skipped.
     fn retire_unused(
         &self,
+        _git: &GitRunner,
         org_id: &str,
         keep: &BTreeSet<String>,
         retention: Duration,

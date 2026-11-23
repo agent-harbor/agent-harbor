@@ -501,10 +501,10 @@ describe('the context popup usage rows (SVSB-AREQ3, § Context breakdown)', () =
     expect(popup.model).toBe('Opus 5.5');
     expect(popup.modelId).toBe('claude-opus-5-5');
     expect(popup.tokens).toEqual([
-      { label: 'Cached', value: '30,000' },
-      { label: 'Written', value: '2,000' },
-      { label: 'Uncached', value: '300' },
-      { label: 'Output', value: '1,100' },
+      { label: 'Cached', value: '30,000 (90%)' },
+      { label: 'Written', value: '2,000 (6%)' },
+      { label: 'Uncached', value: '300 (1%)' },
+      { label: 'Output', value: '1,100 (3%)' },
     ]);
     expect(popup.compactions).toEqual([{ label: '#1', value: '1% → 3%' }]);
     expect(popup.notes).toEqual([]);

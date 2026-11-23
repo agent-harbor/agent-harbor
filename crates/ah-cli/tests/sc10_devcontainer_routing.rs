@@ -91,6 +91,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
         runtime_env: std::collections::BTreeMap::new(),
         session_id: None,
         session_deadline_unix: None,
+        fs_snapshots: None,
     }
 }
 

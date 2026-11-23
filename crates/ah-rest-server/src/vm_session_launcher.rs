@@ -116,6 +116,13 @@ pub struct VmLaunchSpec {
     /// never outlives it, and a launcher that keeps a lease records it as the
     /// lease's `expires_at`, which the reaper enforces.
     pub session_deadline_unix: Option<i64>,
+    /// The launch's requested snapshot provider, as the request named it
+    /// (`auto`, `disable`, a provider name, or `None`). A devcontainer
+    /// launcher passes a named provider to the container as
+    /// `AH_FS_SNAPSHOTS` and grants FUSE privileges only to a named
+    /// `agentharborfs-fuse` (`specs/Nix-Devcontainer/Devcontainer-Design.md`
+    /// § Requirements on a devcontainer definition, items 3 and 7).
+    pub fs_snapshots: Option<String>,
 }
 
 /// Pluggable hook the [`crate::handlers::vm_sessions::launch`] handler

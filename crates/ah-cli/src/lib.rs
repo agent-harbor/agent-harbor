@@ -63,6 +63,7 @@ pub mod connect_retry;
 pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
+pub mod dashboard_lease;
 pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;

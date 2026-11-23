@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-06
-  :observed_in: agent-harbor-cli 0.6.16 session shim =/nix/store/n6g2v3l3dgaczryyyxaii21vrymbg5wx-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so= (fleet host nixos-ci-bare-002, a session launched by =ai --ah-lite claude=); .NET SDK 8.0.420 from codetracer-native-recorder's dev shell (=/nix/store/yrz964ph6smaz22370jn0h25vm7dkd16-dotnet-sdk-8.0.420=)
+  :observed_in: agent-harbor-cli 0.6.16 session shim =/nix/store/n6g2v3l3dgaczryyyxaii21vrymbg5wx-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so= (fleet host nixos-ci-bare-002, a session launched by =ai --ah-lite claude=); .NET SDK 8.0.420 from a native-code recorder's dev shell (=/nix/store/yrz964ph6smaz22370jn0h25vm7dkd16-dotnet-sdk-8.0.420=)
   :area: crates/ah-command-trace-shim (the LD_PRELOAD shim); affects every =dotnet= SDK command an agent runs, and so CodeTracer's .NET recording tests
   :owner: agent-harbor (command-trace shim)
   :END:
@@ -34,8 +34,7 @@
 
 * Why it matters
 
-  codetracer-native-recorder's CoreCLR gates (=test_clr_profiler_jit_atomic_gate_linux=
-  and the other =tests/dotnet-poc= rows) publish their fixture with =dotnet
+  A native-code recorder's CoreCLR tests publish their fixture with =dotnet
   publish= under a 240 s bound. In a session they report
   =SKIP-LOUD: host-prerequisite blocker: dotnet_publish_failed= ("a restore
   stalled on the network is the usual cause"), which points at NuGet and the
@@ -65,12 +64,11 @@
 
   On the Linux workstation, in a session whose shim is
   =/nix/store/z871a4d06pqjyvcla3nwz5air4n60xdv-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
-  the codetracer-ci dev shell's SDK
+  another project's dev shell SDK
   (=/nix/store/iq5zqkczc60a060kphy4dd0anhwbwv74-dotnet-sdk-wrapped-9.0.310=) hung the same way:
   =dotnet --version= and the Monolith's =dotnet build= sat at 0 s of CPU in futex waits
   (three threads, two of them =dotnet-ust=) and ignored SIGTERM. It made
-  codetracer-observability-e2e's =homeostate.sh up= time out after 1200 s in
-  =t_l0_stack_ah_server_serves_a_relaunch_after_a_restart=.
+  an external end-to-end test's stack start-up time out after 1200 s.
 
   | how =dotnet --version= was started                                   | result            |
   |---------------------------------------------------------------------+-------------------|
@@ -90,12 +88,11 @@
 
   Not explained: the same shim and SDK store paths built the Monolith in the same
   gate on 2026-11-13 at 22:27, from an earlier session of the same =ah= binary, and
-  the Homeostate test assembly ran 200 tests under it that night. /dev/shm was
+  that test assembly ran 200 tests under it that night. /dev/shm was
   not full and no =lttng-sessiond= ran either day. So the hang is
   state-dependent, not every start. A stack was not taken: =ptrace_scope= is 1.
 
-  Recorded by HS-M4 unit U4's review round 12 (codetracer-pm
-  =milestones/Self-Healing-Pipeline.milestones.org=). The workaround a
+  Recorded during a review of an unrelated change. The workaround a
   session can use is =DOTNET_LTTng=0=; the gate itself needs nothing.
 
 * Related

@@ -17,12 +17,15 @@
 //!   end of its stream), its disconnect marker, and a second aggregator over
 //!   the same recordings and database standing in for the restarted daemon;
 //! - the REST server's ACP bridge, spawning a real child process that speaks
-//!   ACP over stdio.
+//!   ACP over stdio, and the events it writes to a real in-memory REST
+//!   session store, folded by the inbox's own `WaitFold`.
 //!
 //! Not real, and why: the ACP agent is a POSIX shell script that answers
 //! `initialize`, `session/new` and `session/prompt` with fixed JSON-RPC
-//! responses. What is under test is the bridge's classification of how the
-//! agent ended, not an agent's behaviour, and a third-party ACP agent would
+//! responses, and in one mode then waits for its next prompt as an ACP agent
+//! does, in another exits 3 after its turn. What is under test is the
+//! bridge's classification of how the agent ended, not an agent's behaviour,
+//! and a third-party ACP agent would
 //! need an LLM endpoint to reach its turn end. The recorder is not run as a
 //! process: the test writes the frames a recorder writes to the daemon's
 //! real socket.
@@ -56,7 +59,10 @@ use ah_recovery_capability::{
 };
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::acp_bridge::{AcpAgentSpawnConfig, AcpBridge, AcpSupervision};
-use ah_rest_server::models::{InMemorySessionStore, SessionStore as RestSessionStore};
+use ah_rest_server::inbox::WaitFold;
+use ah_rest_server::models::{
+    InMemorySessionStore, SessionEventObserver, SessionStore as RestSessionStore,
+};
 use ah_server::recorder::RecordingAggregator;
 use tokio::io::AsyncWriteExt;
 
@@ -213,8 +219,12 @@ fn admission(session_id: &str, capability_revision: &str) -> NewSessionObligatio
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture-1".to_string(),
         capability_revision: capability_revision.to_string(),
+        // The identities the proofs below name: `commit_terminal` refuses a
+        // proof that names no identity the obligation recorded (SS-14).
         native_identities: NativeSessionIdentities {
             native_session_id: Some(format!("native:{session_id}")),
+            acp_session_id: Some(format!("acp:{session_id}")),
+            provider_job_id: Some(format!("job:{session_id}")),
             ..Default::default()
         },
         launch_capsule: RedactedLaunchCapsule {
@@ -417,7 +427,9 @@ async fn drive_recorder(
 
 /// The script of a minimal ACP agent: it answers `initialize`,
 /// `session/new` and `session/prompt`, then exits 0. In mode `stop` it ends
-/// the prompt turn with `stopReason: end_turn` first; in mode `exit` it
+/// the prompt turn with `stopReason: end_turn` first; in mode `wait` it ends
+/// the turn and then waits for its next prompt until stdin closes; in mode
+/// `crash` it ends the turn and then exits 3 unasked; in mode `exit` it
 /// exits without answering the prompt.
 const ACP_AGENT_SCRIPT: &str = r#"
 read -r line
@@ -425,11 +437,72 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapab
 read -r line
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agent-session-1"}}'
 read -r line
-if [ "$1" = stop ]; then
+if [ "$1" = stop ] || [ "$1" = wait ] || [ "$1" = crash ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+fi
+if [ "$1" = wait ]; then
+  # An ACP agent waits for its next prompt after a turn: read until the
+  # bridge closes stdin, or until the bridge stops the process.
+  while read -r line; do :; done
+fi
+if [ "$1" = crash ]; then
+  exit 3
 fi
 exit 0
 "#;
+
+/// Every event the bridge writes to the store, in order.
+#[derive(Default)]
+struct RecordedEvents(std::sync::Mutex<Vec<SessionEvent>>);
+
+impl SessionEventObserver for RecordedEvents {
+    fn observe(&self, _session_id: &str, event: &SessionEvent) {
+        self.0.lock().expect("recorded events").push(event.clone());
+    }
+}
+
+impl RecordedEvents {
+    fn snapshot(&self) -> Vec<SessionEvent> {
+        self.0.lock().expect("recorded events").clone()
+    }
+
+    fn statuses(&self) -> Vec<SessionStatus> {
+        self.snapshot()
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the bridge parked the session on a turn end: the legacy park
+    /// and its `TurnEnded` kind (`SessionEvent::awaiting_input_pair`).
+    fn parked_on_turn_end(&self) -> bool {
+        let events = self.snapshot();
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SessionAwaitingInput(_)))
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::SessionAwaitingInputKind(kind)
+                        if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded
+                )
+            })
+    }
+}
+
+/// The ACP session run by [`run_acp_agent`]: how its execution ended and
+/// what the bridge wrote for it.
+struct AcpRun {
+    end: ah_rest_server::acp_bridge::AcpExecutionEnd,
+    events: Arc<RecordedEvents>,
+    /// The bridge's state while the agent waited after its turn (`wait`
+    /// mode only): whether the execution end was published, and the
+    /// statuses written by then.
+    while_waiting: Option<(bool, Vec<SessionStatus>)>,
+}
 
 async fn run_acp_agent(
     script: &Path,
@@ -437,8 +510,13 @@ async fn run_acp_agent(
     session_id: &str,
     mode: &str,
     supervision: Option<AcpSupervision>,
-) -> ah_rest_server::acp_bridge::AcpExecutionEnd {
+) -> AcpRun {
     let store: Arc<dyn RestSessionStore> = Arc::new(InMemorySessionStore::new());
+    let events = Arc::new(RecordedEvents::default());
+    assert!(
+        store.add_event_observer(events.clone()),
+        "the store takes observers"
+    );
     let bridge = AcpBridge::new(store);
     let handle = bridge
         .spawn_agent(AcpAgentSpawnConfig {
@@ -454,10 +532,34 @@ async fn run_acp_agent(
         })
         .await
         .expect("spawn the ACP agent");
-    tokio::time::timeout(Duration::from_secs(30), handle.execution_end())
+    let mut while_waiting = None;
+    if mode == "wait" {
+        // The turn ends, and the agent keeps waiting for its next prompt.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !events.parked_on_turn_end() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Give a bridge that would still end the execution on the turn end
+        // the time to do so. A bridge that leaves its IO loop on the turn
+        // end gives the still-running agent 5 s to exit before it kills it
+        // and publishes the end, so the window must be longer than that:
+        // with 1.5 s, the mutant that breaks out of the loop on a turn end
+        // went unseen (2026-11-21).
+        let published = tokio::time::timeout(Duration::from_secs(7), handle.execution_end())
+            .await
+            .is_ok();
+        while_waiting = Some((published, events.statuses()));
+        handle.kill().await.expect("stop the waiting ACP agent");
+    }
+    let end = tokio::time::timeout(Duration::from_secs(30), handle.execution_end())
         .await
         .expect("the ACP execution ends within 30 s")
-        .expect("the bridge classified the execution's end")
+        .expect("the bridge classified the execution's end");
+    AcpRun {
+        end,
+        events,
+        while_waiting,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -808,16 +910,74 @@ async fn test_session_supervision_completion_requires_proof() {
     );
 
     // ---------------------------------------------------------------------
-    // 4. The ACP bridge: a turn end and exit 0 publish the session's
-    //    `completed` status as before, but never close a supervised
-    //    obligation; the ACP entry's protocol proof does (part 1).
+    // 4. The ACP bridge: a turn end is a wait for the operator (SS-11): it
+    //    parks the session and publishes no status; an exit 0 publishes
+    //    `completed` as before; neither closes a supervised obligation; the
+    //    ACP entry's protocol proof does (part 1).
     // ---------------------------------------------------------------------
     let script = tmp.path().join("acp-agent.sh");
     std::fs::write(&script, ACP_AGENT_SCRIPT).expect("write the ACP agent script");
     let acp_supervision = AcpSupervision {
         capability_revision: acp.revision_id(),
     };
-    let stopped = run_acp_agent(
+    let waited = run_acp_agent(
+        &script,
+        tmp.path(),
+        "acp-supervised-wait",
+        "wait",
+        Some(acp_supervision.clone()),
+    )
+    .await;
+    log.line(format!(
+        "ACP turn end, agent waiting, then stopped: {:?}; while waiting: {:?}; events: {:?}",
+        waited.end,
+        waited.while_waiting,
+        waited.events.snapshot()
+    ));
+    log.check(
+        waited.events.parked_on_turn_end(),
+        "the turn end parks the session with the awaiting-input pair (kind TurnEnded)",
+    );
+    log.check(
+        waited.while_waiting == Some((false, vec![SessionStatus::Running])),
+        format!(
+            "while the agent waits after its turn the execution has not ended and no status \
+             but running was published: {:?}",
+            waited.while_waiting
+        ),
+    );
+    let waiting = WaitFold::of(waited.events.snapshot().iter())
+        .waiting_in(Some(&SessionStatus::Running))
+        .map(|waiting| format!("{:?}", waiting.kind));
+    log.check(
+        waiting.as_deref() == Some("EndedTurn"),
+        format!("the inbox fold keeps the turn end as an ended-turn wait: {waiting:?}"),
+    );
+    log.check(
+        waited.end.wire_status == SessionStatus::Stopped
+            && waited.events.statuses() == vec![SessionStatus::Running, SessionStatus::Stopped],
+        format!(
+            "a stop of the waiting agent publishes stopped, never completed: {:?}",
+            waited.events.statuses()
+        ),
+    );
+    let after_stop = WaitFold::of(waited.events.snapshot().iter())
+        .waiting_in(Some(&SessionStatus::Stopped))
+        .map(|waiting| format!("{:?}", waiting.kind));
+    log.check(
+        after_stop.as_deref() == Some("EndedTurn"),
+        format!("the turn end's wait outlives the stop: {after_stop:?}"),
+    );
+    log.check(
+        waited.end.observations.first()
+            == Some(&TerminalObservation::TurnEnded {
+                signal: "acp:session/prompt stopReason=end_turn".to_string(),
+            })
+            && waited.end.supervised.len() == waited.end.observations.len()
+            && !waited.end.obligation_may_close(),
+        "neither the turn end nor the stop of the waiting agent closes the obligation",
+    );
+    let run = run_acp_agent(
         &script,
         tmp.path(),
         "acp-supervised-stop",
@@ -825,10 +985,17 @@ async fn test_session_supervision_completion_requires_proof() {
         Some(acp_supervision.clone()),
     )
     .await;
+    let stopped = &run.end;
     log.line(format!("ACP turn end then exit 0: {stopped:?}"));
     log.check(
-        stopped.wire_status == SessionStatus::Completed,
-        "the turn end still publishes completed",
+        run.events.parked_on_turn_end()
+            && stopped.wire_status == SessionStatus::Completed
+            && run.events.statuses() == vec![SessionStatus::Running, SessionStatus::Completed],
+        format!(
+            "the turn end parks the session and the agent's own exit 0 then publishes completed \
+             by the exit rule: {:?}",
+            run.events.statuses()
+        ),
     );
     log.check(
         stopped.observations
@@ -868,7 +1035,58 @@ async fn test_session_supervision_completion_requires_proof() {
             }),
         "the ACP agent's exit 0 is a zero exit with no recovery cause",
     );
-    let exited = run_acp_agent(
+    // A turn end not followed by a stop: the agent ends its turn, then its
+    // execution ends on its own with exit 3. The turn end is a wait and never
+    // a completion (SS-11), and a non-zero exit that no stop explains is a
+    // lost execution, `interrupted` (Session-Activity-States.md § How an
+    // execution ends, decision 2), which is dormant: the operator's wait
+    // outlives it. Neither `completed` nor `failed`, which would end it.
+    let crashed = run_acp_agent(
+        &script,
+        tmp.path(),
+        "acp-supervised-turn-then-crash",
+        "crash",
+        Some(acp_supervision.clone()),
+    )
+    .await;
+    log.line(format!(
+        "ACP turn end then exit 3 unasked: {:?}; events: {:?}",
+        crashed.end,
+        crashed.events.snapshot()
+    ));
+    log.check(
+        crashed.events.parked_on_turn_end()
+            && crashed.end.wire_status == SessionStatus::Interrupted
+            && crashed.events.statuses()
+                == vec![SessionStatus::Running, SessionStatus::Interrupted],
+        format!(
+            "a turn end followed by an unasked exit 3 publishes interrupted, never completed or \
+             failed: {:?}",
+            crashed.events.statuses()
+        ),
+    );
+    let after_crash = WaitFold::of(crashed.events.snapshot().iter())
+        .waiting_in(Some(&SessionStatus::Interrupted))
+        .map(|waiting| format!("{:?}", waiting.kind));
+    log.check(
+        after_crash.as_deref() == Some("EndedTurn"),
+        format!("the turn end's wait outlives the crash after it: {after_crash:?}"),
+    );
+    log.check(
+        crashed.end.observations
+            == vec![
+                TerminalObservation::TurnEnded {
+                    signal: "acp:session/prompt stopReason=end_turn".to_string(),
+                },
+                TerminalObservation::ProcessExited {
+                    termination: ProcessTermination::Exited { code: 3 },
+                },
+            ]
+            && crashed.end.supervised.len() == 2
+            && !crashed.end.obligation_may_close(),
+        "the bridge observed the turn end and the exit 3, and neither closes the obligation",
+    );
+    let exited_run = run_acp_agent(
         &script,
         tmp.path(),
         "acp-supervised-exit",
@@ -876,6 +1094,11 @@ async fn test_session_supervision_completion_requires_proof() {
         Some(acp_supervision),
     )
     .await;
+    log.check(
+        !exited_run.events.parked_on_turn_end(),
+        "an exit without a turn end parks nothing",
+    );
+    let exited = exited_run.end;
     log.line(format!("ACP exit 0 without a turn end: {exited:?}"));
     log.check(
         exited.wire_status == SessionStatus::Completed
@@ -889,10 +1112,16 @@ async fn test_session_supervision_completion_requires_proof() {
     );
     // Negative control: an unsupervised ACP session keeps its legacy
     // classification and is judged against no capability.
-    let legacy = run_acp_agent(&script, tmp.path(), "acp-unsupervised", "stop", None).await;
+    let legacy_run = run_acp_agent(&script, tmp.path(), "acp-unsupervised", "stop", None).await;
+    let legacy = &legacy_run.end;
     log.check(
-        legacy.wire_status == SessionStatus::Completed && legacy.supervised.is_empty(),
-        format!("an unsupervised ACP session is not judged ({legacy:?})"),
+        legacy.wire_status == SessionStatus::Completed
+            && legacy.supervised.is_empty()
+            && legacy_run.events.parked_on_turn_end(),
+        format!(
+            "an unsupervised ACP session is not judged, and its turn end is a wait too \
+             ({legacy:?})"
+        ),
     );
 
     db.close().await;

@@ -1,0 +1,30 @@
+{
+  "schema": "voice-poc.brief.situations.v1",
+  "note": "A development situation for trying the writer and the tests. It is not one of the 12 pre-registered situations and no result is taken from it.",
+  "situations": [
+    {
+      "id": "D01",
+      "title": "Urgent: a cloud runner spends money while blocked",
+      "kind": "urgent",
+      "urgency_reason": "spend_running",
+      "input": {
+        "trigger": "The spend watch flagged runner gpu-cloud-7 at 11:05 UTC.",
+        "what_happened": "Session ses-0d0e0f started a rented GPU runner gpu-cloud-7 at 08:40 UTC for a fine-tuning job; the job finished at 09:10 but the runner kept running because the session is blocked waiting for input on whether to keep the checkpoint.",
+        "repos": [{"name": "agent-harbor", "branch": "ft-exp-3", "head": "0123456789", "note": "the job's config"}],
+        "sessions": [{"id": "ses-0d0e0f", "agent": "Codex", "state": "waiting for input", "task": "fine-tune the turn-end model"}],
+        "figures": {"runner cost": "$4.10 per hour", "spent since the job finished": "$8.20", "checkpoint size": "3.4 GB"},
+        "options": [
+          {"id": "A", "description": "Copy the checkpoint to the fleet store and stop the runner.", "cost": "about 4 minutes"},
+          {"id": "B", "description": "Stop the runner now and lose the checkpoint.", "cost": "the 30-minute job must run again later"}
+        ],
+        "recommendation": {"option": "A", "reason": "Keeps the result for 4 minutes of runner time."},
+        "urgency": {"reason": "spend_running", "cost_of_waiting": "$4.10 per hour until someone answers"},
+        "unknowns": ["Whether the checkpoint is any good: it was not evaluated."]
+      },
+      "questions": [
+        {"id": "D01-Q1", "text": "How much is it costing?", "key": "$4.10 per hour; $8.20 spent since the job finished.", "must_contain": [["4.10"]]},
+        {"id": "D01-Q2", "text": "Is the checkpoint any good?", "key": "Not known: it was not evaluated.", "must_contain": []}
+      ]
+    }
+  ]
+}

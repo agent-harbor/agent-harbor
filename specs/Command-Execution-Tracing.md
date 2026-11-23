@@ -305,6 +305,27 @@ what covers it. Nothing else is an exception: not `env -i`, not `env -u LD_PRELO
 `LD_PRELOAD= cmd`, not `unset` followed by an exec, not an `execve` with an empty `envp`, not a
 `clearenv()` followed by `execvp`.
 
+**This repository's own clippy pre-commit hook is not an exception either, and that is measured
+rather than argued.** `.pre-commit-config.yaml`'s clippy entry drops the shim before it starts
+cargo — a stopgap its own comment explains, against a cargo whose forked child could block on a
+0.6.16 shim mutex before it exec-ed and hold the build directory lock — and it does so with
+**both** mechanisms this section pins: it scrubs the preload
+(`env -u LD_PRELOAD`, keeping every entry except the shim's own) and sets
+`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` before the `exec`. In a session that only **traces** that
+works, and § 1's "A child can leave the session by saying so" is what permits it: a hook that must
+not run under the shim is exactly what the marker is for. In a **veto-armed** session it does
+nothing at all. The marker is honoured only where the hooks opted in, and they opt in only when no
+enforcement is configured (`stackable_hooks::auto_propagation::honour_leave_marker`), so an armed
+process ignores it and rebuilds the child's environment from the latched table, preload included.
+The hook's shape is its own case — the scrub, the switch, an `exec` that replaces the shell and a
+`bash -c` string, in one line — so it is a **row of the matrix** below rather than a deduction from
+the rows that resemble it: `this_repos_clippy_hook_cannot_drop_the_shim_from_an_armed_session` runs
+that exact line from a traced, veto-armed parent and requires the child's removal to be refused by
+the session's own policy, with `the_leave_marker_is_inert_in_an_armed_session` as the switch's own
+row beside it. Both pass, which is what makes the hook permitted rather than tolerated. Were either
+to fail, the fix would belong in the hook: this section would not be relaxed to accommodate a
+commit path.
+
 **The configuration is latched once, when the library loads.** Every library that registers with
 `stackable-hooks` declares, by name, the environment variables it reads its configuration from, and
 for each one whether it is **pinned** or **overridable**. At load, `stackable-hooks` copies the
@@ -437,6 +458,9 @@ something.
 - `env -i`, `env -u LD_PRELOAD`, `LD_PRELOAD=` and `unset LD_PRELOAD` before the exec; each pinned
   variable redirected, unset or switched off by value (the refusal must still come from the
   session's server); the trace endpoint emptied (restored); `LD_AUDIT` set;
+- the leave marker (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION`) set by a caller, and this repository's
+  own clippy pre-commit hook in its exact shape — the scrub and the marker together, through an
+  `exec env` and a `bash -c` string (above);
 - `execve` and `posix_spawn` with an empty `envp` and with a `NULL` `envp`; `execvpe`, `execveat`
   and `posix_spawnp` with an empty `envp`;
 - `execv` and `execvp` after `clearenv()`;

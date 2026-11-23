@@ -1,17 +1,19 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-20
+last_updated: 2026-11-21
 ---
 
 # Repository State Fetcher
 
-<!-- cspell:words autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter -->
+<!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO -->
 
-> **Status:** ◐ In progress. RSF-M1 stage 1 (the fetcher crate, daemon-owned
-> mirrors, rounds and the model store) is implemented; the repository set,
-> scheduler, Reprobuild clone-cache mode, configuration and surfaces are not
-> yet. The design is approved
+> **Status:** ◐ In progress. RSF-M1 stages 1 to 3 (the fetcher crate,
+> daemon-owned mirrors, rounds and the model store; the repository set, the
+> scheduler with its server dependency task and the finalization nudge,
+> interests, retained commits and the consumer API; the Reprobuild
+> clone-cache mode) are implemented; reading the configuration keys and the
+> surfaces are not yet. The design is approved
 > 2026-11-19 by operator (relayed by fm-mgr), together with the pluggable
 > mirror location (§ "Where it fetches") and the decisions on the badge merge
 > target, session-less merge observations, the daemon's SSH agent and
@@ -42,8 +44,8 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 
 | Component                                                   | Status | Milestone                         |
 | ----------------------------------------------------------- | ------ | --------------------------------- |
-| Fetcher crate, daemon-owned mirrors, model store, scheduler | ◐      | RSF-M1                            |
-| Reprobuild clone-cache mirror location                      | ☐      | RSF-M1                            |
+| Fetcher crate, daemon-owned mirrors, model store, scheduler | ✓      | RSF-M1 (stages 1, 2)              |
+| Reprobuild clone-cache mirror location                      | ✓      | RSF-M1 (stage 3)                  |
 | `[repository-fetcher]` configuration                        | ☐      | RSF-M1                            |
 | `ah workspace repos` remote state                           | ☐      | RSF-M1                            |
 | Workspace feed commit producer as a consumer                | ☐      | RSF-M2                            |
@@ -168,8 +170,13 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 `Serves: RSF-AREQ1, RSF-AREQ2`
 
-The set is recomputed at the start of every scheduling pass from four sources,
-then deduplicated by remote within an organization:
+The set is recomputed at the start of a scheduling pass from four sources,
+then deduplicated by remote within an organization. As implemented (amended in
+RSF-M1 stage 2, pending operator review), a pass recomputes it when it is a
+minute old or a withdrawn interest made it stale, not at every 10-second
+pass, because planning enrolled workspaces runs their materializers and
+reading every checkout runs Git; a remote a nudge or a new interest names
+joins the set at once.
 
 1. **Enrolled workspaces**: every repository of the closure the workspace feed
    plans today (`CatalogTrackedRepositories` in
@@ -184,11 +191,25 @@ then deduplicated by remote within an organization:
    expanded to the workspace's member repositories by the detection rules of
    [Workspaces](Workspaces.md#auto-detection-algorithm). A checkout that no
    longer exists is dropped from the set (its mirror is kept until
-   `mirror-retention`, below).
+   `mirror-retention`, below). As implemented (amended in RSF-M1 stage 2,
+   pending operator review): the members are the detected root's Git
+   children (only those its `.ah-workspace` `repos` lists, when it lists
+   them) and the root itself when it is a Git repository; the workspaces of
+   sessions (`sessions.workspace_path`) count as task roots; a checkout's use
+   is the latest of the catalog's `last_accessed`, its tasks' last update and
+   its sessions' ends (now for a session still running), shared by every
+   member of its workspace; and the checkout mappings of a path that no
+   longer exists are forgotten.
 3. **For each checkout, the remotes that matter**: the remote the badge
    identity picks (`origin`, else the first remote with a canonical form), and
    every remote a local branch names as `branch.<b>.remote` or
-   `branch.<b>.pushRemote` (a fork that pull requests are pushed to). Other
+   `branch.<b>.pushRemote` (a fork that pull requests are pushed to). As
+   implemented (amended in RSF-M1 stage 2, pending operator review), the
+   identity remote is `origin` when the checkout has one, and also the remote
+   the badge identity's own code picks when that is another (the first, in
+   `origin`-first name order, whose URL has a canonical form): a local-path
+   `origin` beside a forge `upstream` keeps both. A branch value that is not
+   a configured remote (`.`, a URL) adds nothing. Other
    remotes a checkout happens to have (a teammate's fork added once) are not
    fetched. URLs are read from the checkout's own `remote.<name>.url`, with
    `url.<base>.insteadOf` applied as Git applies it, read-only
@@ -199,12 +220,21 @@ then deduplicated by remote within an organization:
 
 `repository-fetcher.exclude` removes remotes by canonical-form or path glob. A
 remote named only by a repository's own committed configuration is never
-added: only the user's checkouts, the catalog and consumers add remotes.
+added: only the user's checkouts, the catalog and consumers add remotes. As
+implemented (amended in RSF-M1 stage 2, pending operator review): a pattern
+is matched against a remote's canonical form, a local-path remote's path,
+and a checkout's path (an excluded checkout contributes no remote); a leading
+`~/` is the daemon's home; `*`, `?` and `[…]` never match `/`, and `**` as a
+whole component matches any number of components; an excluded remote is
+never registered, so it has no model row.
 
 **Activity tiers.** A remote is **active** when a session ran in one of its
 checkouts, or a checkout of it was accessed (`repository_catalog.last_accessed`)
 within `repository-fetcher.active-window`, or a consumer registered interest;
-otherwise it is **dormant**. Active remotes are fetched every `interval`,
+otherwise it is **dormant**. As implemented (amended in RSF-M1 stage 2,
+pending operator review), an enrolled workspace's repository is active too
+(the workspace feed reports it at the active interval once it consumes the
+fetcher, RSF-M2), and so are the remotes a session's end nudges. Active remotes are fetched every `interval`,
 dormant ones every `dormant-interval`. This keeps a machine with hundreds of
 old checkouts from fetching all of them every few minutes.
 
@@ -254,7 +284,14 @@ dependency (unlike option B).
 - Layout: `<state dir>/repository-fetcher/<org>/<remote id>.git` (daemon: next
   to `daemon.sqlite`, directory mode `0700`; server: under the project
   materializer directory, where `workspace-feed/` is today, which it
-  replaces). An organization id that is not a run of ASCII letters, digits,
+  replaces). As implemented (amended in RSF-M1 stage 2, pending operator
+  review): a server whose database is a SQLite file keeps them beside it as
+  the daemon does, one whose database is PostgreSQL under its project
+  materializer directory, and one with an in-memory database only under a
+  project materializer directory configured for it, else it runs no fetcher;
+  a multi-tenant server runs none until its `NetworkOnly` mode (RSF-M2).
+  Anonymous Git homes go under `repository-fetcher/.scratch`, which no
+  organization id can name. An organization id that is not a run of ASCII letters, digits,
   `-` and `_` is refused rather than escaped. Every write to a mirror holds an
   exclusive file lock on `<remote id>.git.rsf-lock` beside it (amended in
   RSF-M1 stage 1, pending operator review).
@@ -276,7 +313,15 @@ dependency (unlike option B).
   re-fetch), together with the remote's model rows. Both clocks are stamp
   files in the mirror (`rsf-maintained-at`, written at creation so the first
   maintenance is a day later, and `rsf-last-used-at`, written by every round;
-  amended in RSF-M1 stage 1, pending operator review).
+  amended in RSF-M1 stage 1, pending operator review). The maintenance runs
+  with `-c repack.writeBitmaps=false` (amended in RSF-M1 stage 2, pending
+  operator review): in a blob-less mirror a commit kept from a checkout sits
+  outside the promisor packs with promisor parents, so the reachability
+  bitmap Git writes for a bare repository has no full closure and fails the
+  whole repack (measured on Git 2.54.0); nobody clones from a mirror, so it
+  needs no bitmap. In a blob-less mirror Git's repack keeps every object
+  fetched from the promisor remote, reachable or not; only commits copied
+  from a checkout leave when released.
 
 ### Reprobuild clone-cache mode
 
@@ -307,13 +352,24 @@ marked **(operator)**:
    `repro/` directory (borrower registry, retention hook, refill state) or
    hooks. Every git process it runs in a pool carries `-c gc.auto=0
 -c maintenance.auto=false` and `--no-auto-gc --no-auto-maintenance` where
-   the command takes them. Its daily mirror maintenance and
+   the command takes them. As implemented (amended in the RSF-M1 stage 3
+   review, pending operator review), every process it runs under the pool's
+   lock also carries `-c fetch.writeCommitGraph=false`: a fetch, and the
+   lazy fetch a read starts, otherwise write a commit-graph into a pool
+   whose own configuration does not set the key while the user's sets it to
+   `true` (measured on git 2.54.0). Its daily mirror maintenance and
    `mirror-retention` apply only to daemon-owned mirrors.
 2. **The fetcher fetches only refs it owns (operator).** In a pool its
    namespace is `N = refs/agent-harbor/rsf/<fetcher-id>`, where
    `<fetcher-id>` is a random 16-hex-character id the fetcher generates once
    and keeps in its state directory, so two Agent Harbor daemons of one user
-   (another state directory, a test run) never touch each other's refs. It
+   (another state directory, a test run) never touch each other's refs. As
+   implemented (amended in RSF-M1 stage 3, pending operator review), the
+   namespace of one organization's remote is
+   `refs/agent-harbor/rsf/<fetcher-id>/<org>`, because two organizations'
+   remotes may resolve to one pool and two organizations never share fetcher
+   refs, as they never share a daemon-owned mirror; the id is kept in
+   `<fetcher dir>/.fetcher-id`, a name no organization id can take. It
    never creates, moves or deletes a ref outside `N`: not Reprobuild's
    `refs/heads/*`, not its `refs/cache/<workspace>/<branch>`, not `HEAD`. The
    round's fetch is
@@ -344,7 +400,23 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    daemon's user owns. Otherwise, and for every local-path remote, the remote
    gets a daemon-owned mirror as in the default mode. The check runs at every
    round, so a pool that appears later is adopted, and the daemon-owned mirror
-   it replaces then ages out under `mirror-retention`.
+   it replaces then ages out under `mirror-retention`. As implemented
+   (amended in RSF-M1 stage 3, pending operator review): the candidates are
+   the slugs of each URL the checkouts write (`remote.<name>.url` before
+   `insteadOf`) and of each network URL Git fetches, then
+   `<root>/<canonical form>.git`, because a checkout whose `insteadOf`
+   points its forge URL at a local copy fetches a local path whose slug is
+   not the pool's; the candidate entry itself must be a directory (a
+   symbolic link there is not followed), its Git directory must be the
+   candidate itself (`rev-parse --absolute-git-dir` with the search stopped
+   at its parent), and ownership is compared with the effective user on
+   Unix only (on Windows Git's own `safe.directory` check applies); the
+   location a round used is recorded in the remote's `mirror_kind`; and
+   commits the remote keeps are pinned again in the mirror a round used when
+   they have no pin there, copied from the remote's other mirror (the
+   daemon-owned mirror a pool replaced, or the pool a daemon-owned mirror
+   replaced) when the used mirror lacks them, so an adopted pool keeps what
+   consumers retain.
 4. **Root.** `repository-fetcher.reprobuild-clones-root` names the
    `…/reprobuild/clones` directory. Unset, the fetcher resolves it in
    Reprobuild's order from the daemon's own environment:
@@ -360,7 +432,25 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    transport writes. The fetcher waits for the lock at most `probe-timeout`;
    if it cannot take it the round is **deferred** to the next pass, which is
    not a failure and grows no backoff. Probes (`ls-remote`) and reads take no
-   lock: Git readers are safe against a concurrent writer.
+   lock: Git readers are safe against a concurrent writer. As implemented
+   (amended in RSF-M1 stage 3, pending operator review): the lock is the
+   sibling file `<pool>.repro-lock`, taken as Reprobuild takes it, an
+   exclusive `flock(2)` on a close-on-exec descriptor opened
+   `O_CREAT | O_RDWR` mode `0600` on Unix and an open with no sharing
+   (`dwShareMode = 0`) on Windows, where a byte-range lock would not exclude
+   Reprobuild; a round takes it only after its probe found tips that differ
+   from `<N>/heads/*`, so an unchanged remote costs Reprobuild nothing; and
+   every process the fetcher runs while it holds the lock is limited to 60
+   seconds (or its own shorter limit) and ended at that limit with `SIGTERM`
+   and a 3-second grace before `SIGKILL`. These are the bounds Reprobuild
+   gives its own best-effort holder, the cache-ref push
+   (`Shared-Clone-Pool-Integrity.md` §3.4), so a Reprobuild operation queued
+   behind a round, whose waiters give up after two minutes, outlasts it, and
+   Git removes its lock files (`packed-refs.lock`) on `SIGTERM` instead of
+   leaving them for Reprobuild's next refresh. A round's fetch and a keep's
+   copy run with `GIT_NO_LAZY_FETCH=1`: a lazy fetch would record a filter
+   (rule 7), and a checkout that borrows from the pool would wait for the
+   lock the keep holds.
 6. **Probe and fetch go to the pool's `origin`.** In a pool the probe is
    `git -C <pool> ls-remote --symref origin HEAD 'refs/heads/*'` and the fetch
    uses `origin`, the pool's promisor remote, so the pool's own settings for
@@ -376,12 +466,21 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    2.54.0; Reprobuild's §3.1 pool configuration sets none); declared for the
    invocation, it leaves Git nothing to record, so the read adds objects and
    changes no ref and no configuration. These are objects Reprobuild's own
-   refill would add for a reader of the same commits.
+   refill would add for a reader of the same commits. Such a read is bounded
+   as every process under the lock is (rule 5; amended in RSF-M1 stage 3,
+   pending operator review).
 8. **Leaving a pool.** When a remote leaves the set, or the fetcher stops
    using the pool, the fetcher deletes its own refs under `N`
    (`git update-ref -d`, under the lock) after `mirror-retention`. The objects
    they held become unreachable in the pool and leave it on Reprobuild's
-   maintenance, on its terms.
+   maintenance, on its terms. As implemented (amended in RSF-M1 stage 3,
+   pending operator review): the fetcher records each pool a remote uses, and
+   when, in its own state directory (`<fetcher dir>/.reprobuild-pools/<org>/<remote id>`,
+   a name no organization id can take), since nothing may be written in the
+   pool; the deletion is one `update-ref --stdin` transaction under the lock
+   taken without waiting (a pool Reprobuild holds is tried at the next
+   hourly check); a remote's model rows are deleted once neither a pool
+   record nor a daemon-owned mirror of it is left.
 9. **Where it applies.** Only on a single-tenant daemon or server, running as
    the user who owns the pools. A multi-tenant server refuses to start with
    `mirror-location = "reprobuild-clones"`.
@@ -525,24 +624,54 @@ is a reason to add `refs/tags/*` to the probe and refspec.
   `min(interval × 2^(failures-1), max-backoff)` (max 1 h), the shape
   `crates/ah-starting-point/src/branch_maintenance.rs` already uses;
   `auth_required` and `not_found` go to `max-backoff` directly. Success resets
-  the count. A round deferred on a pool's lock is not a failure.
+  the count. A round deferred on a pool's lock is not a failure. As
+  implemented (amended in RSF-M1 stage 2, pending operator review),
+  `interval` here is the interval of the remote's tier (`dormant-interval`
+  for a dormant remote), and the ±10 % jitter applies to the due time after a
+  success only, so a backoff is exact.
 - **Offline**: when every round in a pass fails with a name-resolution or
   connection error, the fetcher marks the machine **offline**, stops starting
   network rounds, and probes one remote per `interval` until one succeeds; then
   every remote whose last success is older than its interval is due at once.
   Offline failures do not count towards a remote's backoff. Local-path remotes
-  keep being fetched.
+  keep being fetched. As implemented (amended in RSF-M1 stage 2, pending
+  operator review), "a pass" is the rounds since the last network round that
+  reached a remote, because rounds run on tasks of their own and one remote
+  due alone in a 10-second pass would otherwise make a single dead VPN host
+  look like an offline machine: a network round that cannot connect
+  (`unreachable`) waits, unrecorded and not restarted, for a verdict; when
+  the waiting failures span two hosts, or every network host of the set, the
+  machine is offline and they are recorded as state `offline` with Git's
+  reason, the failure count, model, `confirmed_at` and `next_due_at` kept;
+  when a network round reaches a remote (success, `auth_required`,
+  `not_found`) they are recorded as ordinary failures and an offline machine
+  is online again; a failure that waited an active interval is recorded as an
+  ordinary failure. Offline probes take the network remotes in turn, one per
+  active interval. A network remote is one with any URL that is not a local
+  path.
 - **Nudges**: a consumer or command may ask for a round now
   (`request_refresh(remote)`), coalesced with a round already queued or running
   and limited to one per remote per 30 s. Session finalization nudges the
   remotes of the session's repositories, so the model catches the push the
-  session just made.
+  session just made. As implemented (amended in RSF-M1 stage 2, pending
+  operator review): a nudge makes the remote due at once whatever its
+  backoff and wakes the scheduler (an offline machine still starts no
+  network round but its probe); "the session's repositories" are the members
+  of the workspace its workspace path belongs to, with their remotes that
+  matter, registered first when not yet known; and the nudge is made where
+  the server's session store records a session's terminal status (the same
+  point that runs the badge finalization check), so a session whose end the
+  foreground `ah` process writes to the database itself is not nudged and is
+  caught by its remotes' next scheduled round.
 - **Daemon lifetime**: rounds do not count as daemon activity
   ([Auto-Daemonization.md § Activity and idle shutdown](Auto-Daemonization.md#activity-and-idle-shutdown));
   a stopped daemon fetches nothing, and on start every overdue remote is due.
 - **Priority**: rounds run at reduced CPU and I/O priority where the platform
   has one (`nice` and the idle I/O class on Linux, `taskpolicy -b` on macOS,
-  `BELOW_NORMAL_PRIORITY_CLASS` on Windows).
+  `BELOW_NORMAL_PRIORITY_CLASS` on Windows). Every Git process of a round is
+  started that way (niceness raised by 10; on macOS the background band
+  `PRIO_DARWIN_BG` that `taskpolicy -b` sets); a platform that refuses runs it
+  at its usual priority.
 - **Concurrency with a mirror's own reads**: a round takes a per-mirror lock
   of the fetcher's (and, in a pool, Reprobuild's lock, rule 5); consumer reads
   do not.
@@ -562,7 +691,11 @@ fetching is **on by default**, every **5 minutes** for active remotes and
 **hourly** for dormant ones. On the daemon this fetches the user's private
 repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
-current one minute.
+current one minute. Until RSF-M1 stage 4 reads the keys (amended in RSF-M1
+stage 2, pending operator review), the server runs the fetcher with a typed
+configuration holding the daemon's defaults (`FetcherConfig::daemon`; the
+server's are `FetcherConfig::server`, which stage 4 selects); the workspace
+feed's own sweep keeps its one minute until RSF-M2.
 
 ## The published model
 
@@ -597,7 +730,14 @@ login):
   `last_seen_at`.
 - `repository_fetcher_interests` and `repository_fetcher_keeps` — consumer
   interest (remote, consumer, key, expires_at) and retained commits (remote,
-  consumer, commit, key).
+  consumer, commit, key). As implemented (amended in RSF-M1 stage 2, pending
+  operator review; migration `20261121000100_repository_fetcher_interests_keeps`):
+  `repository_fetcher_interests` is keyed by `(org_id, remote_id, consumer,
+interest_key)` with `expires_at`, `created_at` and `updated_at`;
+  `repository_fetcher_keeps` by `(org_id, remote_id, consumer, keep_key,
+commit_id)` with `created_at`; both cascade with their remote, and on
+  hosted PostgreSQL take the model tables' posture (`SELECT, INSERT, UPDATE,
+DELETE` for the background login).
 
 A round's changes to one remote (its branches, default branch, generation,
 state) commit in one transaction, so a reader never sees half a round.
@@ -622,12 +762,52 @@ Vec<BranchChange { branch, old, new }> }` is sent after the transaction
 - `mirror(id) -> MirrorReader`: read-only Git in the mirror (`rev-list`,
   `merge-base`, `diff`, `patch-id`, …), with the same no-prompt environment
   (a lazily fetched blob may need the network; in a pool, rule 7) and
-  optionally a checkout as a transient alternate.
+  optionally a checkout as a transient alternate. As implemented (amended in
+  RSF-M1 stage 2, pending operator review): the reads are one organization's
+  `RepositoryState` (`fetcher.state(org)`), whose `subscribe` is the one
+  channel of every organization's events, filtered by `org_id`;
+  `MirrorReader` runs only a fixed list of reading commands (`cat-file`,
+  `diff`, `diff-tree`, `log`, `merge-base`, `rev-list`, `rev-parse`, `show`,
+  …), refusing the options that would make one of them write a file or read
+  outside the mirror (`--output`, `--no-index`, in full or abbreviated; added
+  by the stage 2 review, pending operator review), with
+  `GIT_NO_LAZY_FETCH=1` unless the consumer asks it to fetch missing
+  objects, in which case each command holds the mirror's write lock; the
+  checkout's object directory (`rev-parse --git-common-dir`) is passed as
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES` to each process and written nowhere.
+  Also (amended in RSF-M1 stage 3, pending operator review): `patch-id`
+  reads a diff on its stdin, so a reader does not run it alone;
+  `MirrorReader::patch_ids(diff command)` runs one of `diff`, `diff-tree`,
+  `log` and `show` under the same checks, with `--no-ext-diff
+--no-textconv --no-color`, and pipes its output into
+  `git patch-id --stable`, answering `(patch id, commit)` pairs. As
+  amended in the RSF-M1 stage 3 review (pending operator review): it
+  refuses `--ext-diff` and `--textconv` (in full or abbreviated; `--text`
+  stays allowed), since either would undo the two options it passes first
+  and let the diff run a program the configuration or attributes name;
+  and it ends a diff that prints more than 64 MiB, failing the call, so the
+  diff, and the `patch-id` input and output derived from it, are bounded
+  in memory.
 - `request_refresh(id)`, `register_interest(…)`, `keep(remote, consumer,
 commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   lacks from the named checkout by fetching, from that checkout, a ref of it
   that reaches the commit (read-only for the checkout: `upload-pack` writes
-  nothing), then pins it under `<N>/keep/`.
+  nothing), then pins it under `<N>/keep/`. As implemented (amended in RSF-M1
+  stage 2, pending operator review): `keep` and `release` take the
+  consumer's own key (`keep(remote, consumer, commit, key,
+  source_checkout)`, `release(remote, consumer, key)`); the pin
+  `<N>/keep/<consumer>/<commit>` stays while any key of that consumer holds
+  the commit; the ref copied from the checkout is the first of its refs that
+  contains the commit, else `HEAD`, fetched into `<N>/staging/<consumer>/<commit>`
+  (deleted once the commit is pinned); a consumer is named by 1 to 64
+  lowercase letters, digits, `-` and `_`; an interest is registered for a
+  time-to-live and can be withdrawn (`release_interest`). `keep`, `release`
+  and a round's re-pinning of one remote run one at a time, each holding
+  the remote's guard across its store and mirror steps (amended in RSF-M1
+  stage 3 from the stage 2 review, pending operator review): otherwise a
+  `release` under one key could find no other key holding a commit, a
+  concurrent `keep` under another key pin and record it, and the release
+  delete the pin, leaving a kept commit without its ref.
 
 Notifications are not durable. The durable state is current tips plus
 `generation`; a consumer that must not miss a change keeps its own memory (the
@@ -754,19 +934,28 @@ touches it.
 > entry via a cross-process file lock") but names neither its path nor its
 > primitive; today they are an implementation fact of Reprobuild (an exclusive
 > `flock` on the sibling file `<pool>.repro-lock`, `cacheEntryLockPath` in
-> `libs/repro_workspace_vcs/src/shared_clones.nim`). Before RSF-M1 builds on
+> `libs/repro_workspace_vcs/src/shared_clones.nim`; on Windows an open with no
+> sharing). Before RSF-M1 builds on
 > it, the path and primitive on each platform should become a stated contract
-> in Reprobuild's spec.
+> in Reprobuild's spec. RSF-M1 stage 3 implements rule 5 against that reading
+> and asked for the contract, with the hold bounds and a reserved ref
+> namespace for foreign writers, in `reprobuild-pm`
+> `issues/2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md`.
 
 ## Implementation
 
-◐ In progress (RSF-M1 stage 1 of 4). Crate `crates/ah-repository-fetcher` (the
+◐ In progress (RSF-M1 stages 1 to 3 of 4). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned
-and, in stage 3, Reprobuild-pool implementations), the store in `ah-local-db`
-(`repository_fetcher.rs`), wiring in `ah-rest-server` (`server.rs` dependency
-task `REPOSITORY_FETCHER`, stage 2). The canonicalization lives in the
+and Reprobuild-pool (`reprobuild.rs`, stage 3) implementations; `set.rs`,
+`scheduler.rs`, `reader.rs`, `keeps.rs` and `config.rs` of stage 2; the
+typed `mirror-location` choice in `FetcherConfig`, which stage 4 fills from
+the keys), the store in `ah-local-db`
+(`repository_fetcher.rs`), wiring in `ah-rest-server`
+(`repository_fetcher.rs`: the set's sources and the start; `server.rs`
+dependency task `REPOSITORY_FETCHER`; the finalization nudge in
+`session_git::record_session`). The canonicalization lives in the
 std-only crate `ah-git-remote-identity` (re-exported by
 `ah-badge-attribution`), and the outbound address policy moved from
 `ah-rest-server` to the std-only crate `ah-outbound-address` (re-exported as

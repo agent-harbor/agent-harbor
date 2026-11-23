@@ -10,7 +10,9 @@
 # Each distribution is a container of its official image. This branch's
 # bundle (scripts/bundle-install-script.sh) is piped into the container's own
 # `sh`, exactly as users run `curl -fsSL https://install.agent-harbor.com | sh`,
-# with `--yes --variant agent-harbor-fs`, against the production repositories.
+# with `--yes`, against the production repositories. It installs agent-harbor,
+# the one package the script installs (BPP-M2p retired --variant; before, the
+# test installed the small agent-harbor-fs alone).
 # The outcome is compared with the one EXPECTATIONS lists for the
 # distribution: installed (the installer's own verification ran), refused
 # (stopped before any change, naming the routes that exist), or a known
@@ -47,7 +49,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 #     404, so the key cannot be installed (IS-M3, the Alpine signing key).
 # alpine has no bash: --dry-run stops at the `apk add bash` it would run first.
 installed="Verified: agentharborfs-fuse --help"
-plan="agent-harbor-fs tmux"
+plan="agent-harbor tmux"
 routes="Nothing was installed. Agent Harbor is also available as:"
 EXPECTATIONS=(
   "ubuntu:24.04|installed|${installed}|${plan}"
@@ -141,7 +143,7 @@ run_one() {
   local want_rc want_text name out rc
   row="$(expectation "$image")"
   IFS='|' read -r _ outcome real_match dry_match <<<"$row"
-  local args=(--yes --variant agent-harbor-fs)
+  local args=(--yes)
   if [[ "$mode" == "dry-run" ]]; then
     args+=(--dry-run)
     want_text="$dry_match"

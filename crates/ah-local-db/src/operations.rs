@@ -319,6 +319,36 @@ impl<'a> OperationsStore<'a> {
         worker_node: &str,
         claim_ttl_secs: i64,
     ) -> OpResult<Option<ClaimedOp>> {
+        self.claim_next_filtered(worker_node, claim_ttl_secs, false).await
+    }
+
+    /// [`claim_next`](Self::claim_next) restricted to ops that are not
+    /// `create`s, in the same order. The operations worker claims with it
+    /// while it already runs as many creates as it may at once
+    /// (Durable-Execution-State-and-HA §5 step 2), so a queued create waits
+    /// in the queue, unclaimed, for that worker or a peer, while the deletes
+    /// queued behind it still run.
+    pub async fn claim_next_except_creates(
+        &self,
+        worker_node: &str,
+        claim_ttl_secs: i64,
+    ) -> OpResult<Option<ClaimedOp>> {
+        self.claim_next_filtered(worker_node, claim_ttl_secs, true).await
+    }
+
+    async fn claim_next_filtered(
+        &self,
+        worker_node: &str,
+        claim_ttl_secs: i64,
+        skip_creates: bool,
+    ) -> OpResult<Option<ClaimedOp>> {
+        // A constant SQL fragment (never caller text), so formatting it into
+        // the statement cannot inject anything.
+        let type_filter = if skip_creates {
+            "AND q.op_type <> 'create'"
+        } else {
+            ""
+        };
         let now = db_now(self.pool).await?;
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
         // The DB-time cutoff before which a row counts as "starving" and jumps
@@ -336,7 +366,7 @@ impl<'a> OperationsStore<'a> {
             {
                 // Leaderless claim with weighted-fair + anti-starvation ordering.
                 // $1 worker, $2 claim_deadline, $3 now, $4 starve_cutoff.
-                let row = sqlx::query(
+                let sql = format!(
                     r#"
                     UPDATE operations SET
                         state = 'running',
@@ -348,6 +378,7 @@ impl<'a> OperationsStore<'a> {
                         SELECT q.operation_id FROM operations q
                          WHERE q.state = 'queued'
                            AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= $3)
+                           {type_filter}
                          ORDER BY
                            CASE WHEN q.created_at <= $4 THEN 0 ELSE 1 END ASC,
                            (SELECT COUNT(*) FROM operations r
@@ -359,14 +390,15 @@ impl<'a> OperationsStore<'a> {
                     RETURNING operation_id, cell_id, shard_id, org_id, lease_id,
                               shard_epoch, op_type, provider_idempotency_key,
                               attempt, payload
-                    "#,
-                )
-                .bind(worker_node)
-                .bind(&claim_deadline)
-                .bind(&now)
-                .bind(&starve_cutoff)
-                .fetch_optional(self.pool)
-                .await?;
+                    "#
+                );
+                let row = sqlx::query(&sql)
+                    .bind(worker_node)
+                    .bind(&claim_deadline)
+                    .bind(&now)
+                    .bind(&starve_cutoff)
+                    .fetch_optional(self.pool)
+                    .await?;
                 Ok(row.as_ref().map(row_to_claimed).transpose()?)
             }
         } else {
@@ -376,26 +408,28 @@ impl<'a> OperationsStore<'a> {
                 // with a guarded UPDATE; if a sibling grabbed it first the
                 // UPDATE affects 0 rows and we retry the loop a bounded number
                 // of times.
-                for _ in 0..32 {
-                    let candidate: Option<String> = sqlx::query(
-                        r#"
+                let candidate_sql = format!(
+                    r#"
                         SELECT q.operation_id FROM operations q
                          WHERE q.state = 'queued'
                            AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= ?)
+                           {type_filter}
                          ORDER BY
                            CASE WHEN q.created_at <= ? THEN 0 ELSE 1 END ASC,
                            (SELECT COUNT(*) FROM operations r
                               WHERE r.org_id = q.org_id AND r.state = 'running') ASC,
                            q.created_at ASC
                          LIMIT 1
-                        "#,
-                    )
-                    .bind(&now)
-                    .bind(&starve_cutoff)
-                    .fetch_optional(self.pool)
-                    .await?
-                    .map(|r| r.try_get::<String, _>("operation_id"))
-                    .transpose()?;
+                        "#
+                );
+                for _ in 0..32 {
+                    let candidate: Option<String> = sqlx::query(&candidate_sql)
+                        .bind(&now)
+                        .bind(&starve_cutoff)
+                        .fetch_optional(self.pool)
+                        .await?
+                        .map(|r| r.try_get::<String, _>("operation_id"))
+                        .transpose()?;
 
                     let Some(op_id) = candidate else {
                         return Ok(None);
@@ -575,6 +609,43 @@ impl<'a> OperationsStore<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Extend the claim `owner` holds on a `running` op to `claim_ttl_secs`
+    /// from now (DB time). Returns `false` when `owner` no longer holds it
+    /// (its claim expired and a peer reclaimed it, or the op finished).
+    ///
+    /// An op whose provider call can outlast its initial claim (an AWS create
+    /// that provisions a plain base instance over SSH) has its claim renewed
+    /// by the worker while the call runs, so a peer never reclaims and re-runs
+    /// an op a live worker is still running (Durable-Execution-State-and-HA
+    /// §4), and a dead worker's claim still expires. The operations analogue
+    /// of [`crate::commands::CommandStore::renew_claim`].
+    pub async fn renew_claim(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        claim_ttl_secs: i64,
+    ) -> OpResult<bool> {
+        let now = db_now(self.pool).await?;
+        let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE operations SET claim_deadline = ?, updated_at = ?
+             WHERE operation_id = ? AND claim_owner = ? AND state = 'running'
+            "#,
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&claim_deadline)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(owner)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 
     async fn set_terminal(
@@ -757,6 +828,76 @@ mod tests {
 
     fn ident(op_id: &str) -> IdentityTuple {
         IdentityTuple::new("c", "org-1", "org-1:session:0", 1, op_id)
+    }
+
+    /// Only the claim's owner can renew it; a renewed claim is not reclaimed
+    /// when its first deadline passes, and an expired claim that a peer has
+    /// re-claimed can no longer be renewed by its old owner.
+    #[tokio::test]
+    async fn renew_claim_keeps_a_live_owners_claim_and_is_fenced() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        for op_id in ["op-renewed", "op-expired"] {
+            store
+                .enqueue(&EnqueueOp {
+                    identity: ident(op_id),
+                    lease_id: None,
+                    op_type: "create".to_string(),
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        let renewed = store.claim_next("worker-a", 1).await.unwrap().expect("claim");
+        assert!(!store.renew_claim(&renewed.operation_id, "worker-b", 60).await.unwrap());
+        assert!(store.renew_claim(&renewed.operation_id, "worker-a", 60).await.unwrap());
+        let expired = store.claim_next("worker-a", 1).await.unwrap().expect("claim");
+        assert_ne!(expired.operation_id, renewed.operation_id);
+
+        // Past both 1 s deadlines: only the unrenewed op is reclaimed.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        let peer = store.claim_next("worker-b", 60).await.unwrap().expect("reclaimed");
+        assert_eq!(peer.operation_id, expired.operation_id);
+        assert!(store.claim_next("worker-b", 60).await.unwrap().is_none());
+        assert!(!store.renew_claim(&expired.operation_id, "worker-a", 60).await.unwrap());
+        assert!(store.renew_claim(&renewed.operation_id, "worker-a", 60).await.unwrap());
+    }
+
+    /// `claim_next_except_creates` passes over a due `create` (which stays
+    /// `queued`, unclaimed) and claims the `delete` behind it; `claim_next`
+    /// still claims the create.
+    #[tokio::test]
+    async fn claim_next_except_creates_leaves_creates_queued() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        for (op_id, op_type) in [("op-create", "create"), ("op-delete", "delete")] {
+            store
+                .enqueue(&EnqueueOp {
+                    identity: ident(op_id),
+                    lease_id: None,
+                    op_type: op_type.to_string(),
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        let claimed = store
+            .claim_next_except_creates("worker", 60)
+            .await
+            .unwrap()
+            .expect("the delete is claimable");
+        assert_eq!(claimed.operation_id, "op-delete");
+        assert_eq!(
+            store.state_of("op-create").await.unwrap(),
+            Some(OpState::Queued),
+            "the create was passed over, not claimed"
+        );
+        assert!(
+            store.claim_next_except_creates("worker", 60).await.unwrap().is_none(),
+            "only a create is left"
+        );
+        let create = store.claim_next("worker", 60).await.unwrap().expect("claim");
+        assert_eq!(create.operation_id, "op-create");
     }
 
     #[tokio::test]

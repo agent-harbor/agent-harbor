@@ -1,0 +1,87 @@
+#+TITLE: Three ah-rest-server tests hang until nextest's 600 s timeout on agents, printing only a truncated "thread '" on stderr
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 7b616a5397 (on `agents`)
+  :area: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs (test_scenario_control_plane_delivers_session_prompt, test_scenario_control_plane_delivers_session_feedback); crates/ah-rest-server/tests/sudo_broker_rest.rs (e2e_rest_resolve_sudo_approval)
+  :END:
+
+* Observed
+
+  Linux x86_64, debug build, in a clean worktree of =origin/agents= at
+  =7b616a5397=, each binary run alone:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server -E 'binary(=complete_rest_m17_feedback)'
+  TIMEOUT [ 610.027s] ( 7/14) ah-rest-server::complete_rest_m17_feedback test_scenario_control_plane_delivers_session_prompt
+  TIMEOUT [ 610.030s] ( 6/14) ah-rest-server::complete_rest_m17_feedback test_scenario_control_plane_delivers_session_feedback
+  Summary [1358.493s] 14 tests run: 6 passed, 6 failed, 2 timed out, 0 skipped
+
+  just test-rust-package-focused ah-rest-server -E 'binary(=sudo_broker_rest)'
+  TIMEOUT [ 610.010s] (2/2) ah-rest-server::sudo_broker_rest e2e_rest_resolve_sudo_approval
+  Summary [ 615.215s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped
+  #+end_example
+
+  Each of the three prints =[ah-rest-server] Server listening on port N= and
+  "has been running for over 60 seconds". On stderr there is nothing but a
+  truncated =thread '= before nextest kills it at 600 s. The same three time
+  out in the M3 P2 tree (=sup-core= plus uncommitted M3 P2 work) in a full
+  =just test-rust-package ah-rest-server= run. The binaries' other failures in
+  that run are stack overflows of the class recorded in
+  =issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org=.
+  Whether the hang is the same overflow on a thread that does not end the
+  process, or a wait that never completes, was not determined. The
+  truncated =thread '= is consistent with the first, but no test log
+  shows more.
+
+* Expected
+
+  Each test completes, passing or failing with a diagnosis, in a debug build
+  within its own deadline, as every =ah-rest-server= package test must
+  (AGENTS.md, "Testing your changes": a changed crate's package tests are the
+  gate a change is reviewed against). A test that waits 600 s for nextest to
+  kill it costs ten minutes of every package run and says nothing about what
+  it checks. What the tests verify is specified in
+  =specs/REST-Service/API.md= § "Feedback" (delivery of a prompt and of
+  feedback through the scenario control plane) and in
+  =specs/Sandboxing/Sudo-Broker.md= § "REST integration" and § "Approval bus
+  integration" (resolving a sudo approval over REST).
+
+* Evidence
+
+  Measured on 2026-11-21 in a clean worktree of =7b616a5397=, inside the dev
+  shell, under a 24 GiB memory scope:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server -E 'binary(=complete_rest_m17_feedback)'
+  just test-rust-package-focused ah-rest-server -E 'binary(=sudo_broker_rest)'
+  #+end_example
+
+  The three tests also time out in the M3 P2 tree's
+  =just test-rust-package ah-rest-server= run of the same day (4078 run, 3
+  timed out). That the hang may be a stack overflow on a thread that does not
+  end the process is inferred from the truncated =thread '= only. It is not
+  measured.
+
+  Searched before filing: =issues/= for the three test names, =TIMEOUT=,
+  "timed out" and "600 s". The Sudo Broker plan
+  (=milestones/Sandboxing/Sudo-Broker.milestones.org=) registers
+  =e2e_rest_resolve_sudo_approval= but records no hang. No record names the
+  two scenario control-plane tests.
+
+* Suggested direction
+
+  Run one of them with =RUST_BACKTRACE=1= and a shorter =slow-timeout= first.
+  If a worker thread overflows, this record joins the overflow class below and
+  the fix is that class's (box the large futures off the test thread). If a
+  wait never completes, the test needs its own deadline that names what it
+  was waiting for.
+
+* Related
+
+  - =issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org=
+    (the other failures of the same two binaries)
+  - =milestones/Agent-Session-Supervision.milestones.org= M3, Outstanding
+    Tasks (the pre-existing =ah-rest-server= failures of M3 P2)

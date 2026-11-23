@@ -28,9 +28,9 @@ Measured with =just test-rust-package ah-cli --test browser_instance -E
 environment (=env -i=):
 
 - at =b36c163fd3=: 9 of 20 failed at the clean commit and 8 of 20 with an unrelated uncommitted
-  change (the HS-M4 U4 review, round 6);
+  change;
 - at =2d49e82746=: 0 of 80 failed at the clean commit (four runs of 20) and 20 of 80 with the
-  HS-M4 U4 change (5, 8, 1 and 6). Outside the test harness, the same two concurrent commands
+  unrelated change (5, 8, 1 and 6). Outside the test harness, the same two concurrent commands
   with that change's =ah= failed 12 of 40 and with the clean commit's 0 of 40.
 
 The rate moves with the build. That change touches nothing on this path (=browser.rs=,
@@ -66,7 +66,7 @@ fails with ENOENT, reported at =<id>.json=.
   covers the refusal.
 
 * Evidence after the fix
-At =2d49e82746= with the HS-M4 U4 change and this fix, three stress runs of 20 alternating with
+At =2d49e82746= with the unrelated change and this fix, three stress runs of 20 alternating with
 the clean commit: 0 of 60 failed with the change and fix, and 0 of 60 at the clean commit. Each
 of the two new tests goes red with its defect restored (the v7 prefix once, the create-then-write
 lock 3 of 3 runs). =ah-cli --lib= with the fix fails only the two tests that also fail at the

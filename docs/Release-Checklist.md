@@ -36,13 +36,11 @@ When a `v*` tag is pushed to the repository, the release workflow
 (`.github/workflows/release.yml`) automatically:
 
 1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage, .deb, .rpm)
-2. **Build Docker images** for amd64 and arm64
-3. **Build macOS DMG** (signed and notarized)
-4. **Verify all packages** in containers
-5. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
-6. **Create multi-arch Docker manifest**
-7. **Publish GitHub Release** with all artifacts
-8. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the formula
+2. **Build macOS DMG** (signed and notarized)
+3. **Verify all packages** in containers
+4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
+5. **Publish GitHub Release** with all artifacts
+6. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the formula
 
 ## Pre-Release Checklist
 
@@ -141,11 +139,7 @@ git push origin v1.0.0
 ```
 build-electron-linux-x64 ─┬── verify-electron-linux ────────────────────────────────────────────┐
                           │                                                                     │
-                          └── build-linux ─┬── verify-linux-packages ── build-and-upload-repos ─┤
-                                           │                                                    │
-                                           └── build-docker-amd64 ─┐                            │
-                                                                   ├── create-docker-manifest   ├── publish
-build-docker-arm64 ────────────────────────────────────────────────┘                            │
+                          └── build-linux ─── verify-linux-packages ── build-and-upload-repos ──┼── publish
                                                                                                 │
 build-macos ────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -154,20 +148,17 @@ build-macos ──────────────────────�
 the Electron x64 app that job built (the `electron-linux-x64-app` artifact)
 into the unified `agent-harbor` packages instead of building it again
 (specs/Packaging.md § "WebUI embedding and verification"). A failed
-`build-electron-linux-x64` therefore also skips `build-linux`, every Linux
-package and the amd64 Docker image.
+`build-electron-linux-x64` therefore also skips `build-linux` and every Linux
+package.
 
 **Expected job durations:**
 
 | Job                    | Typical Duration                          |
 | ---------------------- | ----------------------------------------- |
 | build-linux            | 15-25 min, after build-electron-linux-x64 |
-| build-docker-amd64     | 5-10 min, after build-linux               |
-| build-docker-arm64     | 15-20 min                                 |
 | build-macos            | 20-30 min                                 |
 | verify-linux-packages  | 5-10 min                                  |
 | build-and-upload-repos | 5-10 min                                  |
-| create-docker-manifest | 1-2 min                                   |
 | publish                | 2-5 min                                   |
 
 ### 3. Troubleshooting Failed Jobs
@@ -208,20 +199,6 @@ package and the amd64 Docker image.
   - [ ] `AgentHarbor-1.0.0.dmg`
   - [ ] `ah-macos-arm64.tar.gz`
   - [ ] `ah-macos-x86_64.tar.gz` (if universal build)
-
-### Docker Images
-
-```bash
-# Verify multi-arch manifest exists
-docker manifest inspect ghcr.io/agent-harbor/agent-harbor:1.0.0
-
-# Test pulling on different architectures
-docker pull ghcr.io/agent-harbor/agent-harbor:1.0.0
-docker run --rm ghcr.io/agent-harbor/agent-harbor:1.0.0 ah --version
-
-# Verify latest tag updated
-docker pull ghcr.io/agent-harbor/agent-harbor:latest
-```
 
 ### APT Repository
 
@@ -279,13 +256,13 @@ docker run --rm -it ubuntu:24.04 bash -c '
 ### Homebrew
 
 ```bash
-# Verify formula updated (may need to wait for the tap's publish workflow)
+# Verify the cask updated (may need to wait for the tap's publish workflow).
+# The tap has no formula: the CLI-only formula is retired (BPP-M2p).
 brew update
-brew info agent-harbor/tap/agent-harbor
 brew info --cask agent-harbor/tap/agent-harbor
 
 # Test installation
-brew install agent-harbor/tap/agent-harbor
+brew install --cask agent-harbor/tap/agent-harbor
 ah --version
 ```
 
@@ -329,16 +306,9 @@ sudo dnf downgrade agent-harbor-0.9.0
 To remove the broken version from repositories, update the packages in
 `dist/packages/` and re-run the repository build/upload process.
 
-### 3. Docker Image Rollback
-
-Previous image tags remain available. Update the `:latest` tag manually:
-
-```bash
-# Re-tag a previous version as latest
-docker pull ghcr.io/agent-harbor/agent-harbor:0.9.0
-docker tag ghcr.io/agent-harbor/agent-harbor:0.9.0 ghcr.io/agent-harbor/agent-harbor:latest
-docker push ghcr.io/agent-harbor/agent-harbor:latest
-```
+The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued:
+the Docker image"): no release builds or pushes it, so there is no image to
+roll back, and its `:latest` tag is not moved again.
 
 ## Dry-Run Mode
 
@@ -352,7 +322,6 @@ For testing the release workflow without publishing:
 In dry-run mode:
 
 - All packages are built normally
-- Docker images are built but not pushed
 - Notarization is skipped (saves Apple quota)
 - GitHub Release is not created
 - Repository upload is skipped
@@ -360,6 +329,7 @@ In dry-run mode:
 ## References
 
 - [Release workflow](.github/workflows/release.yml)
+- [How to Prepare a Release Milestones File](contributors/how-to-prepare-a-release-milestones-file.md) - the per-release plan and its standard milestones
 - [Linux Repository Setup](Linux-Repository-Setup.md)
 - [Linux Package Signing Guide](contributors/how-to-set-up-linux-package-signing.md)
 - [Cloudflare Repositories Guide](contributors/how-to-set-up-cloudflare-repositories.md)

@@ -1,0 +1,2311 @@
+{
+ "schema": "voice-poc.vuc-t1.corpus.v1",
+ "macos": "26.5.1 (25F80)",
+ "say_format": "LEI16@16000",
+ "wav_dir": "/Users/zahary/vuc-work.noindex/t1/wavs",
+ "wav_dir_note": "stt_prompt_bench keeps its WAVs in ~/.cache/agent-harbor/voice-poc/latency/stt-prompt/wavs; the VUC first wave writes only under ~/vuc-work.noindex/<track>/, so these are in ~/vuc-work.noindex/t1/wavs (VUC_T1_WAVS moves them). Same file names and format as the bench's.",
+ "contexts_order": [
+  "call-brief",
+  "review-page",
+  "dictation"
+ ],
+ "per_context": 40,
+ "contexts": {
+  "call-brief": [
+   {
+    "name": "ledger-sync",
+    "material": [
+     "Call brief: session fix-ledger-sync is waiting for your decision",
+     "Repo: agent-harbor  Branch: fix/ledger-sync-retry",
+     "Failing test: test_ledger_replay_after_crash in crates/ah-ledger/tests/replay.rs",
+     "Option A: raise MAX_REPLAY_BATCH to 512",
+     "Option B: keep LedgerWriter single-threaded and retry",
+     "Asked by: Manager  Urgency: normal"
+    ],
+    "prompt": "fix-ledger-sync, agent-harbor, fix/ledger-sync-retry, test_ledger_replay_after_crash, crates/ah-ledger/tests/replay.rs, MAX_REPLAY_BATCH, LedgerWriter, single-threaded, Option, Call, brief, session, waiting, decision, Repo, Branch, Failing, test, keep, retry, Asked, Manager, Urgency, normal"
+   },
+   {
+    "name": "webui-e2e",
+    "material": [
+     "Call brief: session webui-e2e-flake needs a choice",
+     "Repo: agent-harbor  Branch: agents  CI job: webui-playwright",
+     "Failing: webui/tests/voice-panel.spec.ts (3 of 10 runs)",
+     "Suspect: useVoiceSession reconnects before waitForReadBack resolves",
+     "Option A: set PLAYWRIGHT_RETRIES=2  Option B: fix waitForReadBack"
+    ],
+    "prompt": "waitForReadBack, webui-e2e-flake, agent-harbor, webui-playwright, webui/tests/voice-panel.spec.ts, useVoiceSession, PLAYWRIGHT_RETRIES, Option, Call, brief, session, needs, choice, Repo, Branch, agents, job, Failing, runs, Suspect, reconnects, before, resolves, fix"
+   },
+   {
+    "name": "disk-guard",
+    "material": [
+     "Call brief: session cargo-disk-guard is blocked",
+     "Host: m4  Free: 38 GiB, below CARGO_MIN_FREE_GIB=42",
+     "Target: ~/ah/voice-campaign/agent-harbor/target (61 GiB)",
+     "Option A: cargo clean -p ah-cli  Option B: move CARGO_TARGET_DIR to the external disk",
+     "Also blocked: voice-campaign landing"
+    ],
+    "prompt": "GiB, cargo-disk-guard, CARGO_MIN_FREE_GIB, ah/voice-campaign/agent-harbor/target, ah-cli, CARGO_TARGET_DIR, voice-campaign, blocked, Option, Call, brief, session, Host, Free, below, Target, cargo, clean, move, external, disk, Also, landing"
+   },
+   {
+    "name": "landing-queue",
+    "material": [
+     "Call brief: landing-queue needs a decision on PR 2214",
+     "Branch: agents-to-dev-2026-11-20 into dev",
+     "Required checks: prek-all green, nix-flake-check running, lint-specs red",
+     "lint-specs: broken anchor in specs/Voice-Channel.md",
+     "Option A: merge dev into the branch and rerun  Option B: wait"
+    ],
+    "prompt": "lint-specs, landing-queue, agents-to-dev-2026-11-20, prek-all, nix-flake-check, specs/Voice-Channel.md, into, dev, Option, Call, brief, needs, decision, Branch, Required, checks, green, running, red, broken, anchor, merge, branch, rerun, wait"
+   },
+   {
+    "name": "talker-oom",
+    "material": [
+     "Call brief: voice-talker ran out of GPU memory twice",
+     "Host: gpu-server-002  Service: voice-talker  Model: MiniCPM-o",
+     "Crash in chunked_generate at MAX_CONTEXT_TOKENS=8192",
+     "oom_recovery replayed the context both times",
+     "Option A: lower MAX_CONTEXT_TOKENS to 4096  Option B: keep it and rely on oom_recovery"
+    ],
+    "prompt": "voice-talker, MAX_CONTEXT_TOKENS, oom_recovery, GPU, gpu-server-002, MiniCPM-o, chunked_generate, Option, Call, brief, ran, memory, twice, Host, Service, Model, Crash, replayed, context, both, times, lower, keep, rely"
+   },
+   {
+    "name": "spec-review",
+    "material": [
+     "Call brief: spec review of specs/Voice-Read-Back.md",
+     "Open question 1: end_silence_ms default 2000",
+     "Open question 2: confirm_words = ok, yes, correct, send it",
+     "Open question 3: low_confidence_asks during calls",
+     "Plan: milestones/2026-11-21-Voice-Use-Cases.milestones.org"
+    ],
+    "prompt": "specs/Voice-Read-Back.md, question, end_silence_ms, confirm_words, low_confidence_asks, milestones/2026-11-21-Voice-Use-Cases.milestones.org, Call, brief, spec, review, default, yes, correct, send, during, calls, Plan"
+   },
+   {
+    "name": "runner-fleet",
+    "material": [
+     "Call brief: windows-build queued for 40 minutes",
+     "Runner: nixos-ci-bare-004  Label: self-hosted windows",
+     "RunQuota holds the second Windows slot for another job",
+     "Option A: cancel  Option B: move the job to macos-arm64",
+     "Runbook: Ephemeral-Runner-Fleet.runbook.md"
+    ],
+    "prompt": "windows-build, nixos-ci-bare-004, self-hosted, RunQuota, macos-arm64, Ephemeral-Runner-Fleet.runbook.md, job, Option, Call, brief, queued, minutes, Runner, Label, windows, holds, second, Windows, slot, another, cancel, move, Runbook"
+   },
+   {
+    "name": "release",
+    "material": [
+     "Call brief: release v0.9.3 is ready except one check",
+     "Workflow: .github/workflows/release.yml  Job: publish_linux_tarballs",
+     "Artifact: ah-linux-arm64.tar.gz lacks the release-channel binary",
+     "Option A: tag v0.9.3 now  Option B: require arm64 in release.yml first"
+    ],
+    "prompt": "v0.9.3, github/workflows/release.yml, publish_linux_tarballs, ah-linux-arm64.tar.gz, release-channel, arm64, release.yml, Option, Call, brief, release, ready, one, check, Workflow, Job, Artifact, lacks, binary, tag, now, require, first"
+   },
+   {
+    "name": "semantic-index",
+    "material": [
+     "Call brief: the Semantic Index rebuild takes 9 minutes",
+     "Crate: ah-semantic-index  Store: index.sqlite with sqlite-vec",
+     "rebuild_vocabulary runs on every commit; FTS5 and BM25 as the fallback",
+     "Option A: rebuild only on merge  Option B: keep it per commit"
+    ],
+    "prompt": "ah-semantic-index, index.sqlite, sqlite-vec, rebuild_vocabulary, FTS5, BM25, rebuild, commit, Option, Call, brief, Semantic, Index, takes, minutes, Store, runs, every, fallback, only, merge, keep, per"
+   },
+   {
+    "name": "acp-bridge",
+    "material": [
+     "Call brief: the ACP bridge drops tool updates",
+     "Crate: ah-acp-bridge  File: src/acp_bridge.rs",
+     "AcpSession ignores session/update notifications with tool_call_update",
+     "Option A: forward them  Option B: keep the AcpBridgeConfig default and log them"
+    ],
+    "prompt": "ACP, ah-acp-bridge, src/acp_bridge.rs, AcpSession, session/update, tool_call_update, AcpBridgeConfig, Option, them, Call, brief, bridge, drops, tool, updates, ignores, notifications, forward, keep, default, log"
+   }
+  ],
+  "review-page": [
+   {
+    "name": "editor-screen",
+    "material": [
+     "def capped_item(snap: Snapshot, max_tokens: int, count: TokenCounter) -> CappedItem:",
+     "    ids = snap.ids[:max_ids]",
+     "    text = render(ids, sel, title, app)",
+     "class ScreenContext:  # refreshes on speech start and on a focus change",
+     "    def speech_started(self) -> None: self.request('speech_start')",
+     "class HelperSources:  # ../screen-context/source.py",
+     "def stt_prompt(ids, max_chars=STT_PROMPT_CHARS):",
+     "Ln 214, Col 9  Python  conductor"
+    ],
+    "prompt": "capped_item, max_tokens, TokenCounter, CappedItem, ids, snap.ids, max_ids, ScreenContext, speech_started, self.request, speech_start, HelperSources, screen-context/source.py, stt_prompt, max_chars, STT_PROMPT_CHARS, snap, Snapshot, count, render, sel, title, app, refreshes, speech, start, focus, change, Col, Python, conductor"
+   },
+   {
+    "name": "terminal-git",
+    "material": [
+     "$ git branch -a",
+     "* voice-campaign",
+     "  agents-to-dev-2026-10-30",
+     "  remotes/origin/agents",
+     "$ git log --oneline -3",
+     "c580f4809 feat(voice-mode): start the brain on a stable partial",
+     "$ repro ws status",
+     "agent-harbor  voice-campaign  clean    reprobuild  dev  clean",
+     "metacraft-dev-guidelines  latest  clean"
+    ],
+    "prompt": "voice-campaign, agents-to-dev-2026-10-30, remotes/origin/agents, voice-mode, agent-harbor, clean, metacraft-dev-guidelines, git, branch, log, oneline, feat, start, brain, stable, partial, repro, status, reprobuild, dev, latest"
+   },
+   {
+    "name": "editor-rust",
+    "material": [
+     "use serde_json::Value;",
+     "use tokio::sync::mpsc;",
+     "pub struct VoiceCallResponder { session: AcpSession }",
+     "impl VoiceCallResponder {",
+     "    pub async fn spawn_session(&self, call_id: CallId) -> Result<AcpSession> {",
+     "        let client = ah_rest_client::Client::new();",
+     "[dependencies] ah-voice-core = { path = \"../ah-voice-core\" }"
+    ],
+    "prompt": "VoiceCallResponder, AcpSession, ah-voice-core, serde_json, spawn_session, call_id, CallId, ah_rest_client, Value, tokio, sync, mpsc, session, Result, client, Client, new, dependencies"
+   },
+   {
+    "name": "editor-brain",
+    "material": [
+     "DENIED_TOOLS = ('Bash', 'Edit', 'Write')",
+     "class AcpAgent:",
+     "    def open_turn(self, text) -> Turn:",
+     "    def cancel_turn(self, turn):",
+     "def describe_screen(e):",
+     "def workspace_facts(cwd): return head_branch(cwd)",
+     "Ln 388, Col 5  Python  brain"
+    ],
+    "prompt": "DENIED_TOOLS, AcpAgent, open_turn, cancel_turn, describe_screen, workspace_facts, head_branch, cwd, Bash, Edit, Write, Turn, turn, Col, Python, brain"
+   },
+   {
+    "name": "editor-talker",
+    "material": [
+     "from onset import LeadingSilenceTrimmer, TrimSettings",
+     "    async def on_response_cancel(self, ev):",
+     "        self.session.x_prefill = 'incremental'",
+     "def chunked_generate(model, first_chunk=14, wav_chunk=12):",
+     "MODEL_REVISION = 'd59117d19ddb8a28a62f1b5f4e3b34ac48d510a4'",
+     "Ln 702, Col 13  Python  talker"
+    ],
+    "prompt": "LeadingSilenceTrimmer, TrimSettings, on_response_cancel, self.session.x_prefill, chunked_generate, first_chunk, wav_chunk, MODEL_REVISION, onset, incremental, model, Col, Python, talker"
+   },
+   {
+    "name": "editor-guard",
+    "material": [
+     "class IdleThreshold:",
+     "    load_fraction: float = 0.25",
+     "    feed_lag_max: float = 0.1",
+     "def talker_recovery(report: dict) -> dict:",
+     "class BenchLock:  # flock on bench.lock",
+     "def server_load(host: str, timeout: float = 20) -> dict:",
+     "Ln 245, Col 7  Python  latency"
+    ],
+    "prompt": "IdleThreshold, load_fraction, feed_lag_max, talker_recovery, BenchLock, bench.lock, server_load, report, flock, host, timeout, Col, Python, latency"
+   },
+   {
+    "name": "finder-workspace",
+    "material": [
+     "agent-harbor  ah-vm-image-templates  infra  metacraft-dev-guidelines",
+     "nixpkgs  platform  reprobuild  reprobuild-pm  reproos",
+     "reprobuild-llm-agent-packages  third-party  workspace-projects.md",
+     "llm-api-proxy  repro-workspace.toml"
+    ],
+    "prompt": "agent-harbor, ah-vm-image-templates, metacraft-dev-guidelines, reprobuild-pm, reprobuild-llm-agent-packages, third-party, workspace-projects.md, llm-api-proxy, repro-workspace.toml, infra, nixpkgs, platform, reprobuild, reproos"
+   },
+   {
+    "name": "spec-voice",
+    "material": [
+     "## Abstract TranscriptionProvider Trait",
+     "interface TranscriptionOptions { prompt?: string; word_timestamps?: boolean }",
+     "| DomainErrorCorrector | Vocabulary matching (Levenshtein, Soundex/Metaphone) |",
+     "See Milestones-Files.md and User-Onboarding.md",
+     "GET /api/v1/voice/calls/{callId}/context"
+    ],
+    "prompt": "TranscriptionProvider, TranscriptionOptions, word_timestamps, DomainErrorCorrector, Soundex/Metaphone, Milestones-Files.md, User-Onboarding.md, GET, api/v1/voice/calls, callId, Abstract, Trait, interface, prompt, string, boolean, Vocabulary, matching, Levenshtein, See, context"
+   },
+   {
+    "name": "editor-webui",
+    "material": [
+     "export function VoiceCallPanel({ callId }: Props) {",
+     "  const session = useVoiceSession(callId);",
+     "  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });",
+     "  session.onPartialTranscript((t) => setPartial(t));",
+     "Ln 31, Col 22  TypeScript React"
+    ],
+    "prompt": "callId, VoiceCallPanel, useVoiceSession, navigator.mediaDevices.getUserMedia, session.onPartialTranscript, setPartial, TypeScript, export, function, Props, session, stream, audio, Col, React"
+   },
+   {
+    "name": "terminal-fleet",
+    "material": [
+     "$ docker ps --format '{{.Names}}'",
+     "voice-talker  voice-stt  voice-tts",
+     "$ systemctl status llm-serve",
+     "llm-serve.service: inactive (dead)",
+     "$ ssh macbook-2012.home.arpa systemctl status llm-api-proxy",
+     "kokoro-fastapi-gpu  speaches"
+    ],
+    "prompt": "voice-talker, voice-stt, voice-tts, llm-serve, llm-serve.service, macbook-2012.home.arpa, llm-api-proxy, kokoro-fastapi-gpu, systemctl, status, docker, format, Names, inactive, dead, ssh, speaches"
+   }
+  ],
+  "dictation": [
+   {
+    "name": "agent-harbor",
+    "material": [
+     "repos: agent-harbor platform infra ah-vm-image-templates nixpkgs",
+     "branches: agents dev stable voice-readback-cli agent-harbor",
+     "specs: Voice-Transcription.md Voice-Read-Back.md Voice-Channel.md Voice-Dictation-Intents.md"
+    ],
+    "prompt": "agent-harbor, ah-vm-image-templates, voice-readback-cli, Voice-Transcription.md, Voice-Read-Back.md, Voice-Channel.md, Voice-Dictation-Intents.md, repos, platform, infra, nixpkgs, branches, agents, dev, stable, specs"
+   },
+   {
+    "name": "reprobuild",
+    "material": [
+     "repos: reprobuild reprobuild-pm reprobuild-packages reproos",
+     "branches: dev latest",
+     "specs: Workspace-Manifests.md Unified-Locking-And-Hooks.md Retired-Names.md CLI/exec.md"
+    ],
+    "prompt": "reprobuild-pm, reprobuild-packages, Workspace-Manifests.md, Unified-Locking-And-Hooks.md, Retired-Names.md, CLI/exec.md, repos, reprobuild, reproos, branches, dev, latest, specs"
+   },
+   {
+    "name": "infra",
+    "material": [
+     "repos: infra metacraft-github-actions",
+     "branches: live",
+     "hosts: high-mem-server nixos-ci-bare-001 nixos-ci-bare-004",
+     "specs: Runner-Labels.md  keys: runs-on self-hosted"
+    ],
+    "prompt": "metacraft-github-actions, high-mem-server, nixos-ci-bare-001, nixos-ci-bare-004, Runner-Labels.md, runs-on, self-hosted, repos, infra, branches, live, hosts, specs, keys"
+   },
+   {
+    "name": "voice-poc",
+    "material": [
+     "repos: agent-harbor  dirs: PoC/voice-mode conductor talker latency",
+     "files: stt_prompt_bench.py guard.py turn_bench.py",
+     "branches: voice-campaign  specs: Voice-Backend-System.md"
+    ],
+    "prompt": "agent-harbor, PoC/voice-mode, stt_prompt_bench.py, guard.py, turn_bench.py, voice-campaign, Voice-Backend-System.md, repos, dirs, conductor, talker, latency, files, branches, specs"
+   },
+   {
+    "name": "webui",
+    "material": [
+     "repos: agent-harbor  dirs: webui/app",
+     "components: VoiceCallPanel ReadBackCard useReadBack  API: REST API",
+     "branches: webui-readback agents  specs: WebUI-PRD.md"
+    ],
+    "prompt": "API, agent-harbor, webui/app, VoiceCallPanel, ReadBackCard, useReadBack, REST, webui-readback, WebUI-PRD.md, repos, dirs, components, branches, agents, specs"
+   },
+   {
+    "name": "editors",
+    "material": [
+     "repos: agent-harbor  dirs: editors/vscode",
+     "files: extension.ts package.json  commands: agentHarbor.startDictation",
+     "types: WebviewPanel  specs: Editor-Integration-PRD.md"
+    ],
+    "prompt": "agent-harbor, editors/vscode, extension.ts, package.json, agentHarbor.startDictation, WebviewPanel, Editor-Integration-PRD.md, repos, dirs, files, commands, types, specs"
+   },
+   {
+    "name": "cli",
+    "material": [
+     "repos: agent-harbor  crates: ah-cli ah-rest-client",
+     "config: auto_submit readback_id task_draft",
+     "specs: CLI-Task.md REST-API.md"
+    ],
+    "prompt": "agent-harbor, ah-cli, ah-rest-client, auto_submit, readback_id, task_draft, CLI-Task.md, REST-API.md, repos, crates, config, specs"
+   },
+   {
+    "name": "dotfiles",
+    "material": [
+     "repos: dotfiles  files: flake.nix home.nix nix.conf",
+     "commands: home-switch  inputs: devops-modules whisper-cpp",
+     "hosts: m1-mini m4  settings: GC"
+    ],
+    "prompt": "flake.nix, home.nix, nix.conf, home-switch, devops-modules, whisper-cpp, m1-mini, repos, dotfiles, files, commands, inputs, hosts, settings"
+   },
+   {
+    "name": "platform",
+    "material": [
+     "repos: platform  services: auth-gateway billing-worker",
+     "branches: platform-voice dev",
+     "specs: Subscription-Billing.md BYOS-Executor.md"
+    ],
+    "prompt": "auth-gateway, billing-worker, platform-voice, Subscription-Billing.md, BYOS-Executor.md, repos, platform, services, branches, dev, specs"
+   },
+   {
+    "name": "eye-tracking",
+    "material": [
+     "specs: Eye-Tracking.md  crates: ah-gaze",
+     "types: GazeRecord GazeSample GazePoint  fields: quality fixation_ms",
+     "branches: eye-tracking-e1 agents"
+    ],
+    "prompt": "Eye-Tracking.md, ah-gaze, GazeRecord, GazeSample, GazePoint, fixation_ms, eye-tracking-e1, specs, crates, types, fields, quality, branches, agents"
+   }
+  ]
+ },
+ "prompt_recipe": "screen.stt_prompt(screen.identifiers(material)[:40])",
+ "review_page_source": "stt_prompt_bench.SCREENS / utterances() (the prototypes' F8 corpus)",
+ "count": 120,
+ "corpus_sha256": "d2957c6f4d433c9d1938c14ee9d09dc84211a37f240f5c8e2025a6b9a5453755",
+ "items": [
+  {
+   "id": "cb1u1",
+   "context": "call-brief",
+   "group": 0,
+   "group_name": "ledger-sync",
+   "voice": "Samantha",
+   "spoken": "Go with option B and keep Ledger Writer single threaded.",
+   "ref": "Go with option B and keep LedgerWriter single-threaded.",
+   "expected_identifiers": [
+    "LedgerWriter",
+    "single-threaded"
+   ],
+   "wav": "cb1u1-Samantha.wav",
+   "sha256": "3c1e4434c46f494182b891c205990af732c9240d3b5da6c32a5c0efcec1aa153",
+   "bytes": 97102,
+   "audio_secs": 2.906
+  },
+  {
+   "id": "cb1u2",
+   "context": "call-brief",
+   "group": 0,
+   "group_name": "ledger-sync",
+   "voice": "Daniel",
+   "spoken": "Rerun test ledger replay after crash first.",
+   "ref": "Rerun test_ledger_replay_after_crash first.",
+   "expected_identifiers": [
+    "test_ledger_replay_after_crash"
+   ],
+   "wav": "cb1u2-Daniel.wav",
+   "sha256": "923aaf50333524fb1a669e06b6ea31a8b40d825754f6ddca715d7009e57be83a",
+   "bytes": 93356,
+   "audio_secs": 2.789
+  },
+  {
+   "id": "cb1u3",
+   "context": "call-brief",
+   "group": 0,
+   "group_name": "ledger-sync",
+   "voice": "Samantha",
+   "spoken": "Don't raise max replay batch yet.",
+   "ref": "Don't raise MAX_REPLAY_BATCH yet.",
+   "expected_identifiers": [
+    "MAX_REPLAY_BATCH"
+   ],
+   "wav": "cb1u3-Samantha.wav",
+   "sha256": "0a52c86ae199a71f9e17b1f1085c89c0a834728b1c53deccbbcc62d8f927f133",
+   "bytes": 67072,
+   "audio_secs": 1.968
+  },
+  {
+   "id": "cb1u4",
+   "context": "call-brief",
+   "group": 0,
+   "group_name": "ledger-sync",
+   "voice": "Daniel",
+   "spoken": "Push fix slash ledger sync retry when it passes.",
+   "ref": "Push fix/ledger-sync-retry when it passes.",
+   "expected_identifiers": [
+    "fix/ledger-sync-retry"
+   ],
+   "wav": "cb1u4-Daniel.wav",
+   "sha256": "e0b4170dd727aa9e24d6046292bfb40dc60105d06293b431dfb84946721e5f60",
+   "bytes": 101806,
+   "audio_secs": 3.053
+  },
+  {
+   "id": "cb2u1",
+   "context": "call-brief",
+   "group": 1,
+   "group_name": "webui-e2e",
+   "voice": "Daniel",
+   "spoken": "Don't add Playwright retries, fix wait For Read Back.",
+   "ref": "Don't add PLAYWRIGHT_RETRIES, fix waitForReadBack.",
+   "expected_identifiers": [
+    "PLAYWRIGHT_RETRIES",
+    "waitForReadBack"
+   ],
+   "wav": "cb2u1-Daniel.wav",
+   "sha256": "9d6f3bb212826d00d55335cdcf21ad9a67cf780c1365df43ca1e7f5ea278b374",
+   "bytes": 117492,
+   "audio_secs": 3.544
+  },
+  {
+   "id": "cb2u2",
+   "context": "call-brief",
+   "group": 1,
+   "group_name": "webui-e2e",
+   "voice": "Samantha",
+   "spoken": "Is voice panel dot spec dot ts the only failure?",
+   "ref": "Is voice-panel.spec.ts the only failure?",
+   "expected_identifiers": [
+    "voice-panel.spec.ts"
+   ],
+   "wav": "cb2u2-Samantha.wav",
+   "sha256": "a9fdf7c13d8b86de18c60f778798a1334bc87bfbfb60b0da0829ebe167d0f197",
+   "bytes": 105426,
+   "audio_secs": 3.167
+  },
+  {
+   "id": "cb2u3",
+   "context": "call-brief",
+   "group": 1,
+   "group_name": "webui-e2e",
+   "voice": "Daniel",
+   "spoken": "Check whether use Voice Session reconnects twice.",
+   "ref": "Check whether useVoiceSession reconnects twice.",
+   "expected_identifiers": [
+    "useVoiceSession"
+   ],
+   "wav": "cb2u3-Daniel.wav",
+   "sha256": "41d28dc0fdc76f0b39ef3e80d44058a5f6989da99bcc1036e8fd12128e6537e6",
+   "bytes": 95550,
+   "audio_secs": 2.858
+  },
+  {
+   "id": "cb2u4",
+   "context": "call-brief",
+   "group": 1,
+   "group_name": "webui-e2e",
+   "voice": "Samantha",
+   "spoken": "Rerun webui playwright on agents.",
+   "ref": "Rerun webui-playwright on agents.",
+   "expected_identifiers": [
+    "webui-playwright"
+   ],
+   "wav": "cb2u4-Samantha.wav",
+   "sha256": "d9e09f80a2366f4909d48e94a6cfae00b902cd4fe7d4c9fe276d714ba1f539d3",
+   "bytes": 64888,
+   "audio_secs": 1.9
+  },
+  {
+   "id": "cb3u1",
+   "context": "call-brief",
+   "group": 2,
+   "group_name": "disk-guard",
+   "voice": "Samantha",
+   "spoken": "Run cargo clean for ah cli only.",
+   "ref": "Run cargo clean for ah-cli only.",
+   "expected_identifiers": [
+    "ah-cli"
+   ],
+   "wav": "cb3u1-Samantha.wav",
+   "sha256": "82d4ee6e7b8145766f9c3de85193849bc8c54f8afbd6c272a08054575bd5f39a",
+   "bytes": 69338,
+   "audio_secs": 2.039
+  },
+  {
+   "id": "cb3u2",
+   "context": "call-brief",
+   "group": 2,
+   "group_name": "disk-guard",
+   "voice": "Daniel",
+   "spoken": "Set cargo target dir to the external disk.",
+   "ref": "Set CARGO_TARGET_DIR to the external disk.",
+   "expected_identifiers": [
+    "CARGO_TARGET_DIR"
+   ],
+   "wav": "cb3u2-Daniel.wav",
+   "sha256": "559af074a5be5ec7ebed6d0e78baaf494b9301f6dd619159e28f829d15c55d9a",
+   "bytes": 87344,
+   "audio_secs": 2.602
+  },
+  {
+   "id": "cb3u3",
+   "context": "call-brief",
+   "group": 2,
+   "group_name": "disk-guard",
+   "voice": "Samantha",
+   "spoken": "Leave cargo min free gib at 42.",
+   "ref": "Leave CARGO_MIN_FREE_GIB at 42.",
+   "expected_identifiers": [
+    "CARGO_MIN_FREE_GIB"
+   ],
+   "wav": "cb3u3-Samantha.wav",
+   "sha256": "ab15fc250e3842f54c6686196d4425335705a87a5f4ca0026cb1f73c32675f31",
+   "bytes": 74824,
+   "audio_secs": 2.21
+  },
+  {
+   "id": "cb3u4",
+   "context": "call-brief",
+   "group": 2,
+   "group_name": "disk-guard",
+   "voice": "Daniel",
+   "spoken": "Is the disk guard blocking voice campaign too?",
+   "ref": "Is the disk guard blocking voice-campaign too?",
+   "expected_identifiers": [
+    "voice-campaign"
+   ],
+   "wav": "cb3u4-Daniel.wav",
+   "sha256": "65a1928bc48c472458c406c031fbfdb6f1ffd22b44b2dda092e578829f9acdac",
+   "bytes": 88904,
+   "audio_secs": 2.65
+  },
+  {
+   "id": "cb4u1",
+   "context": "call-brief",
+   "group": 3,
+   "group_name": "landing-queue",
+   "voice": "Daniel",
+   "spoken": "Merge dev into agents to dev 2026 11 20.",
+   "ref": "Merge dev into agents-to-dev-2026-11-20.",
+   "expected_identifiers": [
+    "agents-to-dev-2026-11-20"
+   ],
+   "wav": "cb4u1-Daniel.wav",
+   "sha256": "3ba30281c5d650e75a528af0d7ef0dc294a8f0d83157672b3706a03f2aac5be0",
+   "bytes": 132728,
+   "audio_secs": 4.02
+  },
+  {
+   "id": "cb4u2",
+   "context": "call-brief",
+   "group": 3,
+   "group_name": "landing-queue",
+   "voice": "Samantha",
+   "spoken": "Why is lint specs red?",
+   "ref": "Why is lint-specs red?",
+   "expected_identifiers": [
+    "lint-specs"
+   ],
+   "wav": "cb4u2-Samantha.wav",
+   "sha256": "40f3eaae5511f49e8add2fad47ced41079c027b6e49ac78fc9df9086df316e22",
+   "bytes": 46520,
+   "audio_secs": 1.326
+  },
+  {
+   "id": "cb4u3",
+   "context": "call-brief",
+   "group": 3,
+   "group_name": "landing-queue",
+   "voice": "Daniel",
+   "spoken": "Wait for nix flake check before merging.",
+   "ref": "Wait for nix-flake-check before merging.",
+   "expected_identifiers": [
+    "nix-flake-check"
+   ],
+   "wav": "cb4u3-Daniel.wav",
+   "sha256": "aa0b0199d55775893af711a37eca5540414b0ac0d138d06bb361c7e0041ba52d",
+   "bytes": 76240,
+   "audio_secs": 2.255
+  },
+  {
+   "id": "cb4u4",
+   "context": "call-brief",
+   "group": 3,
+   "group_name": "landing-queue",
+   "voice": "Samantha",
+   "spoken": "Rerun prek all locally first.",
+   "ref": "Rerun prek-all locally first.",
+   "expected_identifiers": [
+    "prek-all"
+   ],
+   "wav": "cb4u4-Samantha.wav",
+   "sha256": "6edb0c0de56122c03103849e3c1ed9285e5277f86dfefa9f1b8aa1c87e914991",
+   "bytes": 61544,
+   "audio_secs": 1.795
+  },
+  {
+   "id": "cb5u1",
+   "context": "call-brief",
+   "group": 4,
+   "group_name": "talker-oom",
+   "voice": "Samantha",
+   "spoken": "Lower max context tokens to 4096.",
+   "ref": "Lower MAX_CONTEXT_TOKENS to 4096.",
+   "expected_identifiers": [
+    "MAX_CONTEXT_TOKENS"
+   ],
+   "wav": "cb5u1-Samantha.wav",
+   "sha256": "9f3d58cc274d7a66de1af53fe2a09b9ccd0bd6f7a1dbe1d12579fd4c766683dd",
+   "bytes": 111604,
+   "audio_secs": 3.36
+  },
+  {
+   "id": "cb5u2",
+   "context": "call-brief",
+   "group": 4,
+   "group_name": "talker-oom",
+   "voice": "Daniel",
+   "spoken": "Keep oom recovery on and log the replay.",
+   "ref": "Keep oom_recovery on and log the replay.",
+   "expected_identifiers": [
+    "oom_recovery"
+   ],
+   "wav": "cb5u2-Daniel.wav",
+   "sha256": "86a20e4b8ec6f38f6b83f192cc8b920acdd934cc146ff0c831bc2e970bf7e105",
+   "bytes": 76596,
+   "audio_secs": 2.266
+  },
+  {
+   "id": "cb5u3",
+   "context": "call-brief",
+   "group": 4,
+   "group_name": "talker-oom",
+   "voice": "Samantha",
+   "spoken": "Was chunked generate the one that crashed?",
+   "ref": "Was chunked_generate the one that crashed?",
+   "expected_identifiers": [
+    "chunked_generate"
+   ],
+   "wav": "cb5u3-Samantha.wav",
+   "sha256": "7cfd5df90dff8e9f7836a38ef1bb4049ae1b40fb5913789e82d7f6846ae5f3df",
+   "bytes": 72904,
+   "audio_secs": 2.15
+  },
+  {
+   "id": "cb5u4",
+   "context": "call-brief",
+   "group": 4,
+   "group_name": "talker-oom",
+   "voice": "Daniel",
+   "spoken": "Don't restart voice talker until I look.",
+   "ref": "Don't restart voice-talker until I look.",
+   "expected_identifiers": [
+    "voice-talker"
+   ],
+   "wav": "cb5u4-Daniel.wav",
+   "sha256": "4f322ef0083481616bcd68cdf1a3d77b4c27239016a54202711b84e4046c3f93",
+   "bytes": 83682,
+   "audio_secs": 2.487
+  },
+  {
+   "id": "cb6u1",
+   "context": "call-brief",
+   "group": 5,
+   "group_name": "spec-review",
+   "voice": "Daniel",
+   "spoken": "Keep end silence ms at 2000 for now.",
+   "ref": "Keep end_silence_ms at 2000 for now.",
+   "expected_identifiers": [
+    "end_silence_ms"
+   ],
+   "wav": "cb6u1-Daniel.wav",
+   "sha256": "9d9837ab816a7d27a3114e0f507361e86ff284f78ecde5172d5b580473fed575",
+   "bytes": 92200,
+   "audio_secs": 2.753
+  },
+  {
+   "id": "cb6u2",
+   "context": "call-brief",
+   "group": 5,
+   "group_name": "spec-review",
+   "voice": "Samantha",
+   "spoken": "Add go ahead to confirm words.",
+   "ref": "Add go ahead to confirm_words.",
+   "expected_identifiers": [
+    "confirm_words"
+   ],
+   "wav": "cb6u2-Samantha.wav",
+   "sha256": "ad5e18c9fd68ba5ae9855d08789098f0a5449d0e6c9d9edc40461eb5a32f6f02",
+   "bytes": 61204,
+   "audio_secs": 1.785
+  },
+  {
+   "id": "cb6u3",
+   "context": "call-brief",
+   "group": 5,
+   "group_name": "spec-review",
+   "voice": "Daniel",
+   "spoken": "Turn low confidence asks off for calls.",
+   "ref": "Turn low_confidence_asks off for calls.",
+   "expected_identifiers": [
+    "low_confidence_asks"
+   ],
+   "wav": "cb6u3-Daniel.wav",
+   "sha256": "08d6431116235e1892b0fbb9af6918575e2fe16963687d8b6c43d0d59aa321f8",
+   "bytes": 87252,
+   "audio_secs": 2.599
+  },
+  {
+   "id": "cb6u4",
+   "context": "call-brief",
+   "group": 5,
+   "group_name": "spec-review",
+   "voice": "Samantha",
+   "spoken": "Link Voice Read Back dot md from the plan.",
+   "ref": "Link Voice-Read-Back.md from the plan.",
+   "expected_identifiers": [
+    "Voice-Read-Back.md"
+   ],
+   "wav": "cb6u4-Samantha.wav",
+   "sha256": "7c609e560ca5a5b28524049c9e4c1d814bb416bc3cf03c570c7e9d6c66cb359a",
+   "bytes": 81884,
+   "audio_secs": 2.431
+  },
+  {
+   "id": "cb7u1",
+   "context": "call-brief",
+   "group": 6,
+   "group_name": "runner-fleet",
+   "voice": "Samantha",
+   "spoken": "Cancel the windows build on nixos ci bare 004.",
+   "ref": "Cancel the windows-build on nixos-ci-bare-004.",
+   "expected_identifiers": [
+    "windows-build",
+    "nixos-ci-bare-004"
+   ],
+   "wav": "cb7u1-Samantha.wav",
+   "sha256": "dddcce7411f48ea1b8a127f2c1648ed7ba1dfd88f37b8f639e269d0d118c6c9e",
+   "bytes": 110714,
+   "audio_secs": 3.332
+  },
+  {
+   "id": "cb7u2",
+   "context": "call-brief",
+   "group": 6,
+   "group_name": "runner-fleet",
+   "voice": "Daniel",
+   "spoken": "Is Run Quota holding the slot?",
+   "ref": "Is RunQuota holding the slot?",
+   "expected_identifiers": [
+    "RunQuota"
+   ],
+   "wav": "cb7u2-Daniel.wav",
+   "sha256": "921093371ae5cbf4872d4114f3fbadaa4d66461326ef54d38b8a028716423698",
+   "bytes": 66614,
+   "audio_secs": 1.954
+  },
+  {
+   "id": "cb7u3",
+   "context": "call-brief",
+   "group": 6,
+   "group_name": "runner-fleet",
+   "voice": "Samantha",
+   "spoken": "Move the job to macos arm64 if it waits.",
+   "ref": "Move the job to macos-arm64 if it waits.",
+   "expected_identifiers": [
+    "macos-arm64"
+   ],
+   "wav": "cb7u3-Samantha.wav",
+   "sha256": "9f9fe397740df9c09b250da33c7f45f962ec24937a84f951d6c977b84e283b70",
+   "bytes": 108258,
+   "audio_secs": 3.255
+  },
+  {
+   "id": "cb7u4",
+   "context": "call-brief",
+   "group": 6,
+   "group_name": "runner-fleet",
+   "voice": "Daniel",
+   "spoken": "Read Ephemeral Runner Fleet dot runbook dot md first.",
+   "ref": "Read Ephemeral-Runner-Fleet.runbook.md first.",
+   "expected_identifiers": [
+    "Ephemeral-Runner-Fleet.runbook.md"
+   ],
+   "wav": "cb7u4-Daniel.wav",
+   "sha256": "30223264d849493590ed0488aea2b4d48e08ffbeafb00be2d54a2d5d58cb7689",
+   "bytes": 111552,
+   "audio_secs": 3.358
+  },
+  {
+   "id": "cb8u1",
+   "context": "call-brief",
+   "group": 7,
+   "group_name": "release",
+   "voice": "Daniel",
+   "spoken": "Tag v0.9.3 after the tarball check.",
+   "ref": "Tag v0.9.3 after the tarball check.",
+   "expected_identifiers": [
+    "v0.9.3"
+   ],
+   "wav": "cb8u1-Daniel.wav",
+   "sha256": "5c3746c465591ab05f6503b68b69e4dc2ae32ae289bef966341b7a0c9f72a829",
+   "bytes": 120318,
+   "audio_secs": 3.632
+  },
+  {
+   "id": "cb8u2",
+   "context": "call-brief",
+   "group": 7,
+   "group_name": "release",
+   "voice": "Samantha",
+   "spoken": "Does ah linux arm64 dot tar dot gz have the release channel binary?",
+   "ref": "Does ah-linux-arm64.tar.gz have the release-channel binary?",
+   "expected_identifiers": [
+    "ah-linux-arm64.tar.gz",
+    "release-channel"
+   ],
+   "wav": "cb8u2-Samantha.wav",
+   "sha256": "26f91b3912aaeee2e77871449009b3dd210a09d67225812a443b7076b26f398c",
+   "bytes": 145834,
+   "audio_secs": 4.429
+  },
+  {
+   "id": "cb8u3",
+   "context": "call-brief",
+   "group": 7,
+   "group_name": "release",
+   "voice": "Daniel",
+   "spoken": "Edit release dot yml to require arm64.",
+   "ref": "Edit release.yml to require arm64.",
+   "expected_identifiers": [
+    "release.yml"
+   ],
+   "wav": "cb8u3-Daniel.wav",
+   "sha256": "c408d218967bf50de00642dcaf76bda98aaa5edafc00889455fe543ec08be953",
+   "bytes": 112314,
+   "audio_secs": 3.382
+  },
+  {
+   "id": "cb8u4",
+   "context": "call-brief",
+   "group": 7,
+   "group_name": "release",
+   "voice": "Samantha",
+   "spoken": "Who owns publish Linux tarballs?",
+   "ref": "Who owns publish_linux_tarballs?",
+   "expected_identifiers": [
+    "publish_linux_tarballs"
+   ],
+   "wav": "cb8u4-Samantha.wav",
+   "sha256": "1348a16dc827ed02c5bc31c97c4bcbb5e07c7089eaca21e8d39829a8985eea18",
+   "bytes": 67106,
+   "audio_secs": 1.969
+  },
+  {
+   "id": "cb9u1",
+   "context": "call-brief",
+   "group": 8,
+   "group_name": "semantic-index",
+   "voice": "Samantha",
+   "spoken": "Run rebuild vocabulary only on merge, not on every commit.",
+   "ref": "Run rebuild_vocabulary only on merge, not on every commit.",
+   "expected_identifiers": [
+    "rebuild_vocabulary"
+   ],
+   "wav": "cb9u1-Samantha.wav",
+   "sha256": "ca184d9a1f86fb20c43ef8ff56518751455de1111b34b3518fe21ed8c76e5d13",
+   "bytes": 119120,
+   "audio_secs": 3.595
+  },
+  {
+   "id": "cb9u2",
+   "context": "call-brief",
+   "group": 8,
+   "group_name": "semantic-index",
+   "voice": "Daniel",
+   "spoken": "Keep the BM25 fallback when sqlite vec is missing.",
+   "ref": "Keep the BM25 fallback when sqlite-vec is missing.",
+   "expected_identifiers": [
+    "BM25",
+    "sqlite-vec"
+   ],
+   "wav": "cb9u2-Daniel.wav",
+   "sha256": "766ff6f27dfe53b35b5b5097c08a51102ead94e31c4f2ce991cae4d48459a9eb",
+   "bytes": 120808,
+   "audio_secs": 3.647
+  },
+  {
+   "id": "cb9u3",
+   "context": "call-brief",
+   "group": 8,
+   "group_name": "semantic-index",
+   "voice": "Samantha",
+   "spoken": "Does ah semantic index enable FTS5?",
+   "ref": "Does ah-semantic-index enable FTS5?",
+   "expected_identifiers": [
+    "ah-semantic-index",
+    "FTS5"
+   ],
+   "wav": "cb9u3-Samantha.wav",
+   "sha256": "144c0dff2163c33eedfdc35a2247779b2e14d0625026cecefceda9b39e1edb0d",
+   "bytes": 93450,
+   "audio_secs": 2.792
+  },
+  {
+   "id": "cb9u4",
+   "context": "call-brief",
+   "group": 8,
+   "group_name": "semantic-index",
+   "voice": "Daniel",
+   "spoken": "Put the vocabulary table in index dot sqlite.",
+   "ref": "Put the vocabulary table in index.sqlite.",
+   "expected_identifiers": [
+    "index.sqlite"
+   ],
+   "wav": "cb9u4-Daniel.wav",
+   "sha256": "7984abd47308a42ff6d825c99a53826090b1279afa53ebe4c223287176675ff0",
+   "bytes": 95118,
+   "audio_secs": 2.844
+  },
+  {
+   "id": "cb10u1",
+   "context": "call-brief",
+   "group": 9,
+   "group_name": "acp-bridge",
+   "voice": "Daniel",
+   "spoken": "Forward session slash update to the Acp Session.",
+   "ref": "Forward session/update to the AcpSession.",
+   "expected_identifiers": [
+    "session/update",
+    "AcpSession"
+   ],
+   "wav": "cb10u1-Daniel.wav",
+   "sha256": "49d089b1e08440a93c408ab8c97b1628b35ccd5d96f002a2b35e35cf536464f6",
+   "bytes": 94670,
+   "audio_secs": 2.83
+  },
+  {
+   "id": "cb10u2",
+   "context": "call-brief",
+   "group": 9,
+   "group_name": "acp-bridge",
+   "voice": "Samantha",
+   "spoken": "Does ah acp bridge drop tool call update?",
+   "ref": "Does ah-acp-bridge drop tool_call_update?",
+   "expected_identifiers": [
+    "ah-acp-bridge",
+    "tool_call_update"
+   ],
+   "wav": "cb10u2-Samantha.wav",
+   "sha256": "703a1a93f0da6f6a0fbd820e6a1de977d366ed9863d86934ecc6a8799fddee46",
+   "bytes": 77474,
+   "audio_secs": 2.293
+  },
+  {
+   "id": "cb10u3",
+   "context": "call-brief",
+   "group": 9,
+   "group_name": "acp-bridge",
+   "voice": "Daniel",
+   "spoken": "Keep the Acp Bridge Config default.",
+   "ref": "Keep the AcpBridgeConfig default.",
+   "expected_identifiers": [
+    "AcpBridgeConfig"
+   ],
+   "wav": "cb10u3-Daniel.wav",
+   "sha256": "f827a75e1cd650c1915466c1ac503285f9d415aad96f40220fb55f6bab93299b",
+   "bytes": 74368,
+   "audio_secs": 2.196
+  },
+  {
+   "id": "cb10u4",
+   "context": "call-brief",
+   "group": 9,
+   "group_name": "acp-bridge",
+   "voice": "Samantha",
+   "spoken": "Open acp bridge dot rs at the handshake.",
+   "ref": "Open acp_bridge.rs at the handshake.",
+   "expected_identifiers": [
+    "acp_bridge.rs"
+   ],
+   "wav": "cb10u4-Samantha.wav",
+   "sha256": "d7ed40266396548b25aeca830e143d877d47f50c0161d7ce850a790f828b4356",
+   "bytes": 83758,
+   "audio_secs": 2.489
+  },
+  {
+   "id": "s1u1",
+   "context": "review-page",
+   "group": 0,
+   "group_name": "editor-screen",
+   "voice": "Samantha",
+   "spoken": "Open capped item and check max tokens.",
+   "ref": "Open capped_item and check max_tokens.",
+   "expected_identifiers": [
+    "capped_item",
+    "max_tokens"
+   ],
+   "wav": "s1u1-Samantha.wav",
+   "sha256": "bb74912415231510153b4ce15be22974c5a8cf8ea6fb159be3c79e9fd5a04f08",
+   "bytes": 78928,
+   "audio_secs": 2.338
+  },
+  {
+   "id": "s1u2",
+   "context": "review-page",
+   "group": 0,
+   "group_name": "editor-screen",
+   "voice": "Daniel",
+   "spoken": "Does Screen Context call speech started?",
+   "ref": "Does ScreenContext call speech_started?",
+   "expected_identifiers": [
+    "ScreenContext",
+    "speech_started"
+   ],
+   "wav": "s1u2-Daniel.wav",
+   "sha256": "a50c8a63cd379b89079563167ed72e379114e14aec6ce88463c4d2a3f103e3cf",
+   "bytes": 82196,
+   "audio_secs": 2.441
+  },
+  {
+   "id": "s1u3",
+   "context": "review-page",
+   "group": 0,
+   "group_name": "editor-screen",
+   "voice": "Samantha",
+   "spoken": "Move stt prompt next to Helper Sources.",
+   "ref": "Move stt_prompt next to HelperSources.",
+   "expected_identifiers": [
+    "stt_prompt",
+    "HelperSources"
+   ],
+   "wav": "s1u3-Samantha.wav",
+   "sha256": "1ce9da58303d45b3b3cb13a114978d94e7733c5d0cd7ff9b2fec3111209b3a45",
+   "bytes": 90054,
+   "audio_secs": 2.686
+  },
+  {
+   "id": "s1u4",
+   "context": "review-page",
+   "group": 0,
+   "group_name": "editor-screen",
+   "voice": "Daniel",
+   "spoken": "What is STT prompt chars set to?",
+   "ref": "What is STT_PROMPT_CHARS set to?",
+   "expected_identifiers": [
+    "STT_PROMPT_CHARS"
+   ],
+   "wav": "s1u4-Daniel.wav",
+   "sha256": "9089720a39fdaf53bbc3a4940e4ecc578d66ec2a3670111ea847772d07eeb03d",
+   "bytes": 84046,
+   "audio_secs": 2.498
+  },
+  {
+   "id": "s2u1",
+   "context": "review-page",
+   "group": 1,
+   "group_name": "terminal-git",
+   "voice": "Daniel",
+   "spoken": "Merge origin agents into voice campaign.",
+   "ref": "Merge origin/agents into voice-campaign.",
+   "expected_identifiers": [
+    "origin/agents",
+    "voice-campaign"
+   ],
+   "wav": "s2u1-Daniel.wav",
+   "sha256": "d87fe4d31d1eb79c72b0ff23e606b6f87bf1b1fc34a782b9cd866ca8f3c97760",
+   "bytes": 84430,
+   "audio_secs": 2.51
+  },
+  {
+   "id": "s2u2",
+   "context": "review-page",
+   "group": 1,
+   "group_name": "terminal-git",
+   "voice": "Samantha",
+   "spoken": "Is reprobuild still on dev?",
+   "ref": "Is reprobuild still on dev?",
+   "expected_identifiers": [],
+   "wav": "s2u2-Samantha.wav",
+   "sha256": "0841e2cf584d2605b58932fdb0ea1498a0e1721669dbd245ff862683a4a87128",
+   "bytes": 55642,
+   "audio_secs": 1.611
+  },
+  {
+   "id": "s2u3",
+   "context": "review-page",
+   "group": 1,
+   "group_name": "terminal-git",
+   "voice": "Daniel",
+   "spoken": "Push agents to dev 2026 10 30.",
+   "ref": "Push agents-to-dev-2026-10-30.",
+   "expected_identifiers": [
+    "agents-to-dev-2026-10-30"
+   ],
+   "wav": "s2u3-Daniel.wav",
+   "sha256": "2f8633d90f296ef121d4a0318f4ebe3ba79d6c98d534cefee27392bfbfebe675",
+   "bytes": 109980,
+   "audio_secs": 3.309
+  },
+  {
+   "id": "s2u4",
+   "context": "review-page",
+   "group": 1,
+   "group_name": "terminal-git",
+   "voice": "Samantha",
+   "spoken": "What changed in metacraft dev guidelines?",
+   "ref": "What changed in metacraft-dev-guidelines?",
+   "expected_identifiers": [
+    "metacraft-dev-guidelines"
+   ],
+   "wav": "s2u4-Samantha.wav",
+   "sha256": "2c979382a4cebb804cde9a74cfd092bd0eea53482cba7456fb69b101a542bf2c",
+   "bytes": 78848,
+   "audio_secs": 2.336
+  },
+  {
+   "id": "s3u1",
+   "context": "review-page",
+   "group": 2,
+   "group_name": "editor-rust",
+   "voice": "Samantha",
+   "spoken": "Where does spawn session get the call ID?",
+   "ref": "Where does spawn_session get the call_id?",
+   "expected_identifiers": [
+    "spawn_session",
+    "call_id"
+   ],
+   "wav": "s3u1-Samantha.wav",
+   "sha256": "4bc106f29c5bc9421b201fce560b9a58d1df1a42d6820d2503cd8012a26a466f",
+   "bytes": 76234,
+   "audio_secs": 2.254
+  },
+  {
+   "id": "s3u2",
+   "context": "review-page",
+   "group": 2,
+   "group_name": "editor-rust",
+   "voice": "Daniel",
+   "spoken": "Add serde json to ah voice core.",
+   "ref": "Add serde_json to ah-voice-core.",
+   "expected_identifiers": [
+    "serde_json",
+    "ah-voice-core"
+   ],
+   "wav": "s3u2-Daniel.wav",
+   "sha256": "2cb3ece95bc33f5f63bbd4a8cc6052e00b14f8c8340308c532012428d53db7c9",
+   "bytes": 66986,
+   "audio_secs": 1.965
+  },
+  {
+   "id": "s3u3",
+   "context": "review-page",
+   "group": 2,
+   "group_name": "editor-rust",
+   "voice": "Samantha",
+   "spoken": "Voice Call Responder should hold the Acp Session.",
+   "ref": "VoiceCallResponder should hold the AcpSession.",
+   "expected_identifiers": [
+    "VoiceCallResponder",
+    "AcpSession"
+   ],
+   "wav": "s3u3-Samantha.wav",
+   "sha256": "e7b74a6aa8ea906154e549766385932a79857a7b62bb9d1259de1e25673ce030",
+   "bytes": 87824,
+   "audio_secs": 2.616
+  },
+  {
+   "id": "s3u4",
+   "context": "review-page",
+   "group": 2,
+   "group_name": "editor-rust",
+   "voice": "Daniel",
+   "spoken": "Replace the ah rest client call with tokio.",
+   "ref": "Replace the ah_rest_client call with tokio.",
+   "expected_identifiers": [
+    "ah_rest_client"
+   ],
+   "wav": "s3u4-Daniel.wav",
+   "sha256": "34fede646019ec9fc9dd1dcd4c2f05c8e8e8e1505064d8ff5950b87b85937d09",
+   "bytes": 90752,
+   "audio_secs": 2.708
+  },
+  {
+   "id": "s4u1",
+   "context": "review-page",
+   "group": 3,
+   "group_name": "editor-brain",
+   "voice": "Daniel",
+   "spoken": "Why is Bash in denied tools?",
+   "ref": "Why is Bash in DENIED_TOOLS?",
+   "expected_identifiers": [
+    "DENIED_TOOLS"
+   ],
+   "wav": "s4u1-Daniel.wav",
+   "sha256": "ed560bdbcbc3c76cace5a96c47c7443f7ed48b261865f7c2b76ba87aa33e1ef0",
+   "bytes": 61380,
+   "audio_secs": 1.79
+  },
+  {
+   "id": "s4u2",
+   "context": "review-page",
+   "group": 3,
+   "group_name": "editor-brain",
+   "voice": "Samantha",
+   "spoken": "Make open turn return before cancel turn runs.",
+   "ref": "Make open_turn return before cancel_turn runs.",
+   "expected_identifiers": [
+    "open_turn",
+    "cancel_turn"
+   ],
+   "wav": "s4u2-Samantha.wav",
+   "sha256": "55d4419e1106b45b25743697abcf5c40f383115f5f1d1073f05ea0a6851ba4e5",
+   "bytes": 95256,
+   "audio_secs": 2.849
+  },
+  {
+   "id": "s4u3",
+   "context": "review-page",
+   "group": 3,
+   "group_name": "editor-brain",
+   "voice": "Daniel",
+   "spoken": "Call describe screen from describe.",
+   "ref": "Call describe_screen from describe.",
+   "expected_identifiers": [
+    "describe_screen"
+   ],
+   "wav": "s4u3-Daniel.wav",
+   "sha256": "a394906ed1ddf41f9db3cfc1bbb4221ee3c36510cdbe584265184c6b8de17ec4",
+   "bytes": 73246,
+   "audio_secs": 2.161
+  },
+  {
+   "id": "s4u4",
+   "context": "review-page",
+   "group": 3,
+   "group_name": "editor-brain",
+   "voice": "Samantha",
+   "spoken": "Does workspace facts read head branch?",
+   "ref": "Does workspace_facts read head_branch?",
+   "expected_identifiers": [
+    "workspace_facts",
+    "head_branch"
+   ],
+   "wav": "s4u4-Samantha.wav",
+   "sha256": "c90713019d61c28874f5976dcfdd0db2e9f3f40e504af8e4b0672ae31be342a6",
+   "bytes": 72274,
+   "audio_secs": 2.131
+  },
+  {
+   "id": "s5u1",
+   "context": "review-page",
+   "group": 4,
+   "group_name": "editor-talker",
+   "voice": "Samantha",
+   "spoken": "Leading Silence Trimmer drops too much.",
+   "ref": "LeadingSilenceTrimmer drops too much.",
+   "expected_identifiers": [
+    "LeadingSilenceTrimmer"
+   ],
+   "wav": "s5u1-Samantha.wav",
+   "sha256": "ecb42384ea1cae1e3608739187c9352d9f7ae78b97cf12a03fe0f7d6919e73d1",
+   "bytes": 78168,
+   "audio_secs": 2.315
+  },
+  {
+   "id": "s5u2",
+   "context": "review-page",
+   "group": 4,
+   "group_name": "editor-talker",
+   "voice": "Daniel",
+   "spoken": "Log the cancel in on response cancel.",
+   "ref": "Log the cancel in on_response_cancel.",
+   "expected_identifiers": [
+    "on_response_cancel"
+   ],
+   "wav": "s5u2-Daniel.wav",
+   "sha256": "a0dd39756e3923e4f231d7fab9d59becf9b671113d73103390800b530a9bbaa5",
+   "bytes": 78488,
+   "audio_secs": 2.325
+  },
+  {
+   "id": "s5u3",
+   "context": "review-page",
+   "group": 4,
+   "group_name": "editor-talker",
+   "voice": "Samantha",
+   "spoken": "Set x prefill to commit for this run.",
+   "ref": "Set x_prefill to commit for this run.",
+   "expected_identifiers": [
+    "x_prefill"
+   ],
+   "wav": "s5u3-Samantha.wav",
+   "sha256": "a21f18701298dc91e53c1a671cc1d691c449621c85c7e4cf393f2d714950bef8",
+   "bytes": 74034,
+   "audio_secs": 2.186
+  },
+  {
+   "id": "s5u4",
+   "context": "review-page",
+   "group": 4,
+   "group_name": "editor-talker",
+   "voice": "Daniel",
+   "spoken": "Does chunked generate check the model revision?",
+   "ref": "Does chunked_generate check the MODEL_REVISION?",
+   "expected_identifiers": [
+    "chunked_generate",
+    "MODEL_REVISION"
+   ],
+   "wav": "s5u4-Daniel.wav",
+   "sha256": "8fb6d84a0c985559f481804fd4c9afdb4a5580adac2b82c24d412ffe1e1cddc7",
+   "bytes": 85912,
+   "audio_secs": 2.557
+  },
+  {
+   "id": "s6u1",
+   "context": "review-page",
+   "group": 5,
+   "group_name": "editor-guard",
+   "voice": "Daniel",
+   "spoken": "Raise load fraction in Idle Threshold.",
+   "ref": "Raise load_fraction in IdleThreshold.",
+   "expected_identifiers": [
+    "load_fraction",
+    "IdleThreshold"
+   ],
+   "wav": "s6u1-Daniel.wav",
+   "sha256": "351210d10d287c74a5fac63dbd469720d619eb3bbcd6d2e16085951fea57b314",
+   "bytes": 72544,
+   "audio_secs": 2.139
+  },
+  {
+   "id": "s6u2",
+   "context": "review-page",
+   "group": 5,
+   "group_name": "editor-guard",
+   "voice": "Samantha",
+   "spoken": "What does talker recovery count?",
+   "ref": "What does talker_recovery count?",
+   "expected_identifiers": [
+    "talker_recovery"
+   ],
+   "wav": "s6u2-Samantha.wav",
+   "sha256": "8b1ce8fec60dacaeb99547e3b2805493df9a2265b72b6d1539ddb29ff204b211",
+   "bytes": 62130,
+   "audio_secs": 1.814
+  },
+  {
+   "id": "s6u3",
+   "context": "review-page",
+   "group": 5,
+   "group_name": "editor-guard",
+   "voice": "Daniel",
+   "spoken": "Bench Lock is held by another session.",
+   "ref": "BenchLock is held by another session.",
+   "expected_identifiers": [
+    "BenchLock"
+   ],
+   "wav": "s6u3-Daniel.wav",
+   "sha256": "5a43a7175bb90a6e713c646200962c341168e8caaac4adca438cc1ec9ec12f54",
+   "bytes": 72160,
+   "audio_secs": 2.127
+  },
+  {
+   "id": "s6u4",
+   "context": "review-page",
+   "group": 5,
+   "group_name": "editor-guard",
+   "voice": "Samantha",
+   "spoken": "Lower feed lag max and rerun server load.",
+   "ref": "Lower feed_lag_max and rerun server_load.",
+   "expected_identifiers": [
+    "feed_lag_max",
+    "server_load"
+   ],
+   "wav": "s6u4-Samantha.wav",
+   "sha256": "0cfdf93372a088812627142b2411c2e1bd18771251be09f0a40d02811d453fe9",
+   "bytes": 79654,
+   "audio_secs": 2.361
+  },
+  {
+   "id": "s7u1",
+   "context": "review-page",
+   "group": 6,
+   "group_name": "finder-workspace",
+   "voice": "Samantha",
+   "spoken": "Open ah vm image templates.",
+   "ref": "Open ah-vm-image-templates.",
+   "expected_identifiers": [
+    "ah-vm-image-templates"
+   ],
+   "wav": "s7u1-Samantha.wav",
+   "sha256": "fe2a7a17082c586cb0c5469b561e0cf1112a3eb703b8f14a329e7c77659314fa",
+   "bytes": 61838,
+   "audio_secs": 1.804
+  },
+  {
+   "id": "s7u2",
+   "context": "review-page",
+   "group": 6,
+   "group_name": "finder-workspace",
+   "voice": "Daniel",
+   "spoken": "Is reprobuild pm on latest?",
+   "ref": "Is reprobuild-pm on latest?",
+   "expected_identifiers": [
+    "reprobuild-pm"
+   ],
+   "wav": "s7u2-Daniel.wav",
+   "sha256": "757828883087a2d8546df6e103a11e639b4182ac73e3de14d0f042b915d5613c",
+   "bytes": 65128,
+   "audio_secs": 1.907
+  },
+  {
+   "id": "s7u3",
+   "context": "review-page",
+   "group": 6,
+   "group_name": "finder-workspace",
+   "voice": "Samantha",
+   "spoken": "Sync reprobuild llm agent packages.",
+   "ref": "Sync reprobuild-llm-agent-packages.",
+   "expected_identifiers": [
+    "reprobuild-llm-agent-packages"
+   ],
+   "wav": "s7u3-Samantha.wav",
+   "sha256": "312478f99b9634ad6dc46b21b88589e52b3f73a1696e4a4d1b26e58b6c9e33b6",
+   "bytes": 85922,
+   "audio_secs": 2.557
+  },
+  {
+   "id": "s7u4",
+   "context": "review-page",
+   "group": 6,
+   "group_name": "finder-workspace",
+   "voice": "Daniel",
+   "spoken": "Check the profiles in repro workspace dot toml.",
+   "ref": "Check the profiles in repro-workspace.toml.",
+   "expected_identifiers": [
+    "repro-workspace.toml"
+   ],
+   "wav": "s7u4-Daniel.wav",
+   "sha256": "c65ade048a857ccab389e6fa5f9fe6195f03beb82e6c6ca398bb64efe0fce885",
+   "bytes": 104466,
+   "audio_secs": 3.137
+  },
+  {
+   "id": "s8u1",
+   "context": "review-page",
+   "group": 7,
+   "group_name": "spec-voice",
+   "voice": "Daniel",
+   "spoken": "Transcription Provider takes a prompt.",
+   "ref": "TranscriptionProvider takes a prompt.",
+   "expected_identifiers": [
+    "TranscriptionProvider"
+   ],
+   "wav": "s8u1-Daniel.wav",
+   "sha256": "bc5c2e6b9d22b32de9f0c76653b5539a5cb0d72930cce5775dc117d4d75f28ae",
+   "bytes": 78588,
+   "audio_secs": 2.328
+  },
+  {
+   "id": "s8u2",
+   "context": "review-page",
+   "group": 7,
+   "group_name": "spec-voice",
+   "voice": "Samantha",
+   "spoken": "Where is Domain Error Corrector used?",
+   "ref": "Where is DomainErrorCorrector used?",
+   "expected_identifiers": [
+    "DomainErrorCorrector"
+   ],
+   "wav": "s8u2-Samantha.wav",
+   "sha256": "c7bf355a887dca0464acc2bfba904e0eed86f38bc89e356c56ac251e7eecfdbb",
+   "bytes": 72518,
+   "audio_secs": 2.138
+  },
+  {
+   "id": "s8u3",
+   "context": "review-page",
+   "group": 7,
+   "group_name": "spec-voice",
+   "voice": "Daniel",
+   "spoken": "Turn on word timestamps in Transcription Options.",
+   "ref": "Turn on word_timestamps in TranscriptionOptions.",
+   "expected_identifiers": [
+    "word_timestamps",
+    "TranscriptionOptions"
+   ],
+   "wav": "s8u3-Daniel.wav",
+   "sha256": "94a6b82b9fecb75053cdb1719baaa9625a5594032529bbdb7ff914e4b57df1a0",
+   "bytes": 101742,
+   "audio_secs": 3.051
+  },
+  {
+   "id": "s8u4",
+   "context": "review-page",
+   "group": 7,
+   "group_name": "spec-voice",
+   "voice": "Samantha",
+   "spoken": "Link Milestones Files dot md from User Onboarding dot md.",
+   "ref": "Link Milestones-Files.md from User-Onboarding.md.",
+   "expected_identifiers": [
+    "Milestones-Files.md",
+    "User-Onboarding.md"
+   ],
+   "wav": "s8u4-Samantha.wav",
+   "sha256": "b50b6a5b051098ad075b314a07a44401aa742c4aefa0afe4fe2e759e36208084",
+   "bytes": 125352,
+   "audio_secs": 3.789
+  },
+  {
+   "id": "s9u1",
+   "context": "review-page",
+   "group": 8,
+   "group_name": "editor-webui",
+   "voice": "Samantha",
+   "spoken": "Voice Call Panel should take the call ID.",
+   "ref": "VoiceCallPanel should take the callId.",
+   "expected_identifiers": [
+    "VoiceCallPanel",
+    "callId"
+   ],
+   "wav": "s9u1-Samantha.wav",
+   "sha256": "a75c2d8ae74e53abbec7a5c07850ef3587bbc491db8bb8d8ce0d0f446e0daa0a",
+   "bytes": 79280,
+   "audio_secs": 2.349
+  },
+  {
+   "id": "s9u2",
+   "context": "review-page",
+   "group": 8,
+   "group_name": "editor-webui",
+   "voice": "Daniel",
+   "spoken": "Does use Voice Session reconnect?",
+   "ref": "Does useVoiceSession reconnect?",
+   "expected_identifiers": [
+    "useVoiceSession"
+   ],
+   "wav": "s9u2-Daniel.wav",
+   "sha256": "d327831e24e2227241a0cfcf2f77f03666746ca1968f998140383ccc590aa728",
+   "bytes": 67336,
+   "audio_secs": 1.976
+  },
+  {
+   "id": "s9u3",
+   "context": "review-page",
+   "group": 8,
+   "group_name": "editor-webui",
+   "voice": "Samantha",
+   "spoken": "Handle a refused get User Media.",
+   "ref": "Handle a refused getUserMedia.",
+   "expected_identifiers": [
+    "getUserMedia"
+   ],
+   "wav": "s9u3-Samantha.wav",
+   "sha256": "771e53495f552d5ab7657bab4c61e730a7f12723e80c1b3ef14e3508360bc7b3",
+   "bytes": 67504,
+   "audio_secs": 1.982
+  },
+  {
+   "id": "s9u4",
+   "context": "review-page",
+   "group": 8,
+   "group_name": "editor-webui",
+   "voice": "Daniel",
+   "spoken": "On Partial Transcript fires too often.",
+   "ref": "onPartialTranscript fires too often.",
+   "expected_identifiers": [
+    "onPartialTranscript"
+   ],
+   "wav": "s9u4-Daniel.wav",
+   "sha256": "928d84c891ef3af94a1b57311fafefbed7972bf01776141b848c54ece8241b0b",
+   "bytes": 79244,
+   "audio_secs": 2.348
+  },
+  {
+   "id": "s10u1",
+   "context": "review-page",
+   "group": 9,
+   "group_name": "terminal-fleet",
+   "voice": "Daniel",
+   "spoken": "Restart voice stt on gpu server 002.",
+   "ref": "Restart voice-stt on gpu-server-002.",
+   "expected_identifiers": [
+    "voice-stt",
+    "gpu-server-002"
+   ],
+   "wav": "s10u1-Daniel.wav",
+   "sha256": "53936960bd6272e0345868745c33af02e9a9468e4ca21006a64c3a8b2aff52a6",
+   "bytes": 136820,
+   "audio_secs": 4.148
+  },
+  {
+   "id": "s10u2",
+   "context": "review-page",
+   "group": 9,
+   "group_name": "terminal-fleet",
+   "voice": "Samantha",
+   "spoken": "Leave llm serve stopped for now.",
+   "ref": "Leave llm-serve stopped for now.",
+   "expected_identifiers": [
+    "llm-serve"
+   ],
+   "wav": "s10u2-Samantha.wav",
+   "sha256": "f832ae86136ba004acf9e1b85be7c9ffc969b8f1b14ed61213e7e415decf7514",
+   "bytes": 67394,
+   "audio_secs": 1.978
+  },
+  {
+   "id": "s10u3",
+   "context": "review-page",
+   "group": 9,
+   "group_name": "terminal-fleet",
+   "voice": "Daniel",
+   "spoken": "Is llm api proxy up on macbook 2012?",
+   "ref": "Is llm-api-proxy up on macbook-2012?",
+   "expected_identifiers": [
+    "llm-api-proxy",
+    "macbook-2012"
+   ],
+   "wav": "s10u3-Daniel.wav",
+   "sha256": "540663572c18bdf191395873be45e76f6c5064ddc66ef4e0d4eddc998ae38eda",
+   "bytes": 112682,
+   "audio_secs": 3.393
+  },
+  {
+   "id": "s10u4",
+   "context": "review-page",
+   "group": 9,
+   "group_name": "terminal-fleet",
+   "voice": "Samantha",
+   "spoken": "Pull the new kokoro fastapi image.",
+   "ref": "Pull the new kokoro-fastapi image.",
+   "expected_identifiers": [
+    "kokoro-fastapi"
+   ],
+   "wav": "s10u4-Samantha.wav",
+   "sha256": "ffd142f00c8f7e505321cb6b4c37a944e561e59fbd34b850f52b375a5aaefdad",
+   "bytes": 69422,
+   "audio_secs": 2.041
+  },
+  {
+   "id": "d1u1",
+   "context": "dictation",
+   "group": 0,
+   "group_name": "agent-harbor",
+   "voice": "Samantha",
+   "spoken": "Start a task in ah vm image templates to bump the base image.",
+   "ref": "Start a task in ah-vm-image-templates to bump the base image.",
+   "expected_identifiers": [
+    "ah-vm-image-templates"
+   ],
+   "wav": "d1u1-Samantha.wav",
+   "sha256": "69547790cd6800000fd951cc83d34a725b21209e0c42cf952da45e815a293637",
+   "bytes": 114136,
+   "audio_secs": 3.439
+  },
+  {
+   "id": "d1u2",
+   "context": "dictation",
+   "group": 0,
+   "group_name": "agent-harbor",
+   "voice": "Daniel",
+   "spoken": "Branch voice readback cli from agents.",
+   "ref": "Branch voice-readback-cli from agents.",
+   "expected_identifiers": [
+    "voice-readback-cli"
+   ],
+   "wav": "d1u2-Daniel.wav",
+   "sha256": "3db1f787b4acd9080f95bd34e3c87e6dc93b3b8d3ef82b0e9274d4992d2014c8",
+   "bytes": 84792,
+   "audio_secs": 2.522
+  },
+  {
+   "id": "d1u3",
+   "context": "dictation",
+   "group": 0,
+   "group_name": "agent-harbor",
+   "voice": "Samantha",
+   "spoken": "Spec change for Voice Dictation Intents dot md: add a memo destination.",
+   "ref": "Spec change for Voice-Dictation-Intents.md: add a memo destination.",
+   "expected_identifiers": [
+    "Voice-Dictation-Intents.md"
+   ],
+   "wav": "d1u3-Samantha.wav",
+   "sha256": "10d43ff9fb73173f9cee0998305bc10512a6c925330c01df6050a0ed911c431b",
+   "bytes": 150912,
+   "audio_secs": 4.588
+  },
+  {
+   "id": "d1u4",
+   "context": "dictation",
+   "group": 0,
+   "group_name": "agent-harbor",
+   "voice": "Daniel",
+   "spoken": "Open a task in nixpkgs on the agent harbor branch.",
+   "ref": "Open a task in nixpkgs on the agent-harbor branch.",
+   "expected_identifiers": [
+    "agent-harbor"
+   ],
+   "wav": "d1u4-Daniel.wav",
+   "sha256": "0a0391ee64afde50efdd4921589f8b4d2ec91d147c5629e24e10cf70050ad678",
+   "bytes": 112508,
+   "audio_secs": 3.388
+  },
+  {
+   "id": "d2u1",
+   "context": "dictation",
+   "group": 1,
+   "group_name": "reprobuild",
+   "voice": "Daniel",
+   "spoken": "In reprobuild pm, add an issue about Workspace Manifests dot md.",
+   "ref": "In reprobuild-pm, add an issue about Workspace-Manifests.md.",
+   "expected_identifiers": [
+    "reprobuild-pm",
+    "Workspace-Manifests.md"
+   ],
+   "wav": "d2u1-Daniel.wav",
+   "sha256": "1a53e0f84b35bef58bed260bc1f50d5c86b149b0d87cfb07712182cc83f600d8",
+   "bytes": 150206,
+   "audio_secs": 4.566
+  },
+  {
+   "id": "d2u2",
+   "context": "dictation",
+   "group": 1,
+   "group_name": "reprobuild",
+   "voice": "Samantha",
+   "spoken": "New task: make repro exec honor the lock in reprobuild packages.",
+   "ref": "New task: make repro exec honor the lock in reprobuild-packages.",
+   "expected_identifiers": [
+    "reprobuild-packages"
+   ],
+   "wav": "d2u2-Samantha.wav",
+   "sha256": "10b9519a1ccd6447315c9a870998e40e89e82769d0e6bfa92e57ddf66228de5b",
+   "bytes": 137244,
+   "audio_secs": 4.161
+  },
+  {
+   "id": "d2u3",
+   "context": "dictation",
+   "group": 1,
+   "group_name": "reprobuild",
+   "voice": "Daniel",
+   "spoken": "Spec Unified Locking And Hooks dot md needs a section on records.",
+   "ref": "Spec Unified-Locking-And-Hooks.md needs a section on records.",
+   "expected_identifiers": [
+    "Unified-Locking-And-Hooks.md"
+   ],
+   "wav": "d2u3-Daniel.wav",
+   "sha256": "a3eaefdebee4aba14c12057cd8b7cb8652a47aed55362fc2daa5291127609b9c",
+   "bytes": 138220,
+   "audio_secs": 4.191
+  },
+  {
+   "id": "d2u4",
+   "context": "dictation",
+   "group": 1,
+   "group_name": "reprobuild",
+   "voice": "Samantha",
+   "spoken": "Mention Retired Names dot md in the CLI slash exec dot md page.",
+   "ref": "Mention Retired-Names.md in the CLI/exec.md page.",
+   "expected_identifiers": [
+    "Retired-Names.md",
+    "CLI/exec.md"
+   ],
+   "wav": "d2u4-Samantha.wav",
+   "sha256": "2496971c2aaf1d57b10fdaf2012aef9ac3279ba05662b145ab05a0dd76fb356c",
+   "bytes": 140208,
+   "audio_secs": 4.253
+  },
+  {
+   "id": "d3u1",
+   "context": "dictation",
+   "group": 2,
+   "group_name": "infra",
+   "voice": "Samantha",
+   "spoken": "In infra on live, add high mem server to the fleet.",
+   "ref": "In infra on live, add high-mem-server to the fleet.",
+   "expected_identifiers": [
+    "high-mem-server"
+   ],
+   "wav": "d3u1-Samantha.wav",
+   "sha256": "570c37238cef5a6df8b96341b22551701c1d5d3b4ed873a63efed1da8abe99db",
+   "bytes": 93524,
+   "audio_secs": 2.795
+  },
+  {
+   "id": "d3u2",
+   "context": "dictation",
+   "group": 2,
+   "group_name": "infra",
+   "voice": "Daniel",
+   "spoken": "Change runs on to self hosted in metacraft github actions.",
+   "ref": "Change runs-on to self-hosted in metacraft-github-actions.",
+   "expected_identifiers": [
+    "runs-on",
+    "self-hosted",
+    "metacraft-github-actions"
+   ],
+   "wav": "d3u2-Daniel.wav",
+   "sha256": "7aa825c00068afa7c7a8b71f700e1512b036927acb9fa56c93e4d75b67873ef0",
+   "bytes": 121556,
+   "audio_secs": 3.671
+  },
+  {
+   "id": "d3u3",
+   "context": "dictation",
+   "group": 2,
+   "group_name": "infra",
+   "voice": "Samantha",
+   "spoken": "Write a runbook for nixos ci bare 001.",
+   "ref": "Write a runbook for nixos-ci-bare-001.",
+   "expected_identifiers": [
+    "nixos-ci-bare-001"
+   ],
+   "wav": "d3u3-Samantha.wav",
+   "sha256": "b623bcaecbcf912eb183f93b3f9f76da3fb67f20175317283ece1d752381c8eb",
+   "bytes": 94232,
+   "audio_secs": 2.817
+  },
+  {
+   "id": "d3u4",
+   "context": "dictation",
+   "group": 2,
+   "group_name": "infra",
+   "voice": "Daniel",
+   "spoken": "Update the label model in Runner Labels dot md.",
+   "ref": "Update the label model in Runner-Labels.md.",
+   "expected_identifiers": [
+    "Runner-Labels.md"
+   ],
+   "wav": "d3u4-Daniel.wav",
+   "sha256": "7fea007d6aa625c4184c0089a20d29186e8867059275c94d5a6f73cf4e959bc9",
+   "bytes": 97080,
+   "audio_secs": 2.906
+  },
+  {
+   "id": "d4u1",
+   "context": "dictation",
+   "group": 3,
+   "group_name": "voice-poc",
+   "voice": "Daniel",
+   "spoken": "In PoC slash voice mode, add a test for turn bench dot py.",
+   "ref": "In PoC/voice-mode, add a test for turn_bench.py.",
+   "expected_identifiers": [
+    "PoC/voice-mode",
+    "turn_bench.py"
+   ],
+   "wav": "d4u1-Daniel.wav",
+   "sha256": "5142aa17fc114536c52392a070f980bed7a5958ed3b64d871575da331d02d8c8",
+   "bytes": 143146,
+   "audio_secs": 4.345
+  },
+  {
+   "id": "d4u2",
+   "context": "dictation",
+   "group": 3,
+   "group_name": "voice-poc",
+   "voice": "Samantha",
+   "spoken": "Make guard dot py record swap growth.",
+   "ref": "Make guard.py record swap growth.",
+   "expected_identifiers": [
+    "guard.py"
+   ],
+   "wav": "d4u2-Samantha.wav",
+   "sha256": "35505b94a4237b64df5708a2231a6b8b4e9f39a41cc81e733dc1c34c433460a3",
+   "bytes": 75564,
+   "audio_secs": 2.233
+  },
+  {
+   "id": "d4u3",
+   "context": "dictation",
+   "group": 3,
+   "group_name": "voice-poc",
+   "voice": "Daniel",
+   "spoken": "Extend stt prompt bench dot py with a dictation corpus.",
+   "ref": "Extend stt_prompt_bench.py with a dictation corpus.",
+   "expected_identifiers": [
+    "stt_prompt_bench.py"
+   ],
+   "wav": "d4u3-Daniel.wav",
+   "sha256": "60e67e8ad5280e1c2b6d5a9af58dbd4bec75453394c722f921c3305b1683cb41",
+   "bytes": 130886,
+   "audio_secs": 3.962
+  },
+  {
+   "id": "d4u4",
+   "context": "dictation",
+   "group": 3,
+   "group_name": "voice-poc",
+   "voice": "Samantha",
+   "spoken": "File the latency numbers in Voice Backend System dot md.",
+   "ref": "File the latency numbers in Voice-Backend-System.md.",
+   "expected_identifiers": [
+    "Voice-Backend-System.md"
+   ],
+   "wav": "d4u4-Samantha.wav",
+   "sha256": "1b743fbb73b6c789146d11c47b2a85e3029ec1712f3ef6efd0686286ddef7292",
+   "bytes": 115228,
+   "audio_secs": 3.473
+  },
+  {
+   "id": "d5u1",
+   "context": "dictation",
+   "group": 4,
+   "group_name": "webui",
+   "voice": "Samantha",
+   "spoken": "Add a Read Back Card under the composer.",
+   "ref": "Add a ReadBackCard under the composer.",
+   "expected_identifiers": [
+    "ReadBackCard"
+   ],
+   "wav": "d5u1-Samantha.wav",
+   "sha256": "bdbb65ff23dd72a2aeded51f3b3f7c8c6e1f3ffc0998d0f7718e6b0e20a0e942",
+   "bytes": 69004,
+   "audio_secs": 2.028
+  },
+  {
+   "id": "d5u2",
+   "context": "dictation",
+   "group": 4,
+   "group_name": "webui",
+   "voice": "Daniel",
+   "spoken": "New hook use Read Back that talks to the REST API.",
+   "ref": "New hook useReadBack that talks to the REST API.",
+   "expected_identifiers": [
+    "useReadBack",
+    "REST",
+    "API"
+   ],
+   "wav": "d5u2-Daniel.wav",
+   "sha256": "1208c01188f466c94d3fdec6d909bc2fbce26a234f6402c1d4e7ca2efbe21343",
+   "bytes": 104500,
+   "audio_secs": 3.138
+  },
+  {
+   "id": "d5u3",
+   "context": "dictation",
+   "group": 4,
+   "group_name": "webui",
+   "voice": "Samantha",
+   "spoken": "Branch webui readback from agents.",
+   "ref": "Branch webui-readback from agents.",
+   "expected_identifiers": [
+    "webui-readback"
+   ],
+   "wav": "d5u3-Samantha.wav",
+   "sha256": "e10594e8621861d7770db3dc32170ca62014696b7df56653b8e851a58bb1899d",
+   "bytes": 62202,
+   "audio_secs": 1.816
+  },
+  {
+   "id": "d5u4",
+   "context": "dictation",
+   "group": 4,
+   "group_name": "webui",
+   "voice": "Daniel",
+   "spoken": "Update WebUI PRD dot md with the keyboard path.",
+   "ref": "Update WebUI-PRD.md with the keyboard path.",
+   "expected_identifiers": [
+    "WebUI-PRD.md"
+   ],
+   "wav": "d5u4-Daniel.wav",
+   "sha256": "31ec77f7430857f770ca6bdaebcfef768186fb12bb787edfd39ea9f7d94ce5e4",
+   "bytes": 118628,
+   "audio_secs": 3.579
+  },
+  {
+   "id": "d6u1",
+   "context": "dictation",
+   "group": 5,
+   "group_name": "editors",
+   "voice": "Daniel",
+   "spoken": "Register agent Harbor dot start Dictation in package dot json.",
+   "ref": "Register agentHarbor.startDictation in package.json.",
+   "expected_identifiers": [
+    "agentHarbor.startDictation",
+    "package.json"
+   ],
+   "wav": "d6u1-Daniel.wav",
+   "sha256": "fac4711b68b3e57283490471d3c5ca4e70818af3ff61e2d5d76496e312a44678",
+   "bytes": 128270,
+   "audio_secs": 3.88
+  },
+  {
+   "id": "d6u2",
+   "context": "dictation",
+   "group": 5,
+   "group_name": "editors",
+   "voice": "Samantha",
+   "spoken": "Show the read back in a Webview Panel.",
+   "ref": "Show the read back in a WebviewPanel.",
+   "expected_identifiers": [
+    "WebviewPanel"
+   ],
+   "wav": "d6u2-Samantha.wav",
+   "sha256": "151d93e45ec2ba87ca652ce5494d2806df30492a864d987827d94b2231c37446",
+   "bytes": 66080,
+   "audio_secs": 1.937
+  },
+  {
+   "id": "d6u3",
+   "context": "dictation",
+   "group": 5,
+   "group_name": "editors",
+   "voice": "Daniel",
+   "spoken": "Add a status bar item in extension dot ts.",
+   "ref": "Add a status bar item in extension.ts.",
+   "expected_identifiers": [
+    "extension.ts"
+   ],
+   "wav": "d6u3-Daniel.wav",
+   "sha256": "51fc413cda05a2749750d1ce6300cea96e6042a62a2efdd75a57e1707c35c78a",
+   "bytes": 101166,
+   "audio_secs": 3.033
+  },
+  {
+   "id": "d6u4",
+   "context": "dictation",
+   "group": 5,
+   "group_name": "editors",
+   "voice": "Samantha",
+   "spoken": "Amend Editor Integration PRD dot md for voice input.",
+   "ref": "Amend Editor-Integration-PRD.md for voice input.",
+   "expected_identifiers": [
+    "Editor-Integration-PRD.md"
+   ],
+   "wav": "d6u4-Samantha.wav",
+   "sha256": "1e20f7281102bdd5178a1fd0d24318248d4fe5f202f7c6cf7ee0c2955a242aa4",
+   "bytes": 112102,
+   "audio_secs": 3.375
+  },
+  {
+   "id": "d7u1",
+   "context": "dictation",
+   "group": 6,
+   "group_name": "cli",
+   "voice": "Samantha",
+   "spoken": "Add auto submit to the ah cli config.",
+   "ref": "Add auto_submit to the ah-cli config.",
+   "expected_identifiers": [
+    "auto_submit",
+    "ah-cli"
+   ],
+   "wav": "d7u1-Samantha.wav",
+   "sha256": "bfdff4dcb1cc90137671677949fc870558be6c12094da2cac841d0ad09bca565",
+   "bytes": 71234,
+   "audio_secs": 2.098
+  },
+  {
+   "id": "d7u2",
+   "context": "dictation",
+   "group": 6,
+   "group_name": "cli",
+   "voice": "Daniel",
+   "spoken": "Make ah rest client send the readback id.",
+   "ref": "Make ah-rest-client send the readback_id.",
+   "expected_identifiers": [
+    "ah-rest-client",
+    "readback_id"
+   ],
+   "wav": "d7u2-Daniel.wav",
+   "sha256": "92d0e513334e82b6b38021a185a1187b5a14d89b0cbacea54eeca837d3f54c89",
+   "bytes": 83316,
+   "audio_secs": 2.476
+  },
+  {
+   "id": "d7u3",
+   "context": "dictation",
+   "group": 6,
+   "group_name": "cli",
+   "voice": "Samantha",
+   "spoken": "Document the voice flag in CLI Task dot md.",
+   "ref": "Document the voice flag in CLI-Task.md.",
+   "expected_identifiers": [
+    "CLI-Task.md"
+   ],
+   "wav": "d7u3-Samantha.wav",
+   "sha256": "8353f4e883c44ade574595af353026bca22658ff94597d392a1e384ecd329486",
+   "bytes": 92332,
+   "audio_secs": 2.757
+  },
+  {
+   "id": "d7u4",
+   "context": "dictation",
+   "group": 6,
+   "group_name": "cli",
+   "voice": "Daniel",
+   "spoken": "Add a task draft endpoint to REST API dot md.",
+   "ref": "Add a task_draft endpoint to REST-API.md.",
+   "expected_identifiers": [
+    "task_draft",
+    "REST-API.md"
+   ],
+   "wav": "d7u4-Daniel.wav",
+   "sha256": "7fdefc3ae4c59c9bfe2f8d95a2764f7059a28f51fcc8f8b622f541456dc3877d",
+   "bytes": 113798,
+   "audio_secs": 3.428
+  },
+  {
+   "id": "d8u1",
+   "context": "dictation",
+   "group": 7,
+   "group_name": "dotfiles",
+   "voice": "Daniel",
+   "spoken": "In dotfiles, add whisper cpp to home dot nix.",
+   "ref": "In dotfiles, add whisper-cpp to home.nix.",
+   "expected_identifiers": [
+    "whisper-cpp",
+    "home.nix"
+   ],
+   "wav": "d8u1-Daniel.wav",
+   "sha256": "1b9068b59bca898ad4e19b76365b75ca7a9a1fc2e2110d1fd8dc137fd61ddf94",
+   "bytes": 124198,
+   "audio_secs": 3.753
+  },
+  {
+   "id": "d8u2",
+   "context": "dictation",
+   "group": 7,
+   "group_name": "dotfiles",
+   "voice": "Samantha",
+   "spoken": "Bump devops modules in flake dot nix.",
+   "ref": "Bump devops-modules in flake.nix.",
+   "expected_identifiers": [
+    "devops-modules",
+    "flake.nix"
+   ],
+   "wav": "d8u2-Samantha.wav",
+   "sha256": "70e5358324fd4aa38c28abc6af950228b6130e4e62cc61181ba8e8c014262b35",
+   "bytes": 78166,
+   "audio_secs": 2.315
+  },
+  {
+   "id": "d8u3",
+   "context": "dictation",
+   "group": 7,
+   "group_name": "dotfiles",
+   "voice": "Daniel",
+   "spoken": "Run home switch on m1 mini after that.",
+   "ref": "Run home-switch on m1-mini after that.",
+   "expected_identifiers": [
+    "home-switch",
+    "m1-mini"
+   ],
+   "wav": "d8u3-Daniel.wav",
+   "sha256": "95f95dae75d614163aff3434153681f5c1fe163805aa5f5bbb54414a70dcf414",
+   "bytes": 83690,
+   "audio_secs": 2.487
+  },
+  {
+   "id": "d8u4",
+   "context": "dictation",
+   "group": 7,
+   "group_name": "dotfiles",
+   "voice": "Samantha",
+   "spoken": "Keep the GC settings in nix dot conf as they are.",
+   "ref": "Keep the GC settings in nix.conf as they are.",
+   "expected_identifiers": [
+    "GC",
+    "nix.conf"
+   ],
+   "wav": "d8u4-Samantha.wav",
+   "sha256": "e70b2f7266a8649add74e98cd8caf78ad1bf5db0e89b19d991ad9b6145a5a005",
+   "bytes": 95800,
+   "audio_secs": 2.866
+  },
+  {
+   "id": "d9u1",
+   "context": "dictation",
+   "group": 8,
+   "group_name": "platform",
+   "voice": "Samantha",
+   "spoken": "In platform, add a voice minutes counter to billing worker.",
+   "ref": "In platform, add a voice minutes counter to billing-worker.",
+   "expected_identifiers": [
+    "billing-worker"
+   ],
+   "wav": "d9u1-Samantha.wav",
+   "sha256": "1abf6d50ff8fe684c61a38311321d8d9550226504c7459f65e7d85efc31e1f2a",
+   "bytes": 111728,
+   "audio_secs": 3.364
+  },
+  {
+   "id": "d9u2",
+   "context": "dictation",
+   "group": 8,
+   "group_name": "platform",
+   "voice": "Daniel",
+   "spoken": "The auth gateway should reject an expired session.",
+   "ref": "The auth-gateway should reject an expired session.",
+   "expected_identifiers": [
+    "auth-gateway"
+   ],
+   "wav": "d9u2-Daniel.wav",
+   "sha256": "ff3fa75b60b314607f31d49ebcdb5f3706cef9cf557cd6ac6c70d92177c5769f",
+   "bytes": 94308,
+   "audio_secs": 2.819
+  },
+  {
+   "id": "d9u3",
+   "context": "dictation",
+   "group": 8,
+   "group_name": "platform",
+   "voice": "Samantha",
+   "spoken": "Draft a spec section in Subscription Billing dot md.",
+   "ref": "Draft a spec section in Subscription-Billing.md.",
+   "expected_identifiers": [
+    "Subscription-Billing.md"
+   ],
+   "wav": "d9u3-Samantha.wav",
+   "sha256": "29749fd6d71b765a89a7efecd46f1e608861e2f6c5d0410de7331a487d75f5fa",
+   "bytes": 100078,
+   "audio_secs": 2.999
+  },
+  {
+   "id": "d9u4",
+   "context": "dictation",
+   "group": 8,
+   "group_name": "platform",
+   "voice": "Daniel",
+   "spoken": "Link B Y O S Executor dot md from the plan.",
+   "ref": "Link BYOS-Executor.md from the plan.",
+   "expected_identifiers": [
+    "BYOS-Executor.md"
+   ],
+   "wav": "d9u4-Daniel.wav",
+   "sha256": "dd07207f5b73ca3d0981906cdca64fc04fb772f0ca1f4cf8ea8357cc140ffe76",
+   "bytes": 108574,
+   "audio_secs": 3.265
+  },
+  {
+   "id": "d10u1",
+   "context": "dictation",
+   "group": 9,
+   "group_name": "eye-tracking",
+   "voice": "Daniel",
+   "spoken": "Add fixation ms to Gaze Record.",
+   "ref": "Add fixation_ms to GazeRecord.",
+   "expected_identifiers": [
+    "fixation_ms",
+    "GazeRecord"
+   ],
+   "wav": "d10u1-Daniel.wav",
+   "sha256": "6b0f20f512531cdde1b5522c89667bd87f8d8a65c5fe590882dfc6fbcfd5c975",
+   "bytes": 74416,
+   "audio_secs": 2.197
+  },
+  {
+   "id": "d10u2",
+   "context": "dictation",
+   "group": 9,
+   "group_name": "eye-tracking",
+   "voice": "Samantha",
+   "spoken": "New crate ah gaze for the replay traces.",
+   "ref": "New crate ah-gaze for the replay traces.",
+   "expected_identifiers": [
+    "ah-gaze"
+   ],
+   "wav": "d10u2-Samantha.wav",
+   "sha256": "fc340bf9a6eaf2e817c75a6d42fc254b2096ea7209e755951de94670204edfa8",
+   "bytes": 76754,
+   "audio_secs": 2.271
+  },
+  {
+   "id": "d10u3",
+   "context": "dictation",
+   "group": 9,
+   "group_name": "eye-tracking",
+   "voice": "Daniel",
+   "spoken": "Rename Gaze Sample to Gaze Point in Eye Tracking dot md.",
+   "ref": "Rename GazeSample to GazePoint in Eye-Tracking.md.",
+   "expected_identifiers": [
+    "GazeSample",
+    "GazePoint",
+    "Eye-Tracking.md"
+   ],
+   "wav": "d10u3-Daniel.wav",
+   "sha256": "4f72bb36b1a5b2f9ef98f259c6b03b4d38284889929a539b85e4f168fcd397b3",
+   "bytes": 112668,
+   "audio_secs": 3.393
+  },
+  {
+   "id": "d10u4",
+   "context": "dictation",
+   "group": 9,
+   "group_name": "eye-tracking",
+   "voice": "Samantha",
+   "spoken": "Start eye tracking e1 from agents.",
+   "ref": "Start eye-tracking-e1 from agents.",
+   "expected_identifiers": [
+    "eye-tracking-e1"
+   ],
+   "wav": "d10u4-Samantha.wav",
+   "sha256": "440b51d1b47c1ed64b57743a45701129098e911f7830c2c39d0c899ddab4ecf9",
+   "bytes": 73640,
+   "audio_secs": 2.173
+  }
+ ]
+}

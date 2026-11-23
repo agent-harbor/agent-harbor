@@ -279,6 +279,11 @@
       section is removed.
 
 *** Verification
+    - test_name: agent_start_takes_its_configured_limits
+      description: (Added 2026-11-18 with the measurement of the gap; issue =2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=.) =crates/ah-cli/tests/agent_start_configured_limits_linux.rs=: a user configuration sets =[sandbox.limits]= =pids-max= and =memory-max=, =ah config= shows them (the control), and a stand-in agent started by a real =ah agent start --sandbox= reads the =pids.max= and =memory.max= of the cgroup it runs in. Committed =#[ignore]=d and red when run; this milestone removes the =#[ignore]= when =ah agent start= takes its limits from the resolved spec.
+      status: pending (ignored, red: see the issue for the measured values)
+      vacuity_guard: The stand-in really ran in the sandbox and read a value.
+      negative_control: =ah config= reports the configured values, so a red result is the launch ignoring them.
     - test_name: e2e_sandbox_selection_parity_across_commands
       description: For a table of inputs (selection flags, overrides, user and repo config files in a temporary HOME and repo), ah sandbox, ah agent start, ah claude, ah task and ah remote run with --print-sandbox-spec all print the same spec digest, or all exit 2 with the same error key. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
       status: pending

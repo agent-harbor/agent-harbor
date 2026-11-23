@@ -254,6 +254,9 @@ async fn run_planned_call(
         &[],
         &data_source_hidden,
         &[],
+        // No hidden paths of its own: a connector call's sandbox hides what
+        // every posture hides and the ungranted data sources above.
+        &[],
         cgroup_root,
         mode,
         None,

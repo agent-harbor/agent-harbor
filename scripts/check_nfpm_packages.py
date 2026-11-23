@@ -4,15 +4,21 @@
 
 """Check the nFPM packages a release built, before they are published (IS-M9).
 
-The four nFPM configs (packaging/nfpm/*.yaml) each build a .deb, an .rpm, an
+The three nFPM configs (packaging/nfpm/*.yaml) each build a .deb, an .rpm, an
 Arch package and an .apk. For the package files in a directory (the release's
 dist/), this refuses:
 
 - a package missing in one of the four formats, or present twice;
+- a package file of any other name, such as the retired CLI-only
+  agent-harbor-cli (BPP-M2p, specs/Packaging.md PKG-AREQ10);
+- a path that two packages install (BPP-M2p: agent-harbor depends on
+  agent-harbor-fs and agent-harbor-ai-tools instead of carrying their files);
+- an `agent-harbor` package without the Electron app's launcher
+  (usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/agent-harbor-gui);
 - a format that installs other paths, or other modes, than the others
   (format parity, G3), except the entries a config restricts to one packager
   (`packager:`, the .apk's OpenRC service);
-- an `agent-harbor` or `agent-harbor-cli` package without /usr/bin/ah and
+- an `agent-harbor` package without /usr/bin/ah and
   /usr/bin/oq, or a /usr/bin entry without its payload under
   usr/lib/agent-harbor/pkg/<version>/bin/ (G5);
 - an Arch package whose .INSTALL has post_install() but no identical
@@ -40,7 +46,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("agent-harbor", "agent-harbor-cli", "agent-harbor-fs", "agent-harbor-ai-tools")
+NAMES = ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools")
 PACKAGERS = ("apk", "archlinux", "deb", "rpm")
 # The nFPM file names: <name>_<version>-<release>_<arch>.deb,
 # <name>-<version>-<release>.<arch>.rpm, <name>-<version>-<release>-<arch>.pkg.tar.zst
@@ -53,8 +59,14 @@ FILE_NAME = {
     "archlinux": lambda name: re.compile(rf"^{re.escape(name)}-\d[^/]*\.pkg\.tar\.zst$"),
     "apk": lambda name: re.compile(rf"^{re.escape(name)}_\d[^_]*_[a-z0-9_]+\.apk$"),
 }
-# The packages that put the CLI on PATH (specs/Packaging.md § Package Components).
-CLI_PACKAGES = ("agent-harbor", "agent-harbor-cli")
+# The package that puts the CLI on PATH and carries the Electron app
+# (specs/Packaging.md § Package Components, § Package Hierarchy).
+CLI_PACKAGES = ("agent-harbor",)
+ELECTRON_LAUNCHER = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/agent-harbor-gui$")
+# Any package file, by extension: a file of one of these that no config's
+# pattern matches is a package the release must not publish.
+PACKAGE_SUFFIXES = (".deb", ".rpm", ".pkg.tar.zst", ".apk")
+NIX_BUNDLE = re.compile(r"-nix[_-]\d")
 PAYLOAD = re.compile(r"^usr/lib/agent-harbor/pkg/(?P<version>[^/]+)/bin/(?P<name>[^/]+)$")
 # nFPM writes each Arch hook as `function <name>() {`, the script's lines,
 # and a closing `}` line, one after the other.
@@ -209,26 +221,49 @@ def find_packages(dist: Path) -> tuple[dict[str, dict[str, Path]], list[str]]:
                                 f"{[path.name for path in matches] or 'none'}")
             else:
                 found[name][packager] = matches[0]
+    known = {path for packages in found.values() for path in packages.values()}
+    for path in sorted(dist.iterdir()):
+        # The Nix bundler's `agent-harbor-fs-nix` files are release assets,
+        # never repository input (specs/Packaging.md, 1. Nix Bundler Packages).
+        if path.name.endswith(PACKAGE_SUFFIXES) and path not in known and not NIX_BUNDLE.search(path.name) and not any(
+                FILE_NAME[packager](name).match(path.name) for name in NAMES for packager in PACKAGERS):
+            problems.append(f"{path.name}: not a package of packaging/nfpm ({', '.join(NAMES)})")
     return found, problems
+
+
+def ah_channel_problems(ah: bytes, label: str, channel: str) -> list[str]:
+    """Whether the `ah` executable `ah` reports `channel <channel>` in `--version`.
+
+    `label` names it in the problem. Shared with scripts/check_tarball_ah_channel.py,
+    so every published `ah` is held to one rule: `--version` exits 0 and names the
+    channel (crates/ah-domain-types/build.rs; a dev build prints
+    "ah <version>-dev (channel dev, checkout <id>)").
+    """
+    with tempfile.TemporaryDirectory(prefix="published-ah-") as temporary:
+        path = Path(temporary) / "ah"
+        path.write_bytes(ah)
+        path.chmod(0o755)
+        try:
+            result = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            # A binary of another architecture (ENOEXEC) or one that hangs is a
+            # refusal with its reason, not a traceback.
+            return [f"{label} --version cannot run: {error}"]
+    reported = (result.stdout + result.stderr).strip()
+    if result.returncode or f"channel {channel}" not in reported:
+        return [f"{label} --version reports {reported!r} (exit {result.returncode}), not channel {channel}"]
+    return []
 
 
 def channel_problems(packager: str, package: Path, payload: str, channel: str) -> list[str]:
     """Whether the package's `ah` payload reports `channel <channel>` in `--version`."""
-    with tempfile.TemporaryDirectory(prefix="nfpm-ah-") as temporary:
-        ah = Path(temporary) / "ah"
-        ah.write_bytes(member(packager, package, payload))
-        ah.chmod(0o755)
-        result = subprocess.run([str(ah), "--version"], capture_output=True, text=True, timeout=60)
-    reported = (result.stdout + result.stderr).strip()
-    if result.returncode or f"channel {channel}" not in reported:
-        return [f"{package.name}: {payload} --version reports {reported!r} (exit {result.returncode}), "
-                f"not channel {channel}"]
-    return []
+    return ah_channel_problems(member(packager, package, payload), f"{package.name}: {payload}", channel)
 
 
 def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[str]:
     """Every problem with the nFPM packages in `dist`; empty when they pass."""
     found, problems = find_packages(dist)
+    owners: dict[tuple[str, str], list[str]] = {}
     for name, packages in found.items():
         if len(packages) != len(PACKAGERS):
             continue
@@ -236,6 +271,10 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[
         config = (root / f"packaging/nfpm/{name}.yaml").read_text()
         problems += [f"{name}: {problem}" for problem in parity_problems(listings, packager_only_paths(config))]
         for packager, listing in listings.items():
+            for path in listing:
+                owners.setdefault((packager, path), []).append(name)
+            if name == "agent-harbor" and not any(ELECTRON_LAUNCHER.match(path) for path in listing):
+                problems.append(f"{name} {packager}: no opt/agent-harbor/electron/agent-harbor-gui (the Electron app)")
             payloads = {match.group("name"): path for path in listing if (match := PAYLOAD.match(path))}
             for link in (path.removeprefix("usr/bin/") for path in listing if path.startswith("usr/bin/")):
                 if link not in payloads:
@@ -247,6 +286,11 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[
             problems += upgrade_hook_problems(packager, packages[packager])
             if ah_channel and name in CLI_PACKAGES and packager == "deb" and "ah" in payloads:
                 problems += channel_problems(packager, packages[packager], payloads["ah"], ah_channel)
+    # No path has two owners: each format's package manager would refuse the
+    # second package, or hand the file to whichever was installed last.
+    for (packager, path), names in sorted(owners.items()):
+        if packager == "deb" and len(names) > 1:
+            problems.append(f"{path} is in {' and '.join(sorted(names))}")
     return problems
 
 
@@ -262,7 +306,8 @@ def main(argv: list[str]) -> int:
         print(f"nFPM package check: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"nFPM packages in {arguments.dist}: four formats each, identical files, oq on PATH, upgrade hooks"
+    print(f"nFPM packages in {arguments.dist}: four formats each, identical files, no shared path, the Electron app,"
+          " oq on PATH, upgrade hooks"
           + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else ""))
     return 0
 

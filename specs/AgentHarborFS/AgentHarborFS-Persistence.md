@@ -1,7 +1,7 @@
 ---
 title: AgentHarborFS Persistence
 status: proposed
-last_updated: 2026-10-12
+last_updated: 2026-11-21
 ---
 
 # AgentHarborFS Persistence
@@ -210,8 +210,19 @@ govern each case:
    ([§ Ownership](#ownership)). Whatever the shim does not reach (a static
    binary without the in-process injector, a raw syscall, the kernel's
    path resolution in `execve`) reaches the core through that mount.
+   On Linux the branch view is an optional safety net, not a requirement
+   of interpose: where it is not mounted, anything unhooked is refused
+   rather than reaching the baseline. (Operator decision D5 (a), approved
+   by Zahary Karadjov, 2026-11-21; it replaces the 2026-10-14 ruling's
+   requirement of the branch view on Linux.)
 3. **`exec`.** Resolved through the branch view; no staging copies in the
-   backstore.
+   backstore. Without a branch view (item 2), exec runs the branch's file
+   through the core's descriptor (`execveat`, D5 (a)); until that lands,
+   the shim executes a private copy of the branch's file, read through
+   the core, in a directory only the user can write
+   (`<tmp>/.agentharborfs-exec-<uid>`), with the file's permission bits
+   less set-user-ID, set-group-ID and sticky; never a copy in the branch,
+   the backstore or the workspace.
 4. **Static binaries.** Their file syscalls are forwarded to the
    interpose socket in process
    ([Static-Binary-Command-Interception.md § Hybrid mode](../Static-Binary-Command-Interception.md#hybrid-mode-adopted-direction-body-patch-primary--kernel-boundary-backstop),

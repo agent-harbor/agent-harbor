@@ -1,0 +1,50 @@
+#+TITLE: agent-harbor imports the LLM-agent package catalog by path without locking its revision
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 0bb75cf192 with the three commits since landed as 24f5ce407c; reprobuild-llm-agent-packages checkout @ 383df06d6f
+  :area: =repro.nim= (the =reprobuild-llm-agent-packages= imports), =repro.lock=
+  :END:
+
+* Observed
+=repro.nim= imports the coding-agent interfaces and their realizations from the sibling
+checkout =../reprobuild-llm-agent-packages= by relative path (the block before the
+=import "../reprobuild-llm-agent-packages/packages/interfaces/claude-code/repro"= line). It
+checks that the directory exists, and nothing else. =repro.lock= records no revision of that
+catalog, so the recipe compiles against whatever revision the sibling checkout happens to be
+at, and nothing reports a stale one.
+
+That surfaced as a refused push. The sibling checkout had stayed at =383df06d6f= (September)
+while the build tool moved to a version whose interface fingerprints differ. The catalog had
+already re-pinned every contribution for that version upstream (=73db50a=, "re-pin every
+contribution to the current fingerprints"). The stale checkout still pinned the old value,
+so the pre-push gate's recipe extraction failed:
+
+#+begin_example
+Error: unhandled exception: provisioning contribution interface mismatch for package
+"claude-code" from "github:metacraft-labs/reprobuild-llm-agent-packages":
+expected f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8, active 31fbc6e0b046...
+#+end_example
+
+The gate reported it as =committed_lock_dependency_set_unverified= on this repository. Its
+cause was a sibling's revision, which the lock does not name. Fast-forwarding the sibling to
+=origin/dev= (=6648b29c86=) fixed it: =repro lock solve= then succeeds, with the same build tool
+and the same agent-harbor tree.
+
+* Expected
+A recipe input that decides what the recipe evaluates to is pinned, like every other
+dependency. Either =repro.lock= records the catalog's revision, and a checkout at another
+revision is reported with its expected and actual revisions before the extraction runs, or
+the catalog is consumed as a locked dependency rather than through a relative path into
+whatever is checked out beside this repository.
+
+The comment above the imports explains why a relative import is used: the interface
+extractor compiles a generated runner in a temporary directory, so a =config.nims= search
+path would not apply. That constrains HOW the catalog is imported. It does not require its
+revision to go unrecorded.
+
+* Related
+- =issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=: CI hit the same
+  =interface mismatch= (=expected f002b7ee, active 31fbc6e0=) before the catalog's re-pin.

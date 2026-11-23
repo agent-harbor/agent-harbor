@@ -67,6 +67,10 @@ fn record_evidence(state: &Path, veto_live: bool, sandboxed: bool) {
             shell_rejection: None,
             sip_protects_restricted_files: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
+            propagation_live: false,
+            propagation_reason: "env -i bash -c: no refusal came back".to_string(),
+            propagation_routes: Vec::new(),
+            propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
         },
     )
     .expect("record the self-test");
@@ -98,7 +102,13 @@ fn record_evidence(state: &Path, veto_live: bool, sandboxed: bool) {
 /// and no live-veto endpoint (so the decision rests on the records alone and
 /// the test needs no trace server).
 fn gate_for(state: &Path) -> SafetyPromptGate {
+    // The host-side gate the recorder serves states the two things only the
+    // recorder knows: that it started its launcher with a sandbox requested,
+    // and that the session's commands run in the tree it started. A gate
+    // that was told neither parks every prompt, which is a different test.
     SafetyPromptGate::new(state.to_path_buf(), "s4-headless-session", true)
+        .with_sandbox_requested(true)
+        .with_command_delivery(ah_recorder::safety_prompt_gate::CommandDelivery::Local)
 }
 
 /// One `tools/call` for a command the recognizer accepts as a safety prompt.

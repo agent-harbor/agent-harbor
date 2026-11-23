@@ -1,0 +1,116 @@
+#+TITLE: A test daemon's database reads fail with SQLite short reads, and its session list can panic
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =0bd3050c547= (=session-migration=), with and without the ACP daemon-route fix; m3 (macOS) and =nixos-ci-bare-001= (Linux), =launcher-commands-e2e::launcher_session_priority=
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=list_sessions=, the page slice); the daemon's SQLite access (=recording_summaries=, =wait_state=, =recorder= =recordings_index=)
+  :related: found while fixing the leaked task-window daemon of =e2e_cli_local_task_priority_is_stored_and_changeable= (resolved; =specs/ACP.md= § "Which daemon a recorded launch reports to")
+  :END:
+
+* Observed
+
+  1. *SQLite short reads.* The fixture daemon of several
+     =launcher_session_priority= tests logs
+     =error returned from database: (code: 522) disk I/O error=
+     (=SQLITE_IOERR_SHORT_READ=, 10 | 2 << 8) from
+     =recording_summaries.rs= ("keeping/reading/listing the recording
+     summaries failed"), =wait_state.rs= ("reading the sessions' wait states
+     failed") and =recorder.rs= ("failed to update daemon-local
+     recordings_index row"). Its database is the fixture's own
+     (=$AH_HOME/daemon.sqlite=, =AH_DAEMON_DB_PATH=).
+  2. *A launch's row is left =running=, or =ah session stop= answers 500.*
+     =e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=
+     failed on m3 twice, once on the unmodified product (2026-11-20 22:13Z,
+     "connection closed before message completed") and once with the fix
+     (2026-11-21 01:10Z, "Internal Server Error (HTTP 500)"); the daemon log
+     of the second has the 522 error right after the stop changed the status.
+     Later runs failed it with "the operator's stop settled the row:
+     (\"running\", None)" (m3 2026-11-21 04:20Z, 05:57Z, 05:49Z; Linux twice),
+     and on Linux =e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed=,
+     =…_failing_agent_settles_interrupted= and
+     =…_sigint_to_the_launch_alone_reaches_the_agent_once= failed with "the row
+     of session … is still running with nothing left to settle it". On m3
+     (2026-11-21 11:05Z)
+     =e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_interrupted=
+     failed reading the fixture's =daemon.sqlite= directly:
+     =SqliteError { code: 11, message: "database disk image is malformed" }=
+     (=SQLITE_CORRUPT=), the clearest sign that the file itself is damaged
+     under these tests.
+  3. *The session list panics.* On Linux the list handler panicked:
+     =range end index 2 out of range for slice of length 1= at
+     =crates/ah-rest-server/src/handlers/sessions.rs:5048= (=filtered_sessions[start..end]=):
+     the page window is computed from =total= (=snapshot.total= minus the
+     reconciled removals plus appended rows), and here =total= exceeded the
+     sessions actually collected. A panic in a request handler takes the
+     listing down (=ah session list= fails with "error sending request").
+  4. *A freshly created task session is missing from the list.* On Linux,
+     =ah --json session list= right after a local =ah task create= returned
+     (its log: "Created session with task") listed =total: 1= without the
+     new row, in runs of the unmodified product as well
+     (=exp-c1=/=exp-c3=, 2026-11-21 00:30–00:44Z on =nixos-ci-bare-001=).
+
+  Attribution, Linux, =e2e_cli_local_task_priority_is_stored_and_changeable=
+  alone, three runs each: the unmodified product with the test's
+  =_AH_TEST_HOME= hook failed 3/3 (modes 3 and 4); a first version of the
+  fix (the daemon-client route pointed at the launch's daemon) failed 1/3
+  without the hook and 2/3 with it (modes 1, 4, and a session left =running=
+  after a second sequenced producer's frames were dropped, which the final
+  fix's direct route removes). With the final fix (and the hook, =HOME= the
+  fixture root) the test failed 3/3 on Linux, each time by mode 3, with
+  mode-1 errors in the daemon log just before the panic
+  (=leak2-priority1..3=, 2026-11-21 01:31–02:08Z); the daemon no longer
+  dropped duplicate frames. The unmodified product *and* unmodified test at
+  =0bd3050c547= (=exp-d1..3=, 2026-11-21 04:25–04:46Z) failed 2/3 the same
+  ways: =exp-d2= by mode 3's failing list (five mode-1 errors in its daemon
+  log), =exp-d3= by mode 4. So modes 1, 3 and 4 predate the fix; the
+  2026-11-19 runs at =2a3e099= passed twice.
+
+  On m3 mode 4 appeared in 2 of 5 runs with the final change set
+  (2026-11-21 04:38Z and 04:55Z): the list at 04:38:25.317 did not hold the
+  session =ah task create= had logged as created at 25.148; the task window's
+  recorder registered it at 25.696. No database error was logged. The
+  session row is written by =ah task create= itself
+  (=DatabaseManager::create_session=, default tenant) into the same
+  =daemon.sqlite= before it returns, so the daemon's read did not see a
+  committed row: a stale read snapshot in the daemon is the likeliest cause
+  of modes 1, 3 and 4 alike.
+
+  A lead, not verified: with the hook the task window's processes (the
+  recorder, =ah agent start=, the daemon the recorder starts) run with the
+  fixture root as =HOME=, so the fixture's =AH_HOME= and its =daemon.sqlite=
+  are below their =HOME=; without it they ran with the developer's =HOME=.
+  A short read is what a reader sees when another process truncates or
+  replaces the file it has open, or when an interposed =pread= returns
+  less than asked.
+
+* Expected
+
+  A daemon's own database does not return short reads under a test load, and
+  =list_sessions= never slices past what it collected: the window is computed
+  from the rows it holds, or the mismatch is reported, not a panic.
+  =GET /api/v1/sessions= answers a page with its =nextPage= and =total=
+  (=specs/REST-Service/API.md=, "Pagination"); a request handler answers
+  with a page or an error, never a panic.
+
+* Mitigations in place (2026-11-21)
+
+  - =list_sessions= no longer slices past the rows it collected: when the
+    page window computed from =total= ends past them it logs "the session
+    list counted more sessions than it collected" and lists what it
+    collected, with that count as the total. The divergence itself is not
+    fixed.
+  - =launcher_session_priority='s =local_task= polls the list (within the
+    test's invocation budget) for the session a task adds instead of reading
+    it once, so mode 4 delays the test instead of failing it.
+
+* Suggested direction
+
+  Find where =total= and the collected rows diverge, and why a committed
+  row is not visible to the daemon's list (a pooled connection left inside
+  a read transaction would do both). For the
+  short reads, check whether a process in the session tree opens the
+  daemon's database through the command-trace shim (a short read is what a
+  truncated =pread= looks like; compare the fixed
+  [[file:2026-11-07-the-command-trace-shim-truncates-fcntl-pointer-arguments.org][fcntl truncation]]).

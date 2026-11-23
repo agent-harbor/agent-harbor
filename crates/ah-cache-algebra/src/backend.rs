@@ -4,9 +4,9 @@
 //! The Rust form of the backend contract.
 
 use crate::protocol::{
-    Artifact, BackendDescription, CombineParams, Compatibility, CompatibleParams, ContractOutcome,
-    ContractParams, ExportParams, ExportResult, ImportParams, ImportResult, ProduceParams,
-    ProtocolError,
+    Artifact, BackendDescription, BundleManifest, CombineParams, Compatibility, CompatibleParams,
+    ContractOutcome, ContractParams, ErrorCode, ExportParams, ExportResult, ImportParams,
+    ImportResult, InspectParams, ProduceParams, ProtocolError,
 };
 
 /// A cache backend (`specs/Named-Starting-Points.md` § "Cache algebra").
@@ -34,6 +34,17 @@ pub trait CacheBackend {
     fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError>;
     /// `import`: verify a bundle and make its artifacts available.
     fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError>;
+    /// `inspect` (schema revision 3): verify a bundle against its digest and
+    /// the backend's own validity check and read its manifest, writing
+    /// nothing a backend or a target keeps. A backend of an earlier revision
+    /// answers `unknown-operation`, which this default does.
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        let _ = params;
+        Err(ProtocolError::new(
+            ErrorCode::UnknownOperation,
+            "this backend does not implement inspect (cache backend schema revision 3)",
+        ))
+    }
 }
 
 impl<T: CacheBackend + ?Sized> CacheBackend for Box<T> {
@@ -57,5 +68,8 @@ impl<T: CacheBackend + ?Sized> CacheBackend for Box<T> {
     }
     fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
         (**self).import(params)
+    }
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        (**self).inspect(params)
     }
 }

@@ -22,6 +22,7 @@ fn test_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -241,6 +242,7 @@ async fn test_default_account_for_agent() {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     };

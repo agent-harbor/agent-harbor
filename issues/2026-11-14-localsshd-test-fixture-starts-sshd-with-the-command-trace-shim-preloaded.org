@@ -6,7 +6,7 @@
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 6736447b24a (=agents=); the core dumps were measured on home-pc, the source read at this commit
   :area: crates/ah-remote-exec/src/test_support.rs (LocalSshd::start_with), crates/ah-cli/tests/remote_agent_matrix.rs, the installed command-trace shim of the fleet (crates/ah-command-trace-shim)
-  :spec: specs/Command-Execution-Tracing.md § 9. Images that run under a seccomp filter (Linux)
+  :spec: specs/Command-Execution-Tracing.md § 10. Images that run under a seccomp filter (Linux)
   :END:
 
 * Observed
@@ -46,14 +46,14 @@
 
 * Expected
 
-  =specs/Command-Execution-Tracing.md= § 9 specifies the shim's half: in
+  =specs/Command-Execution-Tracing.md= § 10 specifies the shim's half: in
   =sshd-auth= the shim is inert, with no connection at load, none at =exit= and
   no self-report, because "on a host whose commands run under the shim, every
   loopback =sshd= test failed that way". A shim that still calls =getppid= there
   is non-conformant; the source conforms since e8cd17a9d8c, so the remaining
   work for the shim half is that the shim the fleet and the agent sessions
   install carries that commit. Caching the parent pid would not be enough: the
-  same image's =socket= and =connect= are killed too, which is why § 9
+  same image's =socket= and =connect= are killed too, which is why § 10
   recognises the image.
 
   The harness half is not specified. Proposed: every e2e fixture that starts an
@@ -89,7 +89,7 @@
 
 * Related
 
-  - =specs/Command-Execution-Tracing.md= § 9.
+  - =specs/Command-Execution-Tracing.md= § 10.
   - =issues/2026-11-13-tests-kill-processes-by-command-line-pattern.org=: the
     hazard of tests that clean up by command-line pattern, already recorded, and
     not repeated here.
