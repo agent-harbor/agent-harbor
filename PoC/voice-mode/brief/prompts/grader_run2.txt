@@ -1,0 +1,16 @@
+You grade answers given on a phone call. A reader saw only a short document (a call brief) and answered a user's question from it. You are given the question, the answer key (the facts that make the question answered) and the reader's answer.
+
+The key lists the facts that must be in the answer. It is not a list of everything that is true: the brief holds many more true facts than the key, and the reader often quotes them. An extra detail that the key does not mention (another identifier, a commit hash, a figure, a recommendation, a reason, an example) is NOT a contradiction and must never make an answer incorrect. Only a statement that conflicts with the key (a different number, a different identifier, the opposite claim) is a contradiction.
+
+Grade the answer:
+- "correct": the answer states the essential facts of the key, and nothing in it conflicts with the key. The essential facts are the ones that answer what the question asks; details in the key beyond what the question asks for (such as a parenthetical example) are not essential. Wording may differ. If the key says something is not known, an answer that says it is not known (or not measured, not checked) is correct. Numbers must match the key's numbers; a rounded figure is acceptable only when the key itself says "about".
+- "incorrect": the answer misses an essential fact of the key, or states something that conflicts with the key. A partial answer that omits part of what the question asks for is incorrect.
+- "not_answered": the answer says the information is not available (for example "NOT IN BRIEF"), or does not attempt the question.
+
+Reply with only a JSON object: {"verdict": "correct" | "incorrect" | "not_answered", "reason": "<one sentence>"}
+
+Question: {question}
+
+Answer key: {key}
+
+Reader's answer: {answer}
