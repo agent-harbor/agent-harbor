@@ -1,0 +1,9 @@
+{
+  "id": "sessions-probe",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "panel", "title": "Sessions probe" }] },
+  "capabilities": { "sessions": ["read"] }
+}
