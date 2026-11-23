@@ -109,6 +109,11 @@
 # build can start in it while units are removed; when a build already holds
 # it, the profile is deferred to the next run instead of waiting. The holder
 # scan runs after that lock is taken, immediately before deleting.
+# A run that hangs would hold that .cargo-lock, and every build into the
+# target would wait for it: so the run is bounded (--max-run-seconds, default
+# 3600), and the run lock's holder records itself so that a later run can
+# report one held past its bound (CTL-AREQ11;
+# scripts/lib/cargo-target-run-bound.sh).
 #
 # STAYS INSIDE THE ROOT
 # ---------------------
@@ -153,6 +158,8 @@ self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/cargo-target-run-bound.sh
+. "$script_dir/lib/cargo-target-run-bound.sh"
 
 target_arg=""
 cap_spec="${AH_CARGO_TARGET_PRUNE_CAP:-}"
@@ -160,6 +167,7 @@ min_age_minutes=60
 max_unused_days=""
 report_file=""
 min_interval_minutes=""
+max_run_seconds=3600
 dry_run=0
 background=0
 apparent=0
@@ -212,6 +220,12 @@ Usage: scripts/prune-cargo-target-units.sh [options]
                         the record.
   --background          Launch detached (niced, idle I/O class), log to
                         <target>/.unit-prune/prune.log, and return at once.
+  --max-run-seconds=N   Stop the pruning, and every process it started, after
+                        N seconds (default 3600; 0 turns the bound off), which
+                        releases the run lock and the profile's .cargo-lock.
+                        Needs timeout(1). A later run that finds the run lock
+                        held past its holder's bound reports it as stale and
+                        exits 75; it never stops the holder.
   --apparent-size       Measure apparent sizes instead of allocated blocks.
                         For tests: ZFS reports a new file's blocks only seconds
                         after it is written.
@@ -242,6 +256,7 @@ for arg in "$@"; do
   --max-unused-days=*) max_unused_days="${arg#*=}" ;;
   --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
+  --max-run-seconds=*) max_run_seconds="${arg#*=}" ;;
   --suite-start) suite_mode=start ;;
   --suite-end) suite_mode=end ;;
   --run-id=*) run_id="${arg#*=}" ;;
@@ -282,6 +297,7 @@ if [[ -n "$max_unused_days" ]]; then
   fi
 fi
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
+require_whole --max-run-seconds "$max_run_seconds"
 [[ -z "$owner_pid" ]] || require_whole --owner-pid "$owner_pid"
 if [[ -n "$suite_mode" ]]; then
   if [[ ! "$run_id" =~ ^[A-Za-z0-9._-]+$ || "$run_id" == . || "$run_id" == .. ]]; then
@@ -541,6 +557,29 @@ if ((background)); then
   exit 0
 fi
 
+# ── A bound on the whole run (CTL-AREQ11) ─────────────────────────────────
+# The pruning runs again under timeout(1), so a hang cannot hold the run lock
+# or, worse, a profile's .cargo-lock for ever: every build into this target
+# waits for that one (scripts/lib/cargo-target-run-bound.sh). The use-stamp
+# and the record are done by now, in this process, so the bounded run gets
+# the pruning arguments only, and its owner pid is never the timeout.
+# Default 3600 s: the longest run measured, the scheduled entry point's dry
+# run on nixos-ci-bare-001 (2026-11-13), took about 11 minutes, nearly all of
+# it inventorying one 945 GiB target dir
+# (docs/contributors/Cargo-Target-Disk-Policy.md).
+run_args=()
+for a in "${forward_args[@]:-}"; do
+  case "$a" in
+  --suite-start | --suite-end | --run-id=* | --checkout=* | --owner-pid=* | --no-prune | --target=*) ;;
+  *) [[ -n "$a" ]] && run_args+=("$a") ;;
+  esac
+done
+run_args+=("--target=$target")
+lock_for_report=""
+((dry_run)) || lock_for_report="$lock_file"
+ah_run_bounded prune-cargo-target-units "$max_run_seconds" "$lock_for_report" \
+  "$BASH" "$self" "${run_args[@]}"
+
 # ── Preconditions for deleting anything ───────────────────────────────────
 if unavailable="$(ah_holders_unavailable)"; then
   echo "prune-cargo-target-units: $unavailable; nothing pruned"
@@ -560,11 +599,10 @@ if ((!dry_run)); then
     mkdir -p "$state_dir"
     restore_mtime "$target" "$target_mtime"
   fi
-  exec 9>>"$lock_file"
-  if ! flock -n 9; then
-    echo "prune-cargo-target-units: another run holds $lock_file; skipping"
-    exit 0
-  fi
+  # Fd 9, with a record of the holder in $state_dir/lock-holder; a later run
+  # reports a holder past its bound as stale and never stops it.
+  ah_run_lock_take prune-cargo-target-units "$lock_file" "$state_dir/lock-holder"
+  trap ah_run_lock_drop_record EXIT
 fi
 if ! run_is_due; then
   echo "prune-cargo-target-units: rate limit: last run $(minutes_since_last_run) min ago (< ${min_interval_minutes} min); skipping"
@@ -588,7 +626,7 @@ unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 cd /
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'ah_run_lock_drop_record; rm -rf "$work"' EXIT
 
 # ── Live suites ───────────────────────────────────────────────────────────
 # A stamp whose owner is gone (or whose pid now names another process) is a
@@ -937,6 +975,11 @@ for profile in "${profile_list[@]}"; do
       deferred=$((deferred + 1))
       continue
     fi
+  fi
+  # Test hook: hang here, holding the profile's .cargo-lock, the way the m3
+  # sweep hung holding its lock. Only under a throwaway root.
+  if [[ -n "${AH_CARGO_TARGET_UNITS_TEST_SELF_DEADLOCK:-}" ]] && ((!dry_run)); then
+    ah_test_self_deadlock "$state_dir/test-self-deadlock.fifo"
   fi
   age_rule_for_profile "$profile"
   inventory "$profile" >"$work/inv"

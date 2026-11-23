@@ -136,6 +136,8 @@ self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/cargo-target-run-bound.sh
+. "$script_dir/lib/cargo-target-run-bound.sh"
 
 cap_spec=""
 cap_percent=40
@@ -146,6 +148,7 @@ active_checkout_hours=72
 max_idle_days=""
 report_file=""
 min_interval_minutes=""
+max_run_seconds=7200
 assume_free_gb=""
 dry_run=0
 background=0
@@ -206,6 +209,11 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
                         Skip the run if the last one started under N minutes
                         ago (default 0; 60 with --background). Below the floor
                         the interval is at most 5 minutes.
+  --max-run-seconds=N   Stop the run, and every process it started, after N
+                        seconds (default 7200; 0 turns the bound off), which
+                        releases the lock. Needs timeout(1). A later run that
+                        finds the lock held past its holder's bound reports it
+                        as stale and exits 75; it never stops the holder.
   --keep=ID|PATH        Never evict this dir. The dirs named by
                         CARGO_TARGET_DIR and AH_DEV_SHELL_ROOT are always kept.
   --background          Launch detached (niced, idle I/O class), log to
@@ -242,6 +250,7 @@ for arg in "$@"; do
   --max-idle-days=*) max_idle_days="${arg#*=}" ;;
   --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
+  --max-run-seconds=*) max_run_seconds="${arg#*=}" ;;
   --assume-free-gb=*) assume_free_gb="${arg#*=}" ;;
   --keep=*) keep_args+=("${arg#*=}") ;;
   --root=*) root_override="${arg#*=}" ;;
@@ -283,6 +292,7 @@ require_whole --min-idle-hours "$min_idle_hours"
 require_whole --min-idle-hours-below-floor "$min_idle_hours_below_floor"
 require_whole --active-checkout-hours "$active_checkout_hours"
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
+require_whole --max-run-seconds "$max_run_seconds"
 if [[ -n "$max_idle_days" ]]; then
   require_whole --max-idle-days "$max_idle_days"
   # 0 would evict every dir not held the moment its build ends.
@@ -479,12 +489,22 @@ if ! command -v flock >/dev/null 2>&1; then
   echo "sweep-cargo-target-lru: flock(1) not found; cannot take the sweep lock or test .cargo-lock files; nothing evicted"
   exit 0
 fi
+
+# ── A bound on the whole run, and the lock (CTL-AREQ11) ───────────────────
+# A sweep that hangs must not hold the lock for ever: every later sweep only
+# logs "another sweep holds the lock" and the root grows unchecked (m3,
+# 2026-11-15..21: six days, until someone killed it by hand). So the run
+# proper is this script again under timeout(1), which stops it and every
+# process it started after --max-run-seconds; and the holder records itself
+# in <root>/.lru-sweep/lock-holder, so that a later run can report a holder
+# past its bound -- without ever stopping it. Both are in
+# scripts/lib/cargo-target-run-bound.sh, shared with the unit pruner.
+lock_for_report=""
+((dry_run)) || lock_for_report="$lock_file"
+ah_run_bounded sweep-cargo-target-lru "$max_run_seconds" "$lock_for_report" "$BASH" "$self" "$@"
 if ((!dry_run)); then
-  exec 9>>"$lock_file"
-  if ! flock -n 9; then
-    echo "sweep-cargo-target-lru: another sweep holds $lock_file; skipping"
-    exit 0
-  fi
+  ah_run_lock_take sweep-cargo-target-lru "$lock_file" "$state_dir/lock-holder" sweep
+  trap ah_run_lock_drop_record EXIT
 fi
 if ! run_is_due; then
   echo "sweep-cargo-target-lru: rate limit: last run $(minutes_since_last_run) min ago (< ${effective_interval} min); skipping"
@@ -501,6 +521,14 @@ mode=""
 ((dry_run)) && mode=" DRY RUN"
 echo "== sweep-cargo-target-lru $(date '+%F %T %z') pid $$$mode"
 sleep "${AH_CARGO_TARGET_LRU_TEST_HOLD_SECONDS:-0}"
+# Test hook: hang the way the m3 sweep did (scripts/lib/cargo-target-holders.sh,
+# at ah_split_lines). A command substitution's subshell -- which inherits the
+# lock fd -- opens both ends of a FIFO and writes more into it than it holds,
+# with no children, while this shell waits to read its output. Only under a
+# throwaway root (ah_cargo_target_root_allowed_under_test_hooks).
+if [[ -n "${AH_CARGO_TARGET_LRU_TEST_SELF_DEADLOCK:-}" ]] && ((!dry_run)); then
+  ah_test_self_deadlock "$state_dir/test-self-deadlock.fifo"
+fi
 cd /
 
 shopt -s nullglob
