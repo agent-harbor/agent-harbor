@@ -11,6 +11,7 @@ import { AppFrame } from '../components/layout/AppFrame';
 import { HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
+import { TopBarLayoutProvider } from '../contexts/TopBarLayoutContext';
 import {
   loadWorkspaceTemplates as loadTemplates,
   loadWorkspaceIndexSummary,
@@ -36,19 +37,22 @@ export default function AppLayout(props: RouteSectionProps) {
   return (
     <HostedAuthGate>
       <InboxProvider>
-        <AppFrame
-          navbar={
-            <Show when={!hasOwnTopBar(location.pathname)}>
-              <Navbar
-                inputRequired={<InboxNavigation />}
-                templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-                loadIndexSummary={loadWorkspaceIndexSummary}
-              />
-            </Show>
-          }
-        >
-          {props.children}
-        </AppFrame>
+        {/* The breadcrumb's layout: the operator's stored choice (TOP-60). */}
+        <TopBarLayoutProvider>
+          <AppFrame
+            navbar={
+              <Show when={!hasOwnTopBar(location.pathname)}>
+                <Navbar
+                  inputRequired={<InboxNavigation />}
+                  templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
+                  loadIndexSummary={loadWorkspaceIndexSummary}
+                />
+              </Show>
+            }
+          >
+            {props.children}
+          </AppFrame>
+        </TopBarLayoutProvider>
       </InboxProvider>
     </HostedAuthGate>
   );

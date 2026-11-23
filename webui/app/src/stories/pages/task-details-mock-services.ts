@@ -26,6 +26,7 @@ import {
   type RecordedKeyframes,
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
   createBranchSessionFixture,
@@ -173,6 +174,8 @@ export interface TaskDetailsFixture {
    * each exchange's detail by id. Absent: no traffic recorded.
    */
   llmTraffic?: StandInLlmTraffic;
+  /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -1329,7 +1332,7 @@ export function createMockTaskDetailsServices(
         }
       : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
-    workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    workspaceSwitcher: fixture.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
     // (approve, reword, reject and comments change what later reads return).
     changes: createMockChangesApi({
