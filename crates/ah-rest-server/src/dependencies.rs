@@ -4770,7 +4770,10 @@ impl DefaultServerDependencies {
     ///
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
-    /// queued persisted sessions and execute them as fresh work.
+    /// queued persisted sessions and execute them as fresh work. Nor does it
+    /// start background workers: it catches the recordings index up inline
+    /// before returning, and runs no wait-state backfill and no delivery
+    /// projection recovery.
     pub fn new_read_only(config: ServerConfig) -> BuildFuture {
         Self::build_boxed(config, BuildOptions::read_only())
     }
@@ -6179,9 +6182,13 @@ impl DefaultServerDependencies {
         crate::recording_summaries::start(&state);
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
-        // per session", "Backfill").
-        if let Some(backfill) = crate::wait_state::start_backfill(&state) {
-            background_abort_handles.push(backfill.abort_handle());
+        // per session", "Backfill"). A read-only server runs no backfill,
+        // like the executor and the other background workers it does not
+        // start: it starts no background task and reads the rows it finds.
+        if start_executor {
+            if let Some(backfill) = crate::wait_state::start_backfill(&state) {
+                background_abort_handles.push(backfill.abort_handle());
+            }
         }
 
         if state.config.platform.byo_executor_enabled {
