@@ -417,7 +417,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       // Should show jump to latest button
       const jumpButton = screen.getByTestId('jump-to-latest-button');
       expect(jumpButton).toBeTruthy();
-      expect(jumpButton.textContent).toContain('Jump to latest');
+      // Small: the arrow only, the words are its tooltip (operator, 2026-11-23).
+      expect(jumpButton.textContent).not.toContain('Jump to latest');
+      expect(jumpButton.getAttribute('title')).toBe('Jump to latest');
     });
 
     it('does not show jump button when auto-follow active', () => {
@@ -932,7 +934,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(jump.classList.contains('popup-surface')).toBe(true);
     });
 
-    it('jump button positioned at bottom-center', () => {
+    it('jump button is small, in the bottom-right corner', () => {
       const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
       const timeline = createTimelineWithCards(cards);
       const props = createViewProps({
@@ -943,11 +945,11 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       render(() => <ActivityTimelineView {...props} />);
 
       const jumpButton = screen.getByTestId('jump-to-latest-button');
-      // Verify it has the positioning classes for bottom-center
+      // Small and out of the reading column (operator, 2026-11-23).
       expect(jumpButton.classList.contains('absolute')).toBe(true);
-      expect(jumpButton.classList.contains('bottom-4')).toBe(true);
-      expect(jumpButton.classList.contains('left-1/2')).toBe(true);
-      expect(jumpButton.classList.contains('-translate-x-1/2')).toBe(true);
+      expect(jumpButton.classList.contains('bottom-3')).toBe(true);
+      expect(jumpButton.classList.contains('right-3')).toBe(true);
+      expect(jumpButton.classList.contains('h-8')).toBe(true);
     });
 
     it('neither paused indicator nor jump button shown when timeline is empty', () => {

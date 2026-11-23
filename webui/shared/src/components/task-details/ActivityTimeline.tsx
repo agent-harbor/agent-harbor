@@ -1549,11 +1549,11 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         <button
           onClick={props.onJumpToLatest}
           class={`
-            absolute bottom-4 left-1/2 -translate-x-1/2 z-10
-            flex items-center gap-2
-            px-4 py-2 rounded-lg popup-surface
+            absolute bottom-3 right-3 z-10
+            flex h-8 min-w-8 items-center justify-center gap-1
+            px-2 rounded-full popup-surface shadow-md
             border border-cyan-400/60
-            text-brand-primary text-sm font-medium
+            text-brand-primary text-xs font-medium
             hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
@@ -1563,16 +1563,24 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               ? `Jump to latest activity (${props.unseenEventCount} new event${props.unseenEventCount === 1 ? '' : 's'})`
               : 'Jump to latest activity'
           }
+          title={
+            props.unseenEventCount > 0
+              ? `Jump to latest (${props.unseenEventCount} new)`
+              : 'Jump to latest'
+          }
           data-testid="jump-to-latest-button"
         >
+          {/* Small, in the corner (the operator, 2026-11-23: "The Jump to
+              latest button is currently too long and obscrures too much of
+              the content"): the arrow and the unseen count; the words are
+              its tooltip and accessible name. */}
           <span aria-hidden="true">&#8595;</span>
-          <span>Jump to latest</span>
           <Show when={props.unseenEventCount > 0}>
             <span
               class="
                 inline-flex items-center justify-center
-                min-w-[1.25rem] h-5 px-1.5 rounded-full
-                bg-cyan-400 text-surface-page text-xs font-bold
+                min-w-[1.125rem] h-[1.125rem] px-1 rounded-full
+                bg-cyan-400 text-surface-page text-[0.6875rem] font-bold
               "
               data-testid="unseen-event-count"
             >
