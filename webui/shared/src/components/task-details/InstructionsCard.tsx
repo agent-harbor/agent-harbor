@@ -230,21 +230,26 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     props.onPromptInput?.(value);
   };
 
-  const getButtonLabel = () => {
-    if (props.isProcessing) return 'STOP';
-    if (props.submissionState === 'submitting') return '...';
-    if (props.submissionState === 'unconfirmed') return '...';
-    return 'Go';
+  const isSending = () =>
+    props.submissionState === 'submitting' || props.submissionState === 'unconfirmed';
+
+  /**
+   * Go is the shared primary button (CARD-23); empty, it is the bordered
+   * button, faded (CARD-24: visibly disabled, label >= 3:1); while the agent
+   * works it is Stop in the danger style. One fixed width, so the swap and
+   * the sending spinner never move the row.
+   */
+  const submitButtonClass = () => {
+    if (props.isProcessing) return 'btn-danger';
+    if (!canSubmit()) return 'btn-secondary';
+    return 'btn-primary';
   };
 
-  const getButtonClasses = () => {
-    if (props.isProcessing) {
-      return 'bg-red-500/20 border-red-500/50 text-red-400 hover:bg-red-500/30';
-    }
-    if (!canSubmit()) {
-      return 'bg-surface-hover border-bdr text-muted cursor-not-allowed';
-    }
-    return 'bg-green-900/10 border-green-900/50 text-green-400 hover:bg-green-900/20';
+  const submitButtonTitle = () => {
+    if (props.isProcessing) return 'Stop the agent';
+    if (isSending()) return 'Sending…';
+    if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
+    return 'Send (Ctrl+Enter)';
   };
 
   return (
@@ -462,6 +467,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 ≡
               </button>
               <button
+                type="button"
                 onClick={e => {
                   e.stopPropagation();
                   if (props.isProcessing) {
@@ -471,34 +477,30 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   }
                 }}
                 disabled={!props.isProcessing && !canSubmit()}
-                class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
-                title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                class={`btn btn-sm h-7 w-16 px-2 ${submitButtonClass()}`}
+                title={submitButtonTitle()}
                 aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-busy={isSending() ? 'true' : undefined}
                 data-testid="submit-button"
               >
-                <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
-                  <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                <Show when={props.isProcessing}>
+                  <svg
+                    class="h-3 w-3 flex-none"
+                    fill="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
                     <rect x="6" y="6" width="12" height="12" rx="1" />
                   </svg>
                 </Show>
-                <Show
-                  when={
-                    props.submissionState === 'submitting' ||
-                    props.submissionState === 'unconfirmed'
-                  }
-                >
-                  <span class="animate-pulse">...</span>
+                <Show when={!props.isProcessing && isSending()}>
+                  <span
+                    class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+                    aria-hidden="true"
+                    data-testid="submit-spinner"
+                  />
                 </Show>
-                <Show
-                  when={
-                    !props.isProcessing &&
-                    props.submissionState !== 'submitting' &&
-                    props.submissionState !== 'unconfirmed'
-                  }
-                >
-                  <span>⏎</span>
-                </Show>
-                <span>{getButtonLabel()}</span>
+                <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
               </button>
             </div>
             <Show when={props.collapsed && collapsedControls()}>
