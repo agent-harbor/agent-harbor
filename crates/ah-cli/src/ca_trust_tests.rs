@@ -220,7 +220,7 @@ async fn rest_target_raw_requests_trust_the_catalog_ca() {
     assert_trusts_catalog_ca("{}", |url| async move {
         let target =
             crate::rest_cli::RestTarget::from_base_url(&url, AuthConfig::default()).unwrap();
-        let _ = target.get_json_optional::<serde_json::Value>("/api/v1/health").await;
+        let _ = target.get_json_optional::<serde_json::Value>("/api/v1/healthz").await;
     })
     .await;
 }
