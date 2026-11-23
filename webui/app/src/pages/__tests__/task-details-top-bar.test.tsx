@@ -103,8 +103,10 @@ describe('the task details top bar', () => {
     const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
     expect(trigger.textContent).toContain('agent-harbor');
     fireEvent.click(trigger);
-    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
-    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    // A dialog holding a list of workspace rows (each a button beside its index counters).
+    const list = within(switcher).getByRole('dialog', { name: 'Select workspace' });
+    const rows = within(list).getByRole('list', { name: 'Workspaces' });
+    expect(within(rows).getAllByRole('listitem')).toHaveLength(3);
     fireEvent.click(within(list).getByText('Open Source'));
     expect(trigger.textContent).toContain('Open Source');
     // The services' template picker offers Create Workspace.
