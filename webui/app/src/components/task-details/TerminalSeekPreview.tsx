@@ -12,6 +12,10 @@
  *
  * `data-rendered-at` names the moment the terminal shows once it is written
  * (the budget test reads it), and "Back to live" returns to the live view.
+ *
+ * `bare`: the same painting without the bar, where the TUI view opens (the
+ * latest state, shown over the terminal that catches up hidden underneath,
+ * operator amendment 2026-11-21 to TDP-AREQ7).
  */
 
 import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -38,8 +42,12 @@ export function TerminalSeekPreview(props: {
   /** The terminal at a moment (the keyframe client). */
   load: (atMs: number) => Promise<TerminalAtMoment | undefined>;
   /** Whether the moment is a committed seek (the pill says "Back to live"). */
-  committed: boolean;
-  onBackToLive: () => void;
+  committed?: boolean;
+  onBackToLive?: () => void;
+  /** No bar: the terminal alone, laid out as the TUI view's own terminal. */
+  bare?: boolean;
+  /** Written after the output (the recording's "[end of recording]" line). */
+  trailer?: string;
 }): JSX.Element {
   let host: HTMLDivElement | undefined;
   const [term, setTerm] = createSignal<PreviewTerminal>();
@@ -99,6 +107,7 @@ export function TerminalSeekPreview(props: {
           if (output.kind === 'resize') instance.resize(output.cols, output.rows);
           else instance.write(bytes(output.dataBase64));
         }
+        if (props.trailer) instance.write(props.trailer);
         // Rendered once xterm has parsed everything written before this.
         instance.write('', () => {
           if (mine !== generation) return;
@@ -121,28 +130,30 @@ export function TerminalSeekPreview(props: {
 
   return (
     <div
-      class="absolute inset-0 z-20 flex flex-col bg-[#0b0f14]"
-      data-testid="terminal-seek-preview"
+      class={`absolute inset-0 flex flex-col bg-[#0b0f14] ${props.bare ? 'z-10' : 'z-20'}`}
+      data-testid={props.bare ? 'terminal-latest-state' : 'terminal-seek-preview'}
       data-at={props.atMs}
       data-rendered-at={renderedAt()}
     >
-      <div class="flex flex-none items-center gap-2 border-b border-bdr-subtle px-3 py-1 text-xs">
-        <span class="text-muted">
-          {props.committed ? 'The terminal at' : 'Preview of the terminal at'}{' '}
-          <span class="tabular-nums text-primary">{clock()}</span>
-        </span>
-        <Show when={error()}>
-          <span class="truncate text-status-error">{error()}</span>
-        </Show>
-        <button
-          type="button"
-          class="ml-auto rounded-full border border-cyan-400/60 px-2.5 py-0.5 text-brand-primary hover:border-cyan-400"
-          data-testid="terminal-back-to-live"
-          onClick={() => props.onBackToLive()}
-        >
-          Back to live
-        </button>
-      </div>
+      <Show when={!props.bare}>
+        <div class="flex flex-none items-center gap-2 border-b border-bdr-subtle px-3 py-1 text-xs">
+          <span class="text-muted">
+            {props.committed ? 'The terminal at' : 'Preview of the terminal at'}{' '}
+            <span class="tabular-nums text-primary">{clock()}</span>
+          </span>
+          <Show when={error()}>
+            <span class="truncate text-status-error">{error()}</span>
+          </Show>
+          <button
+            type="button"
+            class="ml-auto rounded-full border border-cyan-400/60 px-2.5 py-0.5 text-brand-primary hover:border-cyan-400"
+            data-testid="terminal-back-to-live"
+            onClick={() => props.onBackToLive?.()}
+          >
+            Back to live
+          </button>
+        </div>
+      </Show>
       <div ref={host} class="min-h-0 flex-1 overflow-auto p-2" />
     </div>
   );

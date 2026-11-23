@@ -4318,7 +4318,14 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
-# Capture Storybook screenshots for visual design review
+# Capture Storybook screenshots for visual design review. Review groups
+# (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
+# into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
+# stories are captured after their play function. Examples:
+#   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
+#   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --dry-run
+#   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 

@@ -38,6 +38,9 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
           : {})}
+        {...(props.services?.loadIndexSummary
+          ? { loadIndexSummary: props.services.loadIndexSummary }
+          : {})}
       />
       <Show when={props.separator}>
         <svg

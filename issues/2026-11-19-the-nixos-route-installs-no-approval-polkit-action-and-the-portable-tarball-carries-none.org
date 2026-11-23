@@ -67,7 +67,8 @@
 
   - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
   - =2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org=
-    (the same policy file, a different gap).
+    (the same policy file, a different gap; resolved 2026-11-23, in git
+    history: the policy has a stance row, ST3 (A)).
   - =2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org=.
   - =2026-11-19-the-forks-nixos-module-does-not-enable-polkit-which-the-approval-action-needs.org=.
   - =2026-11-19-the-portable-linux-tarball-carries-owner-only-modes-from-the-release-runners-umask.org= (the modes this change did not set).
