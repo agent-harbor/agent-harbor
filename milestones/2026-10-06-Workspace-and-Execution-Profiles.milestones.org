@@ -818,6 +818,80 @@
       description: =agentharborfs-e2e-tests= and =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER=, =--lib=); they run in =just test-rust= / =test-rust-shard= (Windows CI) and on a macOS host by hand. The mutation suite is Linux-only (GNU coreutils); a macOS variant is pending.
       status: pending
 
+** WA3b: Branch trees, bound connections and interpose branches
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: WA3e
+   :complexity: large
+   :END:
+
+   Status: proposed; only the four daemon security fixes below have landed,
+   ahead of the operator's approval of the rest. The scope is drafted in
+   WA3b v5 for the operator (A1/A3 branch trees,
+   A2 confinement of bound connections, A6 Windows interpose without
+   WinFsp). Nothing in this entry is an approval of the v5 text.
+
+   *Decisions so far.*
+   - Approved by Zahary Karadjov, 2026-11-20: T1(b), F2 (committed
+     =296034d40f1=), Q2, Q3, Q4, Q6, providers-by-platform (=296034d40f1=),
+     A4, A5, A7.
+   - Operator answers to WA3b v4, Zahary Karadjov, 2026-11-23 (directions,
+     not approvals of spec text):
+     - D1 revised: branches have a genesis parent recorded and shown like a
+       process's parent; their lifetimes are not nested. Deleting a parent
+       does not delete its children, and a child outlives its parent. Each
+       provider is worked out and tested for it.
+     - D4 revised: Windows interpose works without WinFsp (process hooks to
+       the local AgentHarborFS daemon, as on the other platforms). The
+       limitations that kept it out of production are fixed in this
+       campaign; WA3d becomes campaign work, its gaps closed rather than
+       filed. WinFsp stays the fully working Windows transport.
+     - D6: hosted sessions on every provider can create branches; a
+       milestone of this campaign, not an issue.
+     - D2, D3, D5 drew no objection; they are re-presented in v5.
+     - The four daemon security defects are fixed first, test-first.
+     - General rule: gaps found are fixed in this campaign, not only filed.
+
+   *Landed ahead of approval (2026-11-23).* The four defects of
+   =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=,
+   fixed in =d2c29f77c01= with the minimum of A2 they need: a connection whose
+   kernel-attested process is bound to a branch is confined to that branch's
+   scope (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security
+   and Access Control, "Interpose daemon: connections from bound processes").
+   Not yet done, and part of A2 (D2): the scoped endpoint per hosted session
+   (a process that double-forks before it first connects is not bound),
+   =own_branch_immutable= (=close_session= is checked only by its token),
+   =daemon_scope_refused=, =branch.delete=, the handshake's uid and gid
+   (still taken as claimed, for permission identity), and Windows, where the
+   gate uses the handshake pid until WA3d.
+
+*** Deliverables
+    - [X] Tests first, red on =origin/agents= @ =9aa60129dbf= for the defect named (=crates/agentharborfs-daemon/tests/bound_connections.rs=).
+    - [X] Defect 1: =snapshot.create= snapshots the branch it names, or the caller's own (its binding; the default branch for an unbound caller), and a bound caller only within its scope.
+    - [X] Defect 2: =branch.bind= on a bound connection only to a branch in its scope, of the caller or its descendant by the kernel's parent links; =branch.unbind= refused (=bound_connection_rebind=).
+    - [X] Defect 3: =branch.create= on a bound connection refuses an empty =from= and a snapshot outside its scope (=outside_branch_scope=) and a policy or prefix of its own (=branch_policy_inherited=); the child takes its parent's path policy and prefix. =snapshot.list=, =branch.list=, =snapshot.export= and =snapshot.info= are scoped as well.
+    - [X] Defect 4: the Unix daemon takes the client's pid and parent from the kernel (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=) and refuses a peer the kernel does not name; the remote-mode daemon keeps the handshake's values.
+    - [X] The macOS/Linux interpose provider snapshots the session's branch by id (=ah-fs-snapshots=, as its FUSE arm does).
+    - [ ] The rest of WA3b, once v5 is approved.
+
+*** Verification
+    - test_name: a2_bound_snapshot_captures_the_callers_branch
+      description: On a connection bound to B, =snapshot.create= with no =branch_id= captures B (a file written in B is in it; a baseline file B deleted is not); an unbound caller still snapshots the default branch. Red before: it captured the default branch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_rebind
+      description: A process bound by its launcher cannot bind itself to a sibling or the default branch, bind the launcher, or unbind (=bound_connection_rebind=), and still reads its own branch after each attempt. Red before: the binds succeeded. Daemon-level: a launched process bound as =ah sandbox= binds it, not a full =ah sandbox= launch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_branch_from_the_baseline
+      description: A bound process cannot snapshot the default branch or a sibling, branch the baseline snapshot or an unknown id, make a blank branch or export the baseline snapshot (=outside_branch_scope=), nor branch with a policy of its own (=branch_policy_inherited=); its lists show only its own; it can branch its own snapshot and bind down into it; refused requests allocate nothing. Red before: every request succeeded. Daemon-level, as above.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: a2_scope_comes_from_the_kernel_pid
+      description: A bound process whose handshake claims the launcher's pid and init as its parent is still confined, and so is its child claiming init as its parent. Red before: the claimed pid made it the launcher.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+
 ** WA4: Shared execution-profile schema and revisions
    :PROPERTIES:
    :status: completed
