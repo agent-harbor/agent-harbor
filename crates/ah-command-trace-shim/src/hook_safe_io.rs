@@ -7,7 +7,7 @@
 //! ensuring that we never trigger installed hooks when communicating with the trace server.
 //! This prevents infinite recursion when the shim itself hooks the same syscalls.
 
-use ah_command_trace_client::io_trait::{SocketHandle, SocketIO};
+use ah_command_trace_client::io_trait::{SocketHandle, SocketIO, request_send_buffer};
 use std::ffi::CString;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
@@ -159,5 +159,11 @@ impl SocketIO for HookSafeIO {
         } else {
             Ok(())
         }
+    }
+
+    /// `setsockopt` is not interposed, so the shared implementation is
+    /// hook-safe as it stands.
+    fn set_send_buffer(&self, fd: SocketHandle, bytes: usize) -> io::Result<()> {
+        request_send_buffer(fd, bytes)
     }
 }

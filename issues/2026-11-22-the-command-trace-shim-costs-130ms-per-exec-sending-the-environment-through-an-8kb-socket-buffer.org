@@ -1,0 +1,120 @@
+#+TITLE: The command-trace shim costs about 130 ms per exec sending the environment through an 8 KiB socket buffer
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor =anti-halting-channel= on m4 (macOS 15.5, 16 cores), fleet pin agent-harbor-cli-0.6.17
+  :area: crates/ah-command-trace-client/src/lib.rs, crates/ah-command-trace-client/src/io_trait.rs
+  :github: https://github.com/agent-harbor/agent-harbor/issues/701
+  :END:
+
+* Observed
+
+  Every process started under the command-trace shim pays about 130 ms
+  more than the same process started without it, and about 125 extra
+  voluntary context switches. Agents run hundreds of commands per task
+  and the pre-commit hooks spawn hundreds of processes per run, so every
+  agent command and every gate pays it.
+
+  The cost is *not* the shim's load. Measured with =RUSAGE_CHILDREN= over
+  30 =fork=+=exec= of a dynamically linked =true=, interleaved, three
+  repetitions (=execbench=, below):
+
+  | arm                             | wall/exec     | child CPU/exec | minor faults | vol. ctx switches |
+  |---------------------------------+---------------+----------------+--------------+-------------------|
+  | shim loaded, recorder running   | 375--502 ms   | 14.0--14.6 ms  |          604 |         159--176  |
+  | shim loaded, no recorder        | 237--277 ms   | 11.7--11.8 ms  |          416 |          51--54   |
+  | no shim at all                  | 276--298 ms   | 11.3--11.4 ms  |          417 |          45--51   |
+
+  The second and third arms are indistinguishable: loading a 909 KB
+  dylib and binding its 2133 interposed symbols costs nothing
+  measurable. The whole cost appears only when a recorder is configured.
+
+* Root cause
+
+  =CommandStart= carries the traced process's entire environment. In a
+  Nix development shell that is 187575 bytes over 777 variables
+  (=DIRENV_DIFF= alone is 47 KB). The client never sets =SO_SNDBUF=, so
+  the socket keeps the macOS default of 8192 bytes
+  (=net.local.stream.sendspace=), and =write_all= loops on partial
+  writes with a blocking =write=. Each iteration waits for the recorder
+  to drain the previous one.
+
+  On a unix socket it is the *sender's* buffer that bounds a write, not
+  the reader's. Against a reader that deliberately delays 1.5 s before
+  reading, a 187 KB write:
+
+  | =SO_SNDBUF= | =SO_RCVBUF= | writer blocked for |
+  |-------------+-------------+--------------------|
+  | default 8 K | default 8 K |            1516 ms |
+  | 1 MiB       | default 8 K |             0.0 ms |
+  | default 8 K | 1 MiB       |            1518 ms |
+  | 1 MiB       | 1 MiB       |             0.1 ms |
+
+  Confirmed by holding the shim and the recorder fixed and changing only
+  the size of the environment the traced process carries:
+
+  | arm                            | wall/exec   | vol. ctx switches |
+  |--------------------------------+-------------+-------------------|
+  | full env (187 KB), traced      | 289--551 ms |         163--176  |
+  | small env (~1 KB), traced      | 255--259 ms |          51--54   |
+  | small env (~1 KB), no shim     | 217--290 ms |          38--44   |
+
+  With a small environment a fully traced exec costs what an untraced
+  one costs. The per-exec cost is the payload, not the tracing.
+
+* Expected
+
+  Reporting a process start does not wait for the recorder to read it.
+  The trace content is unchanged: every event, every field, every
+  propagation guarantee stays as specified
+  (=specs/Command-Execution-Tracing.md= § 8 is untouched).
+
+* Fix
+
+  =CommandTraceClient::connect= asks for =DEFAULT_SEND_BUFFER_BYTES=
+  (1 MiB) of send buffer, and every message goes out as one
+  length-prefixed frame in one =write_all= instead of a prefix write
+  followed by a body write. Fail-open: a kernel that refuses the size
+  leaves a usable connection with the partial writes the buffer avoids.
+
+  Regression tests in =ah-command-trace-client=:
+  - =a_large_command_start_does_not_wait_for_the_recorder= — a recorder
+    answers the handshake then waits 2 s before reading; a =CommandStart=
+    with a 192 KB environment must return in under 500 ms and must
+    arrive in full. Revert the =set_send_buffer= call and it waits the
+    full 2 s.
+  - =a_message_is_written_as_one_frame= — a recording =SocketIO= double
+    asserts the buffer is asked for, that each message is exactly one
+    write, and that its first four bytes are the length of the rest.
+
+* Corrections to the earlier diagnosis
+
+  Two figures reported earlier on #699 and #701 were wrong and are
+  withdrawn:
+
+  - "the shim costs 0.3--0.5 s per exec". That was the host's own spawn
+    latency. m4 was swap-thrashing while those numbers were taken: load
+    average 165 on 16 cores, 15 MB of free RAM, 5.6 GB in the
+    compressor, swap 91 % full (14.9 of 16.4 GB), 2185 processes. An
+    unshimmed =/bin/sh= spawning =/usr/bin/true= cost 497 ms there, more
+    than the shimmed arm, which is how the contamination was caught.
+    Wall clock on that host is not a usable instrument; the figures above
+    use =RUSAGE_CHILDREN= counters and interleaved arms.
+  - "33 of the 42 minutes of hook #27 are shim per-exec cost", from a
+    2512 s versus 543 s A/B. Those two runs were taken at different
+    times on a host whose spawn latency moves by a factor of two, so the
+    comparison does not support the attribution. At the measured 130 ms
+    per process start, the shim accounts for roughly a minute of that
+    hook's shell-level spawns, not 33 minutes. The rest is the host and
+    the real work.
+
+* Evidence
+
+  - Harness: =execbench.c=, =prof3.sh=, =run-env.sh=, =sockbuf-probe.py=
+    (session scratchpad; the first three report =RUSAGE_CHILDREN= and
+    wall per exec, the last is the socket-option table above).
+  - =sysctl=: =net.local.stream.sendspace= = 8192,
+    =kern.ipc.maxsockbuf= = 8388608.
+  - Environment measured: =env | wc -c= = 187575, =env | wc -l= = 777.
