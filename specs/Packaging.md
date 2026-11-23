@@ -358,7 +358,14 @@ he changed them. They settle what the four points above left open.
    script under `Contents/Resources/cli/`. The dotfiles'
    `installAgentHarborApp`, and later the nix-darwin module, call them and
    do not restate them, so the end user's first launch and the fleet deploy
-   share one implementation.
+   share one implementation. The check is `ah system check-macos-install`
+   (BPP-M4 (c), `crates/ah-macos-install-check`): it exits 1 when a
+   component failed and 0 otherwise, also with warnings or pending consents,
+   and writes its components as JSON
+   (`agent-harbor.check-macos-install.v1`, each component as
+   `{status, component, message}`, as in `deploy-check.json`) to
+   `~/.local/state/agent-harbor/check-macos-install.json`, and to stdout
+   with `--json`, for the deploy to merge into `deploy-check.json`.
 6. **What "loud" means (A2).** A failed check exits non-zero and prints the
    failing component on one line that starts with
    `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
@@ -464,7 +471,9 @@ he changed them. They settle what the four points above left open.
     - fleet monitoring alerts: the check writes the expiry as a metric to
       the node-exporter textfile directory of the fleet Mac
       (`/private/var/lib/prometheus-node-exporter/textfile`, where
-      `metacraft-labs/infra`'s Darwin collectors write theirs), and an alert
+      `metacraft-labs/infra`'s Darwin collectors write theirs) as the gauge
+      `agent_harbor_provisioning_profile_expiry_timestamp_seconds{app,profile,path}`
+      (Unix time) in `agent_harbor_provisioning_profiles.prom`, and an alert
       rule in `metacraft-labs/infra` `services/monitoring/rules/`, with its
       rule test under `services/monitoring/rule-tests/`, warns from 30 days
       before the expiry.

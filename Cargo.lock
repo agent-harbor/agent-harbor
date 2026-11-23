@@ -1483,6 +1483,7 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
+ "ah-macos-install-check",
  "ah-macos-keychain",
  "ah-macos-launcher",
  "ah-manager-agent",
@@ -3196,6 +3197,17 @@ dependencies = [
  "async-trait",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ah-macos-install-check"
+version = "0.6.17"
+dependencies = [
+ "ah-fs-snapshots-traits",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -5292,6 +5292,17 @@ test-macos-release-codex-contract:
 test-macos-fleet-signing-contract:
     @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
 
+# The post-deploy check `ah system check-macos-install` (specs/Packaging.md
+# PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
+# installer against a temporary root (it stages the daemon out of the bundle
+# and never writes inside it). Runs anywhere; the real run is the check on a
+# fleet Mac after a deploy.
+test-macos-fleet-activation:
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-macos-install-check
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon -E 'test(/^install::/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-cli --lib -E 'test(/check_macos_install/)'
+    cd "{{root-dir}}/electron-app" && yarn exec playwright test --project=unit src/main/__tests__/daemon-binary.test.ts
+
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix
 # (downloads upstream's codex; the wrapper shape is the same on every system).
