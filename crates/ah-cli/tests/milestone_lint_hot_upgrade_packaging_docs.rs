@@ -717,7 +717,14 @@ fn add_path_component(
         || normalized.contains("daemons/")
     {
         "service-metadata".to_string()
-    } else if normalized.contains(".desktop") || normalized.contains("applications/") {
+    } else if normalized.contains("apparmor/") {
+        "apparmor-profile".to_string()
+    } else if normalized.contains(".desktop")
+        || normalized.contains("applications/")
+        || normalized.contains("share/icons/")
+    {
+        // The desktop entry and the hicolor icons it names (BPP-M2p): both
+        // are stateless desktop integration.
         "desktop-entry".to_string()
     } else {
         normalized
@@ -918,7 +925,9 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "Shell completions, desktop entries, URL handlers",
             aliases: &["desktop entries", "url handlers"],
         },
-        "ah-launcher" => ComponentRequirement {
+        // /usr/bin/agent-harbor-gui is the same stable launcher as /usr/bin/ah,
+        // which runs the activated payload's Electron app (BPP-M2p).
+        "ah-launcher" | "agent-harbor-gui" => ComponentRequirement {
             canonical: "Stable launchers and current pointers",
             aliases: &["stable launchers", "current pointers"],
         },
@@ -975,6 +984,13 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         "ah-migrate" | "ah-migrate-binary" => ComponentRequirement {
             canonical: "`ah-migrate`",
             aliases: &["`ah-migrate`"],
+        },
+        // The Electron app's AppArmor profile that postinstall.sh copies to
+        // /etc/apparmor.d (BPP-M2p). Its stance row awaits the operator's
+        // approval; until then this fails closed with "no upgrade stance row".
+        "apparmor-profile" => ComponentRequirement {
+            canonical: "Electron app AppArmor profile",
+            aliases: &["apparmor profile"],
         },
         "onnxruntime" | "onnxruntime-portable" => ComponentRequirement {
             canonical: "ONNX Runtime dylib closure",

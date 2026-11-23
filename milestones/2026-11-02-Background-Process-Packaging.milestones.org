@@ -1984,6 +1984,18 @@
           verify-*-install.sh scripts, scripts/lib/verify-installed-cli.sh, the
           native-linux-package-upgrade drivers) move to agent-harbor-fs plus a
           stub-Electron agent-harbor.
+          Moved (25b38ec77cf, 6ff98d45899): the verify-*-install.sh scripts
+          install agent-harbor with its two components
+          (scripts/lib/verify-install-components.sh); the 24 run-*upgrade
+          harnesses build the three packages at N and N+1 through
+          tests/native-linux-package-upgrade/nfpm-package-set.py, and the 16
+          guest drivers install, fault and repair all three; the activation-docs
+          lint requires the new package set. tests/native_linux_package_upgrade_harness_test.py
+          (41 failures first, 6 tests pass; in ci.yml) checks them statically.
+          Open: no Docker or Incus harness has run on the new set (they need the
+          portable ah builds); daemon_installed_version_activation and
+          device_ca_key_access_launch still name agent-harbor-cli as the Nix
+          derivation's pname, which proposal Q10 leaves out of BPP-M2p.
     - [ ] install/:
           - --variant retired (agent-harbor accepted as a no-op; every other
             value and a bare --variant exit 2), through refuse_dropped_option;
