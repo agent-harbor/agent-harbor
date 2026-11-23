@@ -727,17 +727,17 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     architecture, so the two architectures are two families; the project name is provisional).
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`, which is the one definition of the
     resources. _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, item B; the drafted
-    wording awaits the operator's review; **specified, not yet implemented**):_ Google Cloud
+    wording awaits the operator's review; **implemented 2026-11-23**, the Cloud Shell button was chosen):_ Google Cloud
     Deployment Manager is replaced before M3 completes, because its support ended on 2026-04-01
-    (Google's documentation, as read by an agent: not re-verified here). The Deployment Manager
+    (Google's documentation, re-verified 2026-11-23: see the milestone). The Deployment Manager
     template `packaging/cloud-launchers/gcp/deployment.yaml` and its tests are dropped. The 1-click
     path is the same Terraform module, offered by either or both of: Infrastructure Manager
     (a managed Terraform deployment from the module, launched from a link or `gcloud infra-manager`)
-    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/open?...` with
+    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/editor?...` (the path Google's page documents) with
     `cloudshell_git_repo`, `cloudshell_workspace` and `cloudshell_tutorial` pointing at the module
     and a walkthrough, which runs `terraform init` and `terraform apply`). Which of the two is the
     button is the implementer's choice, recorded in the milestone; neither needs a template that
-    duplicates the module. Until it lands, the repository still holds the Deployment Manager files.
+    duplicates the module.
 - **Provisioned Resources**:
   - GCE VM (`e2-standard-2` default) with Shielded VM (Secure Boot + vTPM) enabled.
   - Persistent Disk (`pd-ssd`, `100 GiB`) attached under the device name `ah-data` (the guest's
@@ -976,8 +976,11 @@ image. It is an operator or release-environment step:
 other mode.
 
 _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, items Q2 and Q4; technical decision
-fm-mgr, item Q3; the drafted wording awaits the operator's review; **specified, not yet
-implemented**, because `.github/workflows/cloud-launcher-release.yml` does not yet contain the job):_
+fm-mgr, item Q3; the drafted wording awaits the operator's review; **implemented in
+`.github/workflows/cloud-launcher-release.yml` (job `oss-hub-images`) on 2026-11-23; the arm64 leg is
+gated off by the repository variable `OSS_HUB_IMAGE_ARM64` until the `eph-linux-arm64` facts below are
+verified; "attached to the release" is implemented as workflow artifacts of the tag run (question H,
+reading (a)); nothing has run on CI**):_
 the sentence "The workflow assembles artifacts and prints the plans; it does not build or publish an
 image, attach release assets, or hold credentials" is replaced. **The release workflow builds the
 images; publishing them to the providers is the external step.** The workflow gains one job, run on

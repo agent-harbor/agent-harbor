@@ -540,6 +540,14 @@ pub struct ServerConfig {
     /// mints authenticate. `None` for every other deployment.
     pub bootstrap_state: Option<std::sync::Arc<crate::bootstrap_token::BootstrapState>>,
 
+    /// The mount table `GET /api/v1/server/status` consults to report
+    /// `storage_mounted` (`proc_pid_mountinfo(5)` format). `None` means the
+    /// appliance's choice: PID 1's table (`/proc/1/mountinfo`, the manager's
+    /// view; a service's own namespace bind-mounts its writable paths and so
+    /// makes any directory look like a mount point), else this process's own.
+    /// Tests point it at a file under a temp directory.
+    pub hub_mountinfo_path: Option<PathBuf>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -1528,6 +1536,7 @@ impl Default for ServerConfig {
             api_keys: None,
             named_api_keys: None,
             bootstrap_state: None,
+            hub_mountinfo_path: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),

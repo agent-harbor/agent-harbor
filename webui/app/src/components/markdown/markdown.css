@@ -12,7 +12,8 @@
   min-width: 0;
   overflow-wrap: anywhere;
   color: var(--text-primary);
-  font-size: 0.8125rem;
+  /* FST-B-46: the content prose size (14 px), as the feed and the composer. */
+  font-size: var(--content-prose-size, 0.875rem);
   line-height: 1.6;
 }
 
@@ -209,8 +210,9 @@
 }
 
 .ah-markdown .md-code-body code {
-  font-size: 0.75rem;
-  line-height: 1.55;
+  /* FST-B-46: the content code size (12.5 px), as output and diffs. */
+  font-size: var(--content-code-size, 0.78125rem);
+  line-height: var(--content-code-line, 1.5);
   overflow-wrap: normal;
 }
 

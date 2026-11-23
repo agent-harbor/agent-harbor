@@ -20,7 +20,8 @@
   min-width: 0;
   max-width: 100%;
   font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
+  /* FST-B-46: the content code size. */
+  font-size: var(--content-code-size, 12.5px);
   line-height: 18px;
   color: var(--text-primary);
 }

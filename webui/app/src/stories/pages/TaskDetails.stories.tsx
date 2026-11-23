@@ -82,7 +82,7 @@ const manyAgentsFixture = () => agentsFixture(4);
 
 /**
  * The task details page as the operator reviews it: header, left sidebar,
- * activity, files. The GUI, TUI and RAW LLM views serve a recorded run
+ * activity, files. The GUI, TUI and LLM views serve a recorded run
  * (`codex_all_events` by default; the Scenario control picks another).
  */
 export const Default: RecordedStory = {
@@ -576,7 +576,7 @@ export const RecordedFeedRunsTui: RecordedStory = {
   ),
 };
 
-/** RAW LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
+/** LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
 export const RecordedCodexRawLlm: RecordedStory = {
   ...scenarioPicker(CODEX_ALL_EVENTS),
   render: (args: ScenarioArgs) => (
@@ -586,7 +586,7 @@ export const RecordedCodexRawLlm: RecordedStory = {
   ),
 };
 
-/** RAW LLM over the recorded Claude Code run. */
+/** LLM over the recorded Claude Code run. */
 export const RecordedClaudeCodeRawLlm: RecordedStory = {
   ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
   render: (args: ScenarioArgs) => (
@@ -596,7 +596,7 @@ export const RecordedClaudeCodeRawLlm: RecordedStory = {
   ),
 };
 
-/** RAW LLM over the feed-coverage run. */
+/** LLM over the feed-coverage run. */
 export const RecordedFeedCoverageRawLlm: RecordedStory = {
   ...scenarioPicker(WEBUI_FEED_COVERAGE),
   render: (args: ScenarioArgs) => (
@@ -606,7 +606,7 @@ export const RecordedFeedCoverageRawLlm: RecordedStory = {
   ),
 };
 
-/** RAW LLM over the feed-runs run. */
+/** LLM over the feed-runs run. */
 export const RecordedFeedRunsRawLlm: RecordedStory = {
   ...scenarioPicker(WEBUI_FEED_RUNS),
   render: (args: ScenarioArgs) => (

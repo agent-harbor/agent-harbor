@@ -331,6 +331,9 @@ jobs:
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
+      - name: Verify the macOS app's claude-code-acp runs from the bundle
+        run: just test-macos-claude-code-acp-contract
+
       - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
         run: just test-macos-fleet-signing-contract
 

@@ -175,12 +175,25 @@ mac:
       to: cli/codex-acp
       filter:
         - '**/*'
+    # claude-code-acp is a /bin/sh launcher that runs the adapter's JS in
+    # claude-code-acp-runtime/ with this app's executable as Node.js
+    # (ELECTRON_RUN_AS_NODE=1), and claude-code-acp-runtime/claude is the
+    # pinned Claude Code it uses (K1 (a); specs/Packaging.md "Bundled AI
+    # agents"). Both are staged by scripts/stage-macos-ai-agents.sh.
     - from: ../target/aarch64-apple-darwin/release/claude-code-acp
       to: cli/claude-code-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/claude-code-acp
       to: cli/claude-code-acp
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/claude-code-acp-runtime
+      to: cli/claude-code-acp-runtime
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/claude-code-acp-runtime
+      to: cli/claude-code-acp-runtime
       filter:
         - '**/*'
     # Privileged sandbox daemon (required for chroot-based isolation)

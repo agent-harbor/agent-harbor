@@ -98,17 +98,6 @@
   right: 12px;
 }
 
-.cs-name {
-  flex: none;
-  max-width: 30%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--cr-author);
-}
-
 .cs-text {
   flex: 1 1 auto;
   min-width: 0;

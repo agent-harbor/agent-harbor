@@ -238,6 +238,74 @@ fn a_test_daemon_on_the_primary_log_is_refused() {
     );
 }
 
+/// A test daemon in a dev-mode worktree namespace of the real user's home is
+/// refused: the namespace is not isolation from the user, whose
+/// configuration (and the servers it names) the daemon reads beside it
+/// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`;
+/// `specs/Local-State-Channels.md` § "Test processes", DBISO-AREQ4).
+///
+/// The daemon has no `AH_HOME`, `AH_DEV_MODE=1` and runs in a fixture
+/// repository named `repo`, so the product resolves its state to
+/// `<user's state root>/repo-<8 hex>/`. `_AH_TEST_HOME` makes the fake user
+/// the "real" user (`ah_core::resolve_real_user_home`'s test hook), and
+/// `HOME` is that user too. Before the fix the guard exempted the namespace
+/// and the daemon started there.
+#[test]
+fn a_test_daemon_in_a_dev_namespace_of_the_real_users_home_is_refused() {
+    let case = Case::new("namespace");
+    let user = case.user_home();
+    let primary = case.primary_state();
+    let repo = case.root.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create the fixture repository");
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("run git init");
+    assert!(init.success(), "git init failed: {init}");
+
+    let mut command = case.command(None);
+    // Everything that would place the daemon's state outside the user's
+    // home goes: it resolves the per-user default, in dev mode.
+    for key in [
+        "AH_HOME",
+        "AH_DAEMON_DB_PATH",
+        "AH_DAEMON_PID_FILE",
+        "AH_RECORDINGS_DIR",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("AH_DEV_MODE", "1").env("_AH_TEST_HOME", &user).current_dir(&repo);
+    // The namespace the daemon would use: any `<name>-<8 hex>` directory
+    // of the user's state root holding a database or a PID file.
+    let started = || {
+        std::fs::read_dir(&primary).into_iter().flatten().flatten().any(|entry| {
+            let dir = entry.path();
+            dir.join("daemon.sqlite").exists() || dir.join("server.pid").exists()
+        })
+    };
+    let status = case.run_expecting_refusal(command, started);
+    let output = case.output();
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "a test daemon in a dev-mode namespace of the real user's home must refuse to start \
+         ({status:?}); {}",
+        case.evidence()
+    );
+    assert!(
+        output.contains(RULE) && output.contains(&primary.display().to_string()),
+        "the refusal must name the rule and the user's location; {}",
+        case.evidence()
+    );
+    assert!(
+        !started(),
+        "no database or PID file may be created in the namespace; {}",
+        case.evidence()
+    );
+}
+
 /// The control: the same daemon on an isolated home and log starts.
 #[test]
 fn a_test_daemon_on_an_isolated_home_and_log_starts() {

@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
- * RAW LLM view", LTV-AREQ1..9): the task page's RAW LLM centre view and the
+ * The LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..9): the task page's LLM centre view and the
  * `/traffic/{id}` page, one component. It lays itself out by its container's
  * width (stacked under about 900 px, side by side above, with a splitter),
  * and composes the toolbar, the list, its totals footer and the selected

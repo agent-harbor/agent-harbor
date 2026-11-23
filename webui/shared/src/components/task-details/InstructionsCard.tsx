@@ -317,7 +317,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             disabled={isDisabled()}
             rows={3}
             class={`
-            w-full bg-transparent text-primary text-[11px] font-mono
+            w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
             placeholder-muted resize-none outline-none
             ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
             ${props.onRemove ? 'pr-8' : ''}

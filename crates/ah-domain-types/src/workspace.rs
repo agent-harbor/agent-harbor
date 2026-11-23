@@ -102,32 +102,60 @@ pub fn dev_mode_for(channel: crate::BuildChannel, dev_mode: bool) -> bool {
 /// lifetime in any way Agent Harbor supports (a `git init` under a path a
 /// long-lived process has already resolved would need that process restarted
 /// anyway). The cache is per process and is never persisted.
+///
+/// # A working directory that is gone
+///
+/// When the working directory has been removed under the process,
+/// `current_dir()` fails and `git rev-parse` cannot answer either. The answer
+/// is then the last one this process got, for the directory it was in: the
+/// process has not moved, its directory was deleted. Answering "no worktree"
+/// instead moved every path resolved afterwards out of the worktree
+/// namespace and into the user's primary root, in the middle of a
+/// process's life: a dev-mode daemon started in a test's fixture repository
+/// opened its database in the repository's namespace, the test removed the
+/// repository, and the daemon then indexed the user's own primary
+/// `recordings/` into that database
+/// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`).
+/// A process that never resolved a directory before its own was removed
+/// still asks git, as before.
 pub fn detect_workspace_root() -> Option<PathBuf> {
-    // Without a working directory there is no cache key, so the question is
-    // asked every time — and `git rev-parse` would be answering about a
-    // directory we cannot name either.
+    let last = LAST_WORKTREE_ROOT.get_or_init(|| Mutex::new(None));
+    // Without a working directory there is no cache key: the directory was
+    // removed (or is unreadable), so the last answer stands (see above).
     let Some(cwd) = std::env::current_dir().ok() else {
+        if let Some(previous) = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        {
+            return previous;
+        }
         return git_toplevel();
     };
     let cache = WORKTREE_ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
     // A poisoned lock means another thread panicked mid-insert; the map is
     // still a valid memo, so it is recovered rather than giving up the cache.
-    if let Some(cached) =
-        cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&cwd).cloned()
-    {
-        return cached;
-    }
-    let root = git_toplevel();
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(cwd, root.clone());
+    let cached = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&cwd).cloned();
+    let root = match cached {
+        Some(cached) => cached,
+        None => {
+            let root = git_toplevel();
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(cwd, root.clone());
+            root
+        }
+    };
+    *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root.clone());
     root
 }
 
 /// The memo [`detect_workspace_root`] keeps, keyed by the working directory
 /// the answer was read for.
 static WORKTREE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+
+/// The answer [`detect_workspace_root`] last gave for a working directory it
+/// could name: the answer once that directory is gone. `None` until the
+/// first answer.
+static LAST_WORKTREE_ROOT: OnceLock<Mutex<Option<Option<PathBuf>>>> = OnceLock::new();
 
 /// Ask git for the current worktree root. The uncached half of
 /// [`detect_workspace_root`].
@@ -709,6 +737,58 @@ mod tests {
 
         // Leave the real answer behind: other tests in this process read it.
         cache.lock().expect("memo").insert(cwd, real);
+    }
+
+    /// A process keeps its worktree namespace when its working directory is
+    /// removed under it.
+    ///
+    /// The defect
+    /// (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`):
+    /// a dev-mode daemon started in a test's fixture repository resolved its
+    /// database in the repository's namespace, the test then removed the
+    /// repository, and every path the daemon resolved after that (its
+    /// recordings directory among them) had no namespace: `current_dir()`
+    /// failed, `git rev-parse` ran in a directory that no longer exists, and
+    /// the suffix fell back to none, the user's primary root. The daemon
+    /// then indexed and summarized the 112 recordings of the user's own
+    /// `recordings/` into its namespace's database.
+    ///
+    /// The process changes its working directory, so it relies on nextest's
+    /// process per test (the runner of this workspace,
+    /// `specs/Local-State-Channels.md` § "Test processes"). No mock: a real
+    /// git repository in a temporary directory, really removed.
+    #[test]
+    fn test_the_worktree_namespace_survives_the_removal_of_the_working_directory() {
+        let original = std::env::current_dir().expect("a working directory");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create the repository");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("run git init");
+        assert!(init.success(), "git init failed: {init}");
+        std::env::set_current_dir(&repo).expect("enter the repository");
+
+        let in_repo = detect_workspace_root();
+        let in_repo_identifier = current_workspace_identifier();
+        assert!(
+            in_repo.as_deref().and_then(Path::file_name) == Some(std::ffi::OsStr::new("repo")),
+            "inside the repository its root is the worktree root: {in_repo:?}"
+        );
+
+        std::fs::remove_dir_all(&repo).expect("remove the repository under the process");
+        let after_removal = detect_workspace_root();
+        let after_removal_identifier = current_workspace_identifier();
+        std::env::set_current_dir(&original).expect("restore the working directory");
+
+        assert_eq!(
+            after_removal, in_repo,
+            "a removed working directory must not move the process out of its worktree \
+             namespace (to the user's primary state)"
+        );
+        assert_eq!(after_removal_identifier, in_repo_identifier);
     }
 
     #[test]

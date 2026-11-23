@@ -28,8 +28,8 @@
   /* The shared blocks, chat's way (feed-detail.css). */
   --fd-radius: 8px;
   --fd-radius-sm: 6px;
-  --fd-code-size: 12.5px;
-  --fd-code-line: 1.5;
+  --fd-code-size: var(--content-code-size, 12.5px);
+  --fd-code-line: var(--content-code-line, 1.5);
   --fd-label-size: 11px;
   --fd-value-size: 12px;
   --fd-gap: 8px;
@@ -115,7 +115,7 @@
    */
   padding: 12px 12px 16px;
   container-type: inline-size;
-  font-size: 14px;
+  font-size: var(--content-prose-size, 14px);
   color: var(--text-primary);
 }
 
@@ -242,6 +242,39 @@
   margin-top: 6px;
 }
 
+/*
+ * FST-B-40: a human bubble's time sits BELOW the avatar, in the avatar
+ * column (right-aligned on the avatar's right edge), never in front of it:
+ * the rail is only as wide as the avatar, so the bubble gets the width.
+ * Absolutely placed, it adds no height (it hangs into the gap under a
+ * one-line bubble). Without an avatar (a continuation message that is the
+ * newest) it takes the avatar's place.
+ */
+.cr-feed:not([data-time-variant='t2']) .cr-grid > .cr-rail[data-at='bubble'][data-flow] {
+  width: var(--cr-rail);
+}
+
+.cr-feed:not([data-time-variant='t2']) .cr-rail[data-at='bubble'][data-flow] > .cr-time {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 24px;
+}
+
+.cr-feed:not([data-time-variant='t2'])
+  .cr-rail[data-at='bubble'][data-flow][data-marked]
+  > .cr-time {
+  top: 24px;
+  height: 16px;
+}
+
+.cr-feed:not([data-time-variant='t2'])
+  .cr-rail[data-at='bubble'][data-flow][data-marked]
+  > .cr-time
+  .fd-time {
+  line-height: 16px;
+}
+
 /* ---- The disclosure (FST-B-11/24): inline after the subject, turning in place. */
 
 .cr-disclosure.fd-disclosure {
@@ -333,7 +366,20 @@
   height: 20px;
 }
 
+/*
+ * FST-B-41: an in-flow rail (a drawn avatar) whose time is not pinned — the
+ * first agent entry after a human message — shows it as the same hover
+ * chip, left of the avatar, taking no width.
+ */
+.cr-feed .cr-rail[data-flow][data-time-chip]:not([data-at='bubble']) > .cr-time {
+  position: absolute;
+  top: 2px;
+  right: calc(100% + 4px);
+  height: 20px;
+}
+
 /* The chip: the popup surface and edge; 11 px text-secondary on it is 6.9:1 dark, 7.6:1 light. */
+.cr-feed:not([data-time-variant='t2']) .cr-rail[data-time-chip]:not([data-at='bubble']) .fd-time,
 .cr-feed:not([data-time-variant='t2']) .cr-rail:not([data-flow]) .fd-time {
   padding: 0 6px;
   line-height: 18px;
@@ -423,10 +469,16 @@
 .cr-corner,
 .cr-mark {
   display: inline-flex;
-  width: 24px;
+  min-width: 24px;
   height: 24px;
   flex-shrink: 0;
   align-items: center;
+  /* A person mark wider than 24 px (FST-B-42) grows leftward: every avatar keeps one right x. */
+  justify-content: flex-end;
+}
+
+/* A model mark (20 px) stays centred in the 24 px column. */
+.cr-mark:has(> [data-testid='proto-model-mark']) {
   justify-content: center;
 }
 
@@ -470,20 +522,29 @@
     0 0 0 3px var(--cr-author, var(--author-agent)) !important;
 }
 
+/*
+ * FST-B-42: a person's mark is a rounded box sized for two initials — 20 px
+ * tall like the model marks, at least 20 px wide, 3 px of padding either
+ * side of the letters, so "ZM", "CC" and "WW" clear the ring at 11 px.
+ */
 .cr-mark [data-testid='proto-person-mark'] {
-  letter-spacing: -0.02em !important;
+  width: auto !important;
+  padding: 0 3px !important;
+  border-radius: 6px !important;
+  letter-spacing: 0 !important;
   color: var(--cr-author) !important;
 }
 
 /* ---- Prose (agent turns, FST-B-2) ---------------------------------------- */
 
 .cr-prose {
-  font-size: 14px;
+  font-size: var(--content-prose-size, 14px);
 }
 
+/* FST-B-46: the content prose size and line, shared with the composer. */
 .cr-prose .ah-markdown {
-  font-size: 14px !important;
-  line-height: 1.55 !important;
+  font-size: var(--content-prose-size, 14px) !important;
+  line-height: var(--content-prose-line, 1.55) !important;
 }
 
 .cr-prose--sub,
@@ -591,28 +652,7 @@
   max-width: none;
 }
 
-.cr-name {
-  float: left;
-  margin-right: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  height: 21px;
-  line-height: 21.7px;
-  color: var(--cr-author);
-}
-
-/*
- * A bubble shrinks to its text (FST-B-14): its name and its first paragraph
- * share one inline formatting context, so the name counts toward the
- * bubble's max-content width (a float would not) — no width estimate.
- */
-.cr-bubble > .cr-name {
-  float: none;
-  display: inline;
-  height: auto;
-  line-height: inherit;
-}
-
+/* `t4`: the time and the first paragraph share one line (FST-B-38). */
 .cr-bubble > .cr-prose,
 .cr-bubble > .cr-prose > .ah-markdown,
 .cr-bubble > .cr-prose > .ah-markdown > p:first-child {
@@ -835,7 +875,7 @@
 
 .cr-mono {
   font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
+  font-size: var(--content-code-size, 12.5px);
 }
 
 .cr-subject.cr-mono {
@@ -893,7 +933,7 @@
 .cr-out {
   padding: 0 0 2px 20px;
   font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
+  font-size: var(--content-code-size, 12.5px);
   line-height: 18px;
   color: var(--cr-output);
 }
@@ -1053,14 +1093,6 @@ button.cr-divider-label:hover {
 .cr-reply-text {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.cr-name--inline {
-  float: none;
-  display: inline;
-  height: auto;
-  line-height: inherit;
-  margin-right: 6px;
 }
 
 .cr-reply .cr-time .fd-time {
@@ -1227,6 +1259,12 @@ button.cr-divider-label:hover {
   padding: 3px 0;
   line-height: 18px;
   white-space: normal;
+}
+
+/* A one-kind run names its subjects (FST-B-39): its short title stays whole; the subjects truncate. */
+.cr-verb--group:has(+ .cr-subject) {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .cr-line:has(> .cr-verb--group) > .cr-detail {
@@ -1497,4 +1535,32 @@ button.cr-divider-label:hover {
 
 .cr-mark [data-testid='proto-model-mark'] svg {
   stroke-width: 1.7;
+}
+
+/* ---- A sub-agent's prompt and response (FST-B-44) ------------------------ */
+
+.cr-sub-io {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 4px;
+}
+
+.cr-sub-label {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.cr-sub-io > .cr-sub-label:first-child {
+  margin-top: 2px;
+}
+
+/* Open content is not dimmed (FST-B-17): prompt and response read at the prose colour. */
+.cr-sub-io .cr-prose--sub,
+.cr-sub-io .cr-prose--sub .ah-markdown {
+  color: var(--text-primary);
 }

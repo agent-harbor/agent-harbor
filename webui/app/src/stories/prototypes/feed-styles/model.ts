@@ -240,6 +240,8 @@ export interface FeedItem {
   hiddenCount?: number;
   /** `subagent`: the sub-agent's name (its description / task name). */
   subagentName?: string;
+  /** `subagent`: the prompt it was started with (FST-B-44: shown with its response when open). */
+  subagentPrompt?: string;
   /** Level 3: the source event types. */
   sources?: string[];
   /** The members (group, summary, hidden): expand on click. */
@@ -1244,7 +1246,10 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
     if (diff) item.diff = diff;
   }
   if (kind === 'question') item.question = questionOf(row, ctx);
-  if (kind === 'subagent') item.subagentName = parts.subject;
+  if (kind === 'subagent') {
+    item.subagentName = parts.subject;
+    if (row.prompt) item.subagentPrompt = row.prompt;
+  }
   if (row.kind === 'hidden') {
     item.marker = row.marker ?? false;
     item.hiddenCount = row.members.reduce((n, member) => n + member.events.length, 0);

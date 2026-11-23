@@ -71,7 +71,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
   // as on a task page (WHOME-AREQ7, the operator 2026-11-19).
   const edge = () => (
     <div
-      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''}`}
+      // The activity strip is a control (its marks open popups), not part of
+      // the window's drag area (TOP-58).
+      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
       data-testid={`${testId()}-edge`}
       data-placement={edgeAt()}
     >
@@ -79,13 +81,16 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
     </div>
   );
   return (
+    // `window-titlebar`: in the macOS app the bar is the window's drag area and
+    // its row starts after the OS window controls (TOP-57..TOP-59,
+    // src/lib/window-controls.ts in the app). The lights are centred on the row.
     <header
-      class={`relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
-        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
+        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:pl-[var(--window-controls-inset-start)]"
         data-testid={`${testId()}-main`}
       >
         <Show when={left()}>

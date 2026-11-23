@@ -19,7 +19,7 @@ page's loading and failure states. It owns the review groups **`shell`** and
 | Changes sidebar (five tabs, diff)       | [right-sidebar.md](right-sidebar.md)         |
 | GUI feed                                | [activity-feed.md](activity-feed.md)         |
 | Instructions Card, indicator popups     | [instruction-card.md](instruction-card.md)   |
-| TUI and RAW LLM views                   | [center-views.md](center-views.md)           |
+| TUI and LLM views                       | [center-views.md](center-views.md)           |
 | Status bar and inbox                    | [status-bar.md](status-bar.md)               |
 | Questions, forms, lightbox              | [feedback.md](feedback.md)                   |
 | Model dialog, other modals              | [modals-and-popups.md](modals-and-popups.md) |
@@ -39,7 +39,7 @@ Stories: `src/stories/pages/TaskDetails.stories.tsx`,
 The page where a developer supervises one session among many. In order of
 frequency:
 
-1. **Watch** what the agent is doing (GUI feed; TUI terminal; RAW LLM
+1. **Watch** what the agent is doing (GUI feed; TUI terminal; LLM
    traffic) and see at a glance whether it is running, waiting or failing.
 2. **Steer**: type an instruction in the card, switch model, look at spend
    and context.
@@ -78,7 +78,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
   scrolls on its own
   ([Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)).
 - **TDP-2** The centre column, top to bottom: question strip (when any) →
-  the view (GUI feed, TUI terminal or RAW LLM) → Instructions Card (full in
+  the view (GUI feed, TUI terminal or LLM) → Instructions Card (full in
   GUI, its bottom row only under TUI,
   [TDP-AREQ4](../../WebUI-Task-Details-Page.md#tdp-areq4-under-the-terminal-the-instructions-card-is-only-its-bottom-row)).
   Switching the view changes only that middle region
@@ -199,7 +199,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
   210 px in GUI (today 208, holds), ≤ 130 px under TUI (top bar + bottom row +
   status bar; today 129, holds). The question strip adds ≤ 108 px (three
   rows) or ≤ 132 px with its pager.
-- **TDP-26** The centre's viewing area (feed, terminal or RAW LLM) is ≥ 70 %
+- **TDP-26** The centre's viewing area (feed, terminal or LLM) is ≥ 70 %
   of the viewport height with up to two questions (today 72 %, holds) and ≥
   60 % with a paged strip.
 - **TDP-27** The feed meets [activity-feed.md](activity-feed.md)'s px-per-event
@@ -374,10 +374,10 @@ All in dark and light.
 | `recorded-claude-code-tui`        | terminal replay                                                     | C     |
 | `recorded-feed-coverage-tui`      | terminal replay                                                     | C     |
 | `recorded-feed-runs-tui`          | terminal replay                                                     | C     |
-| `recorded-codex-raw-llm`          | RAW LLM view, newest exchange selected                              | B     |
-| `recorded-claude-code-raw-llm`    | RAW LLM view                                                        | C     |
-| `recorded-feed-coverage-raw-llm`  | RAW LLM view                                                        | C     |
-| `recorded-feed-runs-raw-llm`      | RAW LLM view                                                        | C     |
+| `recorded-codex-raw-llm`          | LLM view, newest exchange selected                                  | B     |
+| `recorded-claude-code-raw-llm`    | LLM view                                                            | C     |
+| `recorded-feed-coverage-raw-llm`  | LLM view                                                            | C     |
+| `recorded-feed-runs-raw-llm`      | LLM view                                                            | C     |
 
 `Pages/TaskDetails/Questions` (`pages-taskdetails-questions--…`):
 `twelve-questions`, `twelve-questions-seventh-open`, `question-plot-form`,

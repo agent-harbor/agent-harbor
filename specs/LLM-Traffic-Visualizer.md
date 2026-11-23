@@ -385,7 +385,7 @@ header links to it, labelled "LLM traffic".
 - **No capture.** When `captured` is false, a banner explains that only call
   metadata is shown, and names `[monitoring] record-llm-traffic-in-ahr`.
 
-### WebUI redesign: the RAW LLM view (2026-11-19)
+### WebUI redesign: the LLM view (2026-11-19)
 
 ☐ Proposed (operator, 2026-11-19): "The LLM traffic design is not
 particularly good. You need to research the common ways to build this sort
@@ -393,7 +393,7 @@ of designs. The browser dev tools, wireshark, postman, etc are all relevant
 tools from which we can draw lessons from." The research and its sources:
 [docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md](../docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md).
 This replaces the [WebUI page](#webui-page) layout above wherever they
-differ. The view is the task page's RAW LLM centre view
+differ. The view is the task page's LLM centre view
 ([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
 and the `/traffic/{id}` page, one component.
 
@@ -533,9 +533,9 @@ and the `/traffic/{id}` page, one component.
   They are listed in All shortcuts.
 
 - **LTV-AREQ7: Linked to the other views.**
-  - RAW LLM to GUI or TUI switches the centre view and focuses or seeks the
+  - LLM to GUI or TUI switches the centre view and focuses or seeks the
     moment, without navigating.
-  - The feed's LLM-request card offers "Open in RAW LLM".
+  - The feed's LLM-request card offers "Open in LLM".
   - From the TUI's playback time, the view selects the last exchange started
     at or before it.
   - The view, the exchange and the query are kept in the URL

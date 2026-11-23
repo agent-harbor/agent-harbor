@@ -170,7 +170,7 @@ export interface ActivityTimelineProps {
    * file-path link in activity text (thought / command output) is clicked.
    */
   onOpenFileLink?: OpenFileLinkHandler;
-  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
+  /** The LLM-request card's "Open in LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
   onOpenInRawLlm?: (atMs: number) => void;
   /** Optional class name for the container */
   class?: string;
@@ -243,7 +243,7 @@ export interface ActivityTimelineViewProps {
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
-  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7). */
+  /** The LLM-request card's "Open in LLM" (LTV-AREQ7). */
   onOpenInRawLlm?: (atMs: number) => void;
   /**
    * Focus the first card at or after this moment (Unix milliseconds) once it
@@ -438,7 +438,7 @@ function renderCardContent(
     message?: boolean;
     /** The model serving the session at the row (the presentation's), the sender's name. */
     model?: string | undefined;
-    /** The LLM-request card's "Open in RAW LLM". */
+    /** The LLM-request card's "Open in LLM". */
     onOpenInRawLlm?: ((atMs: number) => void) | undefined;
   } = {},
 ): JSX.Element {

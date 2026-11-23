@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's stand-in scenarios: a recorded run's traffic (served by
+ * The LLM view's stand-in scenarios: a recorded run's traffic (served by
  * `createStandInLlmTraffic`) with the states a mock-LLM recording does not
  * produce (specs/LLM-Traffic-Visualizer.md, "Observed by"): an overloaded
  * call and its retry, a call whose response lost a chunk, a 500 KB request

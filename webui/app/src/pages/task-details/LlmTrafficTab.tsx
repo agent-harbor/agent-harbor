@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The third option of the task page's centre view switch, after GUI and TUI:
- * RAW LLM, the session's LLM traffic in the centre column (TDP-AREQ24,
+ * LLM, the session's LLM traffic in the centre column (TDP-AREQ24,
  * specs/LLM-Traffic-Visualizer.md). It asks the session's availability on
  * load (specs/LLM-Traffic-Sources.md LTS-AREQ2): when the server established
  * that there is no traffic (`none`) it is gray and says why on hover, focus
@@ -19,9 +19,9 @@ import { trafficButtonState, type TrafficAvailabilityCheck } from '~/viewmodel/l
 export interface LlmTrafficTabProps {
   sessionId: string;
   loadAvailability: (sessionId: string) => Promise<LlmTrafficAvailability>;
-  /** Whether RAW LLM is the view shown. */
+  /** Whether LLM is the view shown. */
   selected: boolean;
-  /** Shows RAW LLM in the centre column. */
+  /** Shows LLM in the centre column. */
   onSelect: () => void;
   /** The look of the switch's other segments, as selected or not. */
   class: string;
@@ -50,12 +50,12 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           role="tab"
           aria-selected={props.selected}
           class={props.class}
-          title="RAW LLM: the session's LLM requests and responses"
+          title="The session's LLM requests and responses"
           data-testid="center-view-tab-raw-llm"
           onClick={() => props.onSelect()}
         >
-          {/* "RAW LLM" (the operator, 2026-11-19: GUI | TUI | RAW LLM). */}
-          RAW LLM
+          {/* "LLM" (the operator, 2026-11-23: "Let's shorter RAW LLM to just LLM"; was GUI | TUI | RAW LLM). */}
+          LLM
         </button>
       }
     >
@@ -81,7 +81,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           }
         }}
       >
-        RAW LLM
+        LLM
         <span
           id={tooltipId()}
           role="tooltip"

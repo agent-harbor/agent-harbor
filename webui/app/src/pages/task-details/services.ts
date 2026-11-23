@@ -131,7 +131,7 @@ export interface TaskDetailsServices {
    */
   models?: SessionModelsService;
   /**
-   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * The session's LLM traffic (the LLM view, TDP-AREQ24, and the view
    * switch's availability check). Production: the REST routes; Storybook: a
    * recorded run. Absent: read through `api`.
    */
