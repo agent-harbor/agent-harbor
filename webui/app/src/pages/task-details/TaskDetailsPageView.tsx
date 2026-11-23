@@ -1523,7 +1523,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
-                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
                       time it is shown and then kept, hidden, like the terminal. */}
                   <Show when={rawLlmOpened()}>
                     <div
@@ -1678,7 +1678,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div

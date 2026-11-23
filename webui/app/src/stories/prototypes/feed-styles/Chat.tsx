@@ -17,7 +17,7 @@
  *    top-right (the text wraps around it); continuation entries run to the
  *    column's edge. Times take no width; `timeVariant` picks how they show
  *    (t1 hover chip + run header, t2 avatar slot, t3 dividers, t4 inline).
- *    Open in RAW LLM is in the row's context menu only.
+ *    Open in LLM is in the row's context menu only.
  *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
  *    row rest → open → details → raw (a click on a work line's header does
  *    the same). An open work line becomes one contained surface inside the
@@ -81,7 +81,7 @@ interface Ctx {
   guiStyle: GuiStyle | undefined;
   /** Detailed / Full, or verbosity ≥ 2: diffs inline at rest. */
   detailed: boolean;
-  /** RAW LLM action, context menu (FST-B-12). */
+  /** LLM action, context menu (FST-B-12). */
   actions: ChatActionsApi;
   /** Members of an open cross-type group: one line each until opened (FST-B-18). */
   oneLine?: boolean;
@@ -1610,7 +1610,7 @@ export function ChatFeed(props: FeedRendererProps) {
   const toast = createToast();
   const openExchange = (id: string) => {
     if (props.onOpenExchange) props.onOpenExchange(id);
-    else toast.show(`Would open exchange ${id} in RAW LLM`);
+    else toast.show(`Would open exchange ${id} in LLM`);
   };
   const actions: ChatActionsApi = {
     exchangeOf: item => (fromExchange(item) ? exchangeIdOf(item, exchanges()) : undefined),
@@ -1624,7 +1624,7 @@ export function ChatFeed(props: FeedRendererProps) {
         y,
         returnTo: returnTo ?? (document.activeElement as HTMLElement | null),
         items: [
-          { label: 'Open in RAW LLM', hint: id, rawLlm: true, run: () => openExchange(id) },
+          { label: 'Open in LLM', hint: id, rawLlm: true, run: () => openExchange(id) },
           ...(openable(item)
             ? [
                 {

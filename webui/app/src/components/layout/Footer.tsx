@@ -336,8 +336,8 @@ export const Footer = (props: FooterProps = {}) => {
       ],
     },
     {
-      // LTV-AREQ6: the keys the RAW LLM view and the terminal view share.
-      title: 'RAW LLM view',
+      // LTV-AREQ6: the keys the LLM view and the terminal view share.
+      title: 'LLM view',
       rows: TRAFFIC_KEYS.map(({ label, help }) => ({ keys: label, label: help })),
     },
   ]);

@@ -14,10 +14,10 @@ column, so it is reviewed with [activity-feed.md](activity-feed.md) and
 
 **Implements:**
 [TDP-AREQ24](../../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)
-(the bottom row: GUI / TUI / RAW LLM, the centred indicator group, the
+(the bottom row: GUI / TUI / LLM, the centred indicator group, the
 composer buttons, the model dialog, the drop order, the stable position),
 [TDP-AREQ4](../../WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal)
-(only the bottom row in TUI and RAW LLM; voice input and the read-back),
+(only the bottom row in TUI and LLM; voice input and the read-back),
 [TDP-AREQ11](../../WebUI-Task-Details-Page.md#tdp-areq11-switching-gui-and-tui-is-a-visibility-swap)
 and
 [TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone)
@@ -78,7 +78,7 @@ its vital signs at a glance. Top workflows:
 1. **Send an instruction** to the running or idle agent: type (multi-line),
    attach, speak, then Go (Enter); see it accepted (optimistic, then
    confirmed).
-2. **Switch the centre view** between GUI, TUI and RAW LLM without losing
+2. **Switch the centre view** between GUI, TUI and LLM without losing
    the draft or moving anything else.
 3. **Read the vital signs**: the model, the spend and its rate, the context
    occupancy, halts prevented, changes recorded, and open their popups to
@@ -108,22 +108,22 @@ its vital signs at a glance. Top workflows:
   is ≤ 104 px (today 123 px: a 3-row 54 px text area plus a 43 px bottom
   row); the text area grows with its content up to 40 % of the viewport
   height, then scrolls inside with the quiet scrollbar.
-- **CARD-4** In TUI and RAW LLM the card is only its bottom row (TDP-AREQ4),
+- **CARD-4** In TUI and LLM the card is only its bottom row (TDP-AREQ4),
   ≤ 40 px high; switching back restores the text area with the draft intact
   (TDP-AREQ11), with no height animation under reduced motion.
 
 ### 2.2 The view switch (left end)
 
 - **CARD-5** A segmented control of exactly three options, labelled
-  **GUI**, **TUI**, **RAW LLM** (TDP-AREQ24), in that order, as one
+  **GUI**, **TUI**, **LLM** (TDP-AREQ24), in that order, as one
   recognisable control: a container with a ≥ 3:1 boundary or fill, the
   selected segment filled with a distinct background and a text colour
   change (not colour alone: weight or fill too), each segment ≥ 28 px high.
 - **CARD-6** It is a real tablist: ←/→ move, the selected one has
   `aria-selected`, each has a tooltip naming the view ("GUI: the
   conversation and the agent's activity", "TUI: the agent's own terminal",
-  "RAW LLM: the session's LLM traffic").
-- **CARD-7** RAW LLM unavailable (no traffic captured,
+  "LLM: the session's LLM traffic").
+- **CARD-7** LLM unavailable (no traffic captured,
   [LLM-Traffic-Sources.md](../../LLM-Traffic-Sources.md)) is a disabled
   segment that still shows its label and gives the reason in its tooltip;
   it never disappears.
@@ -140,7 +140,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 `[ N halts prevented ]` `[ N changes recorded · S ]`.
 
 - **CARD-9** The group is centred in the row and its bounding box is the
-  same (± 1 px) in GUI, TUI and RAW LLM at 1280, 1600 and 1920 (TDP-AREQ24
+  same (± 1 px) in GUI, TUI and LLM at 1280, 1600 and 1920 (TDP-AREQ24
   stable position): the composer slot keeps its width in every view.
 - **CARD-10** **The group is visible at 1280 with both sidebars open.**
   Today it is hidden below a 540 px card and the card is 492 px at 1280, so
@@ -231,7 +231,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   tooltip "Type an instruction first".
 - **CARD-25** In TUI the slot holds **Watch only** (an `aria-pressed`
   toggle with a visible pressed state, amber or brand fill plus a glyph or
-  the word "On"), right-aligned in the slot; in RAW LLM the slot is empty
+  the word "On"), right-aligned in the slot; in LLM the slot is empty
   but keeps its width (CARD-9).
 - **CARD-26** **Attachments** above the bottom row are chips (file or voice
   glyph, name truncated in the middle, size or duration, a remove `×` with
@@ -372,7 +372,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
 
 - The indicator group missing at 1280 (today) or overlapping the composer
   buttons (today at 1920 with halts).
-- The indicators moving when switching GUI / TUI / RAW LLM.
+- The indicators moving when switching GUI / TUI / LLM.
 - A wrapped or clipped bottom row at any width.
 - 9–11 px text in the composer, Go, save status, attachment errors.
 - Native `<select>`, native radios or checkboxes in the row, popups or the
@@ -397,7 +397,7 @@ light:
   (agent working);
 - TUI: `pages-taskdetails--recorded-codex-tui`,
   `pages-taskdetails--terminal-view` (Watch only);
-- RAW LLM: `pages-taskdetails--recorded-codex-raw-llm`;
+- LLM: `pages-taskdetails--recorded-codex-raw-llm`;
 - widths: `pages-taskdetails--left-collapsed`, `--right-collapsed`,
   `--center-only`, `--narrow`;
 - popups (also in `popups`): `pages-taskdetails--multi-model-spend` (cost

@@ -217,7 +217,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   },
 
   'instruction-card': {
-    description: 'the card in GUI/TUI/RAW LLM, indicator popups, composer states',
+    description: 'the card in GUI/TUI/LLM, indicator popups, composer states',
     entries: [
       { id: 'pages-taskdetails--default', sizes: ALL },
       { id: 'pages-taskdetails--terminal-view', sizes: PAGE_SIZES },
@@ -230,7 +230,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   },
 
   'center-views': {
-    description: 'the TUI and RAW LLM views',
+    description: 'the TUI and LLM views',
     entries: [
       { id: 'pages-taskdetails--terminal-view', sizes: ALL },
       { id: 'pages-taskdetails--recorded-codex-tui', sizes: PAGE_SIZES },

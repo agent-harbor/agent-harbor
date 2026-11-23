@@ -277,7 +277,7 @@ const shortCommand = (item: FeedItem, max = 48) => {
 /**
  * The placeholder summary (FST-B-19): a short heading, one or two sentences
  * of outcome, a compact table of what changed and what ran (two rows or
- * more). RAW LLM is in the entry's context menu (FST-B-27). Facts only — it never quotes
+ * more). LLM is in the entry's context menu (FST-B-27). Facts only — it never quotes
  * the agent's own prose.
  */
 function summarize(entries: readonly FeedItem[]): string {
@@ -357,7 +357,7 @@ function summarize(entries: readonly FeedItem[]): string {
   }
   const lines = [`### ${heading}`, '', paragraph, ''];
   if (rows.length >= 2) lines.push('| Change | Result |', '| --- | --: |', ...rows.slice(0, 6));
-  // FST-B-27: RAW LLM is in the entry's context menu, not a link in the summary.
+  // FST-B-27: LLM is in the entry's context menu, not a link in the summary.
   return lines.join('\n').trimEnd();
 }
 

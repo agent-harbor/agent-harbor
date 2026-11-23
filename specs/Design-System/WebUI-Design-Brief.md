@@ -66,10 +66,10 @@ bar. Each part below has its own brief in [WebUI/](WebUI/README.md); the
 │ ◧ ≡  Workspace ›  ◔ ⌃⌃⌃  Title…………………  ●● │ ⇪ ⟨⟩   [🔍 Search ⌘K]  │ ◨ │  44 px row
 ├──────────────┬─────────────────────────────────────────┬─────────────────┤
 │ left sidebar │ Questions rows (≤ 3)                    │ right sidebar   │
-│ filter box   │ cardless feed / TUI / RAW LLM           │ 5 tabs + filter │
+│ filter box   │ cardless feed / TUI / LLM           │ 5 tabs + filter │
 │ tree         │                                         │ cards / diff    │
 │              │ instruction card (bottom row: GUI TUI   │                 │
-│              │   RAW LLM · indicators · composer · Go) │                 │
+│              │   LLM · indicators · composer · Go) │                 │
 ├──────────────┴─────────────────────────────────────────┴─────────────────┤
 │ 🔔 3  ⌥] Next in inbox  ⌘N New conversation  ⌘? All shortcuts   ↑↓ Nav… │  32 px
 └──────────────────────────────────────────────────────────────────────────┘
@@ -166,14 +166,14 @@ box at the top speaks the filter language and ends its placeholder with
   with a shape, rail or label; vertical economy. Three alternative feed styles
   are proposed in [WebUI/feed-styles.md](WebUI/feed-styles.md); the operator
   chooses.
-- **TUI** and **RAW LLM** views replace the feed in the same column
+- **TUI** and **LLM** views replace the feed in the same column
   ([LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md)).
 - **The instruction card** pinned at the bottom; its bottom row holds the
-  GUI / TUI / RAW LLM switch at the left, the centred indicator chips
+  GUI / TUI / LLM switch at the left, the centred indicator chips
   (`[model | spend rate ◔]`, `[N halts prevented]`, `[N changes recorded · S]`)
   and the composer buttons before Go
   ([TDP-AREQ24](../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
-  In TUI and RAW LLM the card is only that row.
+  In TUI and LLM the card is only that row.
 
 ### Right sidebar — brief: [WebUI/right-sidebar.md](WebUI/right-sidebar.md)
 

@@ -74,7 +74,7 @@ attach-viewer parts approved 2026-11-17.
 > and only the switch affordance's destination differs. Where this document's
 > per-view templates or "Shown when" rules differ between the two, they are to
 > be aligned to this rule. The TUI follows the WebUI's workflows and terms:
-> Questions, Next in inbox, New conversation, All shortcuts, GUI/TUI/RAW LLM,
+> Questions, Next in inbox, New conversation, All shortcuts, GUI/TUI/LLM,
 > and the indicator order.
 
 ### SVSB-AREQ1: The changes segment follows the snapshot mode

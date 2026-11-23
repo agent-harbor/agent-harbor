@@ -423,7 +423,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 - **VIEW-11.** **Requires:** the seek preview's pill and "Back to live" not over
   the grid's first row. **Spec:** TDP-AREQ7 describes behaviour only.
   **Proposed:** state their placement.
-- **FEED-48.** **Requires:** a row selected from elsewhere (`?at=`, RAW LLM's
+- **FEED-48.** **Requires:** a row selected from elsewhere (`?at=`, LLM's
   GUI button, the strip) outlined distinctly from focus, for a stated time.
   **Spec:** TDP-AREQ7 and LTV-AREQ7 are silent. **Proposed:** "The row a link or
   another view lands on is marked with the seek outline (not the focus ring)
@@ -536,7 +536,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
   opens the session's analytics; changes recorded opens the recorded-changes
   browser; each chip's tooltip says which"; decide anchored panel vs centred
   modal for the model dialog.
-- **CARD-7.** **Requires:** RAW LLM disabled with its reason (never hidden) when
+- **CARD-7.** **Requires:** LLM disabled with its reason (never hidden) when
   the session has no traffic. **Spec:** TDP-AREQ24 is silent
   (LLM-Traffic-Sources.md gives the reasons). **Proposed:** state the view
   switch's behaviour.
@@ -671,7 +671,7 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 
 ## [LLM-Traffic-Visualizer.md](../../LLM-Traffic-Visualizer.md)
 
-- **VIEW-46.** **Requires:** RAW LLM's default stacked split (≥ 12 list rows and
+- **VIEW-46.** **Requires:** LLM's default stacked split (≥ 12 list rows and
   ≥ 300 px of detail at 1280) and a persisted splitter. **Spec:** LTV-AREQ1 is
   silent. **Proposed:** add both.
 - **VIEW-47.** **Requires:** the filter box aligned with the sidebars' filter

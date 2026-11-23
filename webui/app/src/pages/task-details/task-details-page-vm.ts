@@ -797,7 +797,7 @@ export function createTaskDetailsPageVM(
   const switchCenterView = (next: CenterView) => {
     setCenterViewChoice(next);
     services.preferences.writeCenterView(next);
-    // LTV-AREQ7: RAW LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
+    // LTV-AREQ7: LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
     const inUrl = services.router.searchParams()['view'];
     if ((next === 'raw-llm') !== (inUrl === 'raw-llm')) {
       services.router.setSearchParams(
@@ -806,7 +806,7 @@ export function createTaskDetailsPageVM(
       );
     }
   };
-  // A link to RAW LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
+  // A link to LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
   if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
@@ -1034,19 +1034,19 @@ export function createTaskDetailsPageVM(
     beginSwitch: () => void accountPopupVm?.beginSwitch(),
   };
 
-  // The LLM traffic: the view switch's availability check and the RAW LLM view
+  // The LLM traffic: the view switch's availability check and the LLM view
   // (TDP-AREQ24) go through the page's services like every other read, so the
   // fake services answer them and nothing reaches the network (WTA-AREQ5).
   const llmTraffic = services.llmTraffic ?? createApiLlmTrafficServices(services.api);
   const loadLlmTrafficAvailability = (sessionId: string) =>
     llmTraffic.getLlmTrafficAvailability(sessionId);
-  // Read the first time RAW LLM is shown, then kept for the focused session
+  // Read the first time LLM is shown, then kept for the focused session
   // while the viewer switches views; its filters and selection live in memory.
   const [rawLlmOpened, setRawLlmOpened] = createSignal(false);
   createEffect(() => {
     if (centerView() === 'raw-llm') setRawLlmOpened(true);
   });
-  // The RAW LLM view's query and exchange live in the page URL (LTV-AREQ7):
+  // The LLM view's query and exchange live in the page URL (LTV-AREQ7):
   // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
   const urlParam = (key: string): string => {
     const value = services.router.searchParams()[key];
@@ -1305,20 +1305,20 @@ export function createTaskDetailsPageVM(
     return createKeyframeClient(fetchKeyframes);
   });
   /**
-   * RAW LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
+   * LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
    * seeks to the exchange's moment, without navigating.
    */
   const showMomentIn = (view: 'activity' | 'terminal', ms: number) => {
     switchCenterView(view);
     commitSeek(ms);
   };
-  /** The feed's LLM-request card: RAW LLM at that exchange (by id when the card has it). */
+  /** The feed's LLM-request card: LLM at that exchange (by id when the card has it). */
   const openInRawLlm = (ms: number, exchangeId?: string) => {
     switchCenterView('raw-llm');
     if (exchangeId) rawLlm.select(exchangeId);
     else rawLlm.selectAt(ms);
   };
-  // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).
+  // LLM: a seek selects the exchange of that moment (LTV-AREQ7).
   createEffect(
     on([viewMoment, centerView] as const, ([moment, view]) => {
       if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
@@ -2656,7 +2656,7 @@ export function createTaskDetailsPageVM(
     setTerminalViewerSize,
     setPageRoot,
     loadLlmTrafficAvailability,
-    /** The RAW LLM view's model (the session's LLM traffic). */
+    /** The LLM view's model (the session's LLM traffic). */
     rawLlm,
     showMomentIn,
     openInRawLlm,

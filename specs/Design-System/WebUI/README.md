@@ -25,7 +25,7 @@ changed since the last round. It answers in 200–300 words with a 1–10 rating
 | [activity-feed.md](activity-feed.md)         | (d) the central feed: authors, model marks, row kinds, tool runs, diffs, verbosity        |
 | [feed-styles.md](feed-styles.md)             | the three alternative feed styles (design-first proposals for the operator)               |
 | [instruction-card.md](instruction-card.md)   | (e) the instruction card: view switch, indicator group and popups, composer               |
-| [center-views.md](center-views.md)           | the TUI view and the RAW LLM view (LLM traffic) in the central column                     |
+| [center-views.md](center-views.md)           | the TUI view and the LLM view (LLM traffic) in the central column                         |
 | [status-bar.md](status-bar.md)               | (f) the single-row status bar and the inbox                                               |
 | [feedback.md](feedback.md)                   | (g) feedback rows, forms (rich HTML), the lightbox, the Questions page                    |
 | [home.md](home.md)                           | (h) the home page, the Manager conversation, the new-conversation page                    |
@@ -83,8 +83,8 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `sidebars`               | left and right sidebars: tab/header heights, filter boxes aligned, row rhythm, maximized/card grid |
 | `feed`                   | the central feed on the three reference recordings, every row kind and verbosity                   |
 | `feed-styles`            | the three alternative feed styles on the same recordings                                           |
-| `instruction-card`       | the card in GUI/TUI/RAW LLM, indicator popups, composer states                                     |
-| `center-views`           | TUI and RAW LLM views                                                                              |
+| `instruction-card`       | the card in GUI/TUI/LLM, indicator popups, composer states                                         |
+| `center-views`           | TUI and LLM views                                                                                  |
 | `feedback`               | feedback rows, forms, the Questions page, the lightbox                                             |
 | `components`             | one component across its contexts: pie rings, avatars/model marks, buttons, icon buttons, inputs   |
 | `states-<surface>`       | every state of one surface: empty, loading, error, long content, narrow, wide                      |

@@ -75,7 +75,7 @@ function PrototypeFeed(props: InPageFeedProps) {
     key();
     return createExpansion();
   });
-  // Open in RAW LLM (FST-B-12): the page's own jump (its view switch and
+  // Open in LLM (FST-B-12): the page's own jump (its view switch and
   // exchange selection). A synthetic exchange id may not be among the page
   // fixture's exchanges, so the call is also recorded on the scroller
   // (`data-opened-exchange`) for the captures' checks.

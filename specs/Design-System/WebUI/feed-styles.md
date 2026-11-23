@@ -69,7 +69,7 @@ shown (FST-B-19). Consequences: the chat style (§3) is the direction; the
 document style (§4) and the compact log (§2) stay as they are, for
 reference. The requirements below bind the chat style and supersede, for
 it, FST-24's steps 3–4 (details, raw), FST-25's "reachable from the entry"
-for the facts listed there (they are reachable through RAW LLM instead),
+for the facts listed there (they are reachable through LLM instead),
 FST-B-9's details/raw nesting, FST-B-10's "no line numbers at Default",
 FEED-24's "gutter only when expanded" and the TUI PRD's "clicking the byte
 indicator opens the Output Inspection Modal". Each is testable as its
@@ -88,19 +88,19 @@ _Check:_ line says.
   _Check:_ in each recording, clicking every disclosure twice returns
   the entry to rest; the DOM of the chat stories contains no
   `[data-testid=fd-details]` or `[data-testid=fd-raw]` at any state.
-- **FST-B-12 Open in RAW LLM.** Every entry that comes from an LLM exchange
+- **FST-B-12 Open in LLM.** Every entry that comes from an LLM exchange
   (agent prose, thoughts, tool calls, commands, edits, groups through
-  their members) offers a quiet "Open in RAW LLM" action: a link-styled
+  their members) offers a quiet "Open in LLM" action: a link-styled
   icon button among the hover/focus actions (FEED-46, ≥ 24 × 24 px, its
   name in the tooltip) and an item of the row's context menu (right click
-  or the `⋯` button, FEED-47). It switches the page's view to RAW LLM and
+  or the `⋯` button, FEED-47). It switches the page's view to LLM and
   selects the exchange that produced the entry (the view switch and
   `onOpenExchange` of `ExchangeDetail`; the prototype may stub the jump
   with a toast or a logged call naming the exchange id). Facts that were
   only in details or raw (tool input JSON, source events, model id,
   tokens) are read there.
   _Check:_ hover or focus any work row: the action is present, has an
-  accessible name containing "RAW LLM", and activating it calls the stub
+  accessible name containing "LLM", and activating it calls the stub
   with the entry's exchange id; the context menu lists it.
 
 ### R4.3 Avatars in one right-hand column (operator point 2)
@@ -292,10 +292,10 @@ some point in this session, remember?)"
 
 These amend FST-B-12, FST-B-13 and FST-B-20..22:
 
-- **FST-B-27 Open in RAW LLM lives in the context menu only.** No hover
+- **FST-B-27 Open in LLM lives in the context menu only.** No hover
   or focus button for it. The entry's context menu (right click, the
   context-menu key or Shift+F10 on a focused entry, FEED-47) offers
-  "Open in RAW LLM" with the jump of FST-B-12.
+  "Open in LLM" with the jump of FST-B-12.
   _Check:_ no `[data-fd-raw-llm]` button is visible on hover or focus;
   the context menu lists it and activating it switches the view.
 - **FST-B-28 Times on hover and focus, taking no space.** Every entry
@@ -622,6 +622,31 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   fenced code block in agent prose have the same computed font size
   (12.5 px); the composer, chat prose and an AREQ body have 14 px.
 
+- **FST-B-47 "RAW LLM" is now "LLM".** "Let's shorter RAW LLM to just
+  LLM." Every user-visible label says **LLM**: the centre view switch
+  (GUI | TUI | LLM), its tab and tooltip, the footer's key group, the
+  feed's "Open in LLM" (the chat entry's context menu, FST-B-27; the LLM
+  request card's link), the Executive summary's menu, and the specs,
+  tests and stories that name it. Identifiers stay (`raw-llm` view id and
+  URL value, `llm-traffic`, `data-fd-raw-llm`, test ids); verbatim
+  operator quotes keep their words.
+  _Check:_ `git grep "RAW LLM"` in `webui/` and `specs/` finds only
+  verbatim quotes.
+- **Answered: the lines that join back in the LLM view.** They are the
+  thread lanes of the list (LLM-Traffic-Visualizer.md § "Threads and
+  lanes"): a git-graph gutter where lane 0 is the main conversation and
+  every sub-agent (or auxiliary) conversation gets a lane of its own. A
+  lane **forks** off the exchange whose response launched it (a
+  `Task`/`Agent` call whose `prompt` equals the sub-agent's first user
+  message), and **joins back** at the main-thread request that carries
+  that call's `tool_result` — the moment the sub-agent's response
+  returns into the main conversation (the request where the parent
+  first reads it). Without an exact match the join is temporal: the
+  first main-thread exchange that started after the sub-agent's last
+  one ended. A lane that never joins back is a sub-agent whose result
+  the main thread never received in the capture (still running, or
+  killed).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
@@ -683,7 +708,7 @@ _Check:_ line says.
      (FST-27);
   3. **details**: the entry's facts (FST-25) as a compact definition list,
      with the actions Full output (the production output inspector), Copy
-     and, for LLM requests, Open in RAW LLM;
+     and, for LLM requests, Open in LLM;
   4. **raw**: the raw wire event(s) behind the entry, as formatted JSON,
      with Copy.
      The step is visible on the entry (`data-fd-level`, and the disclosure's
@@ -702,7 +727,7 @@ _Check:_ line says.
   and cost. Everything the production feed shows at its highest verbosity
   (Everything: technical rows inline, full outputs, source events), in
   any card, tooltip or modal (the output inspector's full output with
-  stderr marks, byte total and exit code; Copy; Open in RAW LLM; hidden
+  stderr marks, byte total and exit code; Copy; Open in LLM; hidden
   events) is reachable from the entry.
   _Check:_ for each production card field, a reviewer finds the same fact
   at some step of the same entry (a checklist per row kind in the review).
@@ -1204,7 +1229,7 @@ After the operator's second review (R4.10, R4.11; two passes of two
 reviewers): 7/7 and 7/7, then 7 (visual 8) and 7 (visual 7). Decisions
 and results:
 
-- FST-B-27: Open in RAW LLM only in the context menu (right click, the
+- FST-B-27: Open in LLM only in the context menu (right click, the
   ContextMenu key, Shift+F10); no hover button, none in the Executive
   summary.
 - FST-B-28: no time slot; the text column ends 10 px from the avatar
