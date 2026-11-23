@@ -586,7 +586,7 @@ fn real_home_case(mode: Mode) {
     let namespace = primary_state.join("repo-0123abcd");
     let namespaced_log = home.join(".local/share/agent-harbor/repo-0123abcd/agent-harbor.log");
 
-    let mut stand_ins = StandIns(vec![
+    let stand_ins = StandIns(vec![
         spawn_stand_in_with(
             dir.path(),
             Some(&run_id),
