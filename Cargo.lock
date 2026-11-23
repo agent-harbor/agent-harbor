@@ -4654,6 +4654,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "config-core",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
