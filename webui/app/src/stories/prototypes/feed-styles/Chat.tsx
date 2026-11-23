@@ -1171,7 +1171,10 @@ function subagentParts(detail: string, cls: string | undefined): Part[] {
   return [{ text: m[1]!, cls }, ...order.map(text => ({ text }))];
 }
 
-/** FEED-31: the sub-agent's call, its state and its report, in its own violet strip. */
+/**
+ * FEED-31: the sub-agent's call, its state and its report, in its own violet
+ * strip; open (FST-B-44), its prompt and its whole response, then its steps.
+ */
 function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const name = () => item().author.name;
@@ -1198,7 +1201,32 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
           <Subject text={task()} />
         </Show>
       </Line>
-      <Show when={item().outputLines.length > 0}>
+      {/*
+        FST-B-44: open, the prompt the sub-agent was started with and its
+        whole response, as markdown, each under its label (then its steps).
+      */}
+      <Show when={open() && item().subagentPrompt}>
+        <div class="cr-sub-io pl-5" data-subagent-io>
+          <div class="cr-sub-label">Prompt</div>
+          <div data-subagent-prompt>
+            <Prose source={item().subagentPrompt!} variant="sub" />
+          </div>
+          <div class="cr-sub-label">Response</div>
+          <div data-subagent-response>
+            <Show
+              when={item().text.trim()}
+              fallback={
+                <span class="text-[13px] text-secondary italic">
+                  {item().state === 'running' ? 'Still working…' : 'No response'}
+                </span>
+              }
+            >
+              <Prose source={item().text} variant="sub" />
+            </Show>
+          </div>
+        </div>
+      </Show>
+      <Show when={item().outputLines.length > 0 && !(open() && item().subagentPrompt)}>
         <div class="pl-5">
           <Prose source={shownLines(item(), props.ctx.expansion).lines.join('\n')} variant="sub" />
           <Show when={item().moreLines > 0 && !open()}>

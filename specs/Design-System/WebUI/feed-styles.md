@@ -570,6 +570,28 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   _Check:_ the `gui-popup` capture shows `[GUI [C]]` with a frameless box
   a step darker or lighter than the GUI choice, in both themes.
 
+- **FST-B-44 A sub-agent opens to its prompt and its response.** "When
+  sub-agets are launched, I'd like to see the opening prompt and the
+  response in the expandable UI (for agent software software where
+  sub-agents work this way)." For every agent whose sub-agents take a
+  prompt and return a response (Claude Code's `Task`/`Agent` tool, Codex's
+  `spawn_agent`; the presentation table's `subagents.promptArgs`), the
+  sub-agent row's expansion shows, in order, a **Prompt** section — the
+  prompt the call started it with, as the call gave it (line breaks and
+  markdown kept; `ActivityRow.prompt`) — and a **Response** section — its
+  whole final report, as rendered markdown — then its steps when it has
+  any. At rest the row is unchanged (its header and the report's preview).
+  Both sections render at full contrast (FST-B-17). Production's
+  sub-agent row (`ActivitySubAgentRow`) offers the same through a "Prompt
+  and response" toggle (the prompt and the unclamped response, each under
+  its label). The recordings carry both (`claude_code_all_events`'s
+  `Task` call and its `<task-notification>` result, the synthetic
+  session's `Explore` sub-agent), so no fixture was extended.
+  _Check:_ opening the sub-agent row in Chat / Claude Code and Chat /
+  Authors and Models shows "Prompt" with the call's `prompt` and
+  "Response" with the report; production's toggle shows both
+  (`activity-feed-recordings.test.tsx`).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

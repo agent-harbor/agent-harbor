@@ -140,7 +140,9 @@ export function ActivityCompactRow(props: {
  * A sub-agent (AFP-AREQ3b, AFP-AREQ5): `● Agent(<its task>)`, `⎿ Done (4 tool
  * uses · 2s)` (or Running…, or its error), and its report, shortened at the
  * level's clamp with "… +N lines (show all)". Its call, its prompt and the
- * completion the parent was told are this one row.
+ * completion the parent was told are this one row. Opened ("Prompt and
+ * response", feed-styles.md FST-B-44), it shows the prompt the sub-agent was
+ * started with and its whole response, each under its label.
  */
 export function ActivitySubAgentRow(props: {
   row: ActivityRow;
@@ -148,8 +150,10 @@ export function ActivitySubAgentRow(props: {
   showAll: boolean;
   onShowAll: () => void;
 }): JSX.Element {
+  const [opened, setOpened] = createSignal(false);
+  const prompt = () => (props.row.prompt ?? '').replace(/\n+$/, '');
   const clamp = () =>
-    props.showAll || props.row.clampLines === null
+    opened() || props.showAll || props.row.clampLines === null
       ? { shown: (props.row.text ?? '').replace(/\n+$/, ''), more: 0 }
       : clampText(props.row.text ?? '', props.row.clampLines);
   return (
@@ -179,6 +183,22 @@ export function ActivitySubAgentRow(props: {
           </span>
         </div>
       </Show>
+      <Show when={opened() && prompt()}>
+        <div class="ml-9 mt-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+          Prompt
+        </div>
+        <pre
+          class="ml-9 min-w-0 whitespace-pre-wrap break-words font-sans text-sm text-secondary"
+          data-testid="activity-subagent-prompt"
+        >
+          {prompt()}
+        </pre>
+        <Show when={clamp().shown}>
+          <div class="ml-9 mt-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Response
+          </div>
+        </Show>
+      </Show>
       <Show when={clamp().shown}>
         <pre
           class="ml-9 min-w-0 whitespace-pre-wrap break-words font-sans text-sm text-primary"
@@ -198,6 +218,20 @@ export function ActivitySubAgentRow(props: {
           }}
         >
           … +{clamp().more} lines (show all)
+        </button>
+      </Show>
+      <Show when={prompt()}>
+        <button
+          type="button"
+          class="ml-9 font-mono text-xs text-muted hover:text-brand-primary focus:outline-none focus-visible:underline"
+          data-testid="activity-subagent-open"
+          aria-expanded={opened()}
+          onClick={event => {
+            event.stopPropagation();
+            setOpened(value => !value);
+          }}
+        >
+          {opened() ? 'Hide the prompt' : 'Prompt and response'}
         </button>
       </Show>
     </div>
