@@ -134,8 +134,9 @@ pub struct SessionList {
 pub struct EventsWalk {
     /// The events after the floor, ascending, each once.
     pub events: Vec<crate::api::Event>,
-    /// The cursor that read the walk's last page (`None` when that was the
-    /// first page): a later walk of the same session starts there.
+    /// Where a later walk of the same session starts: the `next_cursor` the
+    /// walk's last page named, else the cursor that read that page (`None`
+    /// when it was the first page and named none).
     pub resume_cursor: Option<String>,
 }
 
@@ -315,10 +316,19 @@ impl CloudClient {
     }
 
     /// Every event after `after_seq` (all events when `None`), in ascending
-    /// order, each once: the walk follows `next_cursor` until it is absent
-    /// and skips any event at or below the highest sequence already returned
-    /// (or `after_seq`). An event without a `sequence_num` cannot be placed
-    /// and is returned only by a walk from the start.
+    /// order, each once, skipping any event at or below the highest sequence
+    /// already returned (or `after_seq`). An event without a `sequence_num`
+    /// cannot be placed and is returned only by a walk from the start.
+    ///
+    /// The walk follows `next_cursor` and ends (spec § Request shapes,
+    /// Events) at a page with no `next_cursor`, at a page with empty `data`
+    /// whatever its cursor says, and at a page with no event beyond what was
+    /// already seen (on a later page, the highest `sequence_num` the walk
+    /// read; on the first page of a resumed walk, `after_seq`): the
+    /// live `next_cursor` is the page's last `sequence_num`, so the end of a
+    /// stream may answer an empty page with the same cursor again. Only a
+    /// page that brought newer events and then names a cursor already used is
+    /// an error (a looping listing).
     pub async fn events_since(
         &self,
         id: &str,
@@ -330,9 +340,10 @@ impl CloudClient {
     /// [`Self::events_since`], starting at `start_cursor` (a
     /// [`EventsWalk::resume_cursor`] of an earlier walk of the same session)
     /// instead of the first page. A repeated poll (`ah cloud log --follow`)
-    /// resumes this way, so each poll reads from the last page it reached
-    /// rather than the whole stream again. The cursor stays opaque: it is
-    /// only ever one the server named.
+    /// resumes this way, so each poll reads from where the last one ended
+    /// rather than the whole stream again; a poll at the end of the stream
+    /// returns no events and no error. The cursor stays opaque: it is only
+    /// ever one the server named.
     pub async fn events_walk(
         &self,
         id: &str,
@@ -342,9 +353,25 @@ impl CloudClient {
         let mut floor = after_seq;
         let mut events = Vec::new();
         let mut cursor: Option<String> = start_cursor.map(str::to_owned);
-        let mut used_cursors = std::collections::HashSet::new();
+        let mut used_cursors: std::collections::HashSet<String> = cursor.iter().cloned().collect();
+        // The highest `sequence_num` on any page this walk read, whether or
+        // not `after_seq` skipped it: a later page must go beyond it, so a
+        // `--since` far into a long stream still walks to it.
+        let mut highest_read: Option<u64> = None;
+        let mut first_page = true;
         loop {
             let page = self.events_page(id, SortOrder::Asc, cursor.as_deref(), None).await?;
+            let page_highest = page.data.iter().filter_map(|e| e.sequence_num).max();
+            // A first page read from the start always counts; a resumed one
+            // (a `--follow` poll) only when it goes beyond `after_seq`.
+            let advanced = !page.data.is_empty()
+                && if first_page {
+                    start_cursor.is_none() || page_highest > after_seq
+                } else {
+                    page_highest > highest_read
+                };
+            highest_read = highest_read.max(page_highest);
+            first_page = false;
             for event in page.data {
                 match (event.sequence_num, floor) {
                     (Some(seq), Some(f)) if seq <= f => {}
@@ -359,7 +386,7 @@ impl CloudClient {
                 }
             }
             match non_empty(page.next_cursor) {
-                Some(next) => {
+                Some(next) if advanced => {
                     if !used_cursors.insert(next.clone()) {
                         return Err(CloudError::Api {
                             status: 0,
@@ -368,13 +395,15 @@ impl CloudClient {
                     }
                     cursor = Some(next);
                 }
-                // The last page read is where the next walk starts: it is
-                // read again and what it already gave is skipped by the
-                // sequence floor.
-                None => {
+                // The end: no cursor, an empty page, or a page with nothing
+                // beyond what this walk already read. The next walk starts at
+                // the cursor this last page named, else at the one that read
+                // it; a page read again gives back only what the sequence
+                // floor skips.
+                next => {
                     return Ok(EventsWalk {
                         events,
-                        resume_cursor: cursor,
+                        resume_cursor: next.or(cursor),
                     });
                 }
             }

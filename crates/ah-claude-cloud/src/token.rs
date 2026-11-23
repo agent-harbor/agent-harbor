@@ -33,7 +33,8 @@ pub const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 pub const BASE_URL_ENV: &str = "AH_CLAUDE_CLOUD_BASE_URL";
 /// The credentials file inside the config dir.
 pub const CREDENTIALS_FILE: &str = ".credentials.json";
-/// The account file inside the config dir (`oauthAccount.emailAddress`).
+/// The account file (`oauthAccount.emailAddress`); [`account_file`] says
+/// where it is.
 pub const ACCOUNT_FILE: &str = ".claude.json";
 
 /// An OAuth access token. `Debug` and `Display` print `[redacted]`; the value
@@ -226,11 +227,31 @@ fn read_credentials_file(path: &Path) -> Result<LoadedToken, CloudError> {
     })
 }
 
-/// The account label: `oauthAccount.emailAddress` of `<config dir>/.claude.json`,
-/// or `None` when the file or the field is missing. The CLI falls back to
-/// `default`.
-pub fn account_label(config_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(config_dir.join(ACCOUNT_FILE)).ok()?;
+/// Where Claude Code keeps its `.claude.json` (spec § Access token): with an
+/// explicit config dir (`--claude-config-dir`, else `CLAUDE_CONFIG_DIR`)
+/// `<dir>/.claude.json`; with the default dir `~/.claude`, the file sits
+/// beside it as `~/.claude.json`, and `~/.claude/.claude.json` is read only
+/// when that is absent. The returned path is the first that exists, `None`
+/// when none does.
+pub fn account_file(cli_config_dir: Option<&Path>, env: &CloudEnv) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = match cli_config_dir.or(env.config_dir.as_deref()) {
+        Some(dir) => vec![dir.join(ACCOUNT_FILE)],
+        None => {
+            let home = env.home.as_ref()?;
+            vec![
+                home.join(ACCOUNT_FILE),
+                home.join(".claude").join(ACCOUNT_FILE),
+            ]
+        }
+    };
+    candidates.into_iter().find(|path| path.exists())
+}
+
+/// The account label: `oauthAccount.emailAddress` of the [`account_file`],
+/// or `None` when no file exists or the field is missing. The CLI falls back
+/// to `default`.
+pub fn account_label(cli_config_dir: Option<&Path>, env: &CloudEnv) -> Option<String> {
+    let text = std::fs::read_to_string(account_file(cli_config_dir, env)?).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     value
         .get("oauthAccount")?
@@ -364,19 +385,70 @@ mod tests {
         assert_eq!(source.load_at(0).unwrap_err().code(), "login_missing");
     }
 
+    fn email(address: &str) -> String {
+        format!(r#"{{"oauthAccount":{{"emailAddress":"{address}"}}}}"#)
+    }
+
     #[test]
-    fn account_label_reads_email() {
+    fn account_label_with_an_explicit_dir_reads_that_dir() {
+        let home = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(account_label(dir.path()), None);
+        write(home.path(), ACCOUNT_FILE, &email("home@example.invalid"));
+        let env = CloudEnv {
+            home: Some(home.path().to_path_buf()),
+            ..CloudEnv::default()
+        };
+        // The dir has no `.claude.json`: no label, never the home's.
+        assert_eq!(account_label(Some(dir.path()), &env), None);
+        write(dir.path(), ACCOUNT_FILE, &email("dir@example.invalid"));
+        assert_eq!(
+            account_label(Some(dir.path()), &env).as_deref(),
+            Some("dir@example.invalid")
+        );
+        // `CLAUDE_CONFIG_DIR` is an explicit dir too.
+        let env_dir = CloudEnv {
+            config_dir: Some(dir.path().to_path_buf()),
+            ..env
+        };
+        assert_eq!(
+            account_label(None, &env_dir).as_deref(),
+            Some("dir@example.invalid")
+        );
+    }
+
+    #[test]
+    fn account_label_with_the_default_dir_reads_home_claude_json() {
+        let home = tempfile::tempdir().unwrap();
+        let env = CloudEnv {
+            home: Some(home.path().to_path_buf()),
+            ..CloudEnv::default()
+        };
+        assert_eq!(account_label(None, &env), None);
+        // Only `~/.claude/.claude.json`: the fallback is read.
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
         write(
-            dir.path(),
+            &home.path().join(".claude"),
             ACCOUNT_FILE,
-            r#"{"oauthAccount":{"emailAddress":"a@example.invalid"}}"#,
+            &email("inner@example.invalid"),
         );
         assert_eq!(
-            account_label(dir.path()).as_deref(),
-            Some("a@example.invalid")
+            account_label(None, &env).as_deref(),
+            Some("inner@example.invalid")
         );
+        // `~/.claude.json` present: it wins.
+        write(home.path(), ACCOUNT_FILE, &email("home@example.invalid"));
+        assert_eq!(
+            account_file(None, &env),
+            Some(home.path().join(ACCOUNT_FILE))
+        );
+        assert_eq!(
+            account_label(None, &env).as_deref(),
+            Some("home@example.invalid")
+        );
+        // Present without the field: no label, the fallback is not consulted.
+        write(home.path(), ACCOUNT_FILE, "{}");
+        assert_eq!(account_label(None, &env), None);
+        assert_eq!(account_label(None, &CloudEnv::default()), None);
     }
 
     #[test]

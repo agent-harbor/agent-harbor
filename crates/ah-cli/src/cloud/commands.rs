@@ -27,7 +27,7 @@ use std::time::Duration;
 use ah_claude_cloud::api::{Event, Session, SortOrder, timestamp_ms};
 use ah_claude_cloud::client::DEFAULT_MAX_LIST_PAGES;
 use ah_claude_cloud::state::{DerivedState, EventFacts};
-use ah_claude_cloud::token::{account_label, resolve_config_dir};
+use ah_claude_cloud::token::account_label;
 use ah_claude_cloud::{CloudClient, CloudEnv, CloudError, derive_state};
 use ah_domain_types::cloud_session::{
     CloudSessionFilter, CloudSessionRecord, CloudSessionState, MAX_BRANCHES, MAX_FACT_CHARS,
@@ -84,8 +84,9 @@ pub enum CloudCommands {
 pub struct CloudCommonArgs {
     /// The account label recorded on the session's record (default: the
     /// label already recorded for the session in the local registry, else
-    /// the `oauthAccount.emailAddress` of the config dir's `.claude.json`,
-    /// else `default`). Only a given label that differs from the recorded
+    /// the `oauthAccount.emailAddress` of `<dir>/.claude.json` for a given
+    /// config dir, or of `~/.claude.json` for the default one, else
+    /// `default`). Only a given label that differs from the recorded
     /// one is a conflict (exit 5).
     #[arg(long, value_name = "LABEL")]
     pub account: Option<String>,
@@ -250,8 +251,7 @@ impl Ctx {
     fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
         AccountChoice {
             explicit: common.account.clone().filter(|a| !a.trim().is_empty()),
-            fallback: resolve_config_dir(common.claude_config_dir.as_deref(), &self.env)
-                .and_then(|dir| account_label(&dir))
+            fallback: account_label(common.claude_config_dir.as_deref(), &self.env)
                 .unwrap_or_else(|| DEFAULT_ACCOUNT.to_owned()),
         }
     }
@@ -275,7 +275,8 @@ impl Ctx {
 /// paragraph): `--account` when given; else the label the local registry
 /// already holds for the session, so a plain read never conflicts with the
 /// label the launcher recorded; else `oauthAccount.emailAddress` of the
-/// config dir's `.claude.json`, else [`DEFAULT_ACCOUNT`]. Only an explicit
+/// `.claude.json` [`ah_claude_cloud::token::account_file`] finds, else
+/// [`DEFAULT_ACCOUNT`]. Only an explicit
 /// `--account` that differs from the recorded one is a launch-fact conflict.
 struct AccountChoice {
     /// `--account`, when given and not blank.

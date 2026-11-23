@@ -173,17 +173,129 @@ async fn events_walk_resumes_at_the_last_page() {
     assert_eq!(walk.resume_cursor, None);
 }
 
+/// A page that brings newer events and then names a cursor already used is
+/// a looping listing: an error, not an endless walk.
 #[tokio::test]
 async fn events_listing_that_repeats_a_cursor_is_an_error() {
-    let looping = r#"{"data":[{"sequence_num":1,"payload":{"type":"user"}}],"next_cursor":"same"}"#;
     let server = FixtureServer::start(vec![
-        Route::get(EVENTS_PATH, 200, looping),
-        Route::get(EVENTS_PATH, 200, looping).with_cursor("same"),
+        Route::get(
+            EVENTS_PATH,
+            200,
+            r#"{"data":[{"sequence_num":1,"payload":{"type":"user"}}],"next_cursor":"same"}"#,
+        ),
+        Route::get(
+            EVENTS_PATH,
+            200,
+            r#"{"data":[{"sequence_num":2,"payload":{"type":"user"}}],"next_cursor":"same"}"#,
+        )
+        .with_cursor("same"),
     ])
     .await;
     let err = client_for(&server).events_since("session_events01", None).await.unwrap_err();
     assert_eq!(err.code(), "api");
     assert_eq!(server.requests().len(), 2);
+}
+
+/// Two events whose page names the live cursor shape: its last
+/// `sequence_num`.
+const TWO_EVENTS: &str = r#"{"data":[{"sequence_num":"1","payload":{"type":"user"}},{"sequence_num":"2","payload":{"type":"assistant"}}],"next_cursor":"2"}"#;
+
+/// The end of a live stream may answer an empty page that repeats the
+/// cursor it was read with: the walk ends there, without an error.
+#[tokio::test]
+async fn events_walk_ends_at_an_empty_page_that_repeats_its_cursor() {
+    let server = FixtureServer::start(vec![
+        Route::get(EVENTS_PATH, 200, TWO_EVENTS),
+        Route::get(EVENTS_PATH, 200, r#"{"data":[],"next_cursor":"2"}"#).with_cursor("2"),
+    ])
+    .await;
+    let walk = client_for(&server)
+        .events_walk("session_events01", None, None)
+        .await
+        .expect("walk");
+    let seqs: Vec<u64> = walk.events.iter().map(|e| e.sequence_num.unwrap()).collect();
+    assert_eq!(seqs, [1, 2]);
+    assert_eq!(walk.resume_cursor.as_deref(), Some("2"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// An empty page without a cursor ends the walk too.
+#[tokio::test]
+async fn events_walk_ends_at_an_empty_page_without_a_cursor() {
+    let server = FixtureServer::start(vec![
+        Route::get(EVENTS_PATH, 200, TWO_EVENTS),
+        Route::get(EVENTS_PATH, 200, r#"{"data":[]}"#).with_cursor("2"),
+    ])
+    .await;
+    let walk = client_for(&server)
+        .events_walk("session_events01", None, None)
+        .await
+        .expect("walk");
+    assert_eq!(walk.events.len(), 2);
+    assert_eq!(walk.resume_cursor.as_deref(), Some("2"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// A `log --follow` poll resumed at the end of the stream returns nothing
+/// and no error, whether the end answers an empty page with the same
+/// cursor, or the last event again with the same cursor; the next poll
+/// starts from the same cursor.
+#[tokio::test]
+async fn events_walk_resumed_at_the_end_returns_nothing() {
+    for end in [
+        r#"{"data":[],"next_cursor":"2"}"#,
+        r#"{"data":[{"sequence_num":"2","payload":{"type":"assistant"}}],"next_cursor":"2"}"#,
+    ] {
+        let server = FixtureServer::start(vec![
+            Route::get(EVENTS_PATH, 200, TWO_EVENTS),
+            Route::get(EVENTS_PATH, 200, end).with_cursor("2"),
+        ])
+        .await;
+        let client = client_for(&server);
+        let first = client.events_walk("session_events01", None, None).await.expect("walk");
+        assert_eq!(first.events.len(), 2, "{end}");
+        let poll = client
+            .events_walk("session_events01", Some(2), first.resume_cursor.as_deref())
+            .await
+            .expect("a poll at the end is not an error");
+        assert!(poll.events.is_empty(), "{end}");
+        assert_eq!(poll.resume_cursor.as_deref(), Some("2"), "{end}");
+        let reads = server.requests();
+        assert_eq!(reads.len(), 3, "{end}: one page read per poll at the end");
+        assert_eq!(reads[2].query_values("cursor"), ["2"]);
+    }
+}
+
+/// A page whose events were all read already ends the walk even when it
+/// names a fresh cursor; a `--since` beyond the first page still walks on.
+#[tokio::test]
+async fn events_walk_ends_at_a_page_with_nothing_newer() {
+    let server = FixtureServer::start(vec![
+        Route::get(EVENTS_PATH, 200, TWO_EVENTS),
+        Route::get(
+            EVENTS_PATH,
+            200,
+            r#"{"data":[{"sequence_num":"3","payload":{"type":"user"}}],"next_cursor":"3"}"#,
+        )
+        .with_cursor("2"),
+        Route::get(
+            EVENTS_PATH,
+            200,
+            r#"{"data":[{"sequence_num":"3","payload":{"type":"user"}}],"next_cursor":"3b"}"#,
+        )
+        .with_cursor("3"),
+    ])
+    .await;
+    let client = client_for(&server);
+    let since = client.events_walk("session_events01", Some(2), None).await.expect("walk");
+    let seqs: Vec<u64> = since.events.iter().map(|e| e.sequence_num.unwrap()).collect();
+    assert_eq!(
+        seqs,
+        [3],
+        "the first page's events are skipped, the walk goes on"
+    );
+    assert_eq!(since.resume_cursor.as_deref(), Some("3b"));
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[tokio::test]
