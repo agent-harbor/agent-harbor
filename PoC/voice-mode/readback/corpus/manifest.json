@@ -1,0 +1,1788 @@
+{
+ "schema": "voice-poc.vuc-r3.corpus.v1",
+ "macos": "26.5.1 (25F80)",
+ "say_format": "LEI16@16000",
+ "wav_dir": "/Users/zahary/vuc-work.noindex/r3/wavs",
+ "wav_dir_note": "stt_prompt_bench keeps its WAVs under ~/.cache/agent-harbor/voice-poc/latency/; the VUC first wave writes only under ~/vuc-work.noindex/<track>/, so these are in ~/vuc-work.noindex/r3/wavs (VUC_R3_WAVS moves them). Same format as the bench's (say -o, LEI16@16000).",
+ "readbacks": {
+  "task": {
+   "corrected": "Add a BM25 fallback to the ACP bridge and store vectors in sqlite-vec.",
+   "understood": "A new task in agent-harbor: add a BM25 fallback.",
+   "destination": "task",
+   "corrections": [
+    {
+     "original_text": "bee and 25",
+     "corrected_text": "BM25",
+     "confidence": 0.82
+    },
+    {
+     "original_text": "a seep bridge",
+     "corrected_text": "ACP bridge",
+     "confidence": 0.9
+    },
+    {
+     "original_text": "sequel light vec",
+     "corrected_text": "sqlite-vec",
+     "confidence": 0.71
+    }
+   ],
+   "anchors": []
+  },
+  "review3": {
+   "corrected": "The retry loop in fetch_page never ends. Rename the helper to backoff_delay. Log the error first.",
+   "understood": "3 feedback items for session fix-fetch.",
+   "destination": "session_input",
+   "corrections": [
+    {
+     "original_text": "fetch page",
+     "corrected_text": "fetch_page",
+     "confidence": 0.9
+    },
+    {
+     "original_text": "back off delay",
+     "corrected_text": "backoff_delay",
+     "confidence": 0.8
+    }
+   ],
+   "anchors": [
+    {
+     "item": 0,
+     "ref": "src/fetch.rs:40"
+    },
+    {
+     "item": 1,
+     "ref": "src/fetch.rs:72"
+    },
+    {
+     "item": 2,
+     "ref": "src/fetch.rs:118"
+    }
+   ]
+  },
+  "session": {
+   "corrected": "Raise MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_after_crash.",
+   "understood": "Send to session fix-ledger-sync.",
+   "destination": "session_input",
+   "corrections": [
+    {
+     "original_text": "max replay batch",
+     "corrected_text": "MAX_REPLAY_BATCH",
+     "confidence": 0.9
+    },
+    {
+     "original_text": "test ledger replay after crash",
+     "corrected_text": "test_ledger_replay_after_crash",
+     "confidence": 0.9
+    }
+   ],
+   "anchors": []
+  },
+  "call": {
+   "corrected": "Go with option B and keep LedgerWriter single-threaded.",
+   "understood": "Decision for the ledger-sync call.",
+   "destination": "call_decision",
+   "corrections": [
+    {
+     "original_text": "ledger writer",
+     "corrected_text": "LedgerWriter",
+     "confidence": 0.88
+    }
+   ],
+   "anchors": []
+  },
+  "spec": {
+   "corrected": "Add a section on end_silence_ms to Voice-Read-Back.md.",
+   "understood": "A spec draft for Voice-Read-Back.md.",
+   "destination": "spec_draft",
+   "corrections": [
+    {
+     "original_text": "end silence ms",
+     "corrected_text": "end_silence_ms",
+     "confidence": 0.9
+    },
+    {
+     "original_text": "voice read back dot md",
+     "corrected_text": "Voice-Read-Back.md",
+     "confidence": 0.9
+    }
+   ],
+   "anchors": []
+  },
+  "review2": {
+   "corrected": "This test is flaky. Use waitForReadBack here instead.",
+   "understood": "2 feedback items for session webui-e2e.",
+   "destination": "session_input",
+   "corrections": [
+    {
+     "original_text": "wait for read back",
+     "corrected_text": "waitForReadBack",
+     "confidence": 0.85
+    }
+   ],
+   "anchors": [
+    {
+     "item": 0,
+     "ref": "webui/tests/voice-panel.spec.ts:31"
+    },
+    {
+     "item": 1,
+     "ref": "webui/tests/voice-panel.spec.ts:57"
+    }
+   ]
+  }
+ },
+ "rounds_rule": {
+  "confirm": 0,
+  "replace": 1,
+  "spell": 1,
+  "drop_item": 1,
+  "reanchor_item": 1,
+  "scratch": 1,
+  "ambiguous": 2,
+  "no_match": 1,
+  "cancel": null
+ },
+ "confirm_words": [
+  "ok",
+  "yes",
+  "correct",
+  "send it"
+ ],
+ "threshold": "on the answers read through T1's STT: >= 90 % parsed right and a median of <= 1 round to OK (approved 2026-11-22 by Zahary Karadjov)",
+ "count": 101,
+ "corpus_sha256": "9fe76c90b8ddb4e1a39525efe7a7fa5ec2985578a8a0db4b6e4e4b949f1fd593",
+ "items": [
+  {
+   "id": "r3a001",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "OK.",
+   "text": "OK.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a001-Samantha.wav",
+   "sha256": "12b013627db403132f98be258cf9f4ccdddd0bf0ba806abca5a2ae714274b94b",
+   "bytes": 22458,
+   "audio_secs": 0.574
+  },
+  {
+   "id": "r3a002",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Okay.",
+   "text": "Okay.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a002-Daniel.wav",
+   "sha256": "d4756a8f5e1db5727b9d9a56807b699350d7c685b0870ce891c21853ca3ebe38",
+   "bytes": 23286,
+   "audio_secs": 0.6
+  },
+  {
+   "id": "r3a003",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Yes.",
+   "text": "Yes.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a003-Samantha.wav",
+   "sha256": "82dc2769df00cf56c8bb785843cc2ae90cb640721fef7baf11e2ca88ece1f3db",
+   "bytes": 19476,
+   "audio_secs": 0.481
+  },
+  {
+   "id": "r3a004",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Correct.",
+   "text": "Correct.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a004-Daniel.wav",
+   "sha256": "1ff6ae60db219cb3003462a52d0732294e51670e3b5170d729426099455eab98",
+   "bytes": 24374,
+   "audio_secs": 0.634
+  },
+  {
+   "id": "r3a005",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Send it.",
+   "text": "Send it.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a005-Samantha.wav",
+   "sha256": "0f23ecb5324f76f808b858e221a6f602749609ef2732fd04a6933730e826e2b8",
+   "bytes": 21278,
+   "audio_secs": 0.537
+  },
+  {
+   "id": "r3a006",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Yes, send it.",
+   "text": "Yes, send it.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a006-Daniel.wav",
+   "sha256": "aee1d972984a20fa43d37fa292f4ec7640e233116f9904975a8734e4b7cdf6af",
+   "bytes": 48384,
+   "audio_secs": 1.384
+  },
+  {
+   "id": "r3a007",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "OK, send it.",
+   "text": "OK, send it.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a007-Samantha.wav",
+   "sha256": "eb0553287314ab4bfeb7200c0a51e27e677ec32994cae497cdc0ddbc5815ed32",
+   "bytes": 45490,
+   "audio_secs": 1.294
+  },
+  {
+   "id": "r3a008",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Yes please.",
+   "text": "Yes please.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a008-Daniel.wav",
+   "sha256": "3881d12b783c1193198a857c6a1ad78717acccc59499e910d2368b27008308b9",
+   "bytes": 31666,
+   "audio_secs": 0.862
+  },
+  {
+   "id": "r3a009",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Correct, thanks.",
+   "text": "Correct, thanks.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a009-Samantha.wav",
+   "sha256": "e5d40a1e5b2c476bf7fda92e86854222f79e38ab5b7692209ec2cb27b398f70c",
+   "bytes": 47502,
+   "audio_secs": 1.356
+  },
+  {
+   "id": "r3a010",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Okay, thank you.",
+   "text": "Okay, thank you.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a010-Daniel.wav",
+   "sha256": "78766af01cdc5ea168c977dbf704b499eb6133a3fa4b4f8e6d041eb09f1e3ecd",
+   "bytes": 53782,
+   "audio_secs": 1.553
+  },
+  {
+   "id": "r3a011",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Yes, correct.",
+   "text": "Yes, correct.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a011-Samantha.wav",
+   "sha256": "667b795859067e821d19f706dec169e21305aa72658c76fa8519fdccf1c8d466",
+   "bytes": 44362,
+   "audio_secs": 1.258
+  },
+  {
+   "id": "r3a012",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "OK, send it please.",
+   "text": "OK, send it please.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "rounds": 0,
+   "wav": "r3a012-Daniel.wav",
+   "sha256": "b6439f6291ba82f0f8654528227566e0b46ccc50f04104472e94d204dbee04d7",
+   "bytes": 61954,
+   "audio_secs": 1.808
+  },
+  {
+   "id": "r3a013",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Cancel.",
+   "text": "Cancel.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a013-Samantha.wav",
+   "sha256": "ee3885124a4bf6cb0385cf715d5a7142f505416be363558e0d8d5496947224bb",
+   "bytes": 21920,
+   "audio_secs": 0.557
+  },
+  {
+   "id": "r3a014",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Cancel that.",
+   "text": "Cancel that.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a014-Daniel.wav",
+   "sha256": "09b20c2a3723a10fc5e196aaa0eab56fcf74ce99ba906f8e1315e6a6e2de286b",
+   "bytes": 30874,
+   "audio_secs": 0.837
+  },
+  {
+   "id": "r3a015",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "Never mind.",
+   "text": "Never mind.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a015-Samantha.wav",
+   "sha256": "a484823cb00a3fde24a1df7f3929c2ab70bd915f3efc8f83a217351d08dbdd0b",
+   "bytes": 28082,
+   "audio_secs": 0.75
+  },
+  {
+   "id": "r3a016",
+   "readback": "spec",
+   "voice": "Daniel",
+   "spoken": "Forget it.",
+   "text": "Forget it.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a016-Daniel.wav",
+   "sha256": "778d25e44b684920bfaa55c2be7ecf02c282e3eae32cada5d5d23eeeed84d992",
+   "bytes": 26880,
+   "audio_secs": 0.712
+  },
+  {
+   "id": "r3a017",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "Abort.",
+   "text": "Abort.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a017-Samantha.wav",
+   "sha256": "d3c68d05cc3ac80cb654861f0891324c9ed1ce88fecd87e7598049baa7936923",
+   "bytes": 20334,
+   "audio_secs": 0.507
+  },
+  {
+   "id": "r3a018",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "Cancel it.",
+   "text": "Cancel it.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a018-Daniel.wav",
+   "sha256": "4df6b08af52127248b0057d4f391ecc3d81e192b39cbacc9a7465835f9d6d706",
+   "bytes": 27902,
+   "audio_secs": 0.744
+  },
+  {
+   "id": "r3a019",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "No, cancel.",
+   "text": "No, cancel.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a019-Samantha.wav",
+   "sha256": "0b4ae8363c8d3f91cb35fd4ad858e96d7ba5b7bd92dc160a16a6e696015b6886",
+   "bytes": 41106,
+   "audio_secs": 1.157
+  },
+  {
+   "id": "r3a020",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Cancel please.",
+   "text": "Cancel please.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "rounds": null,
+   "wav": "r3a020-Daniel.wav",
+   "sha256": "9d4e6e548c38f1b2a2888fb9516d4129bf150ac2c9fef6678e85ee4a4eef6a6a",
+   "bytes": 36076,
+   "audio_secs": 0.999
+  },
+  {
+   "id": "r3a021",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Not ACP bridge, ACP adapter.",
+   "text": "Not ACP bridge, ACP adapter.",
+   "expected": {
+    "kind": "replace",
+    "target": "ACP bridge",
+    "replacement": "ACP adapter"
+   },
+   "rounds": 1,
+   "wav": "r3a021-Samantha.wav",
+   "sha256": "b561377c7335c67914dd8797f79e9bc3e4156dbcaa86935b092271d54b3912d8",
+   "bytes": 88576,
+   "audio_secs": 2.64
+  },
+  {
+   "id": "r3a022",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "No, not BM25, FTS5.",
+   "text": "No, not BM25, FTS5.",
+   "expected": {
+    "kind": "replace",
+    "target": "BM25",
+    "replacement": "FTS5"
+   },
+   "rounds": 1,
+   "wav": "r3a022-Daniel.wav",
+   "sha256": "c95f656328c8d6731f1385d4c485260667241869cb8bb569b538bd9764314798",
+   "bytes": 116142,
+   "audio_secs": 3.501
+  },
+  {
+   "id": "r3a023",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Not sqlite-vec, Qdrant.",
+   "text": "Not sqlite-vec, Qdrant.",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "Qdrant"
+   },
+   "rounds": 1,
+   "wav": "r3a023-Samantha.wav",
+   "sha256": "f62a67e36743e9015fd515eb2bf7162c06b3bcdfafc76b03fde06e9bf8a65c47",
+   "bytes": 59224,
+   "audio_secs": 1.723
+  },
+  {
+   "id": "r3a024",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Not 512, 256.",
+   "text": "Not 512, 256.",
+   "expected": {
+    "kind": "replace",
+    "target": "512",
+    "replacement": "256"
+   },
+   "rounds": 1,
+   "wav": "r3a024-Daniel.wav",
+   "sha256": "27222c7e193a5b3a5cabf59b96518287278e80f86a446a5714176c8a87b5f6c8",
+   "bytes": 110442,
+   "audio_secs": 3.323
+  },
+  {
+   "id": "r3a025",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Not max replay batch, max replay bytes.",
+   "text": "Not max replay batch, max replay bytes.",
+   "expected": {
+    "kind": "replace",
+    "target": "MAX_REPLAY_BATCH",
+    "replacement": "max replay bytes"
+   },
+   "rounds": 1,
+   "wav": "r3a025-Samantha.wav",
+   "sha256": "8f4ed21bd4908468fc548c79f1ab0292cd5020453140e565be9868d058cc186a",
+   "bytes": 97492,
+   "audio_secs": 2.919
+  },
+  {
+   "id": "r3a026",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Not option B, option A.",
+   "text": "Not option B, option A.",
+   "expected": {
+    "kind": "replace",
+    "target": "option B",
+    "replacement": "option A"
+   },
+   "rounds": 1,
+   "wav": "r3a026-Daniel.wav",
+   "sha256": "700f03e0e7f81ac4ef3fe4230888901965744d50f419f917e96970d0bd1b3e03",
+   "bytes": 63630,
+   "audio_secs": 1.86
+  },
+  {
+   "id": "r3a027",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "Not single-threaded, multi-threaded.",
+   "text": "Not single-threaded, multi-threaded.",
+   "expected": {
+    "kind": "replace",
+    "target": "single-threaded",
+    "replacement": "multi-threaded"
+   },
+   "rounds": 1,
+   "wav": "r3a027-Samantha.wav",
+   "sha256": "1498fa9a0a8d5e81df7cda32870d88e826118688a4c5b3b7b498069d06fb7dd3",
+   "bytes": 71486,
+   "audio_secs": 2.106
+  },
+  {
+   "id": "r3a028",
+   "readback": "spec",
+   "voice": "Daniel",
+   "spoken": "Not end silence ms, end silence seconds.",
+   "text": "Not end silence ms, end silence seconds.",
+   "expected": {
+    "kind": "replace",
+    "target": "end_silence_ms",
+    "replacement": "end silence seconds"
+   },
+   "rounds": 1,
+   "wav": "r3a028-Daniel.wav",
+   "sha256": "0f90cb51f194ea274f8f185d0069c25cb6f998867aae79ec3cd7e069539e6989",
+   "bytes": 110442,
+   "audio_secs": 3.323
+  },
+  {
+   "id": "r3a029",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "Not backoff delay, retry delay.",
+   "text": "Not backoff delay, retry delay.",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "retry delay"
+   },
+   "rounds": 1,
+   "wav": "r3a029-Samantha.wav",
+   "sha256": "d6c5e9394807b5a072395fce8c8b928d419a79235922879df86fb19c94a5ba44",
+   "bytes": 79658,
+   "audio_secs": 2.361
+  },
+  {
+   "id": "r3a030",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Not fetch page, fetch pages.",
+   "text": "Not fetch page, fetch pages.",
+   "expected": {
+    "kind": "replace",
+    "target": "fetch_page",
+    "replacement": "fetch pages"
+   },
+   "rounds": 1,
+   "wav": "r3a030-Daniel.wav",
+   "sha256": "ab0b6503e091289ff11ddfd25ae1965e952f687e9ce6b5013f07fb4f97ffe801",
+   "bytes": 81464,
+   "audio_secs": 2.418
+  },
+  {
+   "id": "r3a031",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Not flaky, failing.",
+   "text": "Not flaky, failing.",
+   "expected": {
+    "kind": "replace",
+    "target": "flaky",
+    "replacement": "failing"
+   },
+   "rounds": 1,
+   "wav": "r3a031-Samantha.wav",
+   "sha256": "23b1984547e39c6375ceed05cde510f70ec1bda1e3a409004a0da5615e9a3019",
+   "bytes": 51794,
+   "audio_secs": 1.491
+  },
+  {
+   "id": "r3a032",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "No, not here, there.",
+   "text": "No, not here, there.",
+   "expected": {
+    "kind": "replace",
+    "target": "here",
+    "replacement": "there"
+   },
+   "rounds": 1,
+   "wav": "r3a032-Daniel.wav",
+   "sha256": "5f33338173e57f6c5c0735661f0a9da67d491307afe8aee9b819f8b3f37d0529",
+   "bytes": 65244,
+   "audio_secs": 1.911
+  },
+  {
+   "id": "r3a033",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Change BM25 to FTS5.",
+   "text": "Change BM25 to FTS5.",
+   "expected": {
+    "kind": "replace",
+    "target": "BM25",
+    "replacement": "FTS5"
+   },
+   "rounds": 1,
+   "wav": "r3a033-Samantha.wav",
+   "sha256": "667308877e6bfc8e5d2376227c2183d2f7ba63fbe25ad007724f67cf6833c535",
+   "bytes": 83910,
+   "audio_secs": 2.494
+  },
+  {
+   "id": "r3a034",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Change the ACP bridge to the ACP adapter.",
+   "text": "Change the ACP bridge to the ACP adapter.",
+   "expected": {
+    "kind": "replace",
+    "target": "the ACP bridge",
+    "replacement": "the ACP adapter"
+   },
+   "rounds": 1,
+   "wav": "r3a034-Daniel.wav",
+   "sha256": "c67c6582806560caade27db27b53ce1c365b5eb71c5f62eeb0cea4dc170aec59",
+   "bytes": 78152,
+   "audio_secs": 2.314
+  },
+  {
+   "id": "r3a035",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Replace sqlite-vec with Qdrant.",
+   "text": "Replace sqlite-vec with Qdrant.",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "Qdrant"
+   },
+   "rounds": 1,
+   "wav": "r3a035-Samantha.wav",
+   "sha256": "778b21fce756cf5363d87351212d2aff1cb4dead7efa12dca284025e592fd2db",
+   "bytes": 59314,
+   "audio_secs": 1.726
+  },
+  {
+   "id": "r3a036",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Change 512 to 1024.",
+   "text": "Change 512 to 1024.",
+   "expected": {
+    "kind": "replace",
+    "target": "512",
+    "replacement": "1024"
+   },
+   "rounds": 1,
+   "wav": "r3a036-Daniel.wav",
+   "sha256": "b47b4e71ea4d062a4af7cfd514e354b8058bb8a1e4ca83db703660a749aad637",
+   "bytes": 110410,
+   "audio_secs": 3.322
+  },
+  {
+   "id": "r3a037",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Change raise to lower.",
+   "text": "Change raise to lower.",
+   "expected": {
+    "kind": "replace",
+    "target": "Raise",
+    "replacement": "lower"
+   },
+   "rounds": 1,
+   "wav": "r3a037-Samantha.wav",
+   "sha256": "d56d759dbbc7088742794fad6c582caf2763718e10e26ee5d9fe5db1c5585aa2",
+   "bytes": 40814,
+   "audio_secs": 1.147
+  },
+  {
+   "id": "r3a038",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Change option B to option A.",
+   "text": "Change option B to option A.",
+   "expected": {
+    "kind": "replace",
+    "target": "option B",
+    "replacement": "option A"
+   },
+   "rounds": 1,
+   "wav": "r3a038-Daniel.wav",
+   "sha256": "60286e7878de3cb2f76dac5a077911d7ec33c8116bdf652cbfdfebc242a5af4f",
+   "bytes": 59884,
+   "audio_secs": 1.743
+  },
+  {
+   "id": "r3a039",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "Change Ledger Writer to Ledger Reader.",
+   "text": "Change Ledger Writer to Ledger Reader.",
+   "expected": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "replacement": "Ledger Reader"
+   },
+   "rounds": 1,
+   "wav": "r3a039-Samantha.wav",
+   "sha256": "fe3d4941be1a5fb58f7ec1a75c2318dfb3f0cb0a9c49ae027d761e609d059646",
+   "bytes": 66078,
+   "audio_secs": 1.937
+  },
+  {
+   "id": "r3a040",
+   "readback": "spec",
+   "voice": "Daniel",
+   "spoken": "Change section to subsection.",
+   "text": "Change section to subsection.",
+   "expected": {
+    "kind": "replace",
+    "target": "section",
+    "replacement": "subsection"
+   },
+   "rounds": 1,
+   "wav": "r3a040-Daniel.wav",
+   "sha256": "9532f68dc3930c65adf33fdd2165f170782c1575a94d2dc83ab530b77bda2fff",
+   "bytes": 65086,
+   "audio_secs": 1.906
+  },
+  {
+   "id": "r3a041",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Change Voice Read Back dot md to Voice Channel dot md.",
+   "text": "Change Voice-Read-Back.md to Voice-Channel.md.",
+   "expected": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "replacement": "Voice-Channel.md"
+   },
+   "rounds": 1,
+   "wav": "r3a041-Samantha.wav",
+   "sha256": "7d54aa4065b38f98bfd8e9e6562dec4406978b86019057712378e78ec3198a9d",
+   "bytes": 111032,
+   "audio_secs": 3.342
+  },
+  {
+   "id": "r3a042",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Change the helper to the wrapper.",
+   "text": "Change the helper to the wrapper.",
+   "expected": {
+    "kind": "replace",
+    "target": "the helper",
+    "replacement": "the wrapper"
+   },
+   "rounds": 1,
+   "wav": "r3a042-Daniel.wav",
+   "sha256": "3114c4fb67cc6e7516a8e9c7a19dc7ff1ad3c814e6c9a788b21dc698f6ac6e84",
+   "bytes": 53940,
+   "audio_secs": 1.558
+  },
+  {
+   "id": "r3a043",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "Change first to last.",
+   "text": "Change first to last.",
+   "expected": {
+    "kind": "replace",
+    "target": "first",
+    "replacement": "last"
+   },
+   "rounds": 1,
+   "wav": "r3a043-Samantha.wav",
+   "sha256": "432fb6521e4bd4008719e04a3f2812bfaa4f273ad97ec9bda4d461c5776ce053",
+   "bytes": 45644,
+   "audio_secs": 1.298
+  },
+  {
+   "id": "r3a044",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "Yes, but change flaky to slow.",
+   "text": "Yes, but change flaky to slow.",
+   "expected": {
+    "kind": "replace",
+    "target": "flaky",
+    "replacement": "slow"
+   },
+   "rounds": 1,
+   "wav": "r3a044-Daniel.wav",
+   "sha256": "57b148999792b287c247edddbb7d404ef7e71f6e4515a12f5260480ebe80e14e",
+   "bytes": 81450,
+   "audio_secs": 2.417
+  },
+  {
+   "id": "r3a045",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "It's sqlite-vss.",
+   "text": "It's sqlite-vss.",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "sqlite-vss"
+   },
+   "rounds": 1,
+   "wav": "r3a045-Samantha.wav",
+   "sha256": "9e4b6bd115d1ef648f6480cb231599c5aeb5bfcb32705a965befd915149a4932",
+   "bytes": 45606,
+   "audio_secs": 1.297
+  },
+  {
+   "id": "r3a046",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "It's LedgerReader.",
+   "text": "It's LedgerReader.",
+   "expected": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "replacement": "LedgerReader"
+   },
+   "rounds": 1,
+   "wav": "r3a046-Daniel.wav",
+   "sha256": "7e17efc6a542279d16c8c9c612b1e724abb61b23faedd663e2c868d28232eab2",
+   "bytes": 34292,
+   "audio_secs": 0.944
+  },
+  {
+   "id": "r3a047",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "It's test ledger replay.",
+   "text": "It's test ledger replay.",
+   "expected": {
+    "kind": "replace",
+    "target": "test_ledger_replay_after_crash",
+    "replacement": "test ledger replay"
+   },
+   "rounds": 1,
+   "wav": "r3a047-Samantha.wav",
+   "sha256": "51ab246708f0116f84851686cb7e8a5b8b4e82435a3df35f7a5ce9092e337e0c",
+   "bytes": 51178,
+   "audio_secs": 1.471
+  },
+  {
+   "id": "r3a048",
+   "readback": "spec",
+   "voice": "Daniel",
+   "spoken": "It's Voice Channel dot md.",
+   "text": "It's Voice-Channel.md.",
+   "expected": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "replacement": "Voice-Channel.md"
+   },
+   "rounds": 1,
+   "wav": "r3a048-Daniel.wav",
+   "sha256": "1190e8c8fb611efbe92051b3949430f465c997b0d0dc5ba07b5df08a16b9c586",
+   "bytes": 62898,
+   "audio_secs": 1.838
+  },
+  {
+   "id": "r3a049",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "It's retry delay.",
+   "text": "It's retry delay.",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "retry delay"
+   },
+   "rounds": 1,
+   "wav": "r3a049-Samantha.wav",
+   "sha256": "68d6dcf124db0086f19765629ed58e06d703d81c6bd3add1a1347134f32ad404",
+   "bytes": 41146,
+   "audio_secs": 1.158
+  },
+  {
+   "id": "r3a050",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "It's waitForIdle.",
+   "text": "It's waitForIdle.",
+   "expected": {
+    "kind": "replace",
+    "target": "waitForReadBack",
+    "replacement": "waitForIdle"
+   },
+   "rounds": 1,
+   "wav": "r3a050-Daniel.wav",
+   "sha256": "af3256a0bddb7f19f8287388733f02c92d1bb21aa37b7faac7f6e7e42232d6cf",
+   "bytes": 40978,
+   "audio_secs": 1.153
+  },
+  {
+   "id": "r3a051",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "No, it's backoff_ms.",
+   "text": "No, it's backoff_ms.",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "backoff_ms"
+   },
+   "rounds": 1,
+   "wav": "r3a051-Samantha.wav",
+   "sha256": "9df480ce2a20a5f426f731984aa6947cccc853ddeb7e1547a2938ed6ffe75590",
+   "bytes": 60796,
+   "audio_secs": 1.772
+  },
+  {
+   "id": "r3a052",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "It is pgvector.",
+   "text": "It is pgvector.",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "pgvector"
+   },
+   "rounds": 1,
+   "wav": "r3a052-Daniel.wav",
+   "sha256": "a0239ef57639686ca989028c0482c231c1f186b5e34a6260bd0edd1ea413c335",
+   "bytes": 31690,
+   "audio_secs": 0.862
+  },
+  {
+   "id": "r3a053",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Spell it: S, Q, L, I, T, E, dash, V, S, S.",
+   "text": "Spell it: S Q L I T E dash V S S.",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "SQLITE-VSS"
+   },
+   "rounds": 1,
+   "wav": "r3a053-Samantha.wav",
+   "sha256": "596b7ab483924c61552e273b6514c94a2f11415e60da5af096550310b7d8391c",
+   "bytes": 198838,
+   "audio_secs": 6.086
+  },
+  {
+   "id": "r3a054",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Spell it: lower case, s, q, l, i, t, e, dash, v, s, s.",
+   "text": "Spell it: lower case s q l i t e dash v s s.",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "sqlite-vss"
+   },
+   "rounds": 1,
+   "wav": "r3a054-Daniel.wav",
+   "sha256": "32634f7ce8c8ecc93e1acf5a9d4ea3c856347b9014ba777cb9ba809c7c081406",
+   "bytes": 254506,
+   "audio_secs": 7.825
+  },
+  {
+   "id": "r3a055",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "Spell it: L, W, two.",
+   "text": "Spell it: L W two.",
+   "expected": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "spelled": "LW2"
+   },
+   "rounds": 1,
+   "wav": "r3a055-Samantha.wav",
+   "sha256": "082b26f6b22c80aa46e3f6031ee12894432fc69a8a96e97bfdd4faee0cee28bd",
+   "bytes": 81438,
+   "audio_secs": 2.417
+  },
+  {
+   "id": "r3a056",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Spell it: T, L, R, underscore, one.",
+   "text": "Spell it: T L R underscore one.",
+   "expected": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "spelled": "TLR_1"
+   },
+   "rounds": 1,
+   "wav": "r3a056-Daniel.wav",
+   "sha256": "38d446885d9cfcf07fcfe226a19ad55b0ed29dfb8079fc215919f0c126350b2d",
+   "bytes": 133020,
+   "audio_secs": 4.029
+  },
+  {
+   "id": "r3a057",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Spell it: V, R, B, dot, M, D.",
+   "text": "Spell it: V R B dot M D.",
+   "expected": {
+    "kind": "spell",
+    "target": "Voice-Read-Back.md",
+    "spelled": "VRB.MD"
+   },
+   "rounds": 1,
+   "wav": "r3a057-Samantha.wav",
+   "sha256": "7af96367437cd84ceb5b8f0d07d15dd3b3ce053981d685028fac78c3080a6146",
+   "bytes": 121562,
+   "audio_secs": 3.671
+  },
+  {
+   "id": "r3a058",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Spell it: B, D, underscore, M, S.",
+   "text": "Spell it: B D underscore M S.",
+   "expected": {
+    "kind": "spell",
+    "target": "backoff_delay",
+    "spelled": "BD_MS"
+   },
+   "rounds": 1,
+   "wav": "r3a058-Daniel.wav",
+   "sha256": "202fab675fe70a88815a5c92bf5cb118ec1a461e0715c3ee4e8ba40070ae9bcd",
+   "bytes": 134134,
+   "audio_secs": 4.064
+  },
+  {
+   "id": "r3a059",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Spell it: W, F, R, B.",
+   "text": "Spell it: W F R B.",
+   "expected": {
+    "kind": "spell",
+    "target": "waitForReadBack",
+    "spelled": "WFRB"
+   },
+   "rounds": 1,
+   "wav": "r3a059-Samantha.wav",
+   "sha256": "fca6321051d74cdf0af798f2e607df98a9f1173f61170aa008958905546dbeb1",
+   "bytes": 92954,
+   "audio_secs": 2.777
+  },
+  {
+   "id": "r3a060",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Spell it: B, M, two, five.",
+   "text": "Spell it: B M two five.",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "BM25"
+   },
+   "rounds": 1,
+   "wav": "r3a060-Daniel.wav",
+   "sha256": "24485e7331d371e5cdce7db60c148ef4ed404c7c61a0e3aa26b8e42ba9fa2963",
+   "bytes": 105156,
+   "audio_secs": 3.158
+  },
+  {
+   "id": "r3a061",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "It's spelled: L, D, G, R.",
+   "text": "It's spelled: L D G R.",
+   "expected": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "spelled": "LDGR"
+   },
+   "rounds": 1,
+   "wav": "r3a061-Samantha.wav",
+   "sha256": "e3c86068c75a778ca6d147a6615918104a98490158bb5649bdf3b2661c8b2226",
+   "bytes": 93160,
+   "audio_secs": 2.783
+  },
+  {
+   "id": "r3a062",
+   "readback": "session",
+   "voice": "Daniel",
+   "spoken": "Spell it: A, B, C, dash, nine.",
+   "text": "Spell it: A B C dash nine.",
+   "expected": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "spelled": "ABC-9"
+   },
+   "rounds": 1,
+   "wav": "r3a062-Daniel.wav",
+   "sha256": "82441bd66511e73b2e909e2d2c2f9648e664a6aee29bfe9f15db1b23f9cf24d6",
+   "bytes": 128932,
+   "audio_secs": 3.901
+  },
+  {
+   "id": "r3a063",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "Drop the second one.",
+   "text": "Drop the second one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "rounds": 1,
+   "wav": "r3a063-Samantha.wav",
+   "sha256": "b0f8d67a281f6eea515aa8800ee2e1c1732902706abf27f256afd264310ee41e",
+   "bytes": 43978,
+   "audio_secs": 1.246
+  },
+  {
+   "id": "r3a064",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Drop the last one.",
+   "text": "Drop the last one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "rounds": 1,
+   "wav": "r3a064-Daniel.wav",
+   "sha256": "000d223d6bf836724490c0804b8ec04f5fc4cee1a9c51e280a67b4a3d7461d3c",
+   "bytes": 43928,
+   "audio_secs": 1.245
+  },
+  {
+   "id": "r3a065",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "Remove the first one.",
+   "text": "Remove the first one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "rounds": 1,
+   "wav": "r3a065-Samantha.wav",
+   "sha256": "235544439498e1af25fedae3fbeb2bc677ba91819e00c51e670f1e8d926ef4f2",
+   "bytes": 43340,
+   "audio_secs": 1.226
+  },
+  {
+   "id": "r3a066",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Delete item three.",
+   "text": "Delete item three.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "rounds": 1,
+   "wav": "r3a066-Daniel.wav",
+   "sha256": "8a63053644ed97d55f3977a554f4e5a3b426443f703e4d4466454b6736b250f8",
+   "bytes": 45790,
+   "audio_secs": 1.303
+  },
+  {
+   "id": "r3a067",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Drop the first one.",
+   "text": "Drop the first one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "rounds": 1,
+   "wav": "r3a067-Samantha.wav",
+   "sha256": "9b18c073c7fd2ad4bb67064cc88be90da4ec0b204efbcb580f5d84b28db72264",
+   "bytes": 41378,
+   "audio_secs": 1.165
+  },
+  {
+   "id": "r3a068",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "Skip the second item.",
+   "text": "Skip the second item.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "rounds": 1,
+   "wav": "r3a068-Daniel.wav",
+   "sha256": "be558093f9ab5cbb062b07e2a92e6ef18729c783f17c6b064d26106685ec8c46",
+   "bytes": 49078,
+   "audio_secs": 1.406
+  },
+  {
+   "id": "r3a069",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "The last one is about line 140.",
+   "text": "The last one is about line 140.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 2,
+    "line": 140,
+    "about": null
+   },
+   "rounds": 1,
+   "wav": "r3a069-Samantha.wav",
+   "sha256": "b8593f579e36456a043ec5c40dd9752e2e3b44fb4ff46c3ad8c141691101c388",
+   "bytes": 81016,
+   "audio_secs": 2.404
+  },
+  {
+   "id": "r3a070",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "The first one is about line 38.",
+   "text": "The first one is about line 38.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 38,
+    "about": null
+   },
+   "rounds": 1,
+   "wav": "r3a070-Daniel.wav",
+   "sha256": "e3be78582b3cd4d3efec4093d05813e0e459e1afa4825cacd4361c4c05bb2eb8",
+   "bytes": 74982,
+   "audio_secs": 2.215
+  },
+  {
+   "id": "r3a071",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "The second one is about the backoff helper.",
+   "text": "The second one is about the backoff helper.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": null,
+    "about": "the backoff helper"
+   },
+   "rounds": 1,
+   "wav": "r3a071-Samantha.wav",
+   "sha256": "99e12aacbe4768035ec8e8ee4cde4b3370658193215316d7cd83e6f2afd3e95a",
+   "bytes": 76558,
+   "audio_secs": 2.264
+  },
+  {
+   "id": "r3a072",
+   "readback": "review2",
+   "voice": "Daniel",
+   "spoken": "The second one is about line 60.",
+   "text": "The second one is about line 60.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 60,
+    "about": null
+   },
+   "rounds": 1,
+   "wav": "r3a072-Daniel.wav",
+   "sha256": "4ffe95583bb0154236a03bc9315be63fc586bbd8fed84a933919f4520a45a6be",
+   "bytes": 75054,
+   "audio_secs": 2.217
+  },
+  {
+   "id": "r3a073",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "The first one is on line 29.",
+   "text": "The first one is on line 29.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 29,
+    "about": null
+   },
+   "rounds": 1,
+   "wav": "r3a073-Samantha.wav",
+   "sha256": "4420cf5a1e433e4af02494f033fb31f54107a110c05bb384b0f61528de884747",
+   "bytes": 67270,
+   "audio_secs": 1.974
+  },
+  {
+   "id": "r3a074",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Move the second one to line 75.",
+   "text": "Move the second one to line 75.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 75,
+    "about": null
+   },
+   "rounds": 1,
+   "wav": "r3a074-Daniel.wav",
+   "sha256": "afc76e67fc2213ac2f330e49f99c515681c26c49b717fb5d402b4cb15c179394",
+   "bytes": 82942,
+   "audio_secs": 2.464
+  },
+  {
+   "id": "r3a075",
+   "readback": "review3",
+   "voice": "Samantha",
+   "spoken": "OK, but drop the last one.",
+   "text": "OK, but drop the last one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "rounds": 1,
+   "wav": "r3a075-Samantha.wav",
+   "sha256": "5e7ebdec4b1dc9579e6db51bb6234ea6252ba21d2ca6c1ef2c6087ed9b5d4871",
+   "bytes": 69640,
+   "audio_secs": 2.048
+  },
+  {
+   "id": "r3a076",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Scratch that. Add a test for the ACP bridge.",
+   "text": "Scratch that. Add a test for the ACP bridge.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Add a test for the ACP bridge"
+   },
+   "rounds": 1,
+   "wav": "r3a076-Daniel.wav",
+   "sha256": "03680eebc03dbce2d67aee99e434299c96a81928a7408a2b279ba08e9fed8576",
+   "bytes": 92166,
+   "audio_secs": 2.752
+  },
+  {
+   "id": "r3a077",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Scratch that. Rerun the ledger tests only.",
+   "text": "Scratch that. Rerun the ledger tests only.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Rerun the ledger tests only"
+   },
+   "rounds": 1,
+   "wav": "r3a077-Samantha.wav",
+   "sha256": "67813b762f388ddaa69bdc4e7b3eceb052a0e26e9f0dfa9df9a52eac9cf670f8",
+   "bytes": 88152,
+   "audio_secs": 2.627
+  },
+  {
+   "id": "r3a078",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Scratch that. Go with option A.",
+   "text": "Scratch that. Go with option A.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Go with option A"
+   },
+   "rounds": 1,
+   "wav": "r3a078-Daniel.wav",
+   "sha256": "1af22bf680c4e9595e482d2a533327b5046f6d4a97b26e07cd11a05f4469d887",
+   "bytes": 72104,
+   "audio_secs": 2.125
+  },
+  {
+   "id": "r3a079",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Scratch that.",
+   "text": "Scratch that.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "rounds": 1,
+   "wav": "r3a079-Samantha.wav",
+   "sha256": "8676be59df1df6b47b66b839c7f205dc112fc7ba3ddf0f824623036b660762c6",
+   "bytes": 30566,
+   "audio_secs": 0.827
+  },
+  {
+   "id": "r3a080",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Scratch that. The retry loop is fine.",
+   "text": "Scratch that. The retry loop is fine.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "The retry loop is fine"
+   },
+   "rounds": 1,
+   "wav": "r3a080-Daniel.wav",
+   "sha256": "63e3aca4b7fe33e096ef09fce9ad5ec0717debc78623b0f586ee341991a8660f",
+   "bytes": 87336,
+   "audio_secs": 2.601
+  },
+  {
+   "id": "r3a081",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Scratch that.",
+   "text": "Scratch that.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "rounds": 1,
+   "wav": "r3a081-Samantha.wav",
+   "sha256": "8676be59df1df6b47b66b839c7f205dc112fc7ba3ddf0f824623036b660762c6",
+   "bytes": 30566,
+   "audio_secs": 0.827
+  },
+  {
+   "id": "r3a082",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Strike that. Add an FTS5 index.",
+   "text": "Strike that. Add an FTS5 index.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Add an FTS5 index"
+   },
+   "rounds": 1,
+   "wav": "r3a082-Daniel.wav",
+   "sha256": "04e1a826c10f7b6111688531553f7532726cd2bb69b9392aafb81caf70e17217",
+   "bytes": 96252,
+   "audio_secs": 2.88
+  },
+  {
+   "id": "r3a083",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Scratch that, raise it to 1024.",
+   "text": "Scratch that, raise it to 1024.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "raise it to 1024"
+   },
+   "rounds": 1,
+   "wav": "r3a083-Samantha.wav",
+   "sha256": "bbd9592068adb4d69347feb7f2f9fb29a1703d4049e0c7252b75d60c45821d40",
+   "bytes": 92212,
+   "audio_secs": 2.754
+  },
+  {
+   "id": "r3a084",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Drop that one.",
+   "text": "Drop that one.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a084-Daniel.wav",
+   "sha256": "f48521cd7225875aa269f4471eae64f22527bba1cdb6d2610d6aab69f03c8584",
+   "bytes": 34268,
+   "audio_secs": 0.943
+  },
+  {
+   "id": "r3a085",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "It's fine.",
+   "text": "It's fine.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a085-Samantha.wav",
+   "sha256": "9ef37f9d0286d707d4677e5f86c9fd2c70c30b28462071169f6a45aa8a1055e3",
+   "bytes": 25542,
+   "audio_secs": 0.67
+  },
+  {
+   "id": "r3a086",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "It's correct.",
+   "text": "It's correct.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a086-Daniel.wav",
+   "sha256": "429f2b600fe8be8ee550d91d09c294196d2be2c7e9dcc1532dc87bfc562ce293",
+   "bytes": 31318,
+   "audio_secs": 0.851
+  },
+  {
+   "id": "r3a087",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Drop this one.",
+   "text": "Drop this one.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a087-Samantha.wav",
+   "sha256": "bf3fc08a114390ef2998fd195583fb4cb2efd9e2486bb3f323d62f3ec6d82243",
+   "bytes": 35062,
+   "audio_secs": 0.968
+  },
+  {
+   "id": "r3a088",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Change the to a.",
+   "text": "Change the to a.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a088-Daniel.wav",
+   "sha256": "dd96c010575990d3cfd67224eaaa5b0549a2549b3703f4ab2149e2cba4c12b9a",
+   "bytes": 35364,
+   "audio_secs": 0.977
+  },
+  {
+   "id": "r3a089",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "It's right.",
+   "text": "It's right.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "rounds": 2,
+   "wav": "r3a089-Samantha.wav",
+   "sha256": "31a63b2ff0afb4a703d797177b3345da6709fb0e69757638250b1131cb2fbef0",
+   "bytes": 22942,
+   "audio_secs": 0.589
+  },
+  {
+   "id": "r3a090",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Make it shorter.",
+   "text": "Make it shorter.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a090-Daniel.wav",
+   "sha256": "683747eedd7f5c591febaa67d6d6589d2be57baa7edd0bd2818d454b31d3d270",
+   "bytes": 33160,
+   "audio_secs": 0.908
+  },
+  {
+   "id": "r3a091",
+   "readback": "call",
+   "voice": "Samantha",
+   "spoken": "Cancel the build.",
+   "text": "Cancel the build.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a091-Samantha.wav",
+   "sha256": "2eba18d113c3782fee05b8b4811b53b2de3f7ec896e81ee64d7e5b64bd02103a",
+   "bytes": 33438,
+   "audio_secs": 0.917
+  },
+  {
+   "id": "r3a092",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "OK, and add a test.",
+   "text": "OK, and add a test.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a092-Daniel.wav",
+   "sha256": "345eb92e8424882fef5384f0425d3979fcc4f52cd89287a0eaee4ea0d418feb6",
+   "bytes": 58982,
+   "audio_secs": 1.715
+  },
+  {
+   "id": "r3a093",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Yeah.",
+   "text": "Yeah.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a093-Samantha.wav",
+   "sha256": "09b50760b17bbac1938781e3f200c01c42fbba799b3cab2d9d08fe8ce56140c9",
+   "bytes": 18732,
+   "audio_secs": 0.457
+  },
+  {
+   "id": "r3a094",
+   "readback": "review3",
+   "voice": "Daniel",
+   "spoken": "Drop it.",
+   "text": "Drop it.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a094-Daniel.wav",
+   "sha256": "294aa3ed965197651012aba3a43b40701dddc3576d58b329590c41781838aa9c",
+   "bytes": 23866,
+   "audio_secs": 0.618
+  },
+  {
+   "id": "r3a095",
+   "readback": "task",
+   "voice": "Samantha",
+   "spoken": "Change it.",
+   "text": "Change it.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a095-Samantha.wav",
+   "sha256": "272faa798f380abb5e198347fd002cd336367ddfcb6c15098b63b79900916fe6",
+   "bytes": 22982,
+   "audio_secs": 0.59
+  },
+  {
+   "id": "r3a096",
+   "readback": "spec",
+   "voice": "Daniel",
+   "spoken": "Not now.",
+   "text": "Not now.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a096-Daniel.wav",
+   "sha256": "9ef0f1feaee85e4c6dacedfa4b7d2c8ff8301f248fe18b66fb07d372fc4650cd",
+   "bytes": 26850,
+   "audio_secs": 0.711
+  },
+  {
+   "id": "r3a097",
+   "readback": "session",
+   "voice": "Samantha",
+   "spoken": "Spell it.",
+   "text": "Spell it.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a097-Samantha.wav",
+   "sha256": "e6b1d2c6e88d41b651f03cb4c3191687b2939be4bf872932dc03aa94523fa156",
+   "bytes": 22020,
+   "audio_secs": 0.56
+  },
+  {
+   "id": "r3a098",
+   "readback": "task",
+   "voice": "Daniel",
+   "spoken": "Drop the second one.",
+   "text": "Drop the second one.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a098-Daniel.wav",
+   "sha256": "0bf24de56af48c91ebdd461abe17a709881ae6567852e79f1a51cfce607d4fbe",
+   "bytes": 44670,
+   "audio_secs": 1.268
+  },
+  {
+   "id": "r3a099",
+   "readback": "review2",
+   "voice": "Samantha",
+   "spoken": "Drop the fifth one.",
+   "text": "Drop the fifth one.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a099-Samantha.wav",
+   "sha256": "95856a6018bc6ac9f41296279064a2bc57945e84fd5242881afa4721fa0dac45",
+   "bytes": 42492,
+   "audio_secs": 1.2
+  },
+  {
+   "id": "r3a100",
+   "readback": "call",
+   "voice": "Daniel",
+   "spoken": "Not option C, option D.",
+   "text": "Not option C, option D.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a100-Daniel.wav",
+   "sha256": "4e584bf33fa7ac5fc0f4d1e5fa57f61a35841c7a07a487337bfb8b7f565750ac",
+   "bytes": 68090,
+   "audio_secs": 2.0
+  },
+  {
+   "id": "r3a101",
+   "readback": "spec",
+   "voice": "Samantha",
+   "spoken": "Sounds good.",
+   "text": "Sounds good.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "rounds": 1,
+   "wav": "r3a101-Samantha.wav",
+   "sha256": "0f13be3608b425e7ed329c46332a6853f3bf12102f0c737ed311bf38978af4c3",
+   "bytes": 27594,
+   "audio_secs": 0.734
+  }
+ ]
+}

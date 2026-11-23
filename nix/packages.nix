@@ -2242,6 +2242,12 @@
           };
         };
 
+      # The release-channel musl `ah` of the static tarball, built by
+      # `just build-musl-ah` when AH_BUILD_CHANNEL=release
+      # (scripts/build-channel-output.sh). The same derivation as the `ah` in
+      # `ah-portable-release`; `withReleaseChannel` refuses a dirty tree.
+      ah-musl-release = withReleaseChannel (releaseOutputName "ah-musl-release") ah-musl;
+
       # Build ah-rest-server binary from the workspace
       # This is the REST API server for agent-harbor with multi-tenant support
       ah-rest-server-binary = workspaceRustPlatform.buildRustPackage rec {
@@ -3502,6 +3508,7 @@
         # Musl static builds - fully static, no glibc dependency
         agentharborfs-fuse-musl = agentharborfs-fuse-musl;
         ah-musl = ah-musl;
+        inherit ah-musl-release;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
         ah-migrate = ah-migrate-binary;

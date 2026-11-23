@@ -577,6 +577,43 @@ impl<'a> OperationsStore<'a> {
         Ok(())
     }
 
+    /// Extend the claim `owner` holds on a `running` op to `claim_ttl_secs`
+    /// from now (DB time). Returns `false` when `owner` no longer holds it
+    /// (its claim expired and a peer reclaimed it, or the op finished).
+    ///
+    /// An op whose provider call can outlast its initial claim (an AWS create
+    /// that provisions a plain base instance over SSH) has its claim renewed
+    /// by the worker while the call runs, so a peer never reclaims and re-runs
+    /// an op a live worker is still running (Durable-Execution-State-and-HA
+    /// §4), and a dead worker's claim still expires. The operations analogue
+    /// of [`crate::commands::CommandStore::renew_claim`].
+    pub async fn renew_claim(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        claim_ttl_secs: i64,
+    ) -> OpResult<bool> {
+        let now = db_now(self.pool).await?;
+        let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE operations SET claim_deadline = ?, updated_at = ?
+             WHERE operation_id = ? AND claim_owner = ? AND state = 'running'
+            "#,
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&claim_deadline)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(owner)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
     async fn set_terminal(
         &self,
         operation_id: &str,
@@ -757,6 +794,39 @@ mod tests {
 
     fn ident(op_id: &str) -> IdentityTuple {
         IdentityTuple::new("c", "org-1", "org-1:session:0", 1, op_id)
+    }
+
+    /// Only the claim's owner can renew it; a renewed claim is not reclaimed
+    /// when its first deadline passes, and an expired claim that a peer has
+    /// re-claimed can no longer be renewed by its old owner.
+    #[tokio::test]
+    async fn renew_claim_keeps_a_live_owners_claim_and_is_fenced() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        for op_id in ["op-renewed", "op-expired"] {
+            store
+                .enqueue(&EnqueueOp {
+                    identity: ident(op_id),
+                    lease_id: None,
+                    op_type: "create".to_string(),
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        let renewed = store.claim_next("worker-a", 1).await.unwrap().expect("claim");
+        assert!(!store.renew_claim(&renewed.operation_id, "worker-b", 60).await.unwrap());
+        assert!(store.renew_claim(&renewed.operation_id, "worker-a", 60).await.unwrap());
+        let expired = store.claim_next("worker-a", 1).await.unwrap().expect("claim");
+        assert_ne!(expired.operation_id, renewed.operation_id);
+
+        // Past both 1 s deadlines: only the unrenewed op is reclaimed.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        let peer = store.claim_next("worker-b", 60).await.unwrap().expect("reclaimed");
+        assert_eq!(peer.operation_id, expired.operation_id);
+        assert!(store.claim_next("worker-b", 60).await.unwrap().is_none());
+        assert!(!store.renew_claim(&expired.operation_id, "worker-a", 60).await.unwrap());
+        assert!(store.renew_claim(&renewed.operation_id, "worker-a", 60).await.unwrap());
     }
 
     #[tokio::test]

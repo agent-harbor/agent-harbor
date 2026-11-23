@@ -144,6 +144,12 @@ const UNFIT_IPV6_FLAGS: u32 = 0x01 | 0x04 | 0x08 | 0x20 | 0x40;
 /// Parse `/proc/net/if_inet6` (proc_net(5)): per line a 32 hex digit address,
 /// then the interface index, prefix length, scope and flags (each hex) and
 /// the interface name. A line that does not parse is skipped.
+///
+/// Only Linux has the file, so `discover_local_names` only calls this there.
+/// The parser is pure and its tests are worth running on every platform, so it
+/// is compiled for them too — without this gate a macOS build sees a function
+/// with no caller outside `cfg(test)` and `-D warnings` makes that an error.
+#[cfg(any(target_os = "linux", test))]
 fn parse_if_inet6(text: &str) -> Vec<Ipv6Entry> {
     text.lines()
         .filter_map(|line| {

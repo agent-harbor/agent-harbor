@@ -1,7 +1,7 @@
 ---
 title: Voice Backend System
 status: Draft
-last_updated: 2026-11-17
+last_updated: 2026-11-22
 ---
 
 <!-- cspell:words ASR VAD TTS WebRTC PipeWire WASAPI BlackHole Kokoro Parakeet Nemotron sherpa onnx lessac noloop -->
@@ -728,5 +728,5 @@ in Voice-Read-Back.md.
   provider limits block automation.
 - Benchmarks can compare at least one local ASR, one local TTS, one browser text
   chat backend, and fixture backends on Linux.
-- A pre-task audio call can produce a structured task draft and launch the normal
+- A spoken task dictation can produce a structured task draft and launch the normal
   Agent Harbor task path after explicit user confirmation.

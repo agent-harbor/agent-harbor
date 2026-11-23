@@ -41,7 +41,7 @@ identical files. These relations are all a future combined package (G1,
 ~/.local/state/voice-mgr/bpp-g1-combined-package-proposal.md, not approved)
 would replace; none is versioned against a release it would have to keep.
 
-Issue: issues/2026-11-21-the-agent-harbor-and-agent-harbor-cli-packages-own-the-same-usr-bin-files-but-declare-no-conflict.org.
+Issue (resolved, in git history): issues/2026-11-21-the-agent-harbor-and-agent-harbor-cli-packages-own-the-same-usr-bin-files-but-declare-no-conflict.org.
 
 The static cases build real nFPM packages from the configs and read the
 relations back the way each package manager does. With
