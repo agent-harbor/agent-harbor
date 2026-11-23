@@ -23,7 +23,6 @@ import {
   onCleanup,
   runWithOwner,
   untrack,
-  useContext,
   type JSX,
 } from 'solid-js';
 import {
@@ -34,11 +33,8 @@ import {
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
-import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
-import {
-  ActivityFeedOverrideContext,
-  GuiChoiceTriggerOverrideContext,
-} from '../../components/task-details/activity-feed-override';
+import { ActivityFeed } from '../../components/task-details/ActivityFeed';
+import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -81,11 +77,7 @@ import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHe
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
-import {
-  VerbosityMenuButton,
-  isVerbosityKey,
-  nextVerbosity,
-} from '../../components/task-details/VerbosityControl';
+import { isVerbosityKey, nextVerbosity } from '../../components/task-details/VerbosityControl';
 import {
   readVerbositySetting,
   saveVerbositySetting,
@@ -346,11 +338,6 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
-  // Prototype-only (FST-34): a Storybook story may render another feed in the
-  // feed's place, with the same props; the app never sets the context.
-  const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
-  // Likewise (FST-B-25), the GUI choice's verbosity trigger.
-  const VerbosityTrigger = useContext(GuiChoiceTriggerOverrideContext) ?? VerbosityMenuButton;
   // The breadcrumb's layout (TOP-60..TOP-63): `workspace-counts` puts the title
   // before the pie and the priority (and the workspace's counters in its crumb).
   const topBarLayout = useTopBarLayout();
@@ -798,8 +785,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          {/* GUI and its verbosity menu (AFP-AREQ4, the operator 2026-11-21): the
-              glyph beside "GUI" opens the menu; "GUI" itself switches views. */}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
+              "GUI" opens the style menu; "GUI" itself switches views. */}
           <span
             class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
             role="presentation"
@@ -817,7 +804,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             >
               GUI
             </button>
-            <VerbosityTrigger
+            <GuiStyleMenuButton
               level={verbosity()}
               saved={savedVerbosity()}
               onChange={setVerbosity}

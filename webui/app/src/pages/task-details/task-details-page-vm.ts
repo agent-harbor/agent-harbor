@@ -2149,7 +2149,7 @@ export function createTaskDetailsPageVM(
     }
   };
 
-  // SSE-driven modified-file state. The ActivityTimeline component owns the
+  // SSE-driven modified-file state. The ActivityFeed component owns the
   // activity subscription, so the route must not mount a second timeline VM.
   const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,

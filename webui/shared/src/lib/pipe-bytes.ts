@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The bytes on a pipe (Agent-Activity-TUI-PRD "Pipeline Byte Indicators" and
- * "Output Inspection Modal"; feed-styles.md FST-B-22/32/33): THE byte format
+ * "Output Inspection Modal"; activity-feed-gui.md FST-B-22/32/33): THE byte format
  * of the activity feed (`formatBytes`: the inlay counter after a `|`, output
  * sizes, the inspector's header), its tooltip facts, and what a click on a
  * counter shows — text when the bytes decode
