@@ -256,7 +256,16 @@ behaviour
 ("mount/bind so the agent sees the workspace at the original repo path with CoW
 isolation"). Absolute paths, build caches and compiler artifacts therefore stay
 valid. The bind lives only in that command's mount namespace: other processes,
-editors and the host keep seeing the unchanged repository.
+editors and the host keep seeing the unchanged repository. The namespace's tree
+is a recursive _slave_ of the caller's (`MS_REC|MS_SLAVE` on `/`), not a
+private copy of it: the view's own binds never propagate out, while mounts and
+unmounts the host makes after the view started still reach it. A private copy
+would freeze the caller's mount table at the moment the command started and keep
+every host mount it held busy for as long as the command runs, which for an
+agent session can be days. A host unmount of the source dataset the bind covers
+does not take the bind with it: the kernel keeps the bind in place in the view,
+so the running command keeps its branch. (`ah sandbox` keeps a recursively
+private tree; that is the sandbox's own scope decision.)
 
 **What is bound is the dataset, not only the repository.** A ZFS clone copies
 the whole dataset, so the clone's root is bound over the source dataset's mount
