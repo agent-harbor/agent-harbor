@@ -431,13 +431,30 @@ fn admission(
         agent_software: AgentSoftware::Codex,
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture".to_string(),
-        capability_revision: "recovery-r1".to_string(),
-        native_identities: NativeSessionIdentities::default(),
+        capability_revision: protocol_terminal_revision(),
+        native_identities: NativeSessionIdentities {
+            native_session_id: Some(format!("native:{session_id}")),
+            ..NativeSessionIdentities::default()
+        },
         launch_capsule: capsule(&format!("capsule:{session_id}"), payloads),
         start_effect_root_id: format!("start:{session_id}"),
         prerequisite: None,
         last_event_id: None,
     }
+}
+
+/// The revision of a real registry entry whose completion predicate accepts a
+/// protocol terminal proof (the Claude ACP adapter entry): `commit_terminal`
+/// judges a completion proof again against the revision the obligation
+/// recorded (Agent Session Supervision SS-14).
+fn protocol_terminal_revision() -> String {
+    ah_recovery_capability::registry()
+        .classification(
+            AgentSoftware::Claude,
+            ah_recovery_capability::Backend::AcpAdapter,
+        )
+        .expect("the registry classifies the Claude ACP adapter")
+        .revision_id()
 }
 
 fn completion_acceptance(session_id: &str, epoch: u64) -> CompletionAcceptance {
@@ -450,9 +467,9 @@ fn completion_acceptance(session_id: &str, epoch: u64) -> CompletionAcceptance {
             session_identity: format!("native:{session_id}"),
             execution_epoch: epoch,
         },
-        capability_revision: "recovery-r1".to_string(),
+        capability_revision: protocol_terminal_revision(),
         capability_acceptance_id: format!("capability:{session_id}"),
-        accepted_capability_revision: "recovery-r1".to_string(),
+        accepted_capability_revision: protocol_terminal_revision(),
         accepted_proof_id: proof_id,
         capability_accepts_proof: true,
         durable_acceptance_event_id: format!("event:{session_id}"),

@@ -17,9 +17,21 @@
 //! - `shard_split_cutover_fences_old_epoch`
 //! - `lease_expiry_uses_db_time_not_host_clock`
 //! - `weak_idempotency_adapter_uses_deterministic_name`
+//!
+//! and `create_outliving_its_claim_keeps_it` (the worker renews a running
+//! op's claim, so an AWS create on the plain base image, which can run
+//! longer than the claim, is never re-run by a peer; the mock's create
+//! sleeps to model it), and `held_creates_do_not_hold_up_the_queue_and_stay_bounded`
+//! (the production drain runs creates on tasks of their own, at most
+//! `MAX_CONCURRENT_CREATES` at once; the mock holds a create until the test
+//! releases it, to model a create that runs for minutes).
+//!
+//! Mock justification (`allowed_mocks`): `IdempotentMockCloud` stands in for
+//! a cloud provider, which costs money and cannot run in CI; the stores, the
+//! worker and its claims run for real against SQLite.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ah_cli::agent::cloud_vm_session_launcher::{CloudVmSessionLauncher, LeaseIdentity};
 use ah_cli::agent::operations_worker;
@@ -72,6 +84,53 @@ struct IdempotentMockCloud {
     lose_response: Mutex<bool>,
     /// `native_token` advertised by the descriptor.
     native: bool,
+    /// How long `create_vm_with_idempotency` takes, to model a create that
+    /// outlasts its op's claim (an AWS create provisioning a plain base
+    /// instance over SSH).
+    create_delay: Mutex<std::time::Duration>,
+    /// Creates whose VM name starts with `held-` wait on this until the test
+    /// releases them ([`HeldCreates`]).
+    held: HeldCreates,
+}
+
+/// The creates a test holds in the provider call, to model creates that run
+/// for minutes, with how many are in the call now and at most.
+#[derive(Default)]
+struct HeldCreates {
+    /// `true` once the test released them.
+    released: Mutex<bool>,
+    wake: Condvar,
+    /// (in the call now, the most at once).
+    in_flight: Mutex<(usize, usize)>,
+}
+
+impl HeldCreates {
+    fn hold_until_released(&self) {
+        {
+            let mut n = self.in_flight.lock().unwrap();
+            n.0 += 1;
+            n.1 = n.1.max(n.0);
+        }
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.wake.wait(released).unwrap();
+        }
+        drop(released);
+        self.in_flight.lock().unwrap().0 -= 1;
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.lock().unwrap().0
+    }
+
+    fn peak(&self) -> usize {
+        self.in_flight.lock().unwrap().1
+    }
 }
 
 impl IdempotentMockCloud {
@@ -84,6 +143,8 @@ impl IdempotentMockCloud {
             next_id: Mutex::new(1),
             lose_response: Mutex::new(false),
             native,
+            create_delay: Mutex::new(std::time::Duration::ZERO),
+            held: HeldCreates::default(),
         })
     }
 
@@ -97,6 +158,10 @@ impl IdempotentMockCloud {
 
     fn set_lose_response(&self, v: bool) {
         *self.lose_response.lock().unwrap() = v;
+    }
+
+    fn set_create_delay(&self, delay: std::time::Duration) {
+        *self.create_delay.lock().unwrap() = delay;
     }
 }
 
@@ -188,6 +253,12 @@ impl CloudOrchestrator for IdempotentMockCloud {
             // per-launch name) — a retry collides on this key.
             format!("name:{}", opts.name.unwrap_or("unnamed"))
         };
+
+        let delay = *self.create_delay.lock().unwrap();
+        std::thread::sleep(delay);
+        if opts.name.is_some_and(|n| n.starts_with("held-")) {
+            self.held.hold_until_released();
+        }
 
         // Provider idempotency: a repeat with the same key returns the SAME vm.
         if let Some(existing) = self.by_token.lock().unwrap().get(&key).cloned() {
@@ -591,6 +662,257 @@ async fn stale_owner_create_is_provider_noop() {
         "exactly ONE VM exists; the provider token made the second create a no-op"
     );
     assert_eq!(mock.created_count(), 1, "no second provision happened");
+}
+
+/// A create that runs longer than its op's claim keeps the claim: the worker
+/// renews it while the create runs, so a second replica polling the queue
+/// throughout never reclaims and re-runs the op, and the op ends `succeeded`
+/// under the first worker with one VM. Without the renewal the peer takes
+/// the op once the first deadline passes (the claim is 3 s, the create 7 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_outliving_its_claim_keeps_it() {
+    let (_db, pool) = fresh_pool().await;
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let mock = IdempotentMockCloud::new("aws-ec2", true);
+    mock.set_create_delay(std::time::Duration::from_secs(7));
+    let mut orchs: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+
+    let lease_id = "lease-long-create";
+    store
+        .intend(&ah_local_db::IntendParams {
+            lease_id: lease_id.to_string(),
+            org_id: "tenant-1".to_string(),
+            team_id: None,
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: ah_local_db::LeaseKind::SessionInstance,
+            session_id: Some("long-create-vm".to_string()),
+            session_group_id: None,
+            shard_id: None,
+            region: None,
+            attributes: None,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let op_id = "op-long-create";
+    ops.enqueue(&EnqueueOp {
+        identity: tuple("org-1:session:0", 1, op_id),
+        lease_id: Some(lease_id.to_string()),
+        op_type: "create".to_string(),
+        payload: None,
+    })
+    .await
+    .unwrap();
+
+    let worker = {
+        let pool = pool.clone();
+        let orchs = orchs.clone();
+        tokio::spawn(async move {
+            operations_worker::drain_once_with_claim_ttl(&pool, &orchs, "node-a", "deploy-test", 3)
+                .await
+        })
+    };
+    // The second replica polls for the whole create, well past the 3 s claim.
+    let mut polls = 0;
+    while !worker.is_finished() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Some(stolen) = ops.claim_next("node-b", 3).await.unwrap() {
+            panic!(
+                "a peer re-claimed {} while node-a was still running it (poll {polls})",
+                stolen.operation_id
+            );
+        }
+        polls += 1;
+    }
+    assert_eq!(worker.await.unwrap(), 1, "node-a processed the op");
+    assert!(
+        polls >= 20,
+        "the peer polled through the create ({polls} polls)"
+    );
+    assert_eq!(ops.state_of(op_id).await.unwrap(), Some(OpState::Succeeded));
+    assert_eq!(mock.created_count(), 1, "exactly one provider create");
+}
+
+/// Wait (up to 20 s) until `done` holds.
+async fn wait_until<F, Fut>(what: &str, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done().await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting until {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Durable-Execution-State-and-HA §5 step 2 (amended 2026-11-22): the
+/// production drain (`drain_once_concurrent`) runs each create on a task of
+/// its own, so creates that run for minutes do not hold up the operations
+/// queued behind them, and it runs at most `MAX_CONCURRENT_CREATES` at once.
+///
+/// One more create than the bound is queued, then a delete. One pass starts
+/// the bound's worth of creates (held in the provider call), leaves the last
+/// create queued and unclaimed, runs the delete to its end, and returns while
+/// the creates are still held. Once released, every create succeeds over the
+/// next passes, and no more than the bound were ever in the call at once.
+/// With the sequential pass the first held create blocks the pass, and the
+/// delete, until the test's timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_creates_do_not_hold_up_the_queue_and_stay_bounded() {
+    let (_db, pool) = fresh_pool().await;
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let mock = IdempotentMockCloud::new("aws-ec2", true);
+    let mut orchs: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    let bound = operations_worker::MAX_CONCURRENT_CREATES;
+    assert!(bound >= 1);
+    // Release the held creates however the test ends, so a failing assertion
+    // fails the test at once instead of leaving blocking threads that keep
+    // the runtime from shutting down.
+    struct ReleaseOnDrop(Arc<IdempotentMockCloud>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.held.release();
+        }
+    }
+    let _release = ReleaseOnDrop(mock.clone());
+
+    let intend = |lease_id: String, session: String| {
+        let store = &store;
+        async move {
+            store
+                .intend(&ah_local_db::IntendParams {
+                    lease_id,
+                    org_id: "tenant-1".to_string(),
+                    team_id: None,
+                    orchestrator: "aws-ec2".to_string(),
+                    lease_kind: ah_local_db::LeaseKind::SessionInstance,
+                    session_id: Some(session),
+                    session_group_id: None,
+                    shard_id: None,
+                    region: None,
+                    attributes: None,
+                    expires_at: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let create_ops: Vec<String> = (0..=bound).map(|i| format!("op-held-{i}")).collect();
+    for (i, op_id) in create_ops.iter().enumerate() {
+        intend(format!("lease-held-{i}"), format!("held-vm-{i}")).await;
+        ops.enqueue(&EnqueueOp {
+            identity: tuple("org-1:session:0", 1, op_id),
+            lease_id: Some(format!("lease-held-{i}")),
+            op_type: "create".to_string(),
+            payload: None,
+        })
+        .await
+        .unwrap();
+    }
+    // A session ending before its instance was recorded: its delete has
+    // nothing to call on the substrate and succeeds at once.
+    intend("lease-ending".to_string(), "ending-vm".to_string()).await;
+    ops.enqueue(&EnqueueOp {
+        identity: tuple("org-1:session:0", 1, "op-delete"),
+        lease_id: Some("lease-ending".to_string()),
+        op_type: "delete".to_string(),
+        payload: None,
+    })
+    .await
+    .unwrap();
+
+    let slots = operations_worker::CreateSlots::default();
+    let processed = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        operations_worker::drain_once_concurrent(
+            &pool,
+            &orchs,
+            "node-a",
+            "deploy-test",
+            None,
+            &slots,
+        ),
+    )
+    .await
+    .expect("the pass returns while its creates are still held");
+    assert_eq!(processed, bound + 1, "the bound's creates and the delete");
+    assert_eq!(
+        ops.state_of("op-delete").await.unwrap(),
+        Some(OpState::Succeeded),
+        "the delete queued behind the held creates ran"
+    );
+    wait_until("the bound's creates are in the provider call", || {
+        let mock = mock.clone();
+        async move { mock.held.in_flight() == bound }
+    })
+    .await;
+    assert_eq!(slots.available(), 0, "every slot is taken");
+    let mut queued = Vec::new();
+    for op_id in &create_ops {
+        match ops.state_of(op_id).await.unwrap() {
+            Some(OpState::Running) => {}
+            Some(OpState::Queued) => queued.push(op_id.clone()),
+            other => panic!("{op_id}: {other:?}"),
+        }
+    }
+    assert_eq!(queued.len(), 1, "one create waits, unclaimed: {queued:?}");
+
+    // A pass while every slot is taken claims nothing: the waiting create is
+    // left in the queue.
+    let processed = operations_worker::drain_once_concurrent(
+        &pool,
+        &orchs,
+        "node-a",
+        "deploy-test",
+        None,
+        &slots,
+    )
+    .await;
+    assert_eq!(processed, 0);
+    assert_eq!(
+        ops.state_of(&queued[0]).await.unwrap(),
+        Some(OpState::Queued)
+    );
+    assert_eq!(mock.held.peak(), bound, "never more than the bound at once");
+
+    mock.held.release();
+    wait_until("every create succeeded", || {
+        let (pool, orchs, slots, create_ops) = (&pool, &orchs, &slots, &create_ops);
+        async move {
+            operations_worker::drain_once_concurrent(
+                pool,
+                orchs,
+                "node-a",
+                "deploy-test",
+                None,
+                slots,
+            )
+            .await;
+            let ops = OperationsStore::new(pool);
+            for op_id in create_ops {
+                if ops.state_of(op_id).await.unwrap() != Some(OpState::Succeeded) {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+    .await;
+    assert_eq!(mock.created_count(), (bound + 1) as u64);
+    assert!(mock.held.peak() <= bound, "peak {}", mock.held.peak());
+    wait_until("every slot is free again", || {
+        let slots = slots.clone();
+        async move { slots.available() == bound }
+    })
+    .await;
 }
 
 /// A provider create succeeds but the HTTP response is lost; the op goes

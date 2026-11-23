@@ -51,6 +51,9 @@ mod effect_namespaces;
 #[path = "support/effect_namespace_upgrade.rs"]
 mod effect_namespace_upgrade;
 
+#[path = "support/m3_instruction_delivery_and_races.rs"]
+mod m3_instruction_delivery_and_races;
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +749,48 @@ async fn pin_start_payloads(
         .map_err(Into::into)
 }
 
+/// The revision of a real registry entry whose completion predicate accepts a
+/// protocol terminal proof (the Claude ACP adapter entry). `commit_terminal`
+/// judges a completion proof again against the revision the obligation
+/// recorded (Agent Session Supervision SS-14), so a revision the registry
+/// does not hold would accept no proof.
+fn protocol_terminal_revision() -> String {
+    ah_recovery_capability::registry()
+        .classification(
+            AgentSoftware::Claude,
+            ah_recovery_capability::Backend::AcpAdapter,
+        )
+        .expect("the registry classifies the Claude ACP adapter")
+        .revision_id()
+}
+
+/// The generation's crash instruction, as the §5 decision selects it, for a
+/// recovery attempt that carries one (SS-12).
+fn crash_instruction(
+    session_id: &str,
+    generation: u64,
+    capture: Option<&str>,
+) -> ah_domain_types::session_supervision::RecoveryInstruction {
+    use ah_domain_types::session_supervision::{
+        CrashEvidence, RecoveryEvidence, RecoveryEvidenceRecord, RecoveryInstruction,
+        RecoveryInstructionIdentity, RestartCaptureSummary,
+    };
+    RecoveryInstruction::new(
+        RecoveryInstructionIdentity {
+            session_id: session_id.to_string(),
+            recovery_generation: generation,
+        },
+        RecoveryEvidence::new(RecoveryEvidenceRecord::Crash {
+            crash: CrashEvidence::AbnormalExit { code: 3 },
+        })
+        .expect("crash evidence"),
+        capture.map(|text| {
+            RestartCaptureSummary::new(format!("capture:{session_id}"), text).expect("summary")
+        }),
+    )
+    .expect("a crash instruction")
+}
+
 fn digest(hex: char) -> String {
     format!("sha256:{}", hex.to_string().repeat(64))
 }
@@ -763,7 +808,7 @@ fn admission(session_id: &str, state: SessionObligationState) -> NewSessionOblig
         agent_software: ah_domain_types::AgentSoftware::Codex,
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture-1".to_string(),
-        capability_revision: "recovery-r1".to_string(),
+        capability_revision: protocol_terminal_revision(),
         native_identities: NativeSessionIdentities {
             native_session_id: Some(format!("native:{session_id}")),
             ..Default::default()
@@ -815,9 +860,9 @@ fn completion_acceptance_with_proof(
         ah_session_id: session_id.to_string(),
         accepted_execution_epoch: epoch,
         proof,
-        capability_revision: "recovery-r1".to_string(),
+        capability_revision: protocol_terminal_revision(),
         capability_acceptance_id: format!("capability-acceptance:{session_id}"),
-        accepted_capability_revision: "recovery-r1".to_string(),
+        accepted_capability_revision: protocol_terminal_revision(),
         accepted_proof_id: proof_id,
         capability_accepts_proof: true,
         durable_acceptance_event_id: format!("event:{session_id}:terminal"),
@@ -3537,7 +3582,7 @@ async fn test_session_supervision_claim_compare_and_swap() -> Result<()> {
                     &authority,
                     RecoveryCause::AgentCrash,
                     &unique("winning-attempt"),
-                    Some("instruction:winning"),
+                    Some(&crash_instruction(&session_id, authority.recovery_attempt, None)),
                 )
                 .await?;
             assert_eq!(attempt.execution_epoch, authority.execution_epoch);

@@ -4556,16 +4556,20 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     }
 
     // No envelope: the relaunch is exactly what it always was, except that
-    // no session inherits the daemon's own telemetry variables.
+    // no session inherits the daemon's own telemetry variables, and the
+    // launcher inherits no brokered-connector list from this process: on
+    // every relaunch, as on the first launch, only the server names the
+    // connectors it brokers (Department-SaaS-Connectors.md M7d, "A task the
+    // REST server launches").
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
     assert_eq!(
         inputs.extra_cli_args,
         resumed_agent_cli_args(&config).unwrap()
     );
-    assert_eq!(
-        inputs.env_remove,
-        ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
-    );
+    let mut expected_remove: Vec<String> =
+        ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
+    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
 

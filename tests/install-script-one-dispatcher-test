@@ -18,6 +18,8 @@
 #      accepts;
 #   4. the dropped aliases (--full, --cli-only, --fs-only, --skip-verify,
 #      --no-color) are refused with exit status 2 before any change.
+#   5. --variant is retired (BPP-M2p): agent-harbor is accepted and changes
+#      nothing; any other value, and a bare --variant, exit 2 before any change.
 # Checks 1 to 3 need no faked host: --help exits before any detection. Check 4
 # runs on a faked Ubuntu (tests/lib/install-script-harness.sh, whose header
 # justifies each fake) so that a dropped alias that was accepted would be seen
@@ -143,12 +145,52 @@ dropped_alias_check() { # dropped_alias_check ALIAS HINT
   expect_rc "dropped ${alias} before --help" 2
   expect_lacks "dropped ${alias}: usage" "$dev_help" "$alias"
 }
-dropped_alias_check --full "use --variant agent-harbor"
-dropped_alias_check --cli-only "use --variant agent-harbor-cli"
-dropped_alias_check --fs-only "use --variant agent-harbor-fs"
+dropped_alias_check --full "the installer always installs agent-harbor"
+dropped_alias_check --cli-only "the CLI is part of agent-harbor"
+dropped_alias_check --fs-only "apt install agent-harbor-fs"
 dropped_alias_check --skip-verify "the installer always verifies what it installs"
 dropped_alias_check --no-color "set NO_COLOR=true"
 # The environment alias of --skip-verify went with it.
 expect_lacks "dropped SKIP_VERIFY: usage" "$dev_help" "SKIP_VERIFY"
+
+# --- 5. --variant is retired (BPP-M2p) -------------------------------------------
+# Agent Harbor is one package (operator decision 2026-11-21; specs/Packaging.md
+# § Installation Method Selection): --variant agent-harbor and
+# PACKAGE_VARIANT=agent-harbor change nothing; any other value, and a bare
+# --variant, exit 2 before any change. --help no longer lists the option.
+retired_variant_check() { # retired_variant_check WHAT HINT ARGS...
+  local what="$1" hint="$2" how
+  shift 2
+  for how in "stdin:dash" "stdin:bash"; do
+    ish_run "$bin" "$osr" "$how" "$bundle" "$@" --yes
+    expect_rc "${what} (${how})" 2
+    expect_contains "${what} (${how})" "$out" "is no longer supported: Agent Harbor is one package, agent-harbor, which this script installs"
+    expect_contains "${what} (${how})" "$out" "$hint"
+    expect_contains "${what} (${how})" "$out" "Nothing was installed."
+    expect_no_changes "${what} (${how})"
+  done
+}
+retired_variant_check "--variant agent-harbor-cli" "--variant agent-harbor-cli" --variant agent-harbor-cli
+retired_variant_check "--variant agent-harbor-fs" "install agent-harbor-fs with the package manager for filesystem mounts only" --variant agent-harbor-fs
+retired_variant_check "--variant x" "--variant x" --variant x
+ISH_ENV=(PACKAGE_VARIANT=agent-harbor-cli)
+retired_variant_check "PACKAGE_VARIANT=agent-harbor-cli" "PACKAGE_VARIANT=agent-harbor-cli"
+ISH_ENV=()
+for how in "stdin:dash" "stdin:bash"; do
+  ish_run "$bin" "$osr" "$how" "$bundle" --yes --variant
+  expect_rc "bare --variant (${how})" 2
+  expect_contains "bare --variant (${how})" "$out" "Nothing was installed."
+  expect_no_changes "bare --variant (${how})"
+done
+# The accepted value changes nothing: the same plan as without it.
+ish_run "$bin" "$osr" "stdin:dash" "$bundle" --dry-run --variant agent-harbor
+expect_rc "--variant agent-harbor" 0
+expect_contains "--variant agent-harbor" "$out" "agent-harbor tmux"
+ISH_ENV=(PACKAGE_VARIANT=agent-harbor)
+ish_run "$bin" "$osr" "stdin:dash" "$bundle" --dry-run
+expect_rc "PACKAGE_VARIANT=agent-harbor" 0
+ISH_ENV=()
+expect_lacks "--variant: usage" "$dev_help" "--variant"
+expect_lacks "PACKAGE_VARIANT: usage" "$dev_help" "PACKAGE_VARIANT"
 
 ish_finish install-script-one-dispatcher "the bundle's dispatcher, usage and options are install/install.sh's own"

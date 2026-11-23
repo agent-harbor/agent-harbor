@@ -6,7 +6,7 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 
 ### Operations
 
-- snapshot.create — create a new snapshot (optional name)
+- snapshot.create — create a new snapshot (optional name; optional `branch_id`, which defaults to the caller's own branch: under interpose the branch the calling process is bound to, otherwise the default branch)
 - snapshot.list — list existing snapshots
 - branch.create — create a writable branch from a snapshot (optional name)
 - branch.list — list existing branches
@@ -113,6 +113,46 @@ Adapters and clients MUST validate messages against these schemas. Messages are 
   - FUSE: set strict permissions on `.agentharborfs` (e.g. root:root, 0700) or validate UID/GID at the adapter.
   - FSKit: control file permissions restrict access to the owning user; xattr operations go through the VFS permission model.
 - Validate string sizes and enforce reasonable limits on names and counts.
+
+#### Interpose daemon: connections from bound processes
+
+Under interpose every file operation of a session goes to the daemon's
+socket, so a session reaches the daemon's control requests as well. The
+daemon therefore confines a connection from a process bound to a branch (a
+**bound** connection) itself:
+
+- **Who the caller is.** On Linux and macOS the daemon takes the client's
+  pid from the kernel (`SO_PEERCRED`, `LOCAL_PEERPID`) and its parent from
+  the kernel as well (`/proc/<pid>/stat`, `proc_pidinfo`), never from the
+  handshake, and refuses a connection whose peer the kernel does not name.
+  A process inherits its parent's binding through that parent. A
+  remote-mode daemon (SSH stream-forward) keeps the handshake's values,
+  because its socket peer is the forwarder.
+- **Scope.** A bound connection's scope is its branch plus every branch and
+  snapshot created on a connection whose scope lay within it. Scope follows
+  who created an object: a branch the operator makes from one of the
+  session's snapshots on an unbound connection is not in it.
+- **Refused on a bound connection**, with `code = 1` (`EPERM`) and an error
+  that begins with the name:
+
+  | Error name                | Refused requests                                                                                                                                                                                                                                                                                                   |
+  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `bound_connection_rebind` | `branch.bind` to a branch outside the scope, or of a process that is not the caller or its descendant (by the kernel's parent links); every `branch.unbind`                                                                                                                                                        |
+  | `outside_branch_scope`    | `snapshot.create`, `snapshot.export` or `snapshot.info` naming a branch or snapshot outside the scope, an id the daemon does not hold included (the same answer, so the error reveals nothing); `branch.create` from such a snapshot, or with an empty `from` (a blank branch reads the lower layer, the baseline) |
+  | `branch_policy_inherited` | `branch.create` naming a `path_policy` or `workspace_prefix`; the new branch takes the caller's branch's                                                                                                                                                                                                           |
+
+- `snapshot.list` and `branch.list` answer a bound connection with what is
+  in its scope only. Unbound connections (launchers on the host) are not
+  restricted by this subsection.
+
+Status: implemented 2026-11-23 for the four daemon security defects of
+`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`
+(the operator, Zahary Karadjov, 2026-11-23: fix them first). The rest of the
+bound-channel rule (a scoped endpoint per hosted session, `own_branch_immutable`,
+`daemon_scope_refused`, `branch.delete`) is WA3b's A2, awaiting the operator's
+approval. On Windows the interpose daemon still takes the handshake pid for
+these decisions; the kernel-attested pid there (`GetNamedPipeClientProcessId`)
+is WA3d.
 
 ### Versioning
 

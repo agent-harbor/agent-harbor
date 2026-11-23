@@ -878,6 +878,12 @@ fn union_rows<'a>(
 pub(crate) fn dialed_address(entry: &EnrollmentEntry) -> String {
     let raw = entry.fleet_url.as_deref().unwrap_or(&entry.remote_server);
     match url::Url::parse(raw) {
+        // A URL with no host (`user:pw@hub:443` parses as scheme `user` with
+        // the path `pw@hub:443`) cannot have its userinfo removed, so it is
+        // treated like an unparseable one below.
+        Ok(parsed) if parsed.host_str().is_none() => {
+            raw.rsplit('@').next().unwrap_or_default().to_string()
+        }
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
@@ -1996,6 +2002,9 @@ mod tests {
         assert_eq!(super::dialed_address(&entry), "https://hub.example:4433");
         entry.fleet_url = Some("not a url with user:pw@host:1".to_string());
         assert!(!super::dialed_address(&entry).contains("pw"));
+        // Parses, as scheme `user` with the path `pw@hub.example:4433`.
+        entry.fleet_url = Some("user:pw@hub.example:4433".to_string());
+        assert_eq!(super::dialed_address(&entry), "hub.example:4433");
     }
 
     /// `--bootstrap-token-file` is read trimmed, and an empty file is refused

@@ -93,7 +93,6 @@ nothing is installed: the script prints how to enable the NixOS module of
 https://github.com/agent-harbor/nixpkgs.
 
 Options:
-  --variant NAME      Package variant: agent-harbor (default), agent-harbor-cli, agent-harbor-fs
   --version VERSION   macOS only: the version of the DMG to install (default: latest).
                       Linux installs the repository's current version; any value
                       but latest stops with exit status 2
@@ -106,7 +105,6 @@ Options:
 
 Environment Variables:
   VERSION             The same as --version (macOS only; default: latest)
-  PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          true: the same as --yes
   DRY_RUN             true: the same as --dry-run
   VERBOSE             true: the same as --verbose
@@ -122,8 +120,8 @@ Examples:
   # Show what would be done, change nothing
   curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
-  # FUSE filesystem only, no prompts (CI/automation)
-  curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-fs --yes
+  # No prompts (CI/automation)
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --yes
 
 EOF
 }
@@ -141,13 +139,10 @@ parse_args() {
       RETIRED_OPTION="$1"
       shift
       ;;
+    # Retired (BPP-M2p): agent-harbor is accepted and changes nothing.
     --variant)
-      if [[ -n "${2:-}" ]]; then
-        PACKAGE_VARIANT="$2"
-        shift 2
-      else
-        die "--variant requires an argument"
-      fi
+      refuse_retired_variant "--variant" "${2:-}"
+      shift 2
       ;;
     --version)
       if [[ -n "${2:-}" ]]; then
@@ -194,9 +189,9 @@ parse_args() {
 refuse_dropped_option() {
   local instead
   case "$1" in
-  --full) instead="use --variant agent-harbor" ;;
-  --cli-only) instead="use --variant agent-harbor-cli" ;;
-  --fs-only) instead="use --variant agent-harbor-fs" ;;
+  --full) instead="the installer always installs agent-harbor" ;;
+  --cli-only) instead="the CLI is part of agent-harbor, which the installer installs" ;;
+  --fs-only) instead="for filesystem mounts only, apt install agent-harbor-fs (or the host's package manager)" ;;
   --skip-verify) instead="the installer always verifies what it installs" ;;
   --no-color) instead="set NO_COLOR=true" ;;
   *) return 0 ;;
@@ -205,12 +200,20 @@ refuse_dropped_option() {
   exit 2
 }
 
-# Stop on a variant the repositories do not publish.
-require_known_variant() {
-  case " ${PACKAGE_VARIANTS} " in
-  *" ${PACKAGE_VARIANT} "*) return 0 ;;
-  esac
-  die "Unknown package variant: ${PACKAGE_VARIANT} (one of: ${PACKAGE_VARIANTS})"
+# refuse_retired_variant SPELLING VALUE: --variant (and PACKAGE_VARIANT) were
+# retired when Agent Harbor became one package (operator decision 2026-11-21,
+# Zahary Karadjov; specs/Packaging.md § Installation Method Selection).
+# agent-harbor is accepted and changes nothing; any other value, or none,
+# stops with exit status 2 before any change. SPELLING is how the user gave
+# it: "--variant" or "PACKAGE_VARIANT=".
+refuse_retired_variant() {
+  local spelling="$1" value="$2" given extra=""
+  [[ "$value" == "agent-harbor" ]] && return 0
+  if [[ "$spelling" == "--variant" ]]; then given="--variant${value:+ ${value}}"; else given="${spelling}${value}"; fi
+  [[ "$value" == "agent-harbor-fs" ]] &&
+    extra=" To use the filesystem alone, install agent-harbor-fs with the package manager for filesystem mounts only."
+  error "${given} is no longer supported: Agent Harbor is one package, agent-harbor, which this script installs.${extra} Nothing was installed."
+  exit 2
 }
 
 # ============================================================================
@@ -258,7 +261,7 @@ main() {
   parse_args "$@"
   read_install_mode
   setup_colors
-  require_known_variant
+  [[ -z "${PACKAGE_VARIANT:-}" ]] || refuse_retired_variant "PACKAGE_VARIANT=" "$PACKAGE_VARIANT"
 
   # An Intel Mac has nothing to install: stop before the banner, the prompts
   # and any download. The backends also refuse it, but they run under `if`
@@ -281,7 +284,7 @@ main() {
   # Not x86_64: no repository carries this machine's packages.
   require_supported_linux_arch
 
-  # An installed variant is offered the upgrade, or left as it is.
+  # An installed agent-harbor is offered the upgrade, or left as it is.
   check_existing_installation || return 0
 
   print_banner
@@ -295,7 +298,7 @@ main() {
   local confirm_status="yes" dry_run_status=""
   [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
   [[ "$DRY_RUN" == "true" ]] && dry_run_status=" | Dry run"
-  info "Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: ${confirm_status}${dry_run_status}"
+  info "Version: $VERSION | Package: $PACKAGE | Confirm: ${confirm_status}${dry_run_status}"
 
   if ! run_native_install_internal; then
     die "Native installation failed"
@@ -309,7 +312,7 @@ main() {
 }
 
 # print_completion_message FAMILY: what to do next. On Linux, the agent-harbor
-# and agent-harbor-cli packages install the snapshot daemon as a service whose
+# package installs the snapshot daemon as a service whose
 # socket admits the agent-harbor group, which the package creates empty; the
 # steps are the ones the package's postinstall prints
 # (packaging/nfpm/scripts/postinstall.sh). The step follows the init system
@@ -321,12 +324,8 @@ main() {
 print_completion_message() {
   local family="$1" n=1
   info ""
-  if [[ "$PACKAGE_VARIANT" == "agent-harbor-fs" ]]; then
-    info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'agentharborfs-fuse --help' for its options."
-    return 0
-  fi
   if [[ "$family" == "darwin" ]]; then
-    info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'ah --help' to get started."
+    info "Agent Harbor installed. Run 'ah --help' to get started."
     return 0
   fi
   printf '%s\n' \

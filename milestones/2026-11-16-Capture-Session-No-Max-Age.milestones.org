@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :manager: @proxy-age-mgr
-  :next_steps: CSA2 landed on agents (74012f8071, reviewed). The manager does CSA3: a release containing it, the dotfiles pin bump with the agent-upgrades manager, the proxy restart on macbook-2012 and the relaunch pass for old relays.
-  :last_updated: 2026-11-16
-  :current_milestone: CSA3
-  :executive_summary: The operator decided on 2026-11-14 that a remote-proxy capture session has no maximum age by default ("the idle limit plus the automatic session renegotiation on the side of the client is enough of a resource protection"). The spec says so (agents 9e3e7b22c3). Until CSA2 (agents 74012f8071) the code expired every session seven days after it was issued (CaptureSessionLimits::DEFAULT_MAX_AGE), which on 2026-11-14 to 2026-11-16 stranded 16 sessions on arch, nixos-ci-bare-001, nixos-ci-bare-003 and home-pc whose relays (v0.6.16) predate the relay's own renegotiation (LRC-AREQ5). This plan makes the age limit opt-in (CSA2, done) and ships it (CSA3).
+  :next_steps: None; all milestones are complete. The proxy on macbook-2012 has run without an age limit since 2026-11-19 23:45 EET, with no capture-session expiries in the following 24 hours.
+  :last_updated: 2026-11-20
+  :current_milestone: none (complete)
+  :executive_summary: The operator decided on 2026-11-14 that a remote-proxy capture session has no maximum age by default ("the idle limit plus the automatic session renegotiation on the side of the client is enough of a resource protection"). The spec says so (agents 9e3e7b22c3). Until CSA2 (agents 74012f8071) the code expired every session seven days after it was issued (CaptureSessionLimits::DEFAULT_MAX_AGE), which on 2026-11-14 to 2026-11-16 stranded 16 sessions on arch, nixos-ci-bare-001, nixos-ci-bare-003 and home-pc whose relays (v0.6.16) predate the relay's own renegotiation (LRC-AREQ5). This plan makes the age limit opt-in (CSA2) and ships it (CSA3); both are done.
   :END:
 
 * Introduction
@@ -155,22 +155,38 @@
 
 ** CSA3: Release, pin and the proxy restart
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CSA2
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] A release containing CSA2; the dotfiles =agent-harbor= pin bumped to it (with the
+    - [X] A release containing CSA2; the dotfiles =agent-harbor= pin bumped to it (with the
       =agent-upgrades= manager, who owns pin bumps).
-    - [ ] =home-switch= on macbook-2012 restarts =agent-harbor-llm-proxy= on the new build;
+    - [X] =home-switch= on macbook-2012 restarts =agent-harbor-llm-proxy= on the new build;
       its unit passes no =--capture-session-max-age=
       (=modules/home-manager/services/agent-harbor-llm-proxy.nix=).
-    - [ ] A relaunch pass for sessions the restart leaves failing (old v0.6.16 relays).
+    - [X] A relaunch pass for sessions the restart leaves failing (old v0.6.16 relays).
 
 *** Verification
     - test_name: live proxy reports no age limit
       file: macbook-2012 journal and process command line
       description: the running =llm-api-proxy serve-remote= carries no =--capture-session-max-age=; =/status= reports the new version; over the following 24 hours the journal shows no =remote_proxy_capture_session_expired= for a session whose relay was used within its idle TTL.
-      status: pending
+      status: passed
       allowed_mocks: none
+
+*** Outcome (2026-11-20)
+    - CSA2 shipped in re-cut fleet pin 23 (infra #2368, fce6f83b74, merged 2026-11-18). The proxy moved
+      to its system service on macbook-2012 with infra #2352 (LP3, merged 2026-11-18). agent-upgrades
+      later hand-deployed pin 24 (d46e96568b) on the same host.
+    - The proxy restarted on the new build at 2026-11-19 23:45 EET. It restarted again at 2026-11-20
+      19:20 EET. Neither command line carries =--capture-session-max-age=.
+    - From 2026-11-19 23:45 to 2026-11-20 23:47 EET the =agent-harbor-llm-proxy= journal has 0
+      =remote_proxy_capture_session_expired= refusals and 183 =account_selected= events. All the
+      expiries in the days before came from the old process.
+    - Relaunch pass: on 2026-11-20 every tmux window on m4, arch, home-pc, nixos-ci-bare-001..003,
+      m3, m1-mini, m1 and xps-nixos was scanned. No session was stuck on an expired capture session.
+      The only matches were windows quoting the error text. A tmux crash on 2026-11-19 had already
+      restarted the fleet's sessions.
+    - Deviation: =/status= requires proxy authorization, so the version was checked from the running
+      binary's store path and the deployed pin, not from =/status=.

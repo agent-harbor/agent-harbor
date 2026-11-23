@@ -3060,6 +3060,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-process-output",
  "ah-recorder",
+ "ah-recovery-capability",
  "ah-rest-api-contract",
  "ah-vault",
  "ah-vault-crypto",
@@ -3998,6 +3999,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4017,6 +4019,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "url",
 ]

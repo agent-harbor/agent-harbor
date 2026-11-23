@@ -14,8 +14,20 @@ use std::fmt;
 
 use crate::AgentSoftware;
 
+mod authorization;
+mod recovery_attempt;
 mod recovery_evidence;
 mod recovery_instruction;
+
+pub use authorization::{
+    AgentRequestCapability, ApprovalRule, AuthorityDimension, AuthorizationDecision,
+    AuthorizationOutcome, AuthorizationRefusal, ContinuationApprovalPolicy,
+    ContinuationAuthorizationRequest, ProfileAuthority, RequestAuthority, authorize_continuation,
+};
+pub use recovery_attempt::{
+    DeliveryHistorySource, DeliveryTransitionError, InstructionDeliveryEvidence,
+    InstructionDeliveryState, RecoveryAttemptState,
+};
 
 pub use recovery_evidence::{
     AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,

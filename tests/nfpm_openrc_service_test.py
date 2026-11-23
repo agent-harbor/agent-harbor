@@ -15,7 +15,7 @@ configs, expanded the way scripts/build-lightweight-packages.sh expands them
 (the helpers are tests/nfpm_oq_conflict_test.py's), and read each archive
 back:
 
-- the agent-harbor and agent-harbor-cli .apk carry
+- the agent-harbor .apk carries
   /etc/init.d/ah-fs-snapshots-daemon, mode 0755, starting with the
   openrc-run shebang and byte-equal to packaging/openrc/ah-fs-snapshots-daemon;
 - their .deb, .rpm and Arch packages do not, and still carry the systemd
@@ -62,7 +62,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nfpm_oq_conflict_test import ROOT, build, expand, run, stage  # noqa: E402
 
-DAEMON_CONFIGS = ("agent-harbor", "agent-harbor-cli")
+DAEMON_CONFIGS = ("agent-harbor",)
 OTHER_PACKAGERS = ("archlinux", "deb", "rpm")
 INIT_SCRIPT = ROOT / "packaging/openrc/ah-fs-snapshots-daemon"
 INIT_DST = "etc/init.d/ah-fs-snapshots-daemon"
