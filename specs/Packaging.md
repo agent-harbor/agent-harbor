@@ -286,7 +286,8 @@ in Notification Center.
 ### PKG-AREQ8: A fleet Mac's deploy installs the full end-user app, activates every part of it, and checks it `[status:approved]`
 
 Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades); items 5
-to 12 added 2026-11-23 by Zahary Karadjov (relayed by voice-mgr). ☐ Not
+to 12 added 2026-11-23 by Zahary Karadjov (relayed by voice-mgr); item 2's
+FSKit enablement corrected 2026-11-23 by Zahary Karadjov (P8-2). ☐ Not
 implemented; planned as BPP-M4 in
 [the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
 
@@ -315,7 +316,14 @@ and requires:
    - Launch Services registration of the installed app;
    - registration and enablement of the FSKit extension, as
      `just deploy-fskit-extension` does it: `lsregister`, a restart of
-     `fskitd`, and enabling the extension with `pluginkit`;
+     `fskitd`, and enabling the extension with `ah system enable-extensions`,
+     which writes the per-user enabled-modules setting
+     (`~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist`)
+     and reloads `fskit_agent`; the enablement is then checked with
+     `pluginkit`. <!-- Corrected by P8-2, approved by Zahary Karadjov,
+     2026-11-23, verbatim: "I think `ah system enable-extensions` is the
+     right way." The earlier text said the extension is enabled with
+     `pluginkit`, which the recipe never did. -->
    - (re)registration of the Background Process login item and of the
      privileged daemon;
    - after each step, a check that what it activated is active.

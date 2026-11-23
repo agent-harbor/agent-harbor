@@ -22,8 +22,9 @@
 # command, no terminal), with no /dev/fuse, no added capability and no
 # relaxed confinement.
 #
-# It checks: the daemon runs as agent (uid 605) with no capability; the state
-# directory, store and socket ownership and modes; reachability from
+# It checks: the daemon runs as agent (uid 605) with no capability and with
+# no-new-privileges, except when the sessions named agentharborfs-fuse; the
+# state directory, store and socket ownership and modes; reachability from
 # `docker exec` sessions (agent, ah-enroll, root) through the image ENV;
 # `ah health`; `ah branch create` (no --exec) and `ah branch list` with the
 # checkout unchanged; restart on the same store; give-up with and without a
@@ -154,13 +155,17 @@ check "the daemon runs as uid 605" \
   bash -c '[ "$(docker exec "$1" sed -n "s/^Uid:[[:space:]]*\([0-9]*\).*/\1/p" /proc/"$2"/status)" = 605 ]' _ "$cid" "$pid"
 check "the daemon holds no capability" \
   bash -c 'docker exec "$1" grep -Eq "^CapEff:[[:space:]]+0+$" /proc/"$2"/status' _ "$cid" "$pid"
+check "the daemon runs with no-new-privileges (W3)" \
+  bash -c 'docker exec "$1" grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/"$2"/status' _ "$cid" "$pid"
 check "the daemon runs on the Persistent store with no branch view" \
   bash -c 'docker exec "$1" cat /proc/"$2"/cmdline | tr "\0" " " | grep -q -- "--backstore-mode Persistent --backstore-root '"$state"'/store" &&
            ! docker exec "$1" cat /proc/"$2"/cmdline | tr "\0" " " | grep -q -- --branch-view' _ "$cid" "$pid"
 check "state directory is agent:ah-enroll-client 2750" \
   bash -c '[ "$(docker exec "$1" stat -c "%U:%G:%a" '"$state"')" = agent:ah-enroll-client:2750 ]' _ "$cid"
-check "store is agent:ah-enroll-client 2750" \
-  bash -c '[ "$(docker exec "$1" stat -c "%U:%G:%a" '"$state"'/store)" = agent:ah-enroll-client:2750 ]' _ "$cid"
+check "store is agent:ah-enroll-client 700 (W1)" \
+  bash -c '[ "$(docker exec "$1" stat -c "%U:%G:%a" '"$state"'/store)" = agent:ah-enroll-client:700 ]' _ "$cid"
+check "ah-enroll cannot list the store (W1)" \
+  bash -c '! docker exec -u ah-enroll "$1" ls '"$state"'/store' _ "$cid"
 check "socket is agent:ah-enroll-client 660" \
   bash -c '[ "$(docker exec "$1" stat -c "%U:%G:%a" '"$state"'/agentharborfs.sock)" = agent:ah-enroll-client:660 ]' _ "$cid"
 check "nothing under the state directory is owned by root" \
@@ -207,6 +212,8 @@ check "a killed daemon is restarted" \
 pid2="$(daemon_pid)"
 check "the restarted daemon runs as uid 605" \
   bash -c '[ "$(docker exec "$1" sed -n "s/^Uid:[[:space:]]*\([0-9]*\).*/\1/p" /proc/"$2"/status)" = 605 ]' _ "$cid" "$pid2"
+check "the restarted daemon runs with no-new-privileges (W3)" \
+  bash -c 'docker exec "$1" grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/"$2"/status' _ "$cid" "$pid2"
 check "the restarted daemon uses the same store" \
   bash -c 'docker exec "$1" cat /proc/"$2"/cmdline | tr "\0" " " | grep -q -- "--backstore-root '"$state"'/store"' _ "$cid" "$pid2"
 check "the branch created before the restart is still listed" \
@@ -244,6 +251,17 @@ done
 check "with a request the container ends" wait_for 100 not_running
 check "with a request the exit status is non-zero" \
   bash -c '[ "$(docker inspect -f "{{.State.ExitCode}}" "$1")" != 0 ]' _ "$cid"
+
+# ── 6b. a named agentharborfs-fuse keeps setuid helpers usable (W3) ───────
+# FUSE mounting needs the setuid fusermount3, so the daemon runs without
+# no-new-privileges. The daemon itself is started the same way, so the
+# container needs no /dev/fuse for this check.
+start_container -e AH_FS_SNAPSHOTS=agentharborfs-fuse
+check "with agentharborfs-fuse named the daemon's socket appears" wait_for 150 socket_ready
+fuse_pid="$(daemon_pid)"
+check "with agentharborfs-fuse named the daemon runs without no-new-privileges (W3)" \
+  bash -c 'docker exec "$1" grep -Eq "^NoNewPrivs:[[:space:]]+0$" /proc/"$2"/status' _ "$cid" "$fuse_pid"
+docker stop -t 10 "$cid" >/dev/null
 
 # ── 7. a start failure is fatal ────────────────────────────────────────────
 printf '#!/bin/sh\nexit 42\n' >"$scratch/failing-daemon"
