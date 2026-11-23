@@ -524,11 +524,12 @@ Serves =CLK-AREQ10= and the glossary kind of =CLK-AREQ2=.
   index, last place in kind precedence, longest-term-wins and whole-word matching.
 - [ ] The glossary target in the source map (term, definition, anchor) and its entry in the shared
   style table, read by both viewers.
-- [ ] The tooltip after the configurable delay (=session-viewer.tooltip-delay-ms=, default 500) in
+- [ ] The tooltip after the configurable delay (=session-viewer.tooltip-delay-ms=, default 500) on hover, and at once on a click, in
   the WebUI terminal, the WebUI timeline, the terminal viewer's native-TUI view and its Agent
   Activity view; dismissal on pointer move-off and when the term leaves the screen.
 - [ ] The glossary kind's open command and placement keys (=open.glossary.*=), default: the glossary
-  file at the entry.
+  file at the entry, reached from an "open in glossary" action in the tooltip (a click on the term
+  itself shows the tooltip at once instead of opening the file).
 - [ ] Spec changes the work needs, in the same change, reported to the manager.
 
 *** Verification
@@ -537,7 +538,7 @@ Serves =CLK-AREQ10= and the glossary kind of =CLK-AREQ2=.
   status: pending
   file: crates/ah-identifiers/tests/glossary_kind.rs
 - test_name: e2e_glossary_tooltip_after_delay_on_every_surface
-  description: One scenario prints a term; a hover shorter than the delay shows nothing, one that rests for the delay shows the definition, moving away or scrolling the term off dismisses it; asserted on all four surfaces. A tooltip that appears instantly or never fails it.
+  description: One scenario prints a term; a hover shorter than the delay shows nothing, one that rests for the delay shows the definition, a click shows it at once, moving away or scrolling the term off dismisses it; asserted on all four surfaces. A tooltip that appears instantly or never fails it.
   status: pending
   file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
 
