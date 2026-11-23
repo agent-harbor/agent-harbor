@@ -203,8 +203,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   },
 
   'feed-styles': {
-    // feed-styles.md FST-18/33: each style (`current` = today's feed, `chat`,
-    // `document`; compact log dropped in round 3) × the three reference
+    // feed-styles.md FST-18/33: each style (`current` = today's feed, `chat`;
+    // compact log dropped in round 3, document in round 4) × the three reference
     // recordings and the synthetic multi-author session, in the prototype
     // frame and inside the real task details page
     // (stories/prototypes/feed-styles). The story arg `feedStyle` is the

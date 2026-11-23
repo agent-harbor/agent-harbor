@@ -7,7 +7,7 @@
  * It receives the page's own `ActivityTimeline` props (`timeline`).
  *  - `current`: the production `ActivityTimeline` with those props,
  *    unchanged (the page as it is today).
- *  - `chat` / `document`: a scroller in the feed's place
+ *  - `chat`: a scroller in the feed's place
  *    (`[data-testid=proto-feed-scroll][data-feed-proto][data-feed-style]`)
  *    with the page's `leading` card (the starting point) on top, then the
  *    style's renderer over the recording's events (the pipeline of
@@ -33,7 +33,7 @@ import { ITEMS_VERBOSITY_FOR_STYLE, VERBOSITY_FOR_STYLE, type GuiStyle } from '.
 import { MarkVariantContext, type MarkVariant } from './marks';
 import { toFeedItems } from './model';
 import { RECORDINGS, type RecordingId } from './recordings';
-import { FEED_STYLES, type FeedStyleId } from './styles';
+import { FEED_STYLES, type FeedStyleId, type TimeVariant } from './styles';
 import './tokens.css';
 import { createExpansion } from './useExpansion';
 
@@ -49,6 +49,8 @@ export interface InPageFeedProps {
    * set, it decides the verbosity (gui-style.ts) instead of `verbosity`.
    */
   guiStyle?: GuiStyle | undefined;
+  /** The chat style's time / avatar treatment (FST-B-36/37); undefined = `t1`. */
+  timeVariant?: TimeVariant | undefined;
 }
 
 /** How close to the bottom still counts as "at the newest entry". */
@@ -151,6 +153,7 @@ function PrototypeFeed(props: InPageFeedProps) {
                   onOpenInRawLlm={props.timeline.onOpenInRawLlm}
                   onOpenExchange={openExchange}
                   guiStyle={props.guiStyle}
+                  timeVariant={props.timeVariant}
                 />
               );
             }}

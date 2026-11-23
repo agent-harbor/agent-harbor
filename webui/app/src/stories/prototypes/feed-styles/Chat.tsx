@@ -12,23 +12,26 @@
  * set by Chat.css (type scale, surfaces, rail); this file is structure.
  *
  * Round 3 (amended by round 4, FST-B-13/27/28):
- *  - The rail: every row ends in the avatar column (24 px), the text column
- *    runs to 12 px from it. Times reserve no width: an overlay in that right
- *    zone (first line, or under the avatar), the newest entry's always
- *    shown, the others on hover / focus (0 px shift). Open in RAW LLM is in
- *    the row's context menu only.
+ *  - The rail (FST-B-34/36/37): no column across entries. An avatar is
+ *    drawn only where the author or model changes, floated at the entry's
+ *    top-right (the text wraps around it); continuation entries run to the
+ *    column's edge. Times take no width; `timeVariant` picks how they show
+ *    (t1 hover chip + run header, t2 avatar slot, t3 dividers, t4 inline).
+ *    Open in RAW LLM is in the row's context menu only.
  *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
  *    row rest → open → details → raw (a click on a work line's header does
  *    the same). An open work line becomes one contained surface inside the
  *    strip; the details panel and the raw event nest inside it.
- *  - Pipelines (FST-27/28): at rest the command is one line coloured per
- *    stage (`PipelineView` inline); open, the stages table sits between the
- *    header and the output.
+ *  - Commands and pipelines (FST-27/28, FST-B-32/33): production's one
+ *    command line (`CommandLine`, webui-shared), names in status colours,
+ *    `| ~1.2 KB` inlay counters; a name opens its stage panel (StagePanel.tsx).
  *
  * The renderer contract is in styles.ts.
  */
 
 import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from 'solid-js';
+
+import { CommandLine } from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
 
 import { Markdown } from '../../../components/markdown/Markdown';
 import './Chat.css';
@@ -48,14 +51,13 @@ import { FeedTime } from './FeedTime';
 import { AuthorMark, PersonMark, authorColor } from './marks';
 import { newestItemId, walkItems, type FeedItem } from './model';
 import {
-  PipelineLine,
   PipelinePanel,
-  ShellLine,
   createPipelinePanel,
   pipelineRecovered,
-} from './PipelineLine';
-import { PipelineView } from './PipelineView';
-import type { FeedRendererProps } from './styles';
+  reserveHeaderSpace,
+  toDisplayStages,
+} from './StagePanel';
+import type { FeedRendererProps, TimeVariant } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
 
 interface Ctx {
@@ -78,6 +80,8 @@ interface Ctx {
   actions: ChatActionsApi;
   /** Members of an open cross-type group: one line each until opened (FST-B-18). */
   oneLine?: boolean;
+  /** FST-B-36/37: the time / avatar treatment (`t1` unless a story picks another). */
+  timeVariant: TimeVariant;
 }
 
 // =============================================================================
@@ -213,29 +217,68 @@ function Mark(props: { item: FeedItem }) {
 }
 
 /**
- * The rail (FST-B-13, FST-B-28): the avatar column only. The time
- * (FST-21/22) is an overlay that reserves no width: it sits in the right
- * zone (the text-to-avatar gap + the avatar column), on the first line when
- * the row has no avatar, under the avatar when it has one (`data-marked`).
+ * Whether a row's rail is laid out in the flow (FST-B-34/36/37): a float at
+ * the row's top-right (prose, bubbles) or the last cell of its header line
+ * (work lines). Otherwise it takes no width at all (absolutely placed, its
+ * time an overlay chip). In flow: a drawn avatar (the first entry of a run,
+ * every variant but `t2`, whose slot is a column); the newest entry's
+ * always-shown time (`t1`, `t3`); every row's inline time (`t4`).
+ */
+function railInFlow(ctx: Ctx, item: FeedItem, marked: boolean, noTime = false): boolean {
+  if (ctx.timeVariant === 't2') return false;
+  if (marked) return true;
+  if (noTime) return false;
+  return ctx.timeVariant === 't4' || item.id === ctx.newestId;
+}
+
+/** Whether a row's time is always shown (FST-21, FST-B-37): the newest; `t1` run headers; `t4` all. */
+function timePinned(ctx: Ctx, item: FeedItem, marked: boolean): boolean {
+  if (item.id === ctx.newestId) return true;
+  return (ctx.timeVariant === 't1' && marked) || ctx.timeVariant === 't4';
+}
+
+/**
+ * The rail (FST-B-13, FST-B-34/36/37): the avatar and the time, never a
+ * column across entries (but `t2`'s slot). The avatar is drawn only where
+ * the author or model changes (`ctx.marked`), at the column's right edge;
+ * the time sits left of it (`t1` run headers, the newest, `t4`) or, on
+ * hover and keyboard focus, as an opaque chip over the row's top-right
+ * corner (`t1`) or in the slot (`t2`). `t3` has no row times (dividers and
+ * tooltips) but the newest's. Revealing a time is an opacity change only.
  */
 function Rail(props: {
   item: FeedItem;
   ctx: Ctx;
   noMark?: boolean;
+  /** No time here (`t4` bubbles show it after the author's name). */
+  noTime?: boolean;
   /** Where the rail sits beside a prose row or a bubble (avatar on the first text line). */
   at?: 'prose' | 'bubble';
 }) {
   const marked = () => props.ctx.marked(props.item) && !props.noMark;
+  const pinned = () => timePinned(props.ctx, props.item, marked());
+  const timed = () =>
+    !props.noTime && (props.ctx.timeVariant !== 't3' || props.item.id === props.ctx.newestId);
   return (
-    <div class="cr-rail" data-at={props.at} data-marked={marked() ? '' : undefined}>
-      <span class="cr-time">
-        <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} short />
-      </span>
-      <span class="cr-corner" data-avatar-slot>
-        <Show when={marked()}>
-          <Mark item={props.item} />
-        </Show>
-      </span>
+    <div
+      class="cr-rail"
+      data-at={props.at}
+      data-marked={marked() ? '' : undefined}
+      data-flow={railInFlow(props.ctx, props.item, marked(), props.noTime) ? '' : undefined}
+    >
+      <Show when={timed()}>
+        <span class="cr-time">
+          {/* `newest` = always shown (FeedTime's contract): the newest, run headers, inline. */}
+          <FeedTime item={props.item} newest={pinned()} short />
+        </span>
+      </Show>
+      <Show when={marked() || props.ctx.timeVariant === 't2'}>
+        <span class="cr-corner" data-avatar-slot>
+          <Show when={marked()}>
+            <Mark item={props.item} />
+          </Show>
+        </span>
+      </Show>
     </div>
   );
 }
@@ -273,25 +316,6 @@ function Disclosure(props: { item: FeedItem; ctx: Ctx }) {
         maxLevel={1}
         class="cr-disclosure"
       />
-    </Show>
-  );
-}
-
-/**
- * FST-B-11: chat has one expansion level — no details, no raw event (they
- * are read in RAW LLM, FST-B-12). What level 1 shows, each row draws itself;
- * the pipeline's stages are drawn under the line when the row does not.
- */
-function Ladder(props: { item: FeedItem; ctx: Ctx; pipeline?: boolean }) {
-  return (
-    <Show
-      when={
-        props.pipeline !== false &&
-        props.item.pipeline &&
-        props.ctx.expansion.level(props.item.id) >= 1
-      }
-    >
-      <PipelineView item={props.item} layout="stages" showOutput={false} class="cr-stages" />
     </Show>
   );
 }
@@ -593,6 +617,7 @@ function Row(props: RowProps) {
       data-group-kinds={groupKindsOf(item())?.join(',')}
       data-executive={executiveOf(item()) ? '' : undefined}
       data-work={strip() ? '' : undefined}
+      title={props.ctx.timeVariant === 't3' ? item().timeTitle : undefined}
       tabindex={canOpen(item(), props.ctx) ? undefined : 0}
       class="cr"
       style={{
@@ -685,6 +710,7 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   const self = () => props.item.author.role === 'self';
   const shown = () => shownLines(props.item, props.ctx.expansion);
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
+  const inlineTime = () => props.ctx.timeVariant === 't4';
   /**
    * FST-B-14/15: every human bubble ends at the time slot (its right edge on
    * the avatar column), as wide as its text needs up to the whole column;
@@ -692,9 +718,15 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
    */
   return (
     <div class="cr-grid">
+      {/* First, so that as a float (FST-B-34) the bubble sits beside it. */}
+      <Rail item={props.item} ctx={props.ctx} at="bubble" noTime={inlineTime()} />
       <div class="cr-bubble-row" data-self={self() ? '' : undefined}>
         <div class="cr-bubble">
           <span class="cr-name">{self() ? 'You' : props.item.author.name}</span>
+          <Show when={inlineTime()}>
+            {/* `t4`: the time after the author's name, part of the text flow. */}
+            <FeedTime item={props.item} newest short class="cr-time-inline" />
+          </Show>
           <Prose source={source()} />
           <Show when={props.item.moreLines > 0}>
             <div class="flex h-6 items-center">
@@ -703,7 +735,6 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
           </Show>
         </div>
       </div>
-      <Rail item={props.item} ctx={props.ctx} at="bubble" />
     </div>
   );
 }
@@ -715,6 +746,8 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
   const sub = () => props.item.author.role === 'subagent';
   return (
     <div class="cr-grid" classList={{ 'cr-card': sub() }}>
+      {/* First: a float the prose wraps around (FST-B-34). */}
+      <Rail item={props.item} ctx={props.ctx} at="prose" />
       <div class="cr-main">
         <Show when={props.item.kind === 'completed'}>
           <span class="cr-completed">
@@ -737,7 +770,6 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
           </div>
         </Show>
       </div>
-      <Rail item={props.item} ctx={props.ctx} at="prose" />
     </div>
   );
 }
@@ -872,6 +904,15 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
   /** FST-B-29 (PIPE): a pipeline is production's line (multi-line as written); a stage panel under it. */
   const pipeLine = () => item().pipeline !== undefined;
   const pipePanel = createPipelinePanel();
+  const pipeStages = createMemo(() => (item().pipeline ? toDisplayStages(item().pipeline!) : []));
+  const pipeRunning = () =>
+    item().state === 'running' || pipeStages().some(stage => stage.status === 'running');
+  /** FEED-1's one cue after the line: nothing on success, `exit N` on failure, `running`. */
+  const pipeCue = (): { text: string; tone: 'fail' | 'running' } | null => {
+    if (pipeRunning()) return { text: 'running', tone: 'running' };
+    const exit = item().exitCode;
+    return exit !== undefined && exit !== 0 ? { text: `exit ${exit}`, tone: 'fail' } : null;
+  };
   return (
     <div class="cr-card">
       <Line
@@ -910,15 +951,45 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           fallback={
             // A plain command in the pipeline line's grammar (highlighted, its
             // name in the status colour), cut with an ellipsis at the end.
-            <span class="cr-subject cr-mono cr-shell" title={command()}>
-              <ShellLine
+            <span class="cr-subject cr-shell" title={command()}>
+              <CommandLine
                 command={multiline() && !open() ? `${firstLine()} …` : firstLine()}
-                status={item().state === 'running' ? 'running' : bad() ? 'failed' : 'ok'}
+                status={item().state === 'running' ? 'running' : bad() ? 'failure' : 'success'}
+                variant="inline"
+                prompt={false}
+                class="pl-oneline"
               />
             </span>
           }
         >
-          <PipelineLine item={item()} panel={pipePanel} />
+          <div class="pl" ref={reserveHeaderSpace} data-pipeline-line="">
+            <CommandLine
+              command={
+                item().command ??
+                pipeStages()
+                  .map(s => s.command)
+                  .join(' | ')
+              }
+              pipelineStages={pipeStages()}
+              {...(item().exitCode !== undefined ? { exitCode: item().exitCode! } : {})}
+              isRunning={pipeRunning()}
+              // The prototype has no process to stop; the button is production's.
+              onStop={() => {}}
+              variant="inline"
+              prompt={false}
+              expandedStage={pipePanel.panel()?.index ?? null}
+              onCommandClick={i => pipePanel.toggle(i)}
+              trailing={
+                <Show when={pipeCue()}>
+                  {c => (
+                    <span class="pl-cue" data-tone={c().tone}>
+                      {c().text}
+                    </span>
+                  )}
+                </Show>
+              }
+            />
+          </div>
         </Show>
       </Line>
       <Show when={pipeLine()}>
@@ -957,7 +1028,6 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           />
         </Show>
       </Show>
-      <Ladder item={item()} ctx={props.ctx} pipeline={false} />
     </div>
   );
 }
@@ -1183,12 +1253,18 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
           </span>
         </div>
         <span class="cr-fill" />
-        <span class="cr-rail cr-reply-rail" data-marked={who() ? '' : undefined}>
-          <span class="cr-time">
-            <Show when={answer()}>
-              {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} short />}
-            </Show>
-          </span>
+        <span
+          class="cr-rail cr-reply-rail"
+          data-marked={who() ? '' : undefined}
+          data-flow={railInFlow(props.ctx, answer() ?? props.question, !!who()) ? '' : undefined}
+        >
+          <Show when={props.ctx.timeVariant !== 't3' || answer()?.id === props.ctx.newestId}>
+            <span class="cr-time">
+              <Show when={answer()}>
+                {a => <FeedTime item={a()} newest={timePinned(props.ctx, a(), !!who())} short />}
+              </Show>
+            </span>
+          </Show>
           <span class="cr-corner">
             <Show when={who()}>
               {author => (
@@ -1236,6 +1312,7 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
       >
         <div classList={{ 'cr-card': answered() }}>
           <div class="cr-grid">
+            <Rail item={props.item} ctx={props.ctx} at="bubble" />
             <div class="cr-bubble-row cr-bubble-row--question">
               <div class="cr-bubble cr-question" data-answered={answered() ? '' : undefined}>
                 <span class="cr-question-label">Question</span>
@@ -1283,7 +1360,6 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
                 </Show>
               </div>
             </div>
-            <Rail item={props.item} ctx={props.ctx} at="bubble" />
           </div>
           <AnswerReply question={props.item} ctx={props.ctx} />
         </div>
@@ -1361,7 +1437,33 @@ function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
 // Lists
 // =============================================================================
 
-function RowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
+/** `t3` (FST-B-37): a time divider where more than this passes between two entries. */
+const DIVIDER_GAP_MS = 5 * 60 * 1000;
+
+/** `t3`: a centred quiet divider, `HH:MM` (the gap and the full date in its tooltip). */
+function TimeDivider(props: { item: FeedItem; previous: FeedItem | undefined }) {
+  const minutes = () =>
+    props.previous ? Math.round((props.item.startMs - props.previous.startMs) / 60000) : 0;
+  return (
+    <div
+      class="cr-time-divider"
+      data-time-divider
+      title={`${props.item.timeTitle}${minutes() > 0 ? ` (${minutes()} min later)` : ''}`}
+    >
+      <time dateTime={new Date(props.item.startMs).toISOString()}>
+        {props.item.timeLabel.replace(/^(\d+:\d\d):\d\d$/, '$1')}
+      </time>
+    </div>
+  );
+}
+
+function RowList(props: {
+  items: FeedItem[];
+  ctx: Ctx;
+  nested?: boolean;
+  /** `t3` time dividers between entries (the top-level list only). */
+  dividers?: boolean;
+}) {
   /** A user message that answers a question is shown inside that question (once). */
   const folded = (item: FeedItem) =>
     item.answerOf !== undefined &&
@@ -1371,14 +1473,24 @@ function RowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
     <For each={visible()}>
       {(item, i) => {
         const previous = () => (i() > 0 ? visible()[i() - 1] : undefined);
+        const divided = () => {
+          if (!props.dividers || !item.timeLabel) return false;
+          const before = previous();
+          return !before || item.startMs - before.startMs > DIVIDER_GAP_MS;
+        };
         return (
-          <Row
-            item={item}
-            ctx={props.ctx}
-            gap={gapBefore(item, previous())}
-            stripPrev={previous() !== undefined && isStrip(previous()!) && isStrip(item)}
-            nested={props.nested ?? false}
-          />
+          <>
+            <Show when={divided()}>
+              <TimeDivider item={item} previous={previous()} />
+            </Show>
+            <Row
+              item={item}
+              ctx={props.ctx}
+              gap={gapBefore(item, previous())}
+              stripPrev={previous() !== undefined && isStrip(previous()!) && isStrip(item)}
+              nested={props.nested ?? false}
+            />
+          </>
         );
       }}
     </For>
@@ -1412,10 +1524,10 @@ function ExecutiveSummary(props: {
   return (
     <div class="cr-exec">
       <div class="cr-grid">
+        <Rail item={props.item} ctx={props.ctx} at="prose" />
         <div class="cr-main cr-exec-body">
           <Prose source={props.turn.markdown} variant="exec" />
         </div>
-        <Rail item={props.item} ctx={props.ctx} at="prose" />
       </div>
       <button
         type="button"
@@ -1508,7 +1620,8 @@ export function ChatFeed(props: FeedRendererProps) {
     for (const item of rows()) {
       if (invisible(item) || item.answerOf !== undefined) continue;
       const l = lane(item);
-      if (l !== current) {
+      const laneChanged = l !== current;
+      if (laneChanged) {
         current = l;
         agentKey = '';
         subKey = '';
@@ -1526,7 +1639,10 @@ export function ChatFeed(props: FeedRendererProps) {
         const key = `${item.author.name}|${item.model?.id ?? ''}`;
         if (key !== subKey) marks.add(item.id);
         subKey = key;
-      } else marks.add(item.id);
+      } else if (laneChanged || item.kind !== 'user') {
+        // FST-B-36: a human's avatar once per run of their consecutive messages.
+        marks.add(item.id);
+      }
     }
     return { marks, starts };
   });
@@ -1553,11 +1669,19 @@ export function ChatFeed(props: FeedRendererProps) {
     get detailed() {
       return props.verbosity >= 2 || guiStyle() === 'detailed' || guiStyle() === 'full';
     },
+    get timeVariant() {
+      return props.timeVariant ?? 't1';
+    },
     actions,
   };
   return (
-    <div class="cr-feed" data-testid="proto-chat-feed" data-gui-style={guiStyle() ?? 'compact'}>
-      <RowList items={rows()} ctx={ctx} />
+    <div
+      class="cr-feed"
+      data-testid="proto-chat-feed"
+      data-gui-style={guiStyle() ?? 'compact'}
+      data-time-variant={ctx.timeVariant}
+    >
+      <RowList items={rows()} ctx={ctx} dividers={ctx.timeVariant === 't3'} />
       <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
       <toast.Toast />
     </div>

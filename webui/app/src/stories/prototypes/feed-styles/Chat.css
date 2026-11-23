@@ -48,13 +48,16 @@
   --fd-raw-max: 280px;
 
   /*
-   * The conversation's geometry (FST-B-13/14/28): the rail is the avatar
-   * column (24) at the column's right edge, the only right-hand reserve;
-   * prose, bubbles and work lines run to 10 px from it (12 px from the
-   * 20 px avatar inside it). Times take no width (an overlay, below).
+   * The conversation's geometry (FST-B-34/36/37): no column is reserved
+   * across entries. An avatar (24, the 20 px mark inside) is drawn only
+   * where the author or model changes, floated at its entry's top-right
+   * with an 8 px gap (32 in all) the text wraps around; continuation
+   * entries run to the column's edge. `t2` (Slack's slot) is the one
+   * exception: a 40 px slot on every entry. Times take no width (below).
    */
   --cr-rail: 24px;
-  --cr-rail-gap: 10px;
+  --cr-rail-gap: 8px;
+  --cr-slot: 40px;
   /* Work-line metadata: one right-aligned tabular column. */
   --cr-meta: 132px;
 
@@ -99,7 +102,7 @@
    * spanning the column); only avatars live in the avatar column, and times
    * overlay the gap + avatar column (FST-B-28).
    */
-  --ch-text-right: calc(var(--cr-rail) + var(--cr-rail-gap));
+  --ch-text-right: 0px;
   /* The same edge under the name PIPE's panels (.pl-panel) read. */
   --ch-text-right-inset: var(--ch-text-right);
   /* The tail of a clipped preview fades into the feed's own surface. */
@@ -143,8 +146,16 @@
   border-radius: 6px;
 }
 
-/* ---- The rail: disclosure, time, mark ----------------------------------- */
+/* ---- The rail: time, mark (FST-B-34/36/37) ------------------------------ */
 
+/*
+ * In the flow (`data-flow`: a drawn avatar, a pinned time) the rail is a
+ * float at its entry's top-right (prose, bubbles; the text wraps around
+ * it) or the last cell of a work line: `[time] [avatar]`, the avatar's
+ * right edge on the column's edge, so every drawn avatar has one x.
+ * Otherwise it takes no width: an anchor at the entry's top-right for the
+ * hover chip.
+ */
 .cr-rail {
   position: relative;
   display: flex;
@@ -152,28 +163,73 @@
   justify-content: flex-end;
   gap: 4px;
   flex-shrink: 0;
-  width: var(--cr-rail);
   height: 24px;
   margin-left: var(--cr-rail-gap);
 }
 
-/* A prose row or a bubble: text left, the rail right, the avatar on the first text line. */
+.cr-feed .cr-rail:not([data-flow]) {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  margin: 0;
+}
+
+/* Its anchor: the rail's parent (a header line, a grid, a divider row). */
+.cr-feed :has(> .cr-rail:not([data-flow])) {
+  position: relative;
+}
+
+/* A sub-agent's card pads 8 px past the text edge: the anchor stays on the edge. */
+.cr-feed .cr-card > .cr-rail:not([data-flow]) {
+  right: 8px;
+}
+
+/* A prose row or a bubble: the rail (first in the DOM) floats right; the text wraps around it. */
 .cr-grid {
+  position: relative;
+  display: flow-root;
+}
+
+.cr-grid > .cr-rail[data-flow] {
+  float: right;
+}
+
+/* A bubble beside a float narrows (a flex row is a BFC); prose lines wrap around it. */
+.cr-grid > :not(.cr-rail) {
+  min-width: 0;
+}
+
+/* T2 (Slack's avatar slot): a 40 px slot on every entry, the avatar or the hover time in it. */
+.cr-feed[data-time-variant='t2'] {
+  --ch-text-right: var(--cr-slot);
+}
+
+.cr-feed[data-time-variant='t2'] .cr-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--cr-rail);
+  grid-template-columns: minmax(0, 1fr) calc(var(--cr-slot) - var(--cr-rail-gap));
   column-gap: var(--cr-rail-gap);
   align-items: start;
 }
 
-.cr-grid > .cr-rail {
+.cr-feed[data-time-variant='t2'] .cr-grid > .cr-rail {
   grid-column: 2;
   grid-row: 1;
   margin-left: 0;
 }
 
-.cr-grid > :not(.cr-rail) {
+.cr-feed[data-time-variant='t2'] .cr-grid > :not(.cr-rail) {
   grid-column: 1;
-  min-width: 0;
+}
+
+.cr-feed[data-time-variant='t2'] .cr-rail {
+  position: relative;
+  width: calc(var(--cr-slot) - var(--cr-rail-gap));
+}
+
+.cr-feed[data-time-variant='t2'] .cr-line > .cr-rail,
+.cr-feed[data-time-variant='t2'] .cr-reply > .cr-rail {
+  margin-left: calc(var(--cr-rail-gap) - 6px);
 }
 
 /* Prose lines are 21.7 px: centre the rail's 24 px on the first one. */
@@ -248,30 +304,76 @@
 }
 
 /*
- * FST-B-28: the time reserves no width. `HH:MM` (the TUI Control Box's
- * format; seconds and the date in its tooltip), 11 px, ~29 px wide, is
- * centred on the avatar column, so it overhangs the 10 px gap by ~2 px and
- * covers no text and no work-line metadata: on the first line when the row
- * has no avatar, under the avatar when it has one, times and avatars on one
- * axis. Revealing it is an opacity change only (0 px shift).
+ * FST-B-28/37: `HH:MM` (the TUI Control Box's format; seconds and the date
+ * in its tooltip), 11 px. In the flow it sits left of the avatar (`t1` run
+ * headers, the newest, `t4`). Off the flow (`t1` continuation entries) it
+ * is an opaque chip on the entry's top-right corner, over the header
+ * line's metadata end (never its disclosure or pipe counters, which sit
+ * left of the metadata), shown on hover / keyboard focus. In `t2` it sits
+ * in the slot (under the avatar when the entry has one). Revealing it is
+ * an opacity change only (0 px shift).
  */
 .cr-time {
-  position: absolute;
-  top: 0;
-  left: 50%;
+  position: relative;
   z-index: 1;
   height: 24px;
-  transform: translateX(-50%);
   pointer-events: none;
-}
-
-.cr-rail[data-marked] > .cr-time {
-  top: 24px;
 }
 
 .cr-time .fd-time {
   display: block;
   line-height: 24px;
+  white-space: nowrap;
+}
+
+.cr-feed .cr-rail:not([data-flow]) > .cr-time {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  height: 20px;
+}
+
+/* The chip: the popup surface and edge; 11 px text-secondary on it is 6.9:1 dark, 7.6:1 light. */
+.cr-feed:not([data-time-variant='t2']) .cr-rail:not([data-flow]) .fd-time {
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: 6px;
+  background: var(--surface-popup);
+  border: 1px solid var(--border-popup);
+}
+
+.cr-feed[data-time-variant='t2'] .cr-rail > .cr-time {
+  top: 0;
+  height: 24px;
+}
+
+.cr-feed[data-time-variant='t2'] .cr-rail[data-marked] > .cr-time {
+  top: 24px;
+}
+
+/* `t4`: after a human's name, part of the bubble's first line. */
+.cr-time-inline.fd-time {
+  margin-right: 6px;
+}
+
+/* `t3`: a quiet centred divider where more than 5 min pass between entries. */
+.cr-time-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  margin-top: 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.cr-time-divider::before,
+.cr-time-divider::after {
+  content: '';
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--cr-edge);
 }
 
 /*
@@ -814,45 +916,9 @@
   text-decoration: underline;
 }
 
-/* Pipelines at rest: one line, coloured per stage (production's inline grammar). */
-.cr-pipe {
-  min-width: 0;
-  flex-shrink: 4;
-  overflow: hidden;
-}
-
-.cr-pipe .fd-pipeline {
-  font-size: 12.5px;
-  line-height: 24px;
-}
-
-.cr-pipe .fd-pipeline-inline {
-  padding: 0;
-  background: none;
-  border-radius: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cr-pipe .fd-pipeline-inline > [aria-hidden='true']:first-child,
-.cr-pipe .fd-pipeline-foot {
-  display: none;
-}
-
-[data-feed-style='chat'] .fd-op-bytes {
-  font-family: var(--font-manrope, inherit);
-  font-size: 11px;
-  opacity: 1;
-}
-
 /* The ladder inside an open line, or under a prose row / bubble. */
 .cr-ladder > :first-child {
   margin-top: 8px;
-}
-
-.cr-stages {
-  margin: 4px 0 8px;
 }
 
 .cr-sub-steps {
@@ -1032,11 +1098,6 @@ button.cr-divider-label:hover {
   font-weight: 600;
 }
 
-/* Bytes live on the pipe (as production); each stage's own size is in details. */
-.cr-card .fd-stage-bytes {
-  display: none;
-}
-
 /*
  * FST-B-31: no "stronger first line" on a turn's opening entry. The rule hit
  * the whole first paragraph (reflow makes it one block), so the agent's
@@ -1114,8 +1175,18 @@ button.cr-divider-label:hover {
   color: var(--text-primary);
 }
 
-.cr-out .cl-ln {
-  color: color-mix(in oklch, var(--text-secondary) 62%, var(--surface-page));
+/*
+ * FST-B-35: a numbered block needs no connector or indent of its own — its
+ * gutter starts at the row's text edge (the lead's x), so with 1–2 digit
+ * numbers the code starts at about the subject's x; the gutter's hairline
+ * carries the "under this line" structure.
+ */
+.cr-out:has(> .cl) {
+  padding-left: 0;
+}
+
+.cr-out:has(> .cl)::before {
+  content: none;
 }
 
 .cr-out-more {
@@ -1334,7 +1405,6 @@ button.cr-divider-label:hover {
 
 /* Content under a line (code, diffs, stages, thoughts, reports) ends at the text edge. */
 .cr-card > .cr-out,
-.cr-card > .cr-stages,
 .cr-card > pre,
 .cr-card > .pl-5,
 .cr-card > .pb-1 {
@@ -1388,7 +1458,7 @@ button.cr-divider-label:hover {
   }
 }
 
-/* A plain command in the shell grammar (ShellLine): one line, an ellipsis at the end. */
+/* A plain command (production's CommandLine): one line, an ellipsis at the end. */
 .cr-subject.cr-shell {
   display: block;
   overflow: hidden;

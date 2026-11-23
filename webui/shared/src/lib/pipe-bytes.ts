@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The bytes on a pipe (Agent-Activity-TUI-PRD "Pipeline Byte Indicators" and
- * "Output Inspection Modal"; feed-styles.md FST-B-20/22): the inline counter's
- * label (`213B`, `1.2K`, `3.4M`, the TUI PRD's unified command display), its
- * tooltip facts, and what a click on it shows — text when the bytes decode
+ * "Output Inspection Modal"; feed-styles.md FST-B-22/32/33): THE byte format
+ * of the activity feed (`formatBytes`: the inlay counter after a `|`, output
+ * sizes, the inspector's header), its tooltip facts, and what a click on a
+ * counter shows — text when the bytes decode
  * as UTF-8 with no control characters other than tab, newline, carriage
  * return and ANSI colour (SGR) sequences, else a hex dump (`hexdump -C`
  * layout: an 8-hex-digit offset, 16 bytes per line in two groups of 8, an
@@ -16,11 +17,70 @@
 /** How much of a pipe a panel shows: 4 KiB (256 hex lines). */
 export const PIPE_PREVIEW_BYTES = 4096;
 
-/** The counter's label: `0B`, `213B`, `1.2K`, `3.4M` (the PRD's `|1.2K|`). */
-export function formatPipeBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+/** Bytes per KB: 1024, as every other byte display of the WebUI (`1 KB` = 1,024 bytes). */
+export const BYTES_PER_KB = 1024;
+
+const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+
+/**
+ * THE human-friendly byte count (FST-B-33): bytes below 1 KB exactly
+ * (`0 B`, `213 B`, `1023 B`); above, about two significant digits in the
+ * largest unit that keeps the value ≥ 1 (KB = 1024 bytes, `BYTES_PER_KB`):
+ * one decimal under 10 (`1.2 KB`, `3.4 MB`), whole numbers from 10
+ * (`14 KB`, `137 KB`), and `~` in front when the value shown is not exact
+ * (`~1.2 KB`, but `1 KB` for 1,024 bytes and `14 KB` for 14,336). A value
+ * that rounds up to 1024 moves to the next unit (`~1.0 MB`). The exact
+ * count goes in the tooltip (`exactBytes`).
+ */
+export function formatBytes(bytes: number): string {
+  const n = Math.max(0, Math.round(bytes));
+  if (n < BYTES_PER_KB) return `${n} B`;
+  let unit = 0;
+  let scale = 1;
+  while (unit < UNITS.length - 1 && n >= scale * BYTES_PER_KB) {
+    unit++;
+    scale *= BYTES_PER_KB;
+  }
+  const decimals = (v: number) => (v < 10 ? 1 : 0);
+  let value = n / scale;
+  let shown = Number(value.toFixed(decimals(value)));
+  if (shown >= BYTES_PER_KB && unit < UNITS.length - 1) {
+    unit++;
+    scale *= BYTES_PER_KB;
+    value = n / scale;
+    shown = Number(value.toFixed(decimals(value)));
+  }
+  const exact = shown * scale === n;
+  const text = exact ? String(shown) : shown.toFixed(decimals(shown));
+  return `${exact ? '' : '~'}${text} ${UNITS[unit]}`;
+}
+
+/** The exact byte count for a tooltip: `1 byte`, `1,234 bytes`. */
+export function exactBytes(bytes: number): string {
+  return `${bytes.toLocaleString('en-US')} byte${bytes === 1 ? '' : 's'}`;
+}
+
+/**
+ * A pipe counter's tooltip (TUI PRD): exact bytes, estimated tokens, and
+ * lines (or `binary`): `1,234 bytes · ~309 tokens · 42 lines`.
+ */
+export function pipeBytesTitle(facts: {
+  bytes: number;
+  lines?: number | undefined;
+  binary?: boolean | undefined;
+}): string {
+  const lines = facts.lines;
+  return [
+    exactBytes(facts.bytes),
+    `~${estimateTokens(facts.bytes).toLocaleString('en-US')} tokens`,
+    facts.binary
+      ? 'binary'
+      : lines !== undefined
+        ? `${lines.toLocaleString('en-US')} line${lines === 1 ? '' : 's'}`
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /** Estimated tokens: the usual ~4 bytes a token (the PRD's tooltip "tokens"). */

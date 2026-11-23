@@ -8,8 +8,8 @@
  * `createTaskDetailsPageVM(createMockTaskDetailsServices(fixture))`) on a
  * recording's fixture (`recordedTaskDetailsFixture(recording, 'activity')`),
  * its feed replaced through the prototype-only `ActivityFeedOverrideContext`
- * (FST-34) by `InPageFeed`: `current` is the production feed, `chat` and
- * `document` the styles over the same recording.
+ * (FST-34) by `InPageFeed`: `current` is the production feed, `chat` the
+ * style over the same recording.
  *
  * In the chat stories the view switch's GUI choice is the `[GUI [E]]`
  * control (FST-B-25, GuiStyleControl.tsx, through the prototype-only
@@ -40,7 +40,7 @@ import { guiStyleTrigger } from './GuiStyleControl';
 import { InPageFeed } from './InPageFeed';
 import type { MarkVariant } from './marks';
 import { PAGE_FIXTURES, RECORDING_IDS, type RecordingId } from './recordings';
-import { FEED_STYLE_IDS, type FeedStyleId } from './styles';
+import { FEED_STYLE_IDS, TIME_VARIANTS, type FeedStyleId, type TimeVariant } from './styles';
 
 interface InPageArgs {
   feedStyle: FeedStyleId;
@@ -49,6 +49,8 @@ interface InPageArgs {
   markVariant: MarkVariant;
   /** The chat stories' initial GUI style (FST-B-25); the popup changes it. */
   guiStyle: GuiStyle;
+  /** The chat style's time / avatar treatment (FST-B-36/37). */
+  timeVariant: TimeVariant;
 }
 
 function InPageStory(props: InPageArgs) {
@@ -64,6 +66,7 @@ function InPageStory(props: InPageArgs) {
       verbosity={props.verbosity}
       markVariant={props.markVariant}
       guiStyle={chat() ? guiStyle() : undefined}
+      timeVariant={props.timeVariant}
     />
   );
   return (
@@ -117,7 +120,7 @@ const meta = {
       options: [...FEED_STYLE_IDS],
     },
     verbosity: {
-      name: 'Verbosity (chat / document)',
+      name: 'Verbosity (chat)',
       control: {
         type: 'inline-radio',
         labels: { 0: 'Summary', 1: 'Default', 2: 'Detailed', 3: 'Everything' },
@@ -131,6 +134,19 @@ const meta = {
         labels: Object.fromEntries(GUI_STYLE_IDS.map(id => [id, GUI_STYLES[id].label])),
       },
       options: [...GUI_STYLE_IDS],
+    },
+    timeVariant: {
+      name: 'Times and avatars (chat; FST-B-36/37)',
+      control: {
+        type: 'inline-radio',
+        labels: {
+          t1: 'T1 hover chip + run header',
+          t2: 'T2 avatar slot',
+          t3: 'T3 time dividers',
+          t4: 'T4 inline',
+        },
+      },
+      options: [...TIME_VARIANTS],
     },
     markVariant: {
       name: 'Model mark (FST-7)',
@@ -149,6 +165,7 @@ const meta = {
     recording: 'claude-code',
     markVariant: 'glyph',
     guiStyle: 'compact',
+    timeVariant: 't1',
   },
   render: (args: InPageArgs) => <InPageStory {...args} />,
 } satisfies Meta<InPageArgs>;
@@ -160,8 +177,9 @@ const story = (
   feedStyle: FeedStyleId,
   recording: RecordingId,
   guiStyle: GuiStyle = 'compact',
+  timeVariant: TimeVariant = 't1',
 ): Story => ({
-  args: { feedStyle, recording, verbosity: 1, markVariant: 'glyph', guiStyle },
+  args: { feedStyle, recording, verbosity: 1, markVariant: 'glyph', guiStyle, timeVariant },
 });
 
 export const CurrentClaudeCode: Story = story('current', 'claude-code');
@@ -182,7 +200,16 @@ export const ChatAuthorsAndModelsExecutive: Story = story(
 export const ChatAuthorsAndModelsDetailed: Story = story('chat', 'authors-and-models', 'detailed');
 export const ChatAuthorsAndModelsFull: Story = story('chat', 'authors-and-models', 'full');
 
-export const DocumentClaudeCode: Story = story('document', 'claude-code');
-export const DocumentCodex: Story = story('document', 'codex');
-export const DocumentFeedCoverage: Story = story('document', 'feed-coverage');
-export const DocumentAuthorsAndModels: Story = story('document', 'authors-and-models');
+/*
+ * FST-B-36/37: the chat style's four time / avatar treatments (the stories
+ * above are T1). Ids `…--chat-<recording>-t2` etc.
+ */
+export const ChatAuthorsAndModelsT2: Story = story('chat', 'authors-and-models', 'compact', 't2');
+export const ChatAuthorsAndModelsT3: Story = story('chat', 'authors-and-models', 'compact', 't3');
+export const ChatAuthorsAndModelsT4: Story = story('chat', 'authors-and-models', 'compact', 't4');
+export const ChatCodexT2: Story = story('chat', 'codex', 'compact', 't2');
+export const ChatCodexT3: Story = story('chat', 'codex', 'compact', 't3');
+export const ChatCodexT4: Story = story('chat', 'codex', 'compact', 't4');
+export const ChatClaudeCodeT2: Story = story('chat', 'claude-code', 'compact', 't2');
+export const ChatClaudeCodeT3: Story = story('chat', 'claude-code', 'compact', 't3');
+export const ChatClaudeCodeT4: Story = story('chat', 'claude-code', 'compact', 't4');

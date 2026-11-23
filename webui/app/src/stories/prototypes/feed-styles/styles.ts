@@ -34,8 +34,9 @@
  *
  * Round 3 (feed-styles.md §0, FST-21..28): times, the expansion ladder,
  * pipelines. Building blocks: `FeedTime` (FeedTime.tsx), `FeedDisclosure`,
- * `FeedLadder`, `feedRowProps` (FeedLadder.tsx), `DetailPanel`, `RawEvent`,
- * `PipelineView`; their look is set by the `--fd-*` variables of
+ * `feedRowProps` (FeedLadder.tsx) and production's `CommandLine` (round 4;
+ * the details panel, raw event and stage table left with the document
+ * style); their look is set by the `--fd-*` variables of
  * feed-detail.css, which a style overrides on its scroller. A renderer
  *  - spreads `feedRowProps(item, expansion)` on the outermost element of
  *    every row (members too): `data-feed-row`, `data-row-id`,
@@ -45,14 +46,12 @@
  *  - gives every row a disclosure button carrying `data-fd-disclosure`
  *    (`FeedDisclosure`) that steps the ladder: 0 rest → 1 open (full text,
  *    output, diff, members, pipeline stages; `expansion.isFull` /
- *    `isExpanded`) → 2 details (`DetailPanel`) → 3 raw (`RawEvent`) → 0.
+ *    `isExpanded`) → 0 (chat: `maxLevel` 1).
  *    The button makes the row focusable, so `:focus-within` reveals its
  *    time; a row without one needs `tabindex="0"`;
  *  - renders `FeedTime` on every row that has a time, `newest` on the row
  *    whose id is `newestItemId(props.items)` (always visible; the others
  *    on hover / focus, in a slot that exists at rest: no layout shift);
- *  - renders `FeedLadder` (or the blocks themselves) under the row for
- *    levels 1–3.
  * The capture script (dc-fst/shoot-page.mjs) relies on exactly these
  * attributes and test ids (`fd-time`, `fd-details`, `fd-raw`,
  * `fd-pipeline`, `fd-pipeline-stage`), plus `data-pipeline-kind`
@@ -72,18 +71,11 @@
  *  - A shell pipeline or chain is a `command` entry (`kind` and `category`
  *    `command`, whatever its first stage is; production files `rg … | sort`
  *    under `search`). Facts: `Entry: command · pipeline` / `· chain`.
- *  - One byte format: `formatBytes` (model.ts, production's: `512B`,
- *    `1.2KB`) everywhere — `sizeLabel`, stage rows, pipe labels, facts —
- *    with the exact count (`exactBytes`) in the tooltip (`FeedFact.title`
- *    for facts). `PipelineView` puts the bytes stage i wrote into stage i+1
- *    ON THE PIPE (the stage table's pipe column, before the command; the
- *    inline layout after `|`), and a stage's terminal output (the last
- *    stage, or one before `&&` / `||` / `;`) at the row's end.
- *  - Flat blocks: `DetailPanel`, `RawEvent` and the stage table have no card
- *    of their own (a hairline above, a two-column definition list, long
- *    values wrapped); `--fd-block-surface` / `--fd-block-border` /
- *    `--fd-block-radius` / `--fd-block-pad` / `--fd-rule` /
- *    `--fd-pre-surface` re-add a surface (feed-detail.css).
+ *  - One command line and one byte format (FST-B-32/33): commands and
+ *    pipelines are production's `CommandLine` (webui-shared RanCard), the
+ *    bytes after each `|` an inlay hint; every byte count is
+ *    `formatBytes` (webui-shared lib/pipe-bytes.ts: `213 B`, `~1.2 KB`) with
+ *    the exact count (`exactBytes`) in the tooltip (`FeedFact.title`).
  *  - FST-8 reachable: on a row that shows a model mark, `FeedDisclosure`'s
  *    accessible name adds the model's friendly name and its tooltip the
  *    mark's tooltip (`disclosureText(item, level)` for a style's own button).
@@ -99,13 +91,12 @@ import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presenta
 
 import { ChatFeed } from './Chat';
 import { CurrentFeed } from './Current';
-import { DocumentFeed } from './Document';
 import type { FeedItem } from './model';
 import type { Expansion } from './useExpansion';
 
-export type FeedStyleId = 'current' | 'chat' | 'document';
+export type FeedStyleId = 'current' | 'chat';
 
-export const FEED_STYLE_IDS: readonly FeedStyleId[] = ['current', 'chat', 'document'];
+export const FEED_STYLE_IDS: readonly FeedStyleId[] = ['current', 'chat'];
 
 /** The session a feed shows, for the renderers that need more than the items (`current`). */
 export interface FeedSource {
@@ -139,7 +130,17 @@ export interface FeedRendererProps {
    * form (FST-B-19). Undefined outside the In Page chat stories.
    */
   guiStyle?: 'executive' | 'compact' | 'detailed' | 'full' | undefined;
+  /**
+   * FST-B-34/36/37 (chat): how times and avatars sit without a reserved
+   * column. `t1` hover chip + run header (default), `t2` Slack-style avatar
+   * slot, `t3` time dividers + tooltips, `t4` inline. Undefined = `t1`.
+   */
+  timeVariant?: TimeVariant | undefined;
 }
+
+/** The chat style's time / avatar treatments (FST-B-36/37). */
+export const TIME_VARIANTS = ['t1', 't2', 't3', 't4'] as const;
+export type TimeVariant = (typeof TIME_VARIANTS)[number];
 
 export const FEED_STYLES: Record<
   FeedStyleId,
@@ -147,5 +148,4 @@ export const FEED_STYLES: Record<
 > = {
   current: { label: 'Current (production)', render: CurrentFeed },
   chat: { label: 'Chat (B)', render: ChatFeed },
-  document: { label: 'Document (C)', render: DocumentFeed },
 };

@@ -107,8 +107,3 @@ export const ChatClaudeCode: Story = story('chat', 'claude-code');
 export const ChatCodex: Story = story('chat', 'codex');
 export const ChatFeedCoverage: Story = story('chat', 'feed-coverage');
 export const ChatAuthorsAndModels: Story = story('chat', 'authors-and-models');
-
-export const DocumentClaudeCode: Story = story('document', 'claude-code');
-export const DocumentCodex: Story = story('document', 'codex');
-export const DocumentFeedCoverage: Story = story('document', 'feed-coverage');
-export const DocumentAuthorsAndModels: Story = story('document', 'authors-and-models');

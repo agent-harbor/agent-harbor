@@ -7,8 +7,9 @@
  * absolutely placed 32 px band: an opaque strip of the feed's surface with
  * the collapsed bubble inside (28 px, its author's 8 % tint and 32 % edge
  * over the surface) on the bubbles' geometry: left at the feed's text
- * start (12 px in), right at the text edge (--ch-text-right in from the
- * feed column), the avatar in the avatar column at the x of every avatar.
+ * start (12 px in), right at a drawn avatar's float (--cs-reserve: the
+ * 24 px avatar + 8 px gap, FST-B-34/36), the avatar at the x of every
+ * drawn avatar.
  * A 12 px fade below the band softens the row scrolling under it. Tokens
  * only.
  */
@@ -32,7 +33,7 @@
   align-items: center;
   gap: 8px;
   /* The bubble's padding (12) inside its edges (12 left; the text edge right). */
-  padding: 2px calc(24px + var(--ch-text-right, 34px)) 2px 24px;
+  padding: 2px calc(24px + var(--cs-reserve, 32px)) 2px 24px;
   border: 0;
   background: var(--surface-section);
   color: var(--text-primary);
@@ -47,7 +48,7 @@
 .cs-bar::before {
   content: '';
   position: absolute;
-  inset: 2px calc(12px + var(--ch-text-right, 34px)) 2px 12px;
+  inset: 2px calc(12px + var(--cs-reserve, 32px)) 2px 12px;
   /* As the bubbles: the corner nearest the avatar is the small one. */
   border-radius: 12px 4px 12px 12px;
   background: color-mix(in oklch, var(--cr-author) 8%, var(--surface-section));

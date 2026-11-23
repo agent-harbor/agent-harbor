@@ -22,7 +22,14 @@
 
 import { createMemo, createSignal, onCleanup, onMount, Show, For, type JSX } from 'solid-js';
 
-import { hex2, asciiOf, hexLines, isTextBytes, pipeView } from '../../lib/pipe-bytes.js';
+import {
+  hex2,
+  asciiOf,
+  formatBytes,
+  hexLines,
+  isTextBytes,
+  pipeView,
+} from '../../lib/pipe-bytes.js';
 
 // =============================================================================
 // Types
@@ -77,20 +84,6 @@ type ViewMode = 'text' | 'hex';
 // =============================================================================
 // Helper Functions
 // =============================================================================
-
-/**
- * Formats a byte count into a human-readable string.
- *
- * @param bytes - The number of bytes
- * @returns Formatted string (e.g., "1.2 KB")
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
-}
 
 /**
  * Converts a string to hex representation.

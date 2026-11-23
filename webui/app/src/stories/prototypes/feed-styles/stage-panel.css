@@ -2,60 +2,44 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The pipeline line and its stage panel (feed-styles.md FST-B-29, round 4).
- * The line is production's RanCard PipelineCommandDisplay (its own classes);
- * this file sets its size in the chat header (12.5 px mono on 22 px lines),
- * keeps its first line clear of the header's meta, and styles the stage
- * panel. Tokens only, both themes.
+ * A pipeline in a chat row (StagePanel.tsx; feed-styles.md FST-B-21/29/32).
+ * The line itself is production's CommandLine with its own classes and the
+ * `--cmd-*` tokens (app.css): nothing here restyles it, so the same command
+ * looks the same in production and here. This file places it in the chat
+ * header (first line clear of the header's meta; breaks between segments
+ * only) and styles the stage panel. Tokens only, both themes.
  */
 
 [data-feed-proto] {
-  /* Shell syntax: hues kept away from the status hues on the command names. */
-  --pl-arg: color-mix(in oklab, var(--text-primary) 88%, var(--text-secondary));
-  --pl-flag: oklch(0.8 0.08 235);
-  --pl-string: oklch(0.83 0.1 80);
-  --pl-path: oklch(0.82 0.06 275);
-  --pl-var: oklch(0.78 0.11 345);
-  --pl-op: var(--fd-pipe, oklch(0.72 0.12 300));
-  --pl-comment: var(--text-secondary);
-  /* Not executed: muted, still ≥ 3:1 on the page. */
-  --pl-skipped: color-mix(in oklab, var(--text-muted) 45%, var(--text-secondary));
-  --pl-running: var(--brand-primary);
+  --pl-running: var(--cmd-running);
+  --pl-skipped: var(--cmd-skipped);
+  --pl-op: var(--cmd-op);
   --pl-panel-bg: color-mix(in oklab, var(--text-primary) 4%, transparent);
   --pl-panel-edge: color-mix(in oklab, var(--text-primary) 13%, transparent);
   --pl-hover: color-mix(in oklab, var(--text-primary) 8%, transparent);
-  --pl-open: color-mix(in oklab, var(--text-primary) 11%, transparent);
 }
 
 :root.light [data-feed-proto] {
-  --pl-flag: oklch(0.47 0.12 240);
-  --pl-string: oklch(0.5 0.12 65);
-  --pl-path: oklch(0.45 0.1 275);
-  --pl-var: oklch(0.5 0.16 345);
-  --pl-skipped: color-mix(in oklab, var(--text-muted) 70%, var(--text-secondary));
   --pl-panel-bg: color-mix(in oklab, var(--text-primary) 3%, transparent);
   --pl-panel-edge: color-mix(in oklab, var(--text-primary) 15%, transparent);
   --pl-hover: color-mix(in oklab, var(--text-primary) 6%, transparent);
-  --pl-open: color-mix(in oklab, var(--text-primary) 9%, transparent);
 }
 
 /* ---- The line ------------------------------------------------------------ */
 
 .pl {
   min-width: 0;
-  /* Production's size and leading (PipelineCommandDisplay: text-sm, 14 / 20 px). */
   color: inherit;
 }
 
-/* Production's line (RanCard PipelineCommandDisplay), inline in the header. */
 .pl > [data-testid='command-display'] {
   align-items: flex-start;
 }
 
 /*
  * The line breaks between segments only (FST-B-29): a segment is a stage
- * with the `&&` / `||` / `;` before it and the pipe (and its `|1.2K|`
- * counter) after it, so a counter never starts a line; inside a stage
+ * with the `&&` / `||` / `;` before it and the pipe (and its `~1.2 KB`
+ * inlay counter) after it, so a counter never starts a line; inside a stage
  * wider than the column, between tokens only (no break after the hyphen of
  * `-l`), and a token wider than the column still wraps inside.
  */
@@ -76,64 +60,17 @@
   overflow-wrap: anywhere;
 }
 
-/* The command name: the stage's status (production's getStatusColor), for ShellLine / panels. */
-.pl-name {
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-[data-stage-status='ok'] .pl-name {
-  color: var(--status-success);
-}
-
-[data-stage-status='failed'] .pl-name {
-  color: var(--status-error);
-}
-
-[data-stage-status='running'] .pl-name {
-  color: var(--pl-running);
-  animation: pl-pulse 1.6s ease-in-out infinite;
-}
-
-[data-stage-status='skipped'] .pl-name {
-  color: var(--pl-skipped);
-  font-weight: 500;
+/* A plain command in a row's header: one line, an ellipsis at the end. */
+.pl-oneline > div:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }
 
 @keyframes pl-pulse {
   50% {
     opacity: 0.5;
   }
-}
-
-/* Syntax. */
-.pl-t-arg {
-  color: inherit;
-}
-.pl-t-flag {
-  color: var(--pl-flag);
-}
-.pl-t-string {
-  color: var(--pl-string);
-}
-.pl-t-path {
-  color: var(--pl-path);
-}
-.pl-t-op,
-.pl-op {
-  color: var(--pl-op);
-  font-weight: 600;
-}
-.pl-t-var,
-.pl-t-redir {
-  color: var(--pl-var);
-}
-.pl-t-sub {
-  color: var(--text-secondary);
-}
-.pl-t-comment {
-  color: var(--pl-comment);
-  font-style: italic;
 }
 
 /* The running dot of the stage panel's chip. */
@@ -147,17 +84,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-stage-status='running'] .pl-name,
   .pl-note-dot {
     animation: none;
   }
-}
-
-/* One command in the line's grammar, inline (ShellLine, for other rows). */
-.pl-shell {
-  font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
-  color: inherit;
 }
 
 /* ---- The panel ----------------------------------------------------------- */
@@ -210,15 +139,7 @@
 .pl-panel-cmd {
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  font-family: var(--font-jetbrains-mono);
-  font-size: 12px;
-  color: var(--pl-arg);
-}
-
-.pl-panel-arrow {
-  flex-shrink: 0;
-  color: var(--pl-op);
+  white-space: nowrap;
 }
 
 .pl-close {
@@ -379,7 +300,7 @@
   height: 20px;
 }
 
-/* FEED-1's one cue after the line (PipelineLine `cue`): `exit N`, `running`. */
+/* FEED-1's one cue after the line (CommandRow `trailing`): `exit N`, `running`. */
 .pl-cue {
   margin-left: 8px;
   font-family: var(--font-manrope, inherit);

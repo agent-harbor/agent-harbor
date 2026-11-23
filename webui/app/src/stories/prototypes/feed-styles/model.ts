@@ -25,6 +25,7 @@ import {
   type Verbosity,
 } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { exactBytes, formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 // =============================================================================
 // Types
@@ -137,7 +138,7 @@ export interface FeedFact {
   value: string;
   /** Show the value in the mono face (commands, ids, JSON). */
   mono?: boolean;
-  /** The exact value behind a formatted one (`1,234 bytes` behind `1.2KB`): the value's tooltip. */
+  /** The exact value behind a formatted one (`1,234 bytes` behind `~1.2 KB`): the value's tooltip. */
   title?: string;
 }
 
@@ -369,24 +370,7 @@ function linesOf(text: string): string[] {
 }
 
 /**
- * Production's `formatBytes` (RanCard.tsx, OutputInspectionModal.tsx):
- * `512B`, `1.2KB`, `3.4MB`. The one byte format of the prototype: stage
- * rows, pipe labels, `sizeLabel`, the facts; the exact count goes in the
- * tooltip (`exactBytes`).
- */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-}
-
-/** The exact byte count for a tooltip: `1,234 bytes`. */
-export function exactBytes(bytes: number): string {
-  return `${bytes.toLocaleString('en-US')} byte${bytes === 1 ? '' : 's'}`;
-}
-
-/**
- * `62B · 2 lines` for a call's output, each fact once (AFP-AREQ3b): a part
+ * `62 B · 2 lines` for a call's output, each fact once (AFP-AREQ3b): a part
  * the row's detail already states (`Read 8 lines`, `1.2 KB`) is left out.
  */
 function sizeLabelOf(output: string, detail: string): string {

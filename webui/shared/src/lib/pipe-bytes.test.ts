@@ -8,7 +8,10 @@ import { describe, expect, it } from 'vitest';
 import {
   countLines,
   formatHexLine,
-  formatPipeBytes,
+  BYTES_PER_KB,
+  exactBytes,
+  formatBytes,
+  pipeBytesTitle,
   hexDump,
   hexLines,
   isTextBytes,
@@ -92,11 +95,48 @@ describe('text view and counters', () => {
     expect(view.moreBytes).toBeGreaterThan(0);
   });
 
-  it('labels bytes as the PRD does and counts lines', () => {
-    expect(formatPipeBytes(213)).toBe('213B');
-    expect(formatPipeBytes(1229)).toBe('1.2K');
-    expect(formatPipeBytes(3.4 * 1024 * 1024)).toBe('3.4M');
+  it('counts lines', () => {
     expect(countLines(enc('a\nb\n'))).toBe(2);
     expect(countLines(enc('a\nb'))).toBe(2);
+  });
+});
+
+describe('formatBytes (FST-B-33: ~2 significant digits, `~` when rounded, KB = 1024)', () => {
+  it('uses 1024 bytes a KB, as the other byte displays of the WebUI', () => {
+    expect(BYTES_PER_KB).toBe(1024);
+  });
+
+  it.each([
+    // The spec's examples.
+    [213, '213 B'],
+    [1229, '~1.2 KB'],
+    [14 * 1024 + 300, '~14 KB'],
+    [Math.round(3.4 * 1024 * 1024), '~3.4 MB'],
+    // Exact values carry no `~`.
+    [0, '0 B'],
+    [1, '1 B'],
+    [1024, '1 KB'],
+    [1536, '1.5 KB'],
+    [14 * 1024, '14 KB'],
+    [1024 * 1024, '1 MB'],
+    [5 * 1024 ** 3, '5 GB'],
+    // Boundaries.
+    [999, '999 B'],
+    [1000, '1000 B'],
+    [1023, '1023 B'],
+    [1025, '~1.0 KB'],
+    [10 * 1024 - 1, '~10 KB'],
+    [137 * 1024 + 100, '~137 KB'],
+    // Rounds up to 1024 KB: the next unit.
+    [1024 * 1024 - 1, '~1.0 MB'],
+  ])('%d bytes → %s', (bytes, label) => {
+    expect(formatBytes(bytes)).toBe(label);
+  });
+
+  it('gives the exact facts for the tooltip', () => {
+    expect(exactBytes(1)).toBe('1 byte');
+    expect(exactBytes(10240)).toBe('10,240 bytes');
+    expect(pipeBytesTitle({ bytes: 1234, lines: 42 })).toBe('1,234 bytes · ~309 tokens · 42 lines');
+    expect(pipeBytesTitle({ bytes: 10, binary: true })).toBe('10 bytes · ~3 tokens · binary');
   });
 });

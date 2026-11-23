@@ -4,21 +4,16 @@
  *
  * The expansion ladder on a row (FST-24): the row attributes of the
  * renderer contract (`feedRowProps`), the disclosure button that steps the
- * ladder (`FeedDisclosure`), and what levels 1–3 add under a row
- * (`FeedLadder`: the pipeline's stages at 1, `DetailPanel` at 2, `RawEvent`
- * at 3). A style places the disclosure and the ladder where it wants; it
- * shows level 1's full text / output / diff / members itself
- * (`expansion.isFull` / `isExpanded` are "level ≥ 1").
+ * ladder (`FeedDisclosure`). A style places the disclosure where it wants
+ * and shows level 1's full text / output / diff / members itself
+ * (`expansion.isFull` / `isExpanded` are "level ≥ 1"); the details and
+ * raw levels of the abandoned document style were removed (round 4).
  */
 
-import { Show, type JSX } from 'solid-js';
+import type { JSX } from 'solid-js';
 
-import { DetailPanel } from './DetailPanel';
 import './feed-detail.css';
-import { FeedTime } from './FeedTime';
 import { modelTooltip, pipelineKindOf, type FeedItem } from './model';
-import { PipelineView } from './PipelineView';
-import { RawEvent } from './RawEvent';
 import type { Expansion, ExpansionLevel } from './useExpansion';
 
 /** Whether step 1 (open) reveals anything for this item; when not, the disclosure skips it. */
@@ -26,7 +21,6 @@ export function hasOpenContent(item: FeedItem): boolean {
   return (
     item.moreLines > 0 ||
     item.children.length > 0 ||
-    item.pipeline !== undefined ||
     (item.diff?.lines?.length ?? 0) > 0 ||
     (item.command ?? '').includes('\n') ||
     item.kind === 'question'
@@ -101,25 +95,6 @@ export function feedRowProps(item: FeedItem, expansion: Expansion) {
   };
 }
 
-/**
- * The neutral placement of the time and the disclosure: a 24 px slot at the
- * row's right (`.fd-row-tools`), the time before the button. The styles may
- * place `FeedTime` and `FeedDisclosure` themselves instead.
- */
-export function FeedRowTools(props: {
-  item: FeedItem;
-  expansion: Expansion;
-  newest?: boolean;
-  class?: string;
-}) {
-  return (
-    <div class={`fd-row-tools${props.class ? ` ${props.class}` : ''}`}>
-      <FeedTime item={props.item} newest={props.newest ?? false} />
-      <FeedDisclosure item={props.item} expansion={props.expansion} />
-    </div>
-  );
-}
-
 export interface FeedDisclosureProps {
   item: FeedItem;
   expansion: Expansion;
@@ -180,45 +155,5 @@ export function FeedDisclosure(props: FeedDisclosureProps) {
         </svg>
       )}
     </button>
-  );
-}
-
-export interface FeedLadderProps {
-  item: FeedItem;
-  expansion: Expansion;
-  /** Show the pipeline's stages at level ≥ 1 (default true; a style that draws them itself passes false). */
-  pipeline?: boolean;
-  /** Repeat the output under the stages (default false: the row shows its own output, in full at level ≥ 1). */
-  pipelineOutput?: boolean;
-  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
-  class?: string;
-}
-
-/** What levels 1–3 add under a row: pipeline stages (1), details (2), raw events (3). */
-export function FeedLadder(props: FeedLadderProps) {
-  const level = () => props.expansion.level(props.item.id);
-  return (
-    <Show when={level() > 0}>
-      <div class={props.class} data-testid="fd-ladder">
-        <Show when={props.pipeline !== false && props.item.pipeline}>
-          <PipelineView
-            item={props.item}
-            layout="stages"
-            showOutput={props.pipelineOutput ?? false}
-            class="mt-2"
-          />
-        </Show>
-        <Show when={level() >= 2}>
-          <DetailPanel
-            item={props.item}
-            expansion={props.expansion}
-            onOpenInRawLlm={props.onOpenInRawLlm}
-          />
-        </Show>
-        <Show when={level() >= 3}>
-          <RawEvent events={props.item.rawEvents} />
-        </Show>
-      </div>
-    </Show>
   );
 }
