@@ -4969,7 +4969,7 @@ test-install-script-distro-harness:
     @"{{root-dir}}/tests/install-script-distro-test/harness-test"
 
 # This branch's bundle piped into each distribution container's own sh
-# (--yes --variant agent-harbor-fs) against the production repositories, with
+# (--yes: it installs agent-harbor) against the production repositories, with
 # the outcome tests/install-script-distro-test/distro-test.sh expects per
 # distribution (nix-ci test-distro runs one distribution per job). Needs docker.
 #   just test-install-script-distro                 # every distribution
