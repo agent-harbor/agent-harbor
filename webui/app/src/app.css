@@ -19,6 +19,17 @@
 @import '../../shared/src/components/activity-feed/sticky-message.css';
 @import './components/task-details/gui-style-control.css';
 
+/* Manrope, the UI face of --font-manrope: bundled in public/fonts (one
+ * variable file, every weight). Without this rule nothing loaded it and the
+ * WebUI fell back to the platform's sans. */
+@font-face {
+  font-family: Manrope;
+  src: url('/fonts/Manrope-VariableFont_wght.ttf') format('truetype');
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
  * =============================================================================
