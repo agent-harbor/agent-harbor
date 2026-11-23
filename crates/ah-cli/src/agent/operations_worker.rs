@@ -79,6 +79,61 @@ pub async fn drain_once_budgeted(
     deployment_id: &str,
     budget: Option<&ConnectionBudget>,
 ) -> usize {
+    drain_pass(
+        pool,
+        orchestrators,
+        worker_node,
+        deployment_id,
+        budget,
+        OPERATION_CLAIM_TTL_SECS,
+    )
+    .await
+}
+
+/// How long a worker's claim on an op lasts before a peer may reclaim it,
+/// unless the worker renews it (DB time). A live worker renews it every
+/// third of this while it runs the op ([`claim_renewal_interval`]), so only
+/// a dead worker's claim expires.
+pub const OPERATION_CLAIM_TTL_SECS: i64 = 300;
+
+/// [`drain_once`] with ops claimed for `claim_ttl_secs` instead of
+/// [`OPERATION_CLAIM_TTL_SECS`]. Tests use a short claim to show that an op
+/// which runs longer than its claim keeps it.
+pub async fn drain_once_with_claim_ttl(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: &str,
+    deployment_id: &str,
+    claim_ttl_secs: i64,
+) -> usize {
+    drain_pass(
+        pool,
+        orchestrators,
+        worker_node,
+        deployment_id,
+        None,
+        claim_ttl_secs,
+    )
+    .await
+}
+
+/// The interval at which a running op's claim is renewed: a third of the
+/// claim's TTL (100 s for [`OPERATION_CLAIM_TTL_SECS`]), so two renewals can
+/// fail before a peer may reclaim it. Mirrors the command dispatch worker's.
+fn claim_renewal_interval(claim_ttl_secs: i64) -> Duration {
+    Duration::from_millis(
+        u64::try_from(claim_ttl_secs.saturating_mul(1000) / 3).unwrap_or(0).max(100),
+    )
+}
+
+async fn drain_pass(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: &str,
+    deployment_id: &str,
+    budget: Option<&ConnectionBudget>,
+    claim_ttl_secs: i64,
+) -> usize {
     // Hold a per-workload permit for the whole pass: it bounds the operations
     // worker's concurrent claim/process DB connections to its reserved share.
     let _permit = match budget {
@@ -96,7 +151,7 @@ pub async fn drain_once_budgeted(
     // Bound the per-pass work so a flood can't starve the loop; the periodic
     // tick picks up the rest.
     for _ in 0..256 {
-        let claimed = match ops.claim_next(worker_node, 300).await {
+        let claimed = match ops.claim_next(worker_node, claim_ttl_secs).await {
             Ok(Some(op)) => op,
             Ok(None) => break,
             Err(e) => {
@@ -104,10 +159,67 @@ pub async fn drain_once_budgeted(
                 break;
             }
         };
-        process_op(pool, orchestrators, &claimed, deployment_id, worker_node).await;
+        process_op_renewing_claim(
+            pool,
+            orchestrators,
+            &claimed,
+            deployment_id,
+            worker_node,
+            claim_ttl_secs,
+        )
+        .await;
         processed += 1;
     }
     processed
+}
+
+/// [`process_op`] while renewing the op's claim every
+/// [`claim_renewal_interval`], so an op that runs longer than its claim (an
+/// AWS create on the plain base image waits for the instance and provisions
+/// it over SSH, minutes) is never reclaimed and re-run by a peer while this
+/// worker still runs it (Durable-Execution-State-and-HA §4). If this worker
+/// dies, renewal stops with it and the claim expires as before. If the claim
+/// is lost anyway (renewals failed for a whole TTL), the op still runs to its
+/// end here: its terminal writes are fenced on the claim and become no-ops.
+async fn process_op_renewing_claim(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: &ClaimedOp,
+    deployment_id: &str,
+    worker_node: &str,
+    claim_ttl_secs: i64,
+) {
+    let renewal = async {
+        let ops = OperationsStore::new(pool);
+        let mut ticker = tokio::time::interval(claim_renewal_interval(claim_ttl_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick completes at once; the claim was just taken.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match ops.renew_claim(&op.operation_id, worker_node, claim_ttl_secs).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(
+                        operation_id = %op.operation_id,
+                        "M4: a running op's claim is no longer this worker's; stopping its renewal"
+                    );
+                    return;
+                }
+                Err(e) => warn!(
+                    operation_id = %op.operation_id,
+                    error = %e,
+                    "M4: could not renew a running op's claim"
+                ),
+            }
+        }
+    };
+    let processing = process_op(pool, orchestrators, op, deployment_id, worker_node);
+    tokio::pin!(processing);
+    tokio::select! {
+        () = &mut processing => {}
+        () = renewal => (&mut processing).await,
+    }
 }
 
 /// Process one claimed op: fence on the shard epoch, then run it with the
@@ -266,6 +378,8 @@ async fn process_create(
 
     let adapter_for_blocking = adapter.clone();
     let token_for_blocking = token.clone();
+    let region = lease.region.clone();
+    let lease_for_blocking = lease_id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let opts = VmCreateOptions {
             name: Some(vm_name.as_str()),
@@ -277,12 +391,27 @@ async fn process_create(
             ssh_user: None,
             cloud_init: None,
         };
-        match adapter_for_blocking.create_vm_with_idempotency(
-            &opts,
-            &payload,
-            &tags,
-            &token_for_blocking,
-        ) {
+        // AWS decides between the session image and the plain base image by
+        // the session image lookup (CVA-AREQ3); every other adapter creates
+        // as it always has.
+        let created = match adapter_for_blocking.as_aws_ec2() {
+            Some(aws) => create_aws_session(
+                aws,
+                region.as_deref(),
+                &lease_for_blocking,
+                opts,
+                &payload,
+                &tags,
+                &token_for_blocking,
+            ),
+            None => adapter_for_blocking.create_vm_with_idempotency(
+                &opts,
+                &payload,
+                &tags,
+                &token_for_blocking,
+            ),
+        };
+        match created {
             Ok(vm_id) => CreateOutcome::Created(vm_id),
             // An ambiguous timeout: the provider may have created the resource
             // but we never saw the response. Mark uncertain → reconcile adopts.
@@ -451,6 +580,97 @@ fn labeling_tags_from_attributes(attributes: Option<&str>) -> BTreeMap<String, S
         tags.insert(AH_ISOLATION_BOUNDARY_TAG.to_string(), boundary.to_string());
     }
     tags
+}
+
+/// How long a plain base instance may take to get an address and accept the
+/// pinned SSH connection. The create's claim on its op is renewed while it
+/// runs ([`process_op_renewing_claim`]), so this bound is not tied to the
+/// claim's TTL.
+const PLAIN_BASE_REACHABLE_WITHIN: Duration = Duration::from_secs(240);
+
+/// The variable that moves a plain base instance's SSH port off 22. Only a
+/// local test sets it, where a VM standing in for the instance has its port
+/// 22 forwarded to a loopback port; it is the counterpart of `AWS_EC2_ENDPOINT`
+/// for the recording endpoint.
+pub const PLAIN_BASE_SSH_PORT_ENV: &str = "AH_AWS_PLAIN_BASE_SSH_PORT";
+
+/// The plain base instance's SSH port: 22, unless [`PLAIN_BASE_SSH_PORT_ENV`]
+/// names another.
+fn plain_base_ssh_port() -> u16 {
+    std::env::var(PLAIN_BASE_SSH_PORT_ENV)
+        .ok()
+        .and_then(|port| port.trim().parse().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(22)
+}
+
+/// Create an AWS session's instance (CVA-AREQ3; `specs/Cloud-VM-Adapters.md`
+/// § "Running a session on a plain base instance"): the session image when
+/// the lookup of `opts.image` finds it (an explicit `ami-…` is found with no
+/// request), else the plain base image turned into a session guest that
+/// enrolls with `payload`, with no starting-point bundle (a launch through
+/// this worker names none). A failed lookup, or a reference that is no
+/// session image reference, fails the create and launches nothing.
+fn create_aws_session(
+    aws: &ah_cloud_vm::aws::AwsEc2Orchestrator,
+    region: Option<&str>,
+    lease_id: &str,
+    opts: VmCreateOptions<'_>,
+    payload: &BootstrapPayload,
+    tags: &BTreeMap<String, String>,
+    token: &str,
+) -> Result<String, VmError> {
+    use ah_named_starting_points::aws_delivery::{
+        AwsSessionRequest, AwsSessionStart, PlainSessionOptions, start_aws_session,
+    };
+    let launch = ah_cloud_vm::aws::AwsLaunchOptions::default();
+    // The launch's keys and pin live here while the instance is provisioned,
+    // and are removed when it is handed over or fails.
+    let work_dir = crate::sandbox_jobs::daemon_sandbox_state_dir()
+        .join("aws-plain-base")
+        .join(lease_id);
+    let started = start_aws_session(
+        aws,
+        &AwsSessionRequest {
+            region: region.unwrap_or("default"),
+            vm: opts,
+            bootstrap: payload,
+            tags,
+            idempotency_token: Some(token),
+            launch: &launch,
+        },
+        &PlainSessionOptions {
+            bundle: None,
+            work_dir: &work_dir,
+            ssh_port: plain_base_ssh_port(),
+            reachable_within: PLAIN_BASE_REACHABLE_WITHIN,
+            provisioning_staging:
+                ah_named_starting_points::session_guest::DEFAULT_PROVISIONING_STAGING,
+            bundle_staging: ah_named_starting_points::delivery::DEFAULT_TARGET_STAGING,
+        },
+    );
+    // The directory is the launch's alone; what it held is already removed.
+    let _ = std::fs::remove_dir(&work_dir);
+    match started {
+        Ok(start) => {
+            if let AwsSessionStart::PlainBase {
+                lookup_reason,
+                session,
+            } = &start
+            {
+                info!(
+                    lease_id = %lease_id,
+                    instance_id = %session.instance_id,
+                    image_id = %session.image_id,
+                    reason = %lookup_reason,
+                    "CVA-AREQ3: no session image in the account and region; the session runs on the plain base image"
+                );
+            }
+            Ok(start.instance_id().to_string())
+        }
+        Err(ah_named_starting_points::aws_delivery::AwsDeliveryError::Launcher(e)) => Err(e),
+        Err(e) => Err(VmError::OperationFailed(e.to_string())),
+    }
 }
 
 /// The substrate resource name of `lease`'s VM: the launch's VM name the

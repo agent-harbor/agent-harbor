@@ -1695,6 +1695,14 @@ of the lease layer:
    `create_vm_with_bootstrap(opts, payload)` with the `lease_id` +
    `ah-owner` tags (**I2**) **and** the provider idempotency token, so a
    stale-owner retry is a provider no-op; persist `vm_id`/`cloud_resource_uri`.
+   The worker claims each op for 300 s (DB time, `claim_deadline`) and
+   renews the claim every third of that while it runs the op
+   (`OperationsStore::renew_claim`, amended 2026-11-22). A create can run
+   for minutes: an AWS session on the plain base image waits for the
+   instance and provisions it over SSH ([Cloud-VM-Adapters.md
+   CVA-AREQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)).
+   A live worker's op is therefore never reclaimed and re-run by a peer,
+   and a dead worker's renewal stops and its claim expires as before.
 3. `wait_for_enrollment` (already in `ah-cloud-vm`); on success set
    `state=running`, link `executor_id`.
 4. Run the agent over the enrolled channel — dispatched to the executor's

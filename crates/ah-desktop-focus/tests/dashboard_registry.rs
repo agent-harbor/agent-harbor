@@ -85,6 +85,34 @@ fn the_earliest_registered_live_local_dashboard_is_primary() {
     );
 }
 
+/// Two dashboards that register within the same millisecond keep their
+/// arrival order. The ids are chosen so the first to register sorts last: the
+/// daemon's ids are random, and ordering by id here once sent a target to the
+/// second dashboard (the dashboard_registry_rpc push test, about half the time).
+#[test]
+fn registrations_in_the_same_millisecond_keep_their_arrival_order() {
+    let mut registry = DashboardRegistry::new(OWNER_UID);
+    let procs = FakeProcesses::default().with(10, 100);
+    registry
+        .register(
+            &user_client(),
+            dashboard("zz-first", 10, 100, SessionKind::LocalGui),
+            1_000,
+        )
+        .unwrap();
+    registry
+        .register(
+            &user_client(),
+            dashboard("aa-second", 10, 100, SessionKind::LocalGui),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        primary_id(&registry, 1_000, &procs).as_deref(),
+        Some("zz-first")
+    );
+}
+
 #[test]
 fn a_local_dashboard_beats_an_earlier_remote_one() {
     let mut registry = DashboardRegistry::new(OWNER_UID);

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed in working tree, pending review; confirm on the next macOS release job's Setup Nix time
   :recorded: 2026-11-21
   :observed_in: release dry run 44885723023 (=agents= @ =cd3160e0325=), job "Build macOS app" on =m3-agent-harbor-002= (host =m3=), 08:52:36Z to 14:52:45Z on 2026-11-21; compared with dry run 44565465437 and Nix CI runs 44844931953 and 44907997388 on the same host
   :area: =.github/workflows/nix-ci.yml= (=build-devshell=, =build-package=); =scripts/nix-pkg-build.sh= =build=; =.github/workflows/release.yml= =build-macos=; =nix/packages.nix= (=oq=, =rustWorkspaceSourceWithoutWebui=, =sandbox-tools-portable=, =onnxruntime-portable=); =nix/devshell.nix=; =scripts/lib/nix-gc-roots.sh=
@@ -211,3 +211,38 @@
     it for the job rather than for the recipe.
   - Do not disable Nix's automatic GC on m3 to get past this. It is a shared
     build host (shared agent instructions § Shared Build Hosts).
+
+* Fix (in the working tree, pending review)
+
+  - The dev-shell publisher (=nix-ci.yml= "Build and push devshell to
+    Attic") also builds and pushes
+    =.#devShells.${{ matrix.system }}.default.inputDerivation=, for both
+    systems. Its output references every build input of the shell. Evaluated
+    on Linux at =d5682cdb09ca=: the aarch64-darwin one
+    (=81m7jxxd...-inputDerivation-nix-shell.drv=) has =packer-1.15.3=
+    (=dj5pc5nv...=, the derivation the dry run built), =oq-0.1.0= and
+    =reprobuild-0.2.31= among its inputs.
+  - The darwin =build-package= leg also pushes
+    =.#packages.aarch64-darwin.{ai-coding-agents,sandbox-tools-portable,onnxruntime-portable}=.
+    =onnxruntime-portable= evaluates to =ar5brwcad0zss5msmdjhv70djizn644k=
+    with the publisher's platform override, the derivation the release built
+    twice. =tests/attic_workflow_contract.py= derives the list from the
+    recipes =scripts/build-macos-electron-app.sh= runs, so an output added
+    there fails the contract until it is published. The push token stays
+    confined to the two publishers.
+  - =release.yml= =build-macos= holds a job-scoped roots directory
+    (=AH_NIX_JOB_GC_ROOTS_DIR=, under the checkout's =target/=) from after
+    the reclamation to its last step, which always removes it.
+    =scripts/lib/nix-gc-roots.sh= roots into it and leaves its removal to the
+    job, so "Package CLI tarball" reuses the =onnxruntime-portable= that
+    "Build Electron App" built. The hold step refuses a symlinked =target/=,
+    and the last step removes the directory only when it is the hold
+    step's own path under the checkout. =tests/nix_gc_roots_test.py= pins
+    both.
+  - Not changed: =oq= still builds from the workspace source, so a commit
+    that touches the Rust workspace still needs a new =oq= in its dev shell
+    (operator question, see Suggested direction). Nix's automatic GC is
+    untouched.
+  - Confirm on the next macOS release job: Setup Nix should substitute
+    =packer= and build at most =oq=, and "Package CLI tarball" should not
+    build =onnxruntime-portable=.

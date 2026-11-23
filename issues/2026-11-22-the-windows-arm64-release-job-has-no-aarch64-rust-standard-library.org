@@ -1,0 +1,134 @@
+#+TITLE: The Windows arm64 release job has no aarch64 Rust standard library
+
+* Issue
+  :PROPERTIES:
+  :status: open (blocked on reprobuild; not fixable in this repo without a workaround. A contract test, tests/windows_rust_target_std_contract.py, fails until then and is not in CI. Confirm any fix on the next release dry run's arm64 job)
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor =agents= @ d5682cdb09ca, release dry run 44977765846, job "Build Windows installers (arm64)" on runner garm-r13h0t68tv5t (2026-11-22 03:03-11:50 UTC); repro CLI v0.2.10
+  :area: repro.nim (=uses: "rustc >=1.94"=); Justfile (=build-cli-windows-arm64=); .github/workflows/release.yml (=build-windows-arm64=); reprobuild =libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/rustc.nim=, =.github/release-platforms.json=
+  :END:
+
+* Observed
+
+  The runner stayed up for the whole job, which it had not done before. The
+  job got through dev-env setup, =yarn install= and the Electron front-end
+  steps. =dev-exec just build-electron-windows-arm64= then ran its dependency
+  =build-cli-windows-arm64=, and that recipe failed on the first crate that
+  needs =std=:
+
+  #+begin_example
+  11:18:06Z cargo build --release --target aarch64-pc-windows-msvc --package ah-cli ...
+  11:50:17Z    Compiling serde_core v1.0.228
+  11:50:25Z error[E0463]: can't find crate for `std`
+  11:50:25Z   = note: the `aarch64-pc-windows-msvc` target may not be installed
+  11:50:25Z   = help: consider downloading the target with `rustup target add aarch64-pc-windows-msvc`
+  11:50:28Z error: recipe `build-cli-windows-arm64` failed on line 8949 with exit code 101
+  #+end_example
+
+  Earlier lines in the same log show which engine the job ran:
+
+  #+begin_example
+  03:07:15Z setup-reprobuild: resolved release v0.2.10; want reprobuild-0.2.10-windows-x86_64.zip
+  11:34:46Z repro dev-env: warning: tarball provisioning could not realize prek (... no tarball realization for this host (cpu=x86_64 os=windows; ...
+  #+end_example
+
+* Cause
+
+  The Windows jobs get Rust from the Reprobuild dev env, not from rustup.
+  =repro.nim= declares =rustc= / =cargo= / =rustfmt= / =clippy >=1.94= with
+  =defaultToolProvisioning "tarball"=. It says the environment "never
+  invokes rustup". There is no =rust-toolchain= file. Neither Windows job in
+  =release.yml= adds a target. The x64 job builds its host triple, whose
+  standard library the toolchain archive carries.
+
+  The catalog's =rustc= (reprobuild =packages/rustc.nim=) realizes rust-lang's
+  =rust-<ver>-<host>.tar.xz=. That archive carries the standard library of
+  its host triple and no other. Every Windows =tarball= arm is
+  =cpu = "x86_64"= (=x86_64-pc-windows-msvc=). This holds on reprobuild's
+  mainline too, which adds 1.97.1 arms.
+
+  The engine picks an arm by the CPU it was built for, not by the runner's
+  CPU. reprobuild publishes only a =windows-x86_64= engine:
+  =.github/release-platforms.json= lists =windows-aarch64= under
+  =$deliberately-absent=. So the arm64 job installs the x64 =repro.exe=,
+  Windows on Arm runs it under emulation, and it reports =cpu=x86_64=. The
+  job therefore gets the x86_64 rustc, and its sysroot holds only
+  =x86_64-pc-windows-msvc=. =build-cli-windows-arm64= cross-compiles with
+  =--target aarch64-pc-windows-msvc=, and nothing provides that target's
+  =std=.
+
+  The deleted =env.ps1= installed a native =aarch64-pc-windows-msvc=
+  toolchain on an arm64 host (=Get-HostArchTarget=, removed in c1eb1c9c8f4e).
+  The move to Reprobuild lost this. No arm64 job had got as far as the Rust
+  build since then, so the loss went unnoticed until now.
+
+* Why it is not fixed here
+
+  Reprobuild has no declared way to put a second target's standard library
+  into a dev env's =rustc=:
+
+  - =rust-std= has Linux rows only, and Rust.md § "Cross-compiling" says
+    that naming it in a dependency block realizes nothing. Its sysroot merge
+    serves only =cargo_package= edges, and it is POSIX =sh=.
+  - The realizer extracts one archive per arm.
+
+  reprobuild-pm issue
+  =2026-11-14-a-windows-gnullvm-cross-target-cannot-be-declared-through-uses.md=
+  records this gap. It is open and needs an owner decision. Its item B
+  ("a dev env that runs cargo itself") is this case. Its item 2, the
+  =aarch64-pc-windows-msvc= =rustc= / =cargo= arms, needs no decision, but
+  takes effect only with a native windows-aarch64 engine
+  (Distribution-And-Packaging.md §7.1, approved 2026-11-16, in progress).
+
+  Either route also needs a newer repro release than the v0.2.10 both
+  Windows jobs pin. ci.yml (=test-rust-windows=) records why the pin cannot
+  move today: v0.2.10 is the newest release whose =EnvelopeVersion= (20)
+  matches the llm-agent catalog's fingerprints.
+
+  Both of these are workarounds that the shared instructions forbid:
+  - a =rustup target add= step in the workflow, since there is no rustup
+    and the x64 target is not declared that way;
+  - a script that fetches =rust-std= and passes it through
+    =CARGO_TARGET_*_RUSTFLAGS=--sysroot=.
+
+* Test
+
+  =tests/windows_rust_target_std_contract.py= (=just
+  test-windows-rust-target-std-contract=) reads the Windows jobs and their
+  recipes from =release.yml= and the Justfile. From the sibling reprobuild
+  checkout it reads the =rustc= arms and the published Windows engine CPUs.
+  It fails while a job builds a Windows target that the =rustc= its engine
+  selects does not carry. On 2026-11-22 it fails for =build-windows-arm64=
+  only, against both the local reprobuild checkout and reprobuild =agents=
+  at 429023cd57a1.
+
+  It also checks itself on altered copies of its inputs:
+  - with the x86_64 arm removed, the x64 job must fail;
+  - with an aarch64 arm but only an x64 engine, the arm64 job must still
+    fail;
+  - with an aarch64 arm and a native engine, the arm64 job must pass.
+
+  It is not in CI's lint job, because that job has no reprobuild checkout.
+  Add it there once a fix lands.
+
+* Closes when
+
+  Reprobuild provides one of the two routes above, the Windows jobs' repro
+  pin moves to a release that carries it, the contract passes, and a release
+  dry run's "Build Windows installers (arm64)" job gets past
+  =build-cli-windows-arm64=. Until then the publish job keeps the arm64 MSI
+  out, as the related issue below describes.
+
+* Related
+
+  - [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][The Windows x64 release job also builds arm64 installers whose CLI binaries are x64]]:
+    its "Still open" part depends on this job completing.
+  - [[file:2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][The Windows release jobs pin repro 0.2.10, which cannot read the v3 repro.lock]]:
+    the same failure, recorded independently from the same job. It finds a first
+    cause before this one: repro 0.2.10 cannot read the schema-v3 =repro.lock=, so
+    the =rustc= binding is not resolved at all and the build uses the guest's
+    ambient =rustc=. Moving the pin past 0.2.10 fixes that, and then this issue's
+    cause applies: every Windows =rustc= option reprobuild declares is an x86_64
+    host archive, and only an x86_64 Windows engine is published, so the resolved
+    =rustc= still has no =aarch64-pc-windows-msvc= std. Both must be fixed for the
+    arm64 job to build.

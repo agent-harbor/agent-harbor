@@ -17,7 +17,7 @@ pub mod registry;
 
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use backend::Backend;
 use consistent_hash::{ConsistentHashRing, extract_session_key};
@@ -78,6 +78,14 @@ impl BackendRouter {
         }
     }
 
+    /// Whether a local backend advertises `model`, healthy or not: a request
+    /// for it that [`Self::try_route`] could not place falls through to a
+    /// cloud provider instead of the local model the client asked for
+    /// (`llm_proxy_fell_through`, specs/Fleet-Observability.md § 3.5).
+    pub async fn advertises_model(&self, model: &str) -> bool {
+        self.registry.backends_for_model(model).await.is_some()
+    }
+
     /// Try to route a request to a local backend.
     ///
     /// Returns `None` if no backend serves the requested model, allowing
@@ -91,7 +99,9 @@ impl BackendRouter {
         let candidates = match self.registry.backends_for_model(model).await {
             Some(candidates) => candidates,
             None => {
-                warn!(
+                // A cloud model is never advertised locally, so this is the
+                // ordinary path for most requests, not a warning.
+                debug!(
                     model = %model,
                     "No local backend advertises requested model; refreshing model index before fallback"
                 );
@@ -99,10 +109,32 @@ impl BackendRouter {
                 match self.registry.backends_for_model(model).await {
                     Some(candidates) => candidates,
                     None => {
-                        warn!(
-                            model = %model,
-                            "No local backend advertises requested model after refresh"
-                        );
+                        // A backend that is down has advertised nothing (models
+                        // are discovered only from healthy backends), so the
+                        // model may be one it serves: the request then goes to
+                        // a cloud provider with no `llm_proxy_fell_through` to
+                        // say so. Warn while any backend is down; with all of
+                        // them up, the model is simply not a local one.
+                        let down: Vec<&str> = self
+                            .registry
+                            .backends()
+                            .iter()
+                            .filter(|backend| !backend.is_available())
+                            .map(|backend| backend.name.as_str())
+                            .collect();
+                        if down.is_empty() {
+                            debug!(
+                                model = %model,
+                                "No local backend advertises requested model after refresh"
+                            );
+                        } else {
+                            warn!(
+                                model = %model,
+                                unavailable_backends = ?down,
+                                "No local backend advertises requested model, and a local backend \
+                                 is unavailable; the request goes to provider routing"
+                            );
+                        }
                         return None;
                     }
                 }

@@ -9243,8 +9243,8 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
     );
     assert!(
         !decide(AgentSoftware::Acp, true, Some(&local_task_create)),
-        "a local `ah task create` socket is not the daemon's and must keep the daemon-client \
-         route; log: {}",
+        "a local `ah task create` socket is not the daemon's and gets no direct route to \
+         itself; log: {}",
         log.display()
     );
     assert!(
@@ -9260,48 +9260,93 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
 
 /// The event route a recorded ACP launch reports — and applies — is the one
 /// it gets: a caller's explicit direct route stays direct (the REST executor
-/// owns that socket, so no daemon is named), only a launch adding the route
-/// names the daemon owning it, and only a socket that is not the daemon's
-/// keeps the daemon-client route.
+/// owns that socket, so no daemon is named), a recorder socket that is the
+/// daemon's gets the direct route naming its daemon, any other recorder
+/// socket gets the direct route to the daemon's own socket in its place, and
+/// only a daemon that advertises no socket leaves the daemon-client route, to
+/// this launch's daemon, both of whose coordinates it names.
 ///
 /// Before this distinction the launch logged "keeps the daemon-client event
-/// route" for a REST-executor launch whose route stayed direct.
+/// route" for a REST-executor launch whose route stayed direct. Before the
+/// daemon's own socket replaced the recorder's other one, such a launch kept
+/// the daemon-client route: resolved after the `AH_HOME` scrub it reported
+/// to (and started) the default daemon of the wrapper's `HOME`, and pointed
+/// at the launch's daemon it was a second sequenced producer of the session
+/// whose frames the daemon dropped as replays.
 ///
 /// @tag acp
 /// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
 #[test]
 #[serial_test::parallel(env)]
 fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
     let log = create_test_log("recorded-acp-event-route");
     let pid_file = PathBuf::from("/run/ah/server.pid");
-    let routes = [(true, false), (true, true), (false, true), (false, false)].map(
-        |(caller_requested, adds_route)| {
-            let route = recorded_acp_event_route(caller_requested, adds_route, pid_file.clone());
-            format!("caller_requested={caller_requested} adds_route={adds_route} -> {route:?}")
-        },
-    );
-    std::fs::write(&log, routes.join("\n")).expect("write the test log");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let daemon_socket = PathBuf::from("/run/ah/task-manager.sock");
+    let route = |caller_requested, adds_route, known_socket: bool| {
+        recorded_acp_event_route(
+            caller_requested,
+            adds_route,
+            pid_file.clone(),
+            control_sock.clone(),
+            known_socket.then(|| daemon_socket.clone()),
+        )
+    };
+    let mut lines = Vec::new();
+    for caller_requested in [true, false] {
+        for adds_route in [true, false] {
+            for known_socket in [true, false] {
+                lines.push(format!(
+                    "caller_requested={caller_requested} adds_route={adds_route} \
+                     known_socket={known_socket} -> {:?}",
+                    route(caller_requested, adds_route, known_socket)
+                ));
+            }
+        }
+    }
+    std::fs::write(&log, lines.join("\n")).expect("write the test log");
 
-    for caller_requested_and_daemon_socket in [false, true] {
+    for adds_route in [false, true] {
+        for known_socket in [false, true] {
+            assert_eq!(
+                route(true, adds_route, known_socket),
+                RecordedAcpEventRoute::DirectAsRequested,
+                "a caller's direct route is neither replaced nor reported as daemon-client; \
+                 log: {}",
+                log.display()
+            );
+        }
+    }
+    for known_socket in [false, true] {
         assert_eq!(
-            recorded_acp_event_route(true, caller_requested_and_daemon_socket, pid_file.clone()),
-            RecordedAcpEventRoute::DirectAsRequested,
-            "a caller's direct route is neither replaced nor reported as daemon-client; log: {}",
+            route(false, true, known_socket),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone()
+            },
+            "log: {}",
             log.display()
         );
     }
     assert_eq!(
-        recorded_acp_event_route(false, true, pid_file.clone()),
-        RecordedAcpEventRoute::DirectToDaemon {
-            daemon_pid_file: pid_file.clone()
+        route(false, false, true),
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file: pid_file.clone(),
+            daemon_socket: daemon_socket.clone(),
         },
-        "log: {}",
+        "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
     );
     assert_eq!(
-        recorded_acp_event_route(false, false, pid_file),
-        RecordedAcpEventRoute::DaemonClient,
-        "log: {}",
+        route(false, false, false),
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: pid_file.clone(),
+                control_sock: control_sock.clone(),
+            }
+        },
+        "with no daemon socket known, the daemon-client route names this launch's daemon; \
+         log: {}",
         log.display()
     );
 }
@@ -9312,10 +9357,12 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
 /// that has not published yet the recorder's cold-start socket is the one.
 ///
 /// A recorder handed the default socket while a running daemon publishes a
-/// custom one therefore keeps the daemon-client route, as before the direct
-/// route existed. Before this distinction the default socket was always a
-/// candidate, so that launch got a direct route to a socket nobody binds and
-/// failed at once; the first assertion failed on that code.
+/// custom one is therefore not given the direct route to the default socket
+/// (the wrapper is handed the published one instead,
+/// `RecordedAcpEventRoute::DirectToDaemonSocket`). Before this distinction
+/// the default socket was always a candidate, so that launch got a direct
+/// route to a socket nobody binds and failed at once; the first assertion
+/// failed on that code.
 ///
 /// @tag acp
 /// @tag recorder
@@ -9376,7 +9423,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         observe("running daemon on a custom socket"),
         (false, true),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
-         socket keeps the daemon-client route; log: {}",
+         socket gets no direct route to it; log: {}",
         log.display()
     );
 

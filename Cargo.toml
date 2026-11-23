@@ -637,6 +637,7 @@ ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
+ah-link-surface = { path = "./crates/ah-link-surface" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
 ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-llm-usage = { path = "./crates/ah-llm-usage" }

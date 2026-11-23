@@ -1,0 +1,2070 @@
+{
+ "schema": "voice-poc.vuc-r3.v1",
+ "mode": "spoken",
+ "meta": {
+  "host": "m1-mini",
+  "started": 1795381194.35,
+  "argv": [
+   "--wav-dir",
+   "/Users/zahary/vuc-t1.noindex/wavs-r3",
+   "--export",
+   "/Users/zahary/vuc-t1.noindex/results/2026-11-22-m1-mini-r3-spoken"
+  ],
+  "stt_url": "http://gpu-server-002.home.arpa:8771",
+  "stt_model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "finished": 1795381238.598
+ },
+ "threshold": {
+  "parsed_right_min": 0.9,
+  "median_rounds_max": 1,
+  "applies_to": "spoken"
+ },
+ "rounds_rule": {
+  "confirm": 0,
+  "replace": 1,
+  "spell": 1,
+  "drop_item": 1,
+  "reanchor_item": 1,
+  "scratch": 1,
+  "ambiguous": 2,
+  "no_match": 1,
+  "cancel": null
+ },
+ "corpus_sha256": "9fe76c90b8ddb4e1a39525efe7a7fa5ec2985578a8a0db4b6e4e4b949f1fd593",
+ "rows": [
+  {
+   "id": "r3a001",
+   "readback": "task",
+   "text": "OK.",
+   "transcript": "okay",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.4138,
+   "host_load1": 4.48
+  },
+  {
+   "id": "r3a002",
+   "readback": "task",
+   "text": "Okay.",
+   "transcript": "Okay.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.5867,
+   "host_load1": 4.48
+  },
+  {
+   "id": "r3a003",
+   "readback": "session",
+   "text": "Yes.",
+   "transcript": "Yes.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3416,
+   "host_load1": 4.48
+  },
+  {
+   "id": "r3a004",
+   "readback": "call",
+   "text": "Correct.",
+   "transcript": "Correct.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.4261,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a005",
+   "readback": "spec",
+   "text": "Send it.",
+   "transcript": "send it",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.4382,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a006",
+   "readback": "review3",
+   "text": "Yes, send it.",
+   "transcript": "Yes, send it.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3889,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a007",
+   "readback": "review2",
+   "text": "OK, send it.",
+   "transcript": "Okay, send it.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.5545,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a008",
+   "readback": "call",
+   "text": "Yes please.",
+   "transcript": "Yes please.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.6791,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a009",
+   "readback": "session",
+   "text": "Correct, thanks.",
+   "transcript": "correct, thanks.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3586,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a010",
+   "readback": "task",
+   "text": "Okay, thank you.",
+   "transcript": "Okay, thank you.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3459,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a011",
+   "readback": "spec",
+   "text": "Yes, correct.",
+   "transcript": "yes, correct.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3681,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a012",
+   "readback": "review3",
+   "text": "OK, send it please.",
+   "transcript": "Okay, send it please.",
+   "expected": {
+    "kind": "confirm"
+   },
+   "parsed": {
+    "kind": "confirm"
+   },
+   "right": true,
+   "rounds": 0,
+   "stt_secs": 0.3917,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a013",
+   "readback": "task",
+   "text": "Cancel.",
+   "transcript": "Cancel.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3777,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a014",
+   "readback": "session",
+   "text": "Cancel that.",
+   "transcript": "Cancel that.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3239,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a015",
+   "readback": "call",
+   "text": "Never mind.",
+   "transcript": "Nevermind.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3578,
+   "host_load1": 4.68
+  },
+  {
+   "id": "r3a016",
+   "readback": "spec",
+   "text": "Forget it.",
+   "transcript": "Forget it.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.362,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a017",
+   "readback": "review3",
+   "text": "Abort.",
+   "transcript": "abort.",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.4809,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a018",
+   "readback": "review2",
+   "text": "Cancel it.",
+   "transcript": "Cancel it",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3524,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a019",
+   "readback": "task",
+   "text": "No, cancel.",
+   "transcript": "no, cancel",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3714,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a020",
+   "readback": "session",
+   "text": "Cancel please.",
+   "transcript": "Cancel please",
+   "expected": {
+    "kind": "cancel"
+   },
+   "parsed": {
+    "kind": "cancel"
+   },
+   "right": true,
+   "rounds": null,
+   "stt_secs": 0.3192,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a021",
+   "readback": "task",
+   "text": "Not ACP bridge, ACP adapter.",
+   "transcript": "not ACP bridge, ACP adapter.",
+   "expected": {
+    "kind": "replace",
+    "target": "ACP bridge",
+    "replacement": "ACP adapter"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "ACP bridge",
+    "start": 27,
+    "end": 37,
+    "replacement": "ACP adapter",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4138,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a022",
+   "readback": "task",
+   "text": "No, not BM25, FTS5.",
+   "transcript": "No, not BM25, FTS 5",
+   "expected": {
+    "kind": "replace",
+    "target": "BM25",
+    "replacement": "FTS5"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "BM25",
+    "start": 6,
+    "end": 10,
+    "replacement": "FTS 5",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4908,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a023",
+   "readback": "task",
+   "text": "Not sqlite-vec, Qdrant.",
+   "transcript": "not sqlite-vec, ptrent",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "Qdrant"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "replacement": "ptrent",
+    "form": "not"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.3408,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a024",
+   "readback": "session",
+   "text": "Not 512, 256.",
+   "transcript": "not 512. 256.",
+   "expected": {
+    "kind": "replace",
+    "target": "512",
+    "replacement": "256"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "512",
+    "start": 26,
+    "end": 29,
+    "replacement": "256",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.466,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a025",
+   "readback": "session",
+   "text": "Not max replay batch, max replay bytes.",
+   "transcript": "not max replay batch, max replay bytes.",
+   "expected": {
+    "kind": "replace",
+    "target": "MAX_REPLAY_BATCH",
+    "replacement": "max replay bytes"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "MAX_REPLAY_BATCH",
+    "start": 6,
+    "end": 22,
+    "replacement": "max replay bytes",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3994,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a026",
+   "readback": "call",
+   "text": "Not option B, option A.",
+   "transcript": "Not option B. Option A.",
+   "expected": {
+    "kind": "replace",
+    "target": "option B",
+    "replacement": "option A"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "replace",
+    "reason": "2 ways to split 'option B. Option A'"
+   },
+   "right": false,
+   "rounds": 2,
+   "stt_secs": 0.3492,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a027",
+   "readback": "call",
+   "text": "Not single-threaded, multi-threaded.",
+   "transcript": "not single-threaded, multi-threaded",
+   "expected": {
+    "kind": "replace",
+    "target": "single-threaded",
+    "replacement": "multi-threaded"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "single-threaded",
+    "start": 39,
+    "end": 54,
+    "replacement": "multi-threaded",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5832,
+   "host_load1": 4.39
+  },
+  {
+   "id": "r3a028",
+   "readback": "spec",
+   "text": "Not end silence ms, end silence seconds.",
+   "transcript": "not end silence ms, end silence seconds.",
+   "expected": {
+    "kind": "replace",
+    "target": "end_silence_ms",
+    "replacement": "end silence seconds"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "end_silence_ms",
+    "start": 17,
+    "end": 31,
+    "replacement": "end silence seconds",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5324,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a029",
+   "readback": "review3",
+   "text": "Not backoff delay, retry delay.",
+   "transcript": "not backoff delay. retry delay.",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "retry delay"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "start": 62,
+    "end": 75,
+    "replacement": "retry delay",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4218,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a030",
+   "readback": "review3",
+   "text": "Not fetch page, fetch pages.",
+   "transcript": "Not fetch page. Fetch pages.",
+   "expected": {
+    "kind": "replace",
+    "target": "fetch_page",
+    "replacement": "fetch pages"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "fetch_page",
+    "start": 18,
+    "end": 28,
+    "replacement": "Fetch pages",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.407,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a031",
+   "readback": "review2",
+   "text": "Not flaky, failing.",
+   "transcript": "Not flaky. Failing.",
+   "expected": {
+    "kind": "replace",
+    "target": "flaky",
+    "replacement": "failing"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "flaky",
+    "start": 13,
+    "end": 18,
+    "replacement": "Failing",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3724,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a032",
+   "readback": "review2",
+   "text": "No, not here, there.",
+   "transcript": "No. Not here. There.",
+   "expected": {
+    "kind": "replace",
+    "target": "here",
+    "replacement": "there"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "here",
+    "start": 40,
+    "end": 44,
+    "replacement": "There",
+    "form": "not"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4501,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a033",
+   "readback": "task",
+   "text": "Change BM25 to FTS5.",
+   "transcript": "change BM25 to FTS5",
+   "expected": {
+    "kind": "replace",
+    "target": "BM25",
+    "replacement": "FTS5"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "BM25",
+    "start": 6,
+    "end": 10,
+    "replacement": "FTS5",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5785,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a034",
+   "readback": "task",
+   "text": "Change the ACP bridge to the ACP adapter.",
+   "transcript": "change the ACP bridge to the ACP adapter",
+   "expected": {
+    "kind": "replace",
+    "target": "the ACP bridge",
+    "replacement": "the ACP adapter"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "the ACP bridge",
+    "start": 23,
+    "end": 37,
+    "replacement": "the ACP adapter",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5285,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a035",
+   "readback": "task",
+   "text": "Replace sqlite-vec with Qdrant.",
+   "transcript": "replace sqlite-vec with ptrent",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "Qdrant"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "replacement": "ptrent",
+    "form": "change"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.5113,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a036",
+   "readback": "session",
+   "text": "Change 512 to 1024.",
+   "transcript": "change 512 to 1024.",
+   "expected": {
+    "kind": "replace",
+    "target": "512",
+    "replacement": "1024"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "512",
+    "start": 26,
+    "end": 29,
+    "replacement": "1024",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.392,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a037",
+   "readback": "session",
+   "text": "Change raise to lower.",
+   "transcript": "change raise to lower",
+   "expected": {
+    "kind": "replace",
+    "target": "Raise",
+    "replacement": "lower"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "Raise",
+    "start": 0,
+    "end": 5,
+    "replacement": "lower",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.489,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a038",
+   "readback": "call",
+   "text": "Change option B to option A.",
+   "transcript": "Change option B to option A",
+   "expected": {
+    "kind": "replace",
+    "target": "option B",
+    "replacement": "option A"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "option B",
+    "start": 8,
+    "end": 16,
+    "replacement": "option A",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5514,
+   "host_load1": 4.12
+  },
+  {
+   "id": "r3a039",
+   "readback": "call",
+   "text": "Change Ledger Writer to Ledger Reader.",
+   "transcript": "Change LedgerWriter to LedgerReader",
+   "expected": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "replacement": "Ledger Reader"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "start": 26,
+    "end": 38,
+    "replacement": "LedgerReader",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5465,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a040",
+   "readback": "spec",
+   "text": "Change section to subsection.",
+   "transcript": "change section to subsection",
+   "expected": {
+    "kind": "replace",
+    "target": "section",
+    "replacement": "subsection"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "section",
+    "start": 6,
+    "end": 13,
+    "replacement": "subsection",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5011,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a041",
+   "readback": "spec",
+   "text": "Change Voice-Read-Back.md to Voice-Channel.md.",
+   "transcript": "change Voice-Read-Back.md to Voice-Channel.md",
+   "expected": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "replacement": "Voice-Channel.md"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "start": 35,
+    "end": 53,
+    "replacement": "Voice-Channel.md",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5312,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a042",
+   "readback": "review3",
+   "text": "Change the helper to the wrapper.",
+   "transcript": "Change the helper to the wrapper.",
+   "expected": {
+    "kind": "replace",
+    "target": "the helper",
+    "replacement": "the wrapper"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "the helper",
+    "start": 48,
+    "end": 58,
+    "replacement": "the wrapper",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3973,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a043",
+   "readback": "review3",
+   "text": "Change first to last.",
+   "transcript": "change first to last.",
+   "expected": {
+    "kind": "replace",
+    "target": "first",
+    "replacement": "last"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "first",
+    "start": 91,
+    "end": 96,
+    "replacement": "last",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3192,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a044",
+   "readback": "review2",
+   "text": "Yes, but change flaky to slow.",
+   "transcript": "Yes, but change flaky to slow.",
+   "expected": {
+    "kind": "replace",
+    "target": "flaky",
+    "replacement": "slow"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "flaky",
+    "start": 13,
+    "end": 18,
+    "replacement": "slow",
+    "form": "change"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4272,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a045",
+   "readback": "task",
+   "text": "It's sqlite-vss.",
+   "transcript": "it's sqlite-vss",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "sqlite-vss"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "replacement": "sqlite-vss",
+    "form": "its"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3452,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a046",
+   "readback": "call",
+   "text": "It's LedgerReader.",
+   "transcript": "It's LedgerWriter",
+   "expected": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "replacement": "LedgerReader"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "LedgerWriter",
+    "start": 26,
+    "end": 38,
+    "replacement": "LedgerWriter",
+    "form": "its"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.3558,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a047",
+   "readback": "session",
+   "text": "It's test ledger replay.",
+   "transcript": "it's test ledger replay",
+   "expected": {
+    "kind": "replace",
+    "target": "test_ledger_replay_after_crash",
+    "replacement": "test ledger replay"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "test_ledger_replay_after_crash",
+    "start": 40,
+    "end": 70,
+    "replacement": "test ledger replay",
+    "form": "its"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.6937,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a048",
+   "readback": "spec",
+   "text": "It's Voice-Channel.md.",
+   "transcript": "It's Voice-Channel.md",
+   "expected": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "replacement": "Voice-Channel.md"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "Voice-Read-Back.md",
+    "start": 35,
+    "end": 53,
+    "replacement": "Voice-Channel.md",
+    "form": "its"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4616,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a049",
+   "readback": "review3",
+   "text": "It's retry delay.",
+   "transcript": "it's retry delay",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "retry delay"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "start": 62,
+    "end": 75,
+    "replacement": "retry delay",
+    "form": "its"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3993,
+   "host_load1": 4.19
+  },
+  {
+   "id": "r3a050",
+   "readback": "review2",
+   "text": "It's waitForIdle.",
+   "transcript": "It's waitForRead.",
+   "expected": {
+    "kind": "replace",
+    "target": "waitForReadBack",
+    "replacement": "waitForIdle"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "waitForReadBack",
+    "start": 24,
+    "end": 39,
+    "replacement": "waitForRead",
+    "form": "its"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.3633,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a051",
+   "readback": "review3",
+   "text": "No, it's backoff_ms.",
+   "transcript": "No, it's backoff MS.",
+   "expected": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "replacement": "backoff_ms"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "backoff_delay",
+    "start": 62,
+    "end": 75,
+    "replacement": "backoff MS",
+    "form": "its"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3896,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a052",
+   "readback": "task",
+   "text": "It is pgvector.",
+   "transcript": "it is gvector",
+   "expected": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "replacement": "pgvector"
+   },
+   "parsed": {
+    "kind": "replace",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "replacement": "gvector",
+    "form": "its"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.3487,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a053",
+   "readback": "task",
+   "text": "Spell it: S Q L I T E dash V S S.",
+   "transcript": "spell it sqlite-vec",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "SQLITE-VSS"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "cannot spell 'sqlite-vec'"
+   },
+   "right": false,
+   "rounds": 2,
+   "stt_secs": 0.4462,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a054",
+   "readback": "task",
+   "text": "Spell it: lower case s q l i t e dash v s s.",
+   "transcript": "Spell it lowercase sqlite-vss",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "sqlite-vss"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "spelled": "sqlitevss"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.5484,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a055",
+   "readback": "call",
+   "text": "Spell it: L W two.",
+   "transcript": "Spell it L-W-2",
+   "expected": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "spelled": "LW2"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "start": 26,
+    "end": 38,
+    "spelled": "LW2"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3456,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a056",
+   "readback": "session",
+   "text": "Spell it: T L R underscore one.",
+   "transcript": "Spell it T L R Underscore 1",
+   "expected": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "spelled": "TLR_1"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "start": 40,
+    "end": 70,
+    "spelled": "TLR_1"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3836,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a057",
+   "readback": "spec",
+   "text": "Spell it: V R B dot M D.",
+   "transcript": "spell it v r b dot m d",
+   "expected": {
+    "kind": "spell",
+    "target": "Voice-Read-Back.md",
+    "spelled": "VRB.MD"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "Voice-Read-Back.md",
+    "start": 35,
+    "end": 53,
+    "spelled": "VRB.MD"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4211,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a058",
+   "readback": "review3",
+   "text": "Spell it: B D underscore M S.",
+   "transcript": "Spell it B D underscore M S",
+   "expected": {
+    "kind": "spell",
+    "target": "backoff_delay",
+    "spelled": "BD_MS"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "backoff_delay",
+    "start": 62,
+    "end": 75,
+    "spelled": "BD_MS"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3982,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a059",
+   "readback": "review2",
+   "text": "Spell it: W F R B.",
+   "transcript": "spell it W-F-R-B",
+   "expected": {
+    "kind": "spell",
+    "target": "waitForReadBack",
+    "spelled": "WFRB"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "waitForReadBack",
+    "start": 24,
+    "end": 39,
+    "spelled": "WFRB"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5836,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a060",
+   "readback": "task",
+   "text": "Spell it: B M two five.",
+   "transcript": "Spell it, BM25",
+   "expected": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "spelled": "BM25"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "sqlite-vec",
+    "start": 59,
+    "end": 69,
+    "spelled": "BM25"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.6428,
+   "host_load1": 4.49
+  },
+  {
+   "id": "r3a061",
+   "readback": "call",
+   "text": "It's spelled: L D G R.",
+   "transcript": "It's spelled L D G R",
+   "expected": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "spelled": "LDGR"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "LedgerWriter",
+    "start": 26,
+    "end": 38,
+    "spelled": "LDGR"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5754,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a062",
+   "readback": "session",
+   "text": "Spell it: A B C dash nine.",
+   "transcript": "spell it a b c dash nine",
+   "expected": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "spelled": "ABC-9"
+   },
+   "parsed": {
+    "kind": "spell",
+    "target": "test_ledger_replay_after_crash",
+    "start": 40,
+    "end": 70,
+    "spelled": "ABC-9"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5321,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a063",
+   "readback": "review3",
+   "text": "Drop the second one.",
+   "transcript": "Drop the second one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.364,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a064",
+   "readback": "review3",
+   "text": "Drop the last one.",
+   "transcript": "Drop the last one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4234,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a065",
+   "readback": "review3",
+   "text": "Remove the first one.",
+   "transcript": "Remove the first one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4128,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a066",
+   "readback": "review3",
+   "text": "Delete item three.",
+   "transcript": "delete item 3.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3617,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a067",
+   "readback": "review2",
+   "text": "Drop the first one.",
+   "transcript": "Drop the first one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 0
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.343,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a068",
+   "readback": "review2",
+   "text": "Skip the second item.",
+   "transcript": "Skip the second item.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 1
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3998,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a069",
+   "readback": "review3",
+   "text": "The last one is about line 140.",
+   "transcript": "The last one is about line 140.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 2,
+    "line": 140,
+    "about": null
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 2,
+    "line": 140,
+    "about": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.6279,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a070",
+   "readback": "review3",
+   "text": "The first one is about line 38.",
+   "transcript": "The first one is about line 38.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 38,
+    "about": null
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 38,
+    "about": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4681,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a071",
+   "readback": "review3",
+   "text": "The second one is about the backoff helper.",
+   "transcript": "The second one is about the backoff helper.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": null,
+    "about": "the backoff helper"
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": null,
+    "about": "the backoff helper"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.515,
+   "host_load1": 4.53
+  },
+  {
+   "id": "r3a072",
+   "readback": "review2",
+   "text": "The second one is about line 60.",
+   "transcript": "The second one is about line 60.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 60,
+    "about": null
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 60,
+    "about": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4672,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a073",
+   "readback": "review2",
+   "text": "The first one is on line 29.",
+   "transcript": "The first one is on line 29.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 29,
+    "about": null
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 0,
+    "line": 29,
+    "about": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4178,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a074",
+   "readback": "review3",
+   "text": "Move the second one to line 75.",
+   "transcript": "Move the second one to line 75.",
+   "expected": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 75,
+    "about": null
+   },
+   "parsed": {
+    "kind": "reanchor_item",
+    "item": 1,
+    "line": 75,
+    "about": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4588,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a075",
+   "readback": "review3",
+   "text": "OK, but drop the last one.",
+   "transcript": "Okay, but drop the last one.",
+   "expected": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "parsed": {
+    "kind": "drop_item",
+    "item": 2
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4972,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a076",
+   "readback": "task",
+   "text": "Scratch that. Add a test for the ACP bridge.",
+   "transcript": "scratch that add a test for the ACP bridge",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Add a test for the ACP bridge"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "add a test for the ACP bridge"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4312,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a077",
+   "readback": "session",
+   "text": "Scratch that. Rerun the ledger tests only.",
+   "transcript": "scratch that. rerun the ledger tests only",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Rerun the ledger tests only"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "rerun the ledger tests only"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3553,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a078",
+   "readback": "call",
+   "text": "Scratch that. Go with option A.",
+   "transcript": "Scratch that. Go with option A.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Go with option A"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "Go with option A"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4208,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a079",
+   "readback": "spec",
+   "text": "Scratch that.",
+   "transcript": "scratch that",
+   "expected": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3378,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a080",
+   "readback": "review3",
+   "text": "Scratch that. The retry loop is fine.",
+   "transcript": "Scratch that. The retry loop is fine.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "The retry loop is fine"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "The retry loop is fine"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4546,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a081",
+   "readback": "review2",
+   "text": "Scratch that.",
+   "transcript": "scratch that",
+   "expected": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": null
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3393,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a082",
+   "readback": "task",
+   "text": "Strike that. Add an FTS5 index.",
+   "transcript": "strike that, add an FTS5 index.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "Add an FTS5 index"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "add an FTS5 index"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4518,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a083",
+   "readback": "session",
+   "text": "Scratch that, raise it to 1024.",
+   "transcript": "scratch that, raise it to 1024.",
+   "expected": {
+    "kind": "scratch",
+    "new_text": "raise it to 1024"
+   },
+   "parsed": {
+    "kind": "scratch",
+    "new_text": "raise it to 1024"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.547,
+   "host_load1": 4.33
+  },
+  {
+   "id": "r3a084",
+   "readback": "review3",
+   "text": "Drop that one.",
+   "transcript": "Drop that one.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "item",
+    "reason": "'that one' with 3 items"
+   },
+   "right": true,
+   "rounds": 2,
+   "stt_secs": 0.3865,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a085",
+   "readback": "task",
+   "text": "It's fine.",
+   "transcript": "it's fine",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "its",
+    "reason": "'it's fine': approval or a replacement by 'fine'"
+   },
+   "right": true,
+   "rounds": 2,
+   "stt_secs": 0.3449,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a086",
+   "readback": "call",
+   "text": "It's correct.",
+   "transcript": "It's correct.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "its",
+    "reason": "'it's correct': approval or a replacement by 'correct'"
+   },
+   "right": true,
+   "rounds": 2,
+   "stt_secs": 0.3523,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a087",
+   "readback": "review2",
+   "text": "Drop this one.",
+   "transcript": "Drop this one.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "item",
+    "reason": "'this one' with 2 items"
+   },
+   "right": true,
+   "rounds": 2,
+   "stt_secs": 0.3508,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a088",
+   "readback": "review3",
+   "text": "Change the to a.",
+   "transcript": "change the day.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no target of 'the day' is in the read-back"
+   },
+   "right": false,
+   "rounds": 3,
+   "stt_secs": 0.369,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a089",
+   "readback": "spec",
+   "text": "It's right.",
+   "transcript": "it's right.",
+   "expected": {
+    "kind": "ambiguous"
+   },
+   "parsed": {
+    "kind": "ambiguous",
+    "form": "its",
+    "reason": "'it's right': approval or a replacement by 'right'"
+   },
+   "right": true,
+   "rounds": 2,
+   "stt_secs": 0.3263,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a090",
+   "readback": "task",
+   "text": "Make it shorter.",
+   "transcript": "make it shorter.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3119,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a091",
+   "readback": "call",
+   "text": "Cancel the build.",
+   "transcript": "Cancel the build",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3712,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a092",
+   "readback": "task",
+   "text": "OK, and add a test.",
+   "transcript": "okay, and add a test",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4625,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a093",
+   "readback": "session",
+   "text": "Yeah.",
+   "transcript": "yeah",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4196,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a094",
+   "readback": "review3",
+   "text": "Drop it.",
+   "transcript": "Drop it.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.4372,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a095",
+   "readback": "task",
+   "text": "Change it.",
+   "transcript": "change it",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no target of 'it' is in the read-back"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3819,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a096",
+   "readback": "spec",
+   "text": "Not now.",
+   "transcript": "Not now.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no target of 'now' is in the read-back"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3595,
+   "host_load1": 4.14
+  },
+  {
+   "id": "r3a097",
+   "readback": "session",
+   "text": "Spell it.",
+   "transcript": "spell it",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3303,
+   "host_load1": 4.37
+  },
+  {
+   "id": "r3a098",
+   "readback": "task",
+   "text": "Drop the second one.",
+   "transcript": "drop the second one",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "an item operation on a read-back without items"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.342,
+   "host_load1": 4.37
+  },
+  {
+   "id": "r3a099",
+   "readback": "review2",
+   "text": "Drop the fifth one.",
+   "transcript": "Drop the fifth one.",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "item 5 of 2"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3575,
+   "host_load1": 4.37
+  },
+  {
+   "id": "r3a100",
+   "readback": "call",
+   "text": "Not option C, option D.",
+   "transcript": "Not option C, option D",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "'option C' is not in the read-back"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.5649,
+   "host_load1": 4.37
+  },
+  {
+   "id": "r3a101",
+   "readback": "spec",
+   "text": "Sounds good.",
+   "transcript": "sounds good",
+   "expected": {
+    "kind": "no_match"
+   },
+   "parsed": {
+    "kind": "no_match",
+    "reason": "no answer pattern"
+   },
+   "right": true,
+   "rounds": 1,
+   "stt_secs": 0.3661,
+   "host_load1": 4.37
+  }
+ ],
+ "summary": {
+  "answers": 101,
+  "parsed_right": 92,
+  "share_right": 0.9109,
+  "rounds": {
+   "n": 93,
+   "median": 1,
+   "p10": 0.0,
+   "p90": 2.0,
+   "failed": 0
+  },
+  "by_kind": {
+   "confirm": {
+    "n": 12,
+    "right": 12
+   },
+   "cancel": {
+    "n": 8,
+    "right": 8
+   },
+   "replace": {
+    "n": 32,
+    "right": 26
+   },
+   "spell": {
+    "n": 10,
+    "right": 8
+   },
+   "drop_item": {
+    "n": 7,
+    "right": 7
+   },
+   "reanchor_item": {
+    "n": 6,
+    "right": 6
+   },
+   "scratch": {
+    "n": 8,
+    "right": 8
+   },
+   "ambiguous": {
+    "n": 6,
+    "right": 5
+   },
+   "no_match": {
+    "n": 12,
+    "right": 12
+   }
+  },
+  "meets_threshold": true
+ }
+}

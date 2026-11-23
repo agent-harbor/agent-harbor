@@ -1,0 +1,47 @@
+#+TITLE: The back-dated allowance upgrade tests fail since a migration newer than the spend ledger's dependents landed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ ab627932d01 (=agents=), a clean worktree with =platform= at its pin (9f71724), nixos-ci-bare-003, debug build
+  :area: crates/ah-local-db/tests/migration_back_dated_allowance.rs (=older_build=, =SPEND_LEDGER_DEPENDENTS=)
+  :END:
+
+* Observed
+
+  #+begin_src sh
+  just test-rust-package-focused ah-local-db -j 4 --test migration_back_dated_allowance
+  #+end_src
+
+  6 run, 4 passed, 2 failed (exit 100):
+  =sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrade=
+  (line 155) and
+  =postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgrade=
+  (line 321), both with "an in-place upgrade applies the allowed back-dated
+  spend ledger: Migration { message: \"migration 20261120000500 is back-dated:
+  version 20261121000100 is already applied, and migrations are forward-only
+  (see docs/Database-Migrations.md)\" }". The same two fail, and no other test
+  of the package, on a tree with NSP10 deliverable 5 (903 run, 901 passed).
+
+  =older_build= models a database left by a build that predates the spend
+  ledger: every embedded migration except =20261107000500_spend_ledger= and
+  =SPEND_LEDGER_DEPENDENTS= (=20261120000500_spend_budget_override_approvals=).
+  Since =73ff43e21d1= added =20261121000100_repository_fetcher_interests_keeps=,
+  that modelled database holds a version above the dropped dependent, so the
+  upgrade refuses =20261120000500= as back-dated (only the spend ledger is in
+  =BACK_DATED_ALLOWANCE=).
+
+* Expected
+
+  The tests model a database a real older build could have left. No build
+  ever applied =20261121000100= without =20261120000500=, so the model should
+  drop every migration from the first dependent on (or stop at
+  =RECORDING_SUMMARIES=), and the upgrade then applies the spend ledger under
+  the allowance and the rest in order, as the production runner does
+  (=docs/Database-Migrations.md=, the allowance's operator decision of
+  2026-11-13).
+
+* Reproduce
+
+  The command above, in the dev shell, on =agents= at or after =73ff43e21d1=.

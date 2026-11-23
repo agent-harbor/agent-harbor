@@ -1194,6 +1194,28 @@ impl CaptureSessions {
         )
     }
 
+    /// Whether `agent`'s AH session `ah_session_id` has a capture session
+    /// live on `account` at `now` (open, bound to it and used within
+    /// [`super::selection::LIVE_SESSION_WINDOW`]): a reopening of that AH
+    /// session continues a session already counted in the account's live
+    /// load, so it is no new binding. Only sessions this process holds in
+    /// memory are seen, as for [`Self::live_counts`].
+    pub fn is_live_on(
+        &self,
+        agent: AgentSoftware,
+        ah_session_id: &str,
+        account: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.lock().values().any(|session| {
+            session.agent == agent
+                && session.ah_session_id() == ah_session_id
+                && session
+                    .live_account_at(now, super::selection::LIVE_SESSION_WINDOW)
+                    .is_some_and(|live| live == account)
+        })
+    }
+
     /// The account the proxy last bound `agent`'s AH session `ah_session_id`
     /// to, across its capture sessions and devices (decision Q34).
     pub fn affinity(&self, agent: AgentSoftware, ah_session_id: &str) -> Option<String> {
@@ -3046,5 +3068,46 @@ mod tests {
             "ah_session_id": "s", "agent": "claude", "associated_account": "../x"
         });
         assert!(CaptureSessions::parse_request(hint.to_string().as_bytes()).is_err());
+    }
+
+    /// EWS9 (`#mas-admission` § Every binding path): the continuing affinity
+    /// that `rank_candidates` honours above the fail-safe cap is decided by
+    /// [`CaptureSessions::is_live_on`], so it holds only for a capture session
+    /// of the same agent and AH session id that is open, bound to that
+    /// account and used within the live window. Anything wider would let an
+    /// opening start a new session above the cap as a "continuation".
+    #[test]
+    fn only_a_session_live_on_its_account_is_a_continuation() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let now = Utc::now();
+        // No capture session of the AH session yet: no continuation.
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        let session = sessions
+            .issue_at(
+                &owner,
+                &request(None),
+                "alpha",
+                SelectionReason::Policy,
+                now,
+            )
+            .expect("issue");
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        // Another account, another AH session id, another agent: none.
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-other", "alpha", now));
+        assert!(!sessions.is_live_on(AgentSoftware::Codex, "01J-test", "alpha", now));
+        // Idle past the live window, as for the live load: no longer live.
+        let later = now + chrono::Duration::minutes(31);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", later));
+        // Switched away: live on its new account only.
+        session.rebind("beta", SelectionReason::Switched);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", now));
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
+        // Closed: its slot is free, so a reopening is a new binding.
+        session.close("test", now);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
     }
 }

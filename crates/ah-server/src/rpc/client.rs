@@ -222,6 +222,9 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::QueueWrite(r) => r.request_id,
                 ControlResponse::MintBrowserSession(r) => r.request_id,
                 ControlResponse::Dashboard(r) => r.request_id,
+                // A dashboard push goes to a registration connection, which
+                // this client never makes.
+                ControlResponse::DashboardPush(_) => return,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,

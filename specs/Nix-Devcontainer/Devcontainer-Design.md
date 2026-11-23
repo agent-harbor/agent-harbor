@@ -250,6 +250,10 @@ them inherits that. A project that brings its own image meets them itself.
      `ah-container-entrypoint`. A definition opened in VS Code sets
      `"overrideCommand": false`, so that this entrypoint is PID 1 under both
      tools.
+   - <!-- Amended in WA3f (D11′, approved by Zahary Karadjov, 2026-11-21):
+     without this the "given none" cases below never occur. -->
+     The image declares no `CMD`, so that a container started with no
+     command reaches the entrypoint with none.
    - The entrypoint first starts the AgentHarborFS daemon (item 5), then
      dispatches:
      - given a command, it runs it. That covers the Agent Harbor launcher's
@@ -283,10 +287,20 @@ them inherits that. A project that brings its own image meets them itself.
      the group `ah-enroll-client`. The directory is mode `2750` and the socket
      mode `0660`. `ah-enroll` is in that group, so the in-container executor
      reaches the socket. Nothing under the state directory is owned by root.
-   - **At start**, if the state checks fail, the daemon exits, or the socket is
-     not usable within `AGENTHARBORFS_READY_TIMEOUT_SECONDS` (default 10), the
-     entrypoint reports why and exits non-zero. A container that cannot branch
-     does not meet this definition.
+     <!-- Amended in WA3f (implementation detail the approved text left open;
+     D11′ with P6, approved by Zahary Karadjov, 2026-11-21): the store's mode,
+     the daemon's account membership and the recorded-reason file. -->
+     The store is mode `2750` too. `agent` is a member of `ah-enroll-client`,
+     so that an entrypoint running as `agent` can give the directory and the
+     socket to that group. The entrypoint records the reason the daemon is not
+     running in `<state directory>/agentharborfs-daemon.unavailable`, and the
+     running daemon's PID in `agentharborfs-daemon.pid`; the daemon's output
+     goes to `agentharborfs-daemon.log`.
+   - **At start**, if `agentharborfs-daemon` is not on `PATH`, the state checks
+     fail, the daemon exits, or the socket is not usable within
+     `AGENTHARBORFS_READY_TIMEOUT_SECONDS` (default 10), the entrypoint reports
+     why and exits non-zero. A container that cannot branch does not meet this
+     definition.
    - **During the workload**, if the daemon exits, the entrypoint records why
      and starts it again, as `agent`, on the same store. The store reopens at
      its last committed transaction, so committed branches and snapshots

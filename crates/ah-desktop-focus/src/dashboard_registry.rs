@@ -101,6 +101,10 @@ struct Entry {
     registration: Registration,
     /// The daemon's clock when the dashboard registered: the order of "earliest".
     started_at_ms: u64,
+    /// The registry's count of registrations when this one arrived. It orders
+    /// registrations made within the same millisecond, which the clock alone
+    /// cannot, so "earliest" never falls back to the random id.
+    sequence: u64,
     /// The daemon's clock at the last renewal.
     renewed_at_ms: u64,
 }
@@ -111,6 +115,8 @@ pub struct DashboardRegistry {
     owner_uid: u32,
     entries: BTreeMap<String, Entry>,
     claim: Option<String>,
+    /// The sequence number the next registration receives.
+    next_sequence: u64,
 }
 
 impl DashboardRegistry {
@@ -120,6 +126,7 @@ impl DashboardRegistry {
             owner_uid,
             entries: BTreeMap::new(),
             claim: None,
+            next_sequence: 0,
         }
     }
 
@@ -161,11 +168,14 @@ impl DashboardRegistry {
             return Err(Refusal::OtherUser);
         }
         let id = registration.id.clone();
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
         self.entries.insert(
             id,
             Entry {
                 registration,
                 started_at_ms: now_ms,
+                sequence,
                 renewed_at_ms: now_ms,
             },
         );
@@ -230,12 +240,12 @@ impl DashboardRegistry {
                 (
                     a.registration.session_kind.rank(),
                     a.started_at_ms,
-                    &a.registration.id,
+                    a.sequence,
                 )
                     .cmp(&(
                         b.registration.session_kind.rank(),
                         b.started_at_ms,
-                        &b.registration.id,
+                        b.sequence,
                     ))
             })
             .map(|entry| &entry.registration)

@@ -992,21 +992,14 @@ fn activation_script(
     }
     script.push_str("mkdir -p \"$TMPDIR\"\n");
     if let Some(env) = env_file {
-        // Works around a Reprobuild defect: the bundle's shell capture keeps
-        // nix-shell's scratch-directory lines (`TMPDIR="$NIX_BUILD_TOP"`, a
-        // fresh `mktemp -d` per activation), so a compile keyed on `TMPDIR`
-        // never hits after a restore. reprobuild-pm
-        // `issues/2026-11-21-a-workspace-bundles-captured-shell-gives-every-activation-a-fresh-tmpdir-so-a-compile-never-hits-after-restore.md`.
-        // Remove this pin once the pinned `repro` drops those lines.
+        // The captured shell leaves TMPDIR and its aliases alone (Reprobuild
+        // drops nix-shell's scratch-directory lines from a bundle's shell
+        // capture), so the build's temporary directory stays the one set
+        // above, the same on every activation and on every machine.
         script.push_str(&format!(
             "# The workspace's development shell, as the bundle carries it.\n\
-             . {}\n\
-             # The shell gives every activation a fresh temporary directory\n\
-             # (NIX_BUILD_TOP), which a compiler reads; the build's own is fixed,\n\
-             # or no record would ever match on another activation.\n\
-             export TMPDIR={tmp} TMP={tmp} TEMP={tmp} TEMPDIR={tmp}\n",
-            quote(env),
-            tmp = quote(&format!("{}/tmp", home.display()))
+             . {}\n",
+            quote(env)
         ));
     }
     script.push_str(&format!(
@@ -1173,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn the_activation_fixes_the_temporary_directory_after_the_shell() {
+    fn the_activation_sets_the_temporary_directory_before_the_shell() {
         let script = activation_script(
             Path::new("/h"),
             Path::new("/s"),
@@ -1182,9 +1175,14 @@ mod tests {
             Some("/nix/store/x-env.sh"),
             Path::new("/nix/store/y-reprobuild"),
         );
+        let fixed = script.find("export TMPDIR='/h/tmp'\n").expect("sets TMPDIR");
         let shell = script.find(". '/nix/store/x-env.sh'").expect("sources the shell");
-        let fixed = script.find("export TMPDIR='/h/tmp' TMP=").expect("fixes TMPDIR");
-        assert!(shell < fixed, "{script}");
+        assert!(fixed < shell, "{script}");
+        assert_eq!(
+            script.matches("TMPDIR=").count(),
+            1,
+            "the shell's capture keeps TMPDIR; nothing re-exports it: {script}"
+        );
         assert!(script.contains("export REPRO_DAEMON='off'"));
         assert!(script.contains("export PATH='/nix/store/y-reprobuild'/bin:\"$PATH\""));
         let bare = activation_script(
@@ -1195,9 +1193,7 @@ mod tests {
             None,
             Path::new("/p"),
         );
-        assert!(
-            !bare.contains(" TEMP="),
-            "no shell, nothing to undo: {bare}"
-        );
+        assert!(!bare.contains(". '"), "no shell to source: {bare}");
+        assert!(bare.contains("export TMPDIR='/h/tmp'\n"), "{bare}");
     }
 }

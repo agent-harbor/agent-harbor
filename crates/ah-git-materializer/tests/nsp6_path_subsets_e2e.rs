@@ -30,9 +30,23 @@
 //!
 //! # Mocks
 //!
-//! None. No hook replaces production code: the falsifying mutations of the
-//! verification entries are applied to the source by hand and reverted
-//! (recorded in the campaign file).
+//! - `allowed_mocks`: `OlderRevision`, a transport over the shipped
+//!   composable backend that reports an earlier cache-backend schema
+//!   revision in `describe` and answers what that revision did not define as
+//!   a backend of it would (`contract` with `paths` is refused as an unknown
+//!   parameter), recording every request. Justification: no backend of
+//!   revision 1 exists any more (the shipped ones report 3), and the
+//!   property (`specs/Named-Starting-Points.md` § "The backend contract",
+//!   "Versioning": a path subset of a revision-1 backend's artifact takes the
+//!   rebuild path, and `paths` is never sent to it) is what the preparer
+//!   sends such a backend, which only the transport can record. Every
+//!   operation is answered by the real shipped backend through the wire form
+//!   (`ah_cache_algebra::client::WireBackend`), as the conformance suite's
+//!   revision test does (`ah-cache-algebra/tests/nsp7_conformance_revisions.rs`).
+//!
+//! Nothing else: no hook replaces production code, and the falsifying
+//! mutations of the verification entries are applied to the source by hand
+//! and reverted (recorded in the campaign file).
 //!
 //! The session sandbox and the ZFS daemon are Linux-only, so the file is too.
 
@@ -42,9 +56,13 @@
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-use ah_cache_algebra::protocol::CacheMode;
+use ah_cache_algebra::CacheBackend;
+use ah_cache_algebra::client::{InProcessTransport, Transport, WireBackend};
+use ah_cache_algebra::protocol::{CONTRACT_PATHS_SCHEMA_VERSION, CacheMode};
+use ah_cache_algebra::reference::StoreBackend;
 use ah_domain_types::sandbox::SandboxKind;
 use ah_execution_profiles::admission::{SealInputs, policy_revision, seal};
 use ah_execution_profiles::contract::{LaunchSettings, resolve_contract};
@@ -384,8 +402,18 @@ fn materializer(dirs: &PreparerDirs) -> ProjectMaterializerPreparer {
 }
 
 fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
+    preparer_over(ws, mode, |backend| Box::new(backend))
+}
+
+/// The production preparer over the shipped backend of `mode`, reached
+/// through `wrap`.
+fn preparer_over(
+    ws: &Ws,
+    mode: CacheMode,
+    wrap: impl FnOnce(StoreBackend) -> Box<dyn CacheBackend>,
+) -> Preparer {
     let state = PreparationState::open(ws.state_dir()).expect("state");
-    let backend = shipped_backend(&state, mode).expect("backend");
+    let backend = wrap(shipped_backend(&state, mode).expect("backend"));
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> =
         Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
@@ -394,7 +422,7 @@ fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
     Preparer::new(
         state,
         materializer(&ws.dirs),
-        Box::new(backend),
+        backend,
         views,
         ws.tenant.clone(),
     )
@@ -949,4 +977,166 @@ async fn e2e_nsp6_caches_follow_the_prefixes() {
     teardown(&preparer_w, &mut log);
     // Keep the mount point used (the dataset holds the state).
     assert!(ws.mountpoint.is_dir());
+}
+
+// ---------------------------------------------------------------------------
+// A path subset of a revision-1 backend's artifact takes the rebuild path
+// ---------------------------------------------------------------------------
+
+/// Every request a backend received, in order.
+type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// The shipped backend through the wire form, reporting the schema revision
+/// `revision` holds and answering as a backend of it does: a revision below
+/// [`CONTRACT_PATHS_SCHEMA_VERSION`] does not know `contract`'s `paths` and
+/// refuses it as an unknown parameter. Every request is recorded (see the
+/// file's `allowed_mocks`).
+struct OlderRevision {
+    inner: InProcessTransport<StoreBackend>,
+    revision: Arc<AtomicU32>,
+    requests: Requests,
+}
+
+impl Transport for OlderRevision {
+    fn exchange(&self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.requests.lock().unwrap().push(request.clone());
+        let revision = self.revision.load(Ordering::SeqCst);
+        let operation = request["operation"].as_str().unwrap_or_default();
+        if revision < CONTRACT_PATHS_SCHEMA_VERSION
+            && operation == "contract"
+            && request["params"].get("paths").is_some()
+        {
+            return Ok(json!({
+                "protocol_version": ah_cache_algebra::protocol::PROTOCOL_VERSION,
+                "operation": operation,
+                "error": { "code": "invalid-request", "message": "unknown field `paths`" },
+            }));
+        }
+        let mut response = self.inner.exchange(request)?;
+        if operation == "describe" {
+            if let Some(reported) = response.pointer_mut("/result/schema_version") {
+                *reported = json!(revision);
+            }
+        }
+        Ok(response)
+    }
+}
+
+/// The `contract` requests of `requests` that carry `paths`.
+fn contracts_with_paths(requests: &Requests) -> Vec<serde_json::Value> {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["operation"] == "contract" && r["params"].get("paths").is_some())
+        .cloned()
+        .collect()
+}
+
+/// The operations of `requests`, in order.
+fn operations(requests: &Requests) -> Vec<String> {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["operation"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_nsp6_focus_on_a_revision_1_backend_takes_the_rebuild_path() {
+    let mut log = TestLog::new("e2e_nsp6_focus_on_a_revision_1_backend_takes_the_rebuild_path");
+    let ws = workspace(&mut log);
+    let revision = Arc::new(AtomicU32::new(1));
+    let requests: Requests = Arc::default();
+    let mut name = String::new();
+    let preparer = preparer_over(&ws, CacheMode::Composable, |backend| {
+        name = backend.describe().expect("describe").name;
+        Box::new(WireBackend::new(OlderRevision {
+            inner: InProcessTransport::new(backend),
+            revision: revision.clone(),
+            requests: requests.clone(),
+        }))
+    });
+    let _release = ReleaseOnPanic(&preparer);
+    assert_eq!(
+        preparer.backend().describe().expect("describe").schema_version,
+        1,
+        "the backend reports revision 1"
+    );
+    let publication = prepare(&ws, &preparer, CacheMode::Composable).await;
+    log.line(format!("publication: {publication:?}"));
+    let record = focused_record(&publication, &["alpha"]);
+    log.line(format!("record: {record:?}"));
+    assert!(record.removed_repositories.is_empty());
+
+    // Revision 1: the focused session takes the rebuild path, naming the
+    // backend and the revision, and the backend is never sent `paths`.
+    requests.lock().unwrap().clear();
+    let built_before = builds(&ws);
+    let session = start(&preparer, &record, "nsp6-r1", ExecutorPlacement::Developer).await;
+    log.line(format!(
+        "revision 1: {:?} {:?}; requests {:?}",
+        session.cache_path,
+        session.artifact,
+        operations(&requests)
+    ));
+    let expected = format!("the backend {name} reports cache-backend schema version 1");
+    assert!(
+        matches!(&session.cache_path, CachePath::Rebuilt { reason } if reason.contains(&expected)),
+        "expected the rebuild path naming {expected:?}: {:?}",
+        session.cache_path
+    );
+    assert_eq!(
+        contracts_with_paths(&requests),
+        Vec::<serde_json::Value>::new(),
+        "a revision-1 backend is never sent `paths`"
+    );
+    // Vacuity guard: the session did reach the backend (it asked its
+    // revision and produced the subset's artifact through it).
+    let ops = operations(&requests);
+    assert!(ops.iter().any(|op| op == "describe"), "{ops:?}");
+    assert!(ops.iter().any(|op| op == "produce"), "{ops:?}");
+    assert_ne!(session.artifact.identity, publication.artifact);
+    assert_ne!(session.baseline_id, publication.baseline_id);
+    let rebuilt: Vec<String> = builds(&ws)[built_before.len()..].to_vec();
+    assert!(!rebuilt.is_empty(), "the subset was rebuilt");
+    assert!(
+        rebuilt.iter().all(|package| package == "alpha"),
+        "only alpha was rebuilt over the prefix: {rebuilt:?}"
+    );
+    assert_eq!(packages_in_view(&session), set(&["alpha"]));
+    assert_eq!(
+        output_markers_in_view(&ws, &session).await,
+        set(&["alpha"]),
+        "the rebuilt view and its cache store hold only alpha's artifacts"
+    );
+    preparer.end_session(&key(), &session).expect("end");
+
+    // Negative control: the same publication and session with the backend
+    // reporting revision 2 contracts in place, sending `paths`.
+    revision.store(2, Ordering::SeqCst);
+    requests.lock().unwrap().clear();
+    let built_before = builds(&ws);
+    let session = start(&preparer, &record, "nsp6-r2", ExecutorPlacement::Developer).await;
+    log.line(format!(
+        "revision 2: {:?} {:?}; requests {:?}",
+        session.cache_path,
+        session.artifact,
+        operations(&requests)
+    ));
+    assert_eq!(session.cache_path, CachePath::Contracted);
+    assert_eq!(session.baseline_id, publication.baseline_id);
+    assert_ne!(session.artifact.identity, publication.artifact);
+    let sent = contracts_with_paths(&requests);
+    assert_eq!(sent.len(), 1, "one contract with paths: {sent:?}");
+    assert_eq!(sent[0]["params"]["paths"]["repository"], REPOSITORY);
+    assert_eq!(builds(&ws), built_before, "nothing was rebuilt");
+    assert_eq!(
+        output_markers_in_view(&ws, &session).await,
+        set(&["alpha"]),
+        "the contracted view and its cache store hold only alpha's artifacts"
+    );
+    preparer.end_session(&key(), &session).expect("end");
+    teardown(&preparer, &mut log);
 }

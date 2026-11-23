@@ -47,6 +47,34 @@
      daemon." The spec corrections that follow from it await approval and
      are not recorded here.
 
+  8. *Security-relevant (observed 2026-11-21, run, WA3f).*
+     =ah branch create --fs-snapshots agentharborfs-interpose --exec CMD=
+     runs =CMD= without the shim and without the branch id, so =CMD='s writes
+     reach the real checkout and nothing reports it. Reproduced on Linux at
+     agent-harbor =bg-packaging= @ =e8fce62a9003= (debug =ah=, daemon and shim
+     built from that tree), unprivileged, with no =/dev/fuse= and no
+     capability:
+     - =agentharborfs-daemon <state>/agentharborfs.sock --backstore-mode
+       Persistent --backstore-root <state>/store= (the devcontainer
+       entrypoint's daemon, no =--lower-dir=);
+     - in a Git checkout holding =f.txt= (=base=):
+       =AGENTHARBORFS_INTERPOSE_SOCKET=<state>/agentharborfs.sock ah branch
+       create --fs-snapshots agentharborfs-interpose --exec sh -c 'echo
+       changed > f.txt; echo new > g.txt'= exits 0, and afterwards the
+       checkout's =git status= shows =M f.txt= and =?? g.txt=.
+     The launch is =run_in_branch= → =exec_at_path=
+     (=crates/ah-cli/src/branch_context.rs:1019-1080=), a plain =exec= in the
+     source path: no =LD_PRELOAD= is set, and =AGENTHARBORFS_BRANCH_ID= is
+     not in =CMD='s environment (the harness that set it in =ah='s own
+     environment restores the previous value when it is dropped,
+     =crates/ah-fs-snapshots/src/agentharborfs.rs= =connect_to_socket_impl=).
+     This is the silent fallback to the real filesystem that operator
+     decision D5 (a) and the M1 ruling (Zahary Karadjov, 2026-11-21: every
+     backstore mode keeps every mutation in the branch, no disabling and no
+     fallbacks; WA3e) forbid. Until fixed, the command must refuse an
+     interpose branch rather than run unbound, as =ah branch exec= does
+     (item 1).
+
 * Expected
 
   - =specs/AgentHarborFS/AgentHarborFS.md:151-158= forbids falling back to
@@ -88,7 +116,15 @@
      daemon, and leaves no obligation, record or WinFsp host process
      (=wa3b_windows_interpose_branch_create_fails_closed=). WA3d fixes it.
 
+  9. =wa3b_branch_create_exec_interpose_keeps_the_checkout=: in a Git
+     checkout with an interpose daemon and no branch view, =ah branch create
+     --fs-snapshots agentharborfs-interpose --exec sh -c '<mutations>'=
+     leaves the checkout's tree hash and =git status= unchanged and the
+     mutations visible in the branch (item 8). Moved here from WA3f's
+     devcontainer verification (2026-11-21).
+
 * Related
 
   - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b and WA3d proposed)
   - =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org= (the daemon side of a bound connection)
+  - =issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org= (the devcontainer's daemon, observed with item 8)

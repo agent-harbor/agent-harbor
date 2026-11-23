@@ -1362,7 +1362,10 @@ mod tests {
     #[test]
     fn fskit_downgrade_message_distinguishes_the_two_conditions() {
         // Both conditions met: no downgrade, no message.
-        assert_eq!(super::fskit_downgrade_message(true, true, TEST_EXT_ID), None);
+        assert_eq!(
+            super::fskit_downgrade_message(true, true, TEST_EXT_ID),
+            None
+        );
 
         // Version too old (whether or not the extension is "active"): the
         // message blames the version floor and offers no local remedy.

@@ -47,6 +47,20 @@ shared-pgcrypto-authority = { max-threads = 1 }
 [scripts.setup.resource-guard]
 command = ['bash', '../scripts/check-test-resource-guard.sh']
 
+# `ah-platform-dev-serve` was absent from this group until 2026-11-22, and that
+# omission IS the posture flake recorded in agent-harbor-pm's
+# 2026-11-17-the-admin-api-request-role-posture-check-fails-under-full-suite-concurrency.md.
+# `tp_challenge_surface` builds hosted fixtures, so it enrols owners in the
+# cluster-global `ah_crypto_executor`. Running outside this group it overlapped
+# the admin-api posture assertion, which admits exactly ONE member and saw four.
+# The reproduction named them: three `m0b_owner_tpc...` owners created 9 ms
+# apart, beside the expected owner. Nothing leaked and nothing was killed --
+# they were LIVE, which is why the earlier kill and failed-release hypotheses
+# both measured as unsupported.
+#
+# Do not put this explanation inside the filterset below: a filterset has no
+# comment syntax, and nextest refuses the whole config with "expected end of
+# expression".
 [[profile.platform.scripts]]
 filter = 'all()'
 setup = 'resource-guard'
@@ -89,6 +103,7 @@ filter = '''
   | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
   | (package(ah-migrate-hosted) & binary(migration_pg))
   | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
+  | (package(ah-platform-dev-serve) & binary(tp_challenge_surface))
 '''
 test-group = "shared-pgcrypto-authority"
 
@@ -203,6 +218,7 @@ filter = '''
   | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
   | (package(ah-migrate-hosted) & binary(migration_pg))
   | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
+  | (package(ah-platform-dev-serve) & binary(tp_challenge_surface))
 '''
 test-group = "shared-pgcrypto-authority"
 

@@ -41,8 +41,11 @@ use env_restore::EnvRestore;
 
 const HOUR: i64 = 3_600;
 
-/// `busy` reports only its weekly window (95 % used, resets in 40 h), so it has
-/// no binding window and is bounded by the configured cap alone; it is also the
+/// `busy` reports only its weekly window (80 % used, resets in 40 h), so it has
+/// no binding window: the weekly gate decides it within the configured cap
+/// (`#mas-weekly-admission`, `OD-40`), and its 20 points cover the tapering
+/// reserve (about 8 points at 40 h) and the expected use of 26 sessions, so at
+/// every load of the test only the cap excludes it; it is also the
 /// account the expiry-weighted ordering prefers. `idle` reports a weekly window
 /// (10 % used, resets in 100 h) and a 5-hour window (10 % used), carries no
 /// load and is the only alternative.
@@ -51,7 +54,7 @@ fn limit_book(wall: i64) -> LimitBook {
     // (account, weekly used, weekly reset in hours, 5-hour used and reset in hours)
     type FiveHour = Option<(&'static str, i64)>;
     let fixture: [(&str, &str, i64, FiveHour); 2] = [
-        ("busy", "0.95", 40, None),
+        ("busy", "0.80", 40, None),
         ("idle", "0.10", 100, Some(("0.10", 4))),
     ];
     for (name, weekly_used, weekly_hours, five_hour) in fixture {
@@ -119,6 +122,7 @@ fn proxy_choice(config_file: &Path, book: &LimitBook, live_busy: u32) -> (String
             policy: None,
             default_account: None,
             session_affinity: None,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             exclude: &[],
