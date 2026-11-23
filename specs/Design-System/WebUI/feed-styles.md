@@ -503,20 +503,17 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   is ONE collapsed one-line group row — a run of several kinds, a run of
   one kind and a run of a single call alike. Nothing distinguishes a lone
   call: "a sing read file should look the same as the multiple collapsed
-  files". The title always counts (FST-B-18's grammar, one style for one
-  call and for many): "Read 1 file", "Read 3 files", "Ran 1 command",
-  "Read 2 files, ran 1 command"; a run of ONE kind also names its
-  subjects as production's per-kind groups do ("Read 1 file
-  Chat.tsx", "Read 3 files a.rs, b.rs, +1", "Ran 2 commands cargo test,
-  +1"); a mixed run names none (its title already counts each kind). The
-  row has the same dot, chevron, dimming (FST-B-16) and members' indent
-  as any group; opened, its members (one for a single call) appear in
-  their one-line form, each expandable once (FST-B-11). Detailed and Full
-  are unchanged (one row per call).
+  files". Its title is the width-fitted ladder of FST-B-48 (amended
+  2026-11-23; the counts — "Read 1 file", "Read 3 files" — are now the
+  ladder's last rung, and the "Read 1 file Chat.tsx" subject form is
+  gone). The row has the same dot, chevron, dimming (FST-B-16) and
+  members' indent as any group; opened, its members (one for a single
+  call) appear in their one-line form, each expandable once (FST-B-11).
+  Detailed and Full are unchanged (one row per call).
   _Check:_ in Compact no top-level row of the agent or a sub-agent is a
   lone call or a production per-kind group
   (`feed-styles/__tests__/chat-coalesce.test.ts`); a lone read renders as
-  "Read 1 file" with the file's name and opens to its one member.
+  "Read utils.rs" (FST-B-48) and opens to its one member.
 
 - **FST-B-40 A human message is its bubble and its avatar.** No name
   (nor "You") leads a human bubble, an answer folded into a question, or
@@ -646,6 +643,48 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   one ended. A lane that never joins back is a sub-agent whose result
   the main thread never received in the capture (still running, or
   killed).
+
+### R4.14 Group titles that fit the line (2026-11-23)
+
+"The collapsing should be Read {filename}, Read {file}, {file}, .., Read
+N files (when there is not enough room), etc. The same goes for commands
+(which can detailed first, then reduced to only the command name and
+pipelines featuring only the command name before fully collapsing to N
+commands)"
+
+- **FST-B-48 A group's title is the most detailed form that fits.** A
+  Compact group row (FST-B-39) shows the first candidate of its title
+  ladder that fits its line, most detailed first; it re-picks when the
+  column's width changes (a resize, a sidebar toggled) and moves nothing
+  else (the title box takes the line's free space, the chevron right
+  after the title). The ladder (`groupTitleLadder`,
+  `feed-styles/group-title.ts`, pure and unit-tested) per kind:
+  - files read or edited: every name (`Read utils.rs`, `Read utils.rs,
+config.toml, lib.rs`; at most six before `+N`) → fewer names and
+    `+N` (`Read utils.rs, config.toml, +1`, … `Read utils.rs, +2`) → the
+    count (`Read 3 files`). A single file is just `Read utils.rs`;
+  - searches: their patterns → `+N` → `searched N patterns`;
+  - commands: the full command lines (at most three), drawn by
+    production's CommandLine (FST-B-32: highlighting, status colours,
+    inlay byte counters; a multi-line command's first line and `…`) →
+    the command names only, a pipeline or chain as its names joined by
+    its operators (`Ran cargo, rg | sort | head`) → `+N` → `Ran N
+commands`;
+  - other tools: their names → `+N` → `used N tools`.
+    A mixed run joins one segment per kind in order of first appearance
+    (`Read utils.rs, edited lib.rs, ran cargo test`) and, step by step,
+    degrades the segment that is currently the longest, until every
+    segment is its count (`Read 3 files, edited 2 files, ran 5 commands`).
+    Names and commands are in the code face; verbs in the sentence face.
+    The row measures each candidate's natural width once (an invisible,
+    inert copy, again when the fonts load) and a ResizeObserver reads the
+    free width: no per-frame reflow. Only the last candidate is ever cut,
+    with an ellipsis. The full sentence is the row's tooltip; `title` (the
+    counts) stays the row's text for the Executive summary.
+    _Check:_ `group-title.test.ts`; at 1600 px the synthetic session's
+    runs show their file names and command lines, at 900 px names and
+    counts, and no title but a last-rung one is cut; resizing the window
+    re-picks the titles in place.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 

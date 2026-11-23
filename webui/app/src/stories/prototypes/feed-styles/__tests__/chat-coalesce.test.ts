@@ -41,13 +41,12 @@ describe('Compact: one collapsed row per run of work (FST-B-39)', () => {
     expect(rows.some(row => groupKindsOf(row) !== undefined)).toBe(true);
   });
 
-  it('draws a single read as "Read 1 file" with the file as its subject and itself as the member', () => {
+  it('makes a single read a group of one, its counts in `title` (the ladder draws it, FST-B-48)', () => {
     const read = calls('read')[0]!;
     const [row] = coalesceCompact([read]);
     expect(row!.kind).toBe('group');
     expect(row!.title).toBe('Read 1 file');
     expect(groupKindsOf(row!)).toEqual(['read']);
-    expect(row!.subject).toBe((read.fullPath ?? read.subject).split('/').pop());
     expect(row!.children.map(child => child.id)).toEqual([read.id]);
   });
 
@@ -59,10 +58,9 @@ describe('Compact: one collapsed row per run of work (FST-B-39)', () => {
     expect(row!.children).toHaveLength(2);
   });
 
-  it('keeps counting each kind in a mixed run, with no subject', () => {
+  it('keeps counting each kind of a mixed run in `title`', () => {
     const [row] = coalesceCompact([calls('read')[0]!, calls('command')[0]!]);
     expect(row!.title).toBe('Read 1 file, ran 1 command');
-    expect(row!.subject).toBe('');
   });
 
   it('leaves Detailed one row per call', () => {

@@ -29,7 +29,18 @@
  * The renderer contract is in styles.ts.
  */
 
-import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  For,
+  Index,
+  Match,
+  Show,
+  Switch,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 
 import { CommandLine } from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
 
@@ -37,6 +48,7 @@ import { Markdown } from '../../../components/markdown/Markdown';
 import './Chat.css';
 import { RowMenu, createToast, type ChatActionsApi, type RowMenuState } from './ChatActions';
 import {
+  callFailed,
   exchangeIdOf,
   exchangeIndex,
   executiveOf,
@@ -48,6 +60,7 @@ import {
 import { CodeLines, digitsOf } from './CodeLines';
 import { FeedDisclosure, feedRowProps, hasOpenContent } from './FeedLadder';
 import { FeedTime } from './FeedTime';
+import { groupTitleLadder, type TitleCandidate, type TitleSegment } from './group-title';
 import { AuthorMark, PersonMark, authorColor } from './marks';
 import { newestItemId, walkItems, type FeedItem } from './model';
 import {
@@ -470,6 +483,12 @@ function Line(props: {
   children: JSX.Element;
   right?: JSX.Element;
   class?: string | undefined;
+  /**
+   * FST-B-48: the children (a width-fitted title) and the disclosure share
+   * one box that takes the line's free space, so the title can measure it
+   * and the chevron stays right after the title.
+   */
+  fit?: boolean;
 }) {
   return (
     <div
@@ -484,9 +503,21 @@ function Line(props: {
       }}
     >
       {props.lead}
-      {props.children}
-      <Disclosure item={props.item} ctx={props.ctx} />
-      <span class="cr-fill" />
+      <Show
+        when={props.fit}
+        fallback={
+          <>
+            {props.children}
+            <Disclosure item={props.item} ctx={props.ctx} />
+            <span class="cr-fill" />
+          </>
+        }
+      >
+        <span class="cr-fit-wrap">
+          {props.children}
+          <Disclosure item={props.item} ctx={props.ctx} />
+        </span>
+      </Show>
       {props.right}
       <Rail item={props.item} ctx={props.ctx} />
     </div>
@@ -1110,15 +1141,145 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
+/** One call's full command line in a group title: production's CommandLine (FST-B-32), one line. */
+function TitleCommand(props: { item: FeedItem; text: string }) {
+  const item = () => props.item;
+  const running = () => item().state === 'running';
+  const status = () => (running() ? 'running' : callFailed(item()) ? 'failure' : 'success');
+  return (
+    <span class="cr-fit-cmd" data-title-command>
+      <Show
+        when={item().pipeline}
+        fallback={
+          <CommandLine command={props.text} status={status()} variant="inline" prompt={false} />
+        }
+      >
+        {pipeline => (
+          <CommandLine
+            command={props.text}
+            pipelineStages={toDisplayStages(pipeline())}
+            {...(item().exitCode !== undefined ? { exitCode: item().exitCode! } : {})}
+            isRunning={running()}
+            onStop={() => {}}
+            variant="inline"
+            prompt={false}
+          />
+        )}
+      </Show>
+    </span>
+  );
+}
+
+/** A title candidate: its segments, the first verb capitalized, parts joined by `, `. */
+function TitleView(props: { segments: TitleSegment[] }) {
+  return (
+    <Index each={props.segments}>
+      {(segment, i) => (
+        <>
+          {i > 0 ? ', ' : ''}
+          <span class="cr-fit-verb">
+            {i === 0
+              ? segment().verb.charAt(0).toUpperCase() + segment().verb.slice(1)
+              : segment().verb}
+          </span>{' '}
+          <Index each={segment().parts}>
+            {(part, k) => (
+              <>
+                {k > 0 ? ', ' : ''}
+                <Show
+                  when={part().command}
+                  fallback={<span class="cr-fit-name">{part().text}</span>}
+                >
+                  {command => <TitleCommand item={command()} text={part().text} />}
+                </Show>
+              </>
+            )}
+          </Index>
+        </>
+      )}
+    </Index>
+  );
+}
+
+/**
+ * FST-B-48: the group row's title, the most detailed candidate of the ladder
+ * that fits the line. Each candidate's natural width is measured once (an
+ * invisible, inert copy; again when the fonts load or the candidates
+ * change); a ResizeObserver on the line's free box only reads its width, so
+ * a resize picks another candidate without a reflow loop. Only the last
+ * candidate is cut, with an ellipsis.
+ */
+function FitTitle(props: { candidates: TitleCandidate[] }) {
+  let measure: HTMLSpanElement | undefined;
+  let host: HTMLSpanElement | undefined;
+  const [widths, setWidths] = createSignal<number[]>([]);
+  const [room, setRoom] = createSignal(Number.POSITIVE_INFINITY);
+  const remeasure = () => {
+    if (!measure) return;
+    setWidths(
+      [...measure.children].map(child =>
+        Math.ceil((child as HTMLElement).getBoundingClientRect().width),
+      ),
+    );
+  };
+  onMount(() => {
+    remeasure();
+    void document.fonts?.ready.then(remeasure);
+    const box = host?.parentElement;
+    if (!box || typeof ResizeObserver === 'undefined') return;
+    const disclosure = () => box.querySelector<HTMLElement>(':scope > .cr-disclosure');
+    const observer = new ResizeObserver(entries => {
+      const width = entries[entries.length - 1]!.contentRect.width;
+      setRoom(Math.max(0, width - (disclosure()?.offsetWidth ?? 0)));
+    });
+    observer.observe(box);
+    onCleanup(() => observer.disconnect());
+  });
+  const chosen = createMemo(() => {
+    const all = props.candidates;
+    const w = widths();
+    if (w.length !== all.length) return all.length - 1;
+    const i = w.findIndex(width => width <= room());
+    return i < 0 ? all.length - 1 : i;
+  });
+  return (
+    <span
+      ref={host}
+      class="cr-fit"
+      data-group-title
+      data-title-level={chosen()}
+      title={props.candidates[0]?.text}
+    >
+      <span class="cr-fit-shown">
+        <TitleView segments={props.candidates[chosen()]?.segments ?? []} />
+      </span>
+      <span ref={measure} class="cr-fit-measure" aria-hidden="true" inert>
+        <For each={props.candidates}>
+          {candidate => (
+            <span class="cr-fit-candidate">
+              <TitleView segments={candidate.segments} />
+            </span>
+          )}
+        </For>
+      </span>
+    </span>
+  );
+}
+
 /** FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline guide. */
 function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const open = () => props.ctx.expansion.isExpanded(item().id);
+  /** FST-B-48: a Compact run's title ladder (none for production's groups). */
+  const ladder = createMemo(() =>
+    groupKindsOf(item()) !== undefined ? groupTitleLadder(item().children) : [],
+  );
   return (
     <div class="cr-card">
       <Line
         item={item()}
         ctx={props.ctx}
+        fit={ladder().length > 0}
         lead={<Dot item={item()} group />}
         right={
           <Detail
@@ -1129,14 +1290,21 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
           />
         }
       >
-        <span class="cr-verb" classList={{ 'cr-verb--group': groupKindsOf(item()) !== undefined }}>
-          {item().verb}
-        </span>
-        <Show when={item().subject}>
-          <Subject
-            text={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
-            title={item().subject}
-          />
+        <Show
+          when={ladder().length > 0}
+          fallback={
+            <>
+              <span class="cr-verb">{item().verb}</span>
+              <Show when={item().subject}>
+                <Subject
+                  text={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
+                  title={item().subject}
+                />
+              </Show>
+            </>
+          }
+        >
+          <FitTitle candidates={ladder()} />
         </Show>
       </Line>
       <Show when={open()}>
