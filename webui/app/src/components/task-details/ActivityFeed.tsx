@@ -37,7 +37,10 @@ import { createExpansion } from '@agent-harbor/webui-shared/components/activity-
 import type { FeedSpacing } from '@agent-harbor/webui-shared/components/activity-feed/types';
 import type { LinkedText } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
 import type { LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
-import { renderCardContent } from '@agent-harbor/webui-shared/components/task-details/cards/render-card';
+import {
+  CARD_ROW_TYPES,
+  renderCardContent,
+} from '@agent-harbor/webui-shared/components/task-details/cards/render-card';
 import { BranchInsertionPoint } from '@agent-harbor/webui-shared/components/task-details/BranchInsertionPoint';
 import type { OpenFileLinkHandler } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
 import {
@@ -92,8 +95,6 @@ export interface ActivityFeedProps {
   initialEventsOwnerSessionId?: string | undefined | Accessor<string | undefined>;
   /** Host-provided SSE subscription bridge. */
   subscribeToSessionEvents?: SessionEventSubscriber;
-  /** Callback when an event card is selected. */
-  onEventSelect?: (eventId: string) => void;
   /** The running session's Stop. */
   onHeroStop?: () => void;
   /** Reports a terminal status received from the live event stream to the route owner. */
@@ -124,14 +125,6 @@ export interface ActivityFeedProps {
   /** The viewer: user inputs with this id or name are "you" (FST-1). */
   self?: { id?: string; name?: string };
 }
-
-/** The card types the feed draws as the page's cards, not as its own rows (FST-B-54). */
-const CARD_ROWS = new Set<ActivityCard['type']>([
-  'agent-question',
-  'plan',
-  'sub-agent',
-  'delegation',
-]);
 
 function initialEventsFrom(props: ActivityFeedProps): SessionEvent[] {
   const configured = props.initialEvents;
@@ -538,12 +531,6 @@ export function ActivityFeed(props: ActivityFeedProps) {
     props.onHeroStop?.();
   };
 
-  const handleEventSelect = (eventId: string) => {
-    timelineVM.selectCard(eventId);
-    triggerUpdate();
-    props.onEventSelect?.(eventId);
-  };
-
   const handleJumpToLatest = () => {
     timelineVM.enableAutoFollow();
     setIsAutoFollowPaused(false);
@@ -628,7 +615,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
       return undefined;
     const card = untrack(() => cardOf(item));
     if (!card) return undefined;
-    if (!CARD_ROWS.has(card.type)) return undefined;
+    if (!CARD_ROW_TYPES.has(card.type)) return undefined;
     return (
       <div class="af-page-card" data-card-type={card.type}>
         {(() => {
@@ -645,15 +632,8 @@ export function ActivityFeed(props: ActivityFeedProps) {
                 renderCardContent(
                   c,
                   isDimmedCard(c.id),
-                  handleEventSelect,
                   !props.readOnly && props.onAnswerQuestion ? handleAnswerQuestion : undefined,
-                  props.onOpenFileLink,
                   resolved,
-                  {
-                    agentName: props.agentName,
-                    agentModel: props.agentModel,
-                    onOpenInRawLlm: props.onOpenInRawLlm,
-                  },
                 )
               }
             </Show>

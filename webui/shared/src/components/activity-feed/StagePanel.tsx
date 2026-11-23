@@ -24,7 +24,7 @@ import {
   CommandLine,
   stageFromCapture,
   type PipelineStage,
-} from '../task-details/cards/RanCard.js';
+} from '../task-details/cards/CommandLine.js';
 import { PIPE_PREVIEW_BYTES, exactBytes, formatBytes, pipeView } from '../../lib/pipe-bytes.js';
 
 import { CodeLines, digitsOf } from './CodeLines.js';

@@ -87,7 +87,7 @@ describe('FST-B-32: one pipeline renderer, one byte format', () => {
     for (const user of ['ActivityFeedView.tsx', 'StagePanel.tsx']) {
       const text = readFileSync(join(WEBUI, FEED, user), 'utf8');
       expect(text, user).toMatch(
-        /import\s*\{[^}]*\bCommandLine\b[^}]*\}\s*from\s*'\.\.\/task-details\/cards\/RanCard\.js'/,
+        /import\s*\{[^}]*\bCommandLine\b[^}]*\}\s*from\s*'\.\.\/task-details\/cards\/CommandLine\.js'/,
       );
       expect(text, user).toMatch(/<CommandLine\b/);
     }

@@ -18,7 +18,6 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import * as conversationTurnStories from '../../components/task-details/ConversationTurnCard.stories';
 import * as llmRequestDetailStories from '../../components/task-details/LlmRequestDetailModal.stories';
-import * as llmRequestCardStories from '../../components/task-details/cards/LlmRequestCard.stories';
 import * as taskDetailsStories from '../pages/TaskDetails.stories';
 
 afterEach(cleanup);
@@ -96,9 +95,9 @@ describe('no story renders a raw model id outside a tooltip', () => {
       fireEvent.click(await screen.findByTestId('center-view-tab-activity', {}, TIMEOUT));
       await waitFor(
         () =>
-          expect(document.querySelectorAll('[data-testid="activity-card"]').length).toBeGreaterThan(
-            0,
-          ),
+          expect(
+            document.querySelectorAll('[data-activity-feed] [data-feed-row]').length,
+          ).toBeGreaterThan(0),
         TIMEOUT,
       );
       expect(rawIdsShown()).toEqual([]);
@@ -112,7 +111,6 @@ describe('no story renders a raw model id outside a tooltip', () => {
   }
 
   const componentStories: [string, Record<string, unknown>][] = [
-    ['LlmRequestCard', llmRequestCardStories],
     ['LlmRequestDetailModal', llmRequestDetailStories],
     ['ConversationTurnCard', conversationTurnStories],
   ];

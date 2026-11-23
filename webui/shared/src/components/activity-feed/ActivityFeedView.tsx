@@ -45,7 +45,7 @@ import {
   type JSX,
 } from 'solid-js';
 
-import { CommandLine } from '../task-details/cards/RanCard.js';
+import { CommandLine } from '../task-details/cards/CommandLine.js';
 
 import { Markdown } from '../markdown/Markdown.js';
 import { LinkifiedText, type OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
@@ -1374,7 +1374,8 @@ function FitTitle(props: { candidates: TitleCandidate[] }) {
   const chosen = createMemo(() => {
     const all = props.candidates;
     const w = widths();
-    if (w.length !== all.length) return all.length - 1;
+    // Not measured yet (the first frame, the server): the most detailed, cut at the edge.
+    if (w.length !== all.length) return 0;
     const i = w.findIndex(width => width <= room());
     return i < 0 ? all.length - 1 : i;
   });

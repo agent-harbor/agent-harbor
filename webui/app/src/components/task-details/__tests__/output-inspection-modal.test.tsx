@@ -14,10 +14,7 @@ import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { OutputInspectionModal } from '@agent-harbor/webui-shared/components/task-details/OutputInspectionModal';
-import {
-  PipelineCommandDisplay,
-  RanCard,
-} from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
+import { PipelineCommandDisplay } from '@agent-harbor/webui-shared/components/task-details/cards/CommandLine';
 
 afterEach(cleanup);
 
@@ -48,15 +45,6 @@ describe('OutputInspectionModal', () => {
     setOpen(true);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(open()).toBe(false);
-    expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
-  });
-
-  it("opens from RanCard's Inspect button", () => {
-    render(() => <RanCard command="ls" output={'a\nb'} exitCode={0} timestamp="10:30:00" />);
-    expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
-    fireEvent.click(screen.getByTestId('inspect-output-button'));
-    expect(screen.getByTestId('output-inspection-modal')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('close-button'));
     expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
   });
 
