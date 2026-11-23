@@ -1294,7 +1294,7 @@ in this section differs from them, they win.
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
           - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
-          - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines since it doesn't require vertical space between lines.
+          - **Pipeline Byte Indicators**: For pipelines (`cmd1 | ~1.2 KB cmd2`), the pipe symbol is drawn normally and immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer, at most a subtle background, no border, no doubled pipes), in human-friendly units rounded to about two significant digits and marked `~` when rounded (`213 B`, `~1.2 KB`, `~14 KB`); the next command follows with normal spacing. Clicking it opens the output inspector on that pipe's bytes; the tooltip gives exact bytes, tokens and lines. One shared renderer draws it everywhere (Agent-Activity-TUI-PRD, feed-styles.md FST-B-32/33).
           - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
           - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
           - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count
@@ -1870,6 +1870,14 @@ allowing users to see and change the active workspace context.
   - Each entry shows workspace initials (two-letter avatar), name, and repository count
   - The default workspace is sorted first, remaining sorted alphabetically
   - A "Create Workspace" option appears at the bottom of the list
+  - ☐ Each entry also shows two counters, the workspace's live issues and its
+    outstanding AREQs (operator, 2026-11-23: "In the workspace selector popup,
+    there should be counters showing the number of issues per workspace and the
+    number of outstanding/unimplemented AReqs. If I click these counters, I
+    should be taken to a page where I can browse them."). Clicking one opens
+    `/workspaces/:id/issues` or `/workspaces/:id/areqs`. What is counted, the
+    page and the endpoints: [Workspace-Index.md](Workspace-Index.md)
+    (WSIX-AREQ1 to WSIX-AREQ7)
 - Selecting a workspace switches the active context (task feed, sessions, etc.)
 - Single-workspace deployments show the workspace name without dropdown behavior
 

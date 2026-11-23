@@ -276,6 +276,18 @@ This project's design system and review briefs are at:
 | **Electron app** (full app)    | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
 | **Website** (agent-harbor.com) | `cd apps/agent-harbor.com && npx storybook dev -p 6007`         | Port 6007                   |
 
+For the WebUI design campaign, `just webui-screenshot-stories --group <id>`
+captures a review group (specs/Design-System/WebUI/README.md; the groups live
+in `webui/app/scripts/design-review-groups.ts`): its stories × sizes
+(`900`, `1280`, `1600`, `1920`, height 1000) × themes (`dark`, `light`), into
+`~/.cache/ah/design-captures/<round>/<group>/<story>-<size>-<theme>.png`
+(outside git) with a `manifest.json` (story, size, theme, SHA-256, bytes, git
+HEAD). `--sizes`/`--themes` override a group's own, `--round <name>` names the
+directory, `--list-groups` and `--dry-run` show what would be captured. Each
+capture waits for the story's play function, so popup-open stories (which
+click the real trigger) are captured open; PNGs above 400 KB also get a JPEG
+review copy.
+
 ### Available products
 
 - `WebUI-Design-Brief.md` — Dashboard (task feed, session details), including Electron app

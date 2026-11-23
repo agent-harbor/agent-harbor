@@ -12,6 +12,8 @@
  * - Stop button for running commands
  *
  * **M0.6 Implementation**: Specialized card for command execution events.
+ * The command line is the feed's one `CommandLine` (CommandLine.tsx,
+ * FST-B-32): status-coloured names, `| ~1.2 KB` inlay byte counters.
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
@@ -31,29 +33,23 @@ import { OutputInspectionModal, type OutputLine } from '../OutputInspectionModal
 import { Tooltip } from '../../common/Tooltip/index.js';
 import { LinkifiedText, type OpenFileLinkHandler } from '../LinkifiedText.js';
 import { SPAN_ACTIVITY, type LinkSpan } from '../../../lib/hit-test.js';
-import {
-  tokenizeCommand,
-  renderTokens,
-  type Token,
-} from '../../../utils/commandSyntaxHighlight.js';
+import { formatBytes } from '../../../lib/pipe-bytes.js';
+import { CommandLine, type PipelineStage } from './CommandLine.js';
+
+export {
+  CommandLine,
+  PipelineCommandDisplay,
+  stageFromCapture,
+  type CommandLineProps,
+  type PipelineCommandDisplayProps,
+  type PipelineOperator,
+  type PipelineStage,
+  type PipelineStageStatus,
+} from './CommandLine.js';
 
 // =============================================================================
 // Types
 // =============================================================================
-
-/**
- * Pipeline stage information for multi-command pipelines.
- */
-export interface PipelineStage {
-  /** The command for this stage */
-  command: string;
-  /** Exit code (null if skipped or running) */
-  exitCode: number | null;
-  /** Output size in bytes */
-  outputBytes: number;
-  /** Whether this stage was skipped due to prior failure */
-  skipped: boolean;
-}
 
 /**
  * Props for the RanCard component.
@@ -118,42 +114,6 @@ function spansForLine(
 // =============================================================================
 
 /**
- * Formats byte size to human-readable string.
- *
- * @param bytes - Size in bytes
- * @returns Human-readable size string (e.g., "12KB", "3.2MB")
- */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes}B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)}KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-}
-
-/**
- * Gets the status color class based on exit code.
- *
- * @param exitCode - The exit code (null for skipped/running)
- * @param skipped - Whether the command was skipped
- * @returns Tailwind color class
- */
-function getStatusColor(exitCode: number | null, skipped = false): string {
-  if (skipped) {
-    return 'text-muted';
-  }
-  if (exitCode === null) {
-    return 'text-cyan-400 animate-pulse';
-  }
-  if (exitCode === 0) {
-    return 'text-status-success';
-  }
-  return 'text-status-error';
-}
-
-/**
  * Checks if a line appears to be stderr output.
  *
  * Simple heuristic: lines starting with common error prefixes.
@@ -181,146 +141,6 @@ function isStderrLine(line: string): boolean {
 // =============================================================================
 
 /**
- * Renders tokens for a single command segment, overriding the color of the
- * command name token with a status-based color.
- */
-function renderSegmentTokens(tokens: Token[], statusColor: string): JSX.Element {
-  return (
-    <>
-      {tokens.map(token => {
-        if (token.type === 'command') {
-          return (
-            <span class={`${statusColor} font-semibold`} data-token-type="command">
-              {token.value}
-            </span>
-          );
-        }
-        // For non-command tokens, use standard rendering
-        return renderTokens([token]);
-      })}
-    </>
-  );
-}
-
-/**
- * Unified command display that merges pipeline visualization, syntax
- * highlighting, and exit status into a single line.
- *
- * - Pipeline commands: each command name colored by its stage status,
- *   pipe symbols annotated with byte-count indicators.
- * - Simple commands: command name colored by overall exit code.
- * - Running state: pulsing dot before the prompt.
- * - Stop button inlined after the command.
- */
-function PipelineCommandDisplay(props: {
-  command: string;
-  pipelineStages?: PipelineStage[];
-  exitCode?: number;
-  isRunning?: boolean;
-  onStop?: () => void;
-}): JSX.Element {
-  return (
-    <div
-      class="font-mono text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2"
-      data-testid="command-display"
-    >
-      <div class="flex-1 min-w-0">
-        {/* Running indicator or prompt */}
-        <Show when={props.isRunning} fallback={<span class="text-muted mr-2 select-none">$</span>}>
-          <span class="inline-flex items-center mr-2 select-none">
-            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse mr-1" />
-            <span class="text-muted">$</span>
-          </span>
-        </Show>
-
-        {/* Command rendering */}
-        <Show
-          when={props.pipelineStages && props.pipelineStages.length > 1}
-          fallback={(() => {
-            // Simple (non-pipeline) command: color the command name by exitCode
-            const tokens = tokenizeCommand(props.command);
-            const statusColor =
-              props.exitCode === undefined
-                ? 'text-brand-primary animate-pulse'
-                : props.exitCode === 0
-                  ? 'text-status-success'
-                  : 'text-status-error';
-            return renderSegmentTokens(tokens, statusColor);
-          })()}
-        >
-          {(() => {
-            // Pipeline command: split by pipe, match each segment to its stage
-            const segments = props.command.split('|');
-            const stages = props.pipelineStages!;
-
-            return segments.map((segment, i) => {
-              const trimmed = segment.trim();
-              const stage = stages[i];
-              const statusColor = stage
-                ? getStatusColor(stage.exitCode, stage.skipped)
-                : 'text-muted';
-              const tokens = tokenizeCommand(trimmed);
-
-              // Preserve leading whitespace from original segment
-              const leadingWs = segment.match(/^\s*/)?.[0] ?? '';
-              const _trailingWs = segment.match(/\s*$/)?.[0] ?? '';
-
-              return (
-                <>
-                  {/* Pipe with byte-count pill */}
-                  <Show when={i > 0}>
-                    <span class="text-purple-400 font-medium">{leadingWs}| </span>
-                    <Show when={stages[i - 1]?.outputBytes}>
-                      <span
-                        class="text-[8px] text-purple-300/70 select-none"
-                        title={`${stages[i - 1]!.outputBytes} bytes`}
-                      >
-                        {formatBytes(stages[i - 1]!.outputBytes)}
-                      </span>
-                      <span> </span>
-                    </Show>
-                  </Show>
-
-                  {/* Segment tokens with status-colored command name */}
-                  <Show when={i === 0}>
-                    <span>{leadingWs}</span>
-                  </Show>
-                  {renderSegmentTokens(tokens, statusColor)}
-                </>
-              );
-            });
-          })()}
-        </Show>
-      </div>
-
-      {/* Inline stop button */}
-      <Show when={props.isRunning && props.onStop}>
-        <button
-          onClick={e => {
-            e.stopPropagation();
-            props.onStop?.();
-          }}
-          class={`
-            flex-shrink-0 inline-flex items-center gap-1
-            px-2 py-0.5 rounded
-            text-xs font-medium
-            bg-red-500/20 text-red-400 border border-red-500/30
-            hover:bg-red-500/30 hover:border-red-500/50
-            transition-colors duration-200
-          `}
-          title="Stop command"
-          aria-label="Stop running command"
-          data-testid="stop-button"
-        >
-          <span>⏹</span>
-          <span>Stop</span>
-        </button>
-      </Show>
-    </div>
-  );
-}
-
-/**
  * Output display with stderr gutter indicator.
  */
 function OutputDisplay(props: {
@@ -333,6 +153,12 @@ function OutputDisplay(props: {
   const lines = () => props.output.split('\n');
   const visibleLines = () => (isExpanded() ? lines() : lines().slice(0, 10));
   const hasMore = () => lines().length > 10;
+  /**
+   * FST-B-35: a lean gutter as wide as the LARGEST line number's digits
+   * (reserved for the full output, so expanding never moves a line), in
+   * smaller tabular numbers, a hairline instead of padding.
+   */
+  const gutterWidth = () => `${String(lines().length).length}ch`;
 
   // Byte/char offset of the first character of each line within the full output
   // (lines are '\n'-joined, so each newline adds one char). Used to translate
@@ -364,21 +190,22 @@ function OutputDisplay(props: {
                     `}
                     data-testid={`output-line-${index()}`}
                   >
-                    {/* Line number gutter */}
+                    {/* Line number gutter (FST-B-35): digits wide, a hairline edge. */}
                     <span
                       class={`
-                        w-10 flex-shrink-0 text-right pr-2 py-0.5
-                        text-muted select-none border-r
+                        flex-shrink-0 text-right pl-1 pr-1 py-0.5 text-[11px] leading-4
+                        tabular-nums text-muted select-none border-r
                         ${isError ? 'border-red-500/50 bg-red-950/30' : 'border-bdr'}
                       `}
+                      style={{ width: gutterWidth(), 'box-sizing': 'content-box' }}
                     >
                       {index() + 1}
                     </span>
 
-                    {/* Stderr gutter indicator */}
+                    {/* Stderr gutter indicator: a 2 px bar on the hairline, no width of its own. */}
                     <div
                       class={`
-                        w-1 flex-shrink-0
+                        w-0.5 -ml-0.5 flex-shrink-0
                         ${isError ? 'bg-red-500' : ''}
                       `}
                       aria-hidden="true"
@@ -387,7 +214,7 @@ function OutputDisplay(props: {
                     {/* Line content */}
                     <span
                       class={`
-                        flex-1 px-2 py-0.5 font-mono whitespace-pre
+                        flex-1 pl-1.5 pr-2 py-0.5 font-mono whitespace-pre
                         ${isError ? 'text-status-error' : 'text-secondary'}
                       `}
                     >
@@ -596,7 +423,7 @@ export function RanCard(props: RanCardProps): JSX.Element {
     >
       <div data-testid="ran-card-content">
         {/* Unified command display with inline status and stop button */}
-        <PipelineCommandDisplay
+        <CommandLine
           command={props.command}
           {...(props.pipelineStages ? { pipelineStages: props.pipelineStages } : {})}
           {...(props.exitCode !== undefined ? { exitCode: props.exitCode } : {})}

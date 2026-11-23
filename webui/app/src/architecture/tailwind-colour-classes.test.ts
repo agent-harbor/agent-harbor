@@ -34,8 +34,12 @@ const CANDIDATE =
 const NOT_CLASSES = new Set([
   'bg-surface-',
   'border-bottom',
+  'border-box',
   'border-color',
+  'border-left',
   'border-radius',
+  'border-right',
+  'border-style',
   'ring-offset',
   'text-anchor',
   'text-based',
