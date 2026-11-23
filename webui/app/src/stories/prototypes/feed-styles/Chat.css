@@ -1393,12 +1393,12 @@ button.cr-divider-label:hover {
 }
 
 /* The opened turn: indented under a rail, so where it ends is plain. */
-/* The opened turn, above its summary: indented under a rail that runs into the summary's. */
+/* The opened turn, below its summary and the expand row: indented under a rail. */
 .cr-exec-entries {
   display: flex;
   flex-direction: column;
-  margin: 0 0 8px 0;
-  padding: 0 0 4px 12px;
+  margin: 2px 0 8px 9px;
+  padding: 2px 0 4px 13px;
   border-left: 2px solid var(--cr-guide);
 }
 
@@ -1414,4 +1414,37 @@ button.cr-divider-label:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: pre;
+}
+
+/*
+ * Model marks, light theme (R4 follow-up): the agent's grey-blue is low in
+ * chroma, so its ring and glyph lean toward --text-primary (ring 8.8:1,
+ * glyph 10:1 on --surface-page) over a 22 % tint of the author colour.
+ */
+:root.light .cr-mark [data-testid='proto-model-mark'] {
+  border-color: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 65%,
+    var(--text-primary)
+  ) !important;
+  color: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 55%,
+    var(--text-primary)
+  ) !important;
+  background: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 22%,
+    var(--surface-page)
+  ) !important;
+}
+
+:root.light .cr-mark [data-testid='proto-model-mark'][data-tier='large'] {
+  box-shadow:
+    0 0 0 1.5px var(--surface-page),
+    0 0 0 3px color-mix(in oklch, var(--cr-author, var(--author-agent)) 65%, var(--text-primary)) !important;
+}
+
+.cr-mark [data-testid='proto-model-mark'] svg {
+  stroke-width: 1.7;
 }

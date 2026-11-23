@@ -112,13 +112,15 @@ function pipeBytesAfter(stages: readonly FeedPipelineStage[], i: number): number
   return stage.stdout ? stage.stdout.length : stage.outputBytes;
 }
 
-export type NoteTone = 'fail' | 'muted' | 'running';
+export type NoteTone = 'fail' | 'muted' | 'running' | 'recovered';
 
 /**
- * The overall result in words, on the line (FEED-1, FEED-23), each part in
- * its own tone: failures in the error colour (as a group's "1 failed"),
- * "not run" in muted secondary text, "running" in the accent; [] when all
- * is well.
+ * The overall result in words (FEED-1, FEED-23), overall status first, each
+ * part in its own tone: `running` (accent), `exit N` (error), `recovered`
+ * (exit 0 although a stage failed: secondary text, an amber glyph), then the
+ * failed stages (error, as a group's "1 failed") and the stages not run
+ * (muted). [] when all is well. The chat row shows it in its right-hand
+ * meta slot (`pipelineMeta`).
  */
 export function pipelineNote(
   item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
@@ -130,16 +132,36 @@ export function pipelineNote(
   const skipped = pipeline.stages.flatMap((stage, i) => (stage.status === 'skipped' ? [i] : []));
   const last = pipeline.stages.length - 1;
   const running = item.state === 'running' || pipeline.stages.some(s => s.status === 'running');
+  if (running) parts.push({ text: 'running', tone: 'running' });
+  else if (item.exitCode !== undefined && item.exitCode !== 0)
+    parts.push({ text: `exit ${item.exitCode}`, tone: 'fail' });
+  else if (failed.length > 0)
+    // A chain recovered (`… || echo`); a pipeline's exit is its last stage's.
+    parts.push({
+      text: pipeline.stages.some(stage => stage.op === '||') ? 'recovered' : 'exit 0',
+      tone: 'recovered',
+    });
   for (const i of failed)
     if (i !== last || item.exitCode === undefined)
       parts.push({ text: `stage ${i + 1} failed`, tone: 'fail' });
   if (skipped.length === 1) parts.push({ text: `stage ${skipped[0]! + 1} not run`, tone: 'muted' });
   else if (skipped.length > 1)
     parts.push({ text: `${skipped.length} stages not run`, tone: 'muted' });
-  if (running) parts.push({ text: 'running', tone: 'running' });
-  else if (item.exitCode !== undefined && item.exitCode !== 0)
-    parts.push({ text: `exit ${item.exitCode}`, tone: 'fail' });
   return parts;
+}
+
+/** The overall dot of a pipeline row: `recovered` when it exited 0 after a failed stage. */
+export function pipelineRecovered(
+  item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
+): boolean {
+  return pipelineNote(item).some(part => part.tone === 'recovered');
+}
+
+/** `pipelineNote` as the chat row's meta parts (`{ text, cls }`; pipeline-line.css tones). */
+export function pipelineMeta(
+  item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state'>,
+): { text: string; cls: string }[] {
+  return pipelineNote(item).map(part => ({ text: part.text, cls: `pl-meta pl-meta-${part.tone}` }));
 }
 
 const formatMs = (ms: number) =>
@@ -238,9 +260,6 @@ const INLINE_BUTTON = {
   },
 } as const;
 
-/** A stage (with its operator) up to this many characters keeps together on one line. */
-const KEEP_CHARS = 32;
-
 /** The centre of the control's first line box (a wrapped stage has several). */
 function xOf(event: MouseEvent): number {
   const target = event.currentTarget as HTMLElement;
@@ -253,6 +272,8 @@ export interface PipelineLineProps {
   panel: PipelinePanelState;
   /** Draw the `$` prompt (the row may draw its own). */
   prompt?: boolean;
+  /** Say the result in words at the end of the line (default: the row's meta slot says it). */
+  inlineNote?: boolean;
 }
 
 export function PipelineLine(props: PipelineLineProps): JSX.Element {
@@ -346,15 +367,7 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
           return (
             <>
               {i() > 0 ? ' ' : ''}
-              <span
-                class="pl-seg"
-                data-keep={
-                  // The first stage flows: it shares its line with the header's cells.
-                  i() > 0 && (stage.op?.length ?? 0) + stage.command.length <= KEEP_CHARS
-                    ? ''
-                    : undefined
-                }
-              >
+              <span class="pl-seg" data-first={i() === 0 ? '' : undefined} title={stage.command}>
                 <Show when={stage.op}>
                   <Show
                     when={stage.op === '|' && pipe()}
@@ -407,7 +420,7 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
           );
         }}
       </For>
-      <Show when={note().length}>
+      <Show when={props.inlineNote && note().length}>
         {' '}
         <span class="pl-note">
           <For each={note()}>
@@ -528,6 +541,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
             gutterDigits={digitsOf(errs().length + (text()?.totalLines ?? 0))}
             stderr={new Set(errs().map((_, k) => k))}
             tone="open"
+            wrap
             class="pl-code"
           />
         </Show>

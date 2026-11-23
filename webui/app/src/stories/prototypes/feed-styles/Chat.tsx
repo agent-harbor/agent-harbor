@@ -54,7 +54,14 @@ import { FeedDisclosure, feedRowProps, hasOpenContent } from './FeedLadder';
 import { FeedTime } from './FeedTime';
 import { AuthorMark, PersonMark, authorColor } from './marks';
 import { newestItemId, walkItems, type FeedItem } from './model';
-import { PipelineLine, PipelinePanel, ShellLine, createPipelinePanel } from './PipelineLine';
+import {
+  PipelineLine,
+  PipelinePanel,
+  ShellLine,
+  createPipelinePanel,
+  pipelineMeta,
+  pipelineRecovered,
+} from './PipelineLine';
 import { PipelineView } from './PipelineView';
 import type { FeedRendererProps } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
@@ -864,12 +871,21 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
         item={item()}
         ctx={props.ctx}
         class={pipeLine() ? 'pl-head' : undefined}
-        lead={<Dot item={item()} error={bad()} ok={!bad() && item().state !== 'running'} />}
+        lead={
+          // PIPE: a chain that exited 0 after a failed stage is `recovered` (amber), not ok.
+          pipeLine() && pipelineRecovered(item()) ? (
+            <span class="cr-lead" aria-hidden="true">
+              <span class="cr-dot" data-state="recovered" />
+            </span>
+          ) : (
+            <Dot item={item()} error={bad()} ok={!bad() && item().state !== 'running'} />
+          )
+        }
         right={
           <Detail
             parts={[
-              // The pipeline line says its result in words itself (FST-B-20).
-              ...(pipeLine() ? [] : status()),
+              // PIPE (FST-B-20): the result in words, overall first, in the fixed meta slot.
+              ...(pipeLine() ? pipelineMeta(item()) : status()),
               { text: size().lines },
               { text: size().bytes },
               { text: formatDuration(item().durationMs) },
@@ -1372,33 +1388,18 @@ function ExecutiveSummary(props: {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
   const n = () => props.turn.count;
   const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
-  /**
-   * The turn's events open ABOVE the summary (chronological; the summary
-   * stays the turn's last message). The feed scrolls by what was added, so
-   * the row the reader clicked stays under the pointer.
-   */
-  const toggle = (event: MouseEvent) => {
-    const button = event.currentTarget as HTMLElement;
-    const before = button.getBoundingClientRect().top;
-    props.ctx.expansion.toggle(props.item.id);
-    let scroller = button.parentElement;
-    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) {
-      scroller = scroller.parentElement;
-    }
-    const moved = button.getBoundingClientRect().top - before;
-    if (scroller && moved !== 0) scroller.scrollTop += moved;
-  };
+  /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
+  const entries = (
+    <div class="cr-exec-entries" aria-label={`This turn's ${events()}`}>
+      {/* The summary carries the turn's mark; its entries do not repeat it. */}
+      <RowList
+        items={props.turn.entries}
+        ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+      />
+    </div>
+  );
   return (
     <div class="cr-exec">
-      <Show when={open()}>
-        <div class="cr-exec-entries" aria-label={`This turn's ${events()}`}>
-          {/* The summary carries the turn's mark; its entries do not repeat it. */}
-          <RowList
-            items={props.turn.entries}
-            ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
-          />
-        </div>
-      </Show>
       <div class="cr-grid">
         <div
           class="cr-main cr-exec-body"
@@ -1419,7 +1420,7 @@ function ExecutiveSummary(props: {
         class="cr-exec-expand"
         data-executive-expand
         aria-expanded={open()}
-        onClick={toggle}
+        onClick={() => props.ctx.expansion.toggle(props.item.id)}
       >
         <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" class="cr-exec-chevron">
           <path
@@ -1431,10 +1432,9 @@ function ExecutiveSummary(props: {
             stroke-linejoin="round"
           />
         </svg>
-        {open()
-          ? `Hide the turn's ${events()} (above)`
-          : `Show everything in this turn (${events()})`}
+        {open() ? `Hide the turn's ${events()}` : `Show everything in this turn (${events()})`}
       </button>
+      <Show when={open()}>{entries}</Show>
     </div>
   );
 }

@@ -161,3 +161,37 @@
   padding-left: 8px;
   background: none;
 }
+
+/*
+ * `wrap` (PIPE's panels): one row per logical line; the text soft-wraps with
+ * a hanging indent under itself, the gutter cells only on the first visual
+ * line; no sideways scroll.
+ */
+.cl[data-wrap] {
+  display: block;
+}
+
+.cl-row {
+  display: flex;
+  min-width: 0;
+}
+
+.cl-row .cl-mark,
+.cl-row .cl-ln {
+  user-select: none;
+}
+
+.cl[data-wrap] .cl-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cl-row[data-stderr] {
+  background: color-mix(in oklab, var(--status-error) 7%, transparent);
+}
+
+.cl-row[data-stderr] .cl-text {
+  color: var(--status-error);
+}

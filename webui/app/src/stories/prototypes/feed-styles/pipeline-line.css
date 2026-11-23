@@ -66,11 +66,27 @@
 }
 
 /*
- * A short stage with the operator before it keeps together (the line wraps
- * between stages); a long one flows and wraps at its spaces.
+ * The line breaks ONLY before an operator: each stage with the operator
+ * before it is one unbreakable unit; a stage wider than the column is cut
+ * with an ellipsis (its full text in the tooltip). The first stage is capped
+ * at the first line's room, so it never leaves `$` alone on its line.
+ * Padding / negative margin give the unit a 24 px box on the 22 px line.
  */
-.pl-seg[data-keep] {
+.pl-seg {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  text-indent: 0;
+  vertical-align: top;
+  /* Room for the buttons' hover / focus boxes inside the clip, so focusing one never scrolls it. */
+  padding: 1px 2px;
+  margin: -1px -2px;
+}
+
+.pl-seg[data-first] {
+  max-width: calc(100% - var(--pl-reserve, 0px));
 }
 
 .pl-stage,
@@ -108,7 +124,7 @@
 .pl-stage:focus-visible,
 .pl-bytes:focus-visible {
   outline: 2px solid var(--fd-focus, var(--brand-primary));
-  outline-offset: 0;
+  outline-offset: -1px;
 }
 
 .pl-stage:focus:not(:focus-visible),
@@ -584,4 +600,42 @@
 .pl-bytes-box {
   position: relative;
   min-width: 0;
+}
+
+/* The result in the row's meta slot (Chat.tsx Detail parts, pipelineMeta). */
+.pl-meta-fail {
+  color: var(--status-error);
+  font-weight: 600;
+}
+
+.pl-meta-muted {
+  color: var(--text-secondary);
+}
+
+.pl-meta-running {
+  color: var(--pl-running);
+  font-weight: 600;
+}
+
+/* Recovered: secondary text (≥ 4.5:1) behind an amber glyph. */
+.pl-meta-recovered {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.pl-meta-recovered::before {
+  content: '↻ ';
+  color: var(--status-warning);
+}
+
+/* The overall dot of a recovered chain: amber, not green. */
+.cr-dot[data-state='recovered'] {
+  background: var(--status-warning);
+}
+
+/* Pipeline rows: the meta slot grows leftwards for the status words (still right-aligned). */
+.cr-line.pl-head > .cr-detail {
+  width: auto;
+  min-width: var(--cr-meta, 132px);
+  max-width: min(45%, 280px);
 }

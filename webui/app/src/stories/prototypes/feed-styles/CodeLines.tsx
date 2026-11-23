@@ -34,6 +34,13 @@ export interface CodeLinesProps {
   tail?: JSX.Element;
   /** Extra class on the root (layout from the caller). */
   class?: string;
+  /**
+   * Soft-wrap long lines (added for PIPE's stage / pipe panels): each line
+   * wraps with a hanging indent under its text, the mark and number only on
+   * its first visual line; no sideways scroll. `signs` and `tail` are not
+   * drawn in this mode.
+   */
+  wrap?: boolean;
 }
 
 /** Digit count of a line number (≥ 1). */
@@ -41,7 +48,40 @@ export function digitsOf(n: number): number {
   return String(Math.max(1, Math.floor(n))).length;
 }
 
+/** `wrap`: one row per logical line, gutter cells beside wrapped text. */
+function WrappedLines(props: CodeLinesProps) {
+  const first = () => props.firstLine ?? 1;
+  const err = (i: number) => props.stderr?.has(i) ?? false;
+  return (
+    <div
+      class={`cl${props.class ? ` ${props.class}` : ''}`}
+      data-code-lines=""
+      data-wrap=""
+      data-tone={props.tone ?? 'open'}
+      data-has-stderr={(props.stderr?.size ?? 0) > 0 ? '' : undefined}
+      style={{ '--cl-digits': `${Math.max(1, props.gutterDigits)}` }}
+    >
+      <div class="cl-rows">
+        <For each={props.lines}>
+          {(line, i) => (
+            <div class="cl-row" data-stderr={err(i()) ? '' : undefined}>
+              <span class="cl-mark" aria-hidden="true" title={err(i()) ? 'stderr' : undefined}>
+                {err(i()) ? '!' : ''}
+              </span>
+              <span class="cl-ln" data-ln={first() + i()} aria-hidden="true">
+                {first() + i()}
+              </span>
+              <span class="cl-text">{line === '' ? ' ' : line}</span>
+            </div>
+          )}
+        </For>
+      </div>
+    </div>
+  );
+}
+
 export function CodeLines(props: CodeLinesProps) {
+  if (props.wrap) return <WrappedLines {...props} />;
   const first = () => props.firstLine ?? 1;
   const anyStderr = () => (props.stderr?.size ?? 0) > 0;
   const [edges, setEdges] = createSignal({ left: false, right: false });

@@ -177,7 +177,11 @@ _Check:_ line says.
   styles with the agent's model mark, followed at its bottom by one quiet
   row "Show everything in this turn (N events)" that expands, in place, to
   the turn's entries in the Compact form. Everything else of the turn is
-  hidden in Executive until expanded.
+  hidden in Executive until expanded. Opening the row keeps it in place
+  and unfolds the turn's entries **below** it, in order; the summary does
+  not move. The operator (2026-11-23, verbatim): "I think events below
+  the summary is more ergonomic as the user is likely to read the summary
+  first and then decide whether to dig into the events".
   _Check:_ the `executive` capture shows the placeholder at rest and with
   the turn expanded; N equals the number of the turn's entries.
 
@@ -833,10 +837,8 @@ mode, which had pinned the bottom and moved the text).
 
 Open findings after round 4 (chat):
 
-- Executive: the opened turn's events appear above the summary (the
-  clicked row stays put and reads "Hide the turn's N events (above)");
-  both reviewers read FST-B-19's "in place" as below the row. The
-  operator decides which order (open question).
+- Executive: the opened turn's events appeared above the summary; the
+  operator chose below (2026-11-23, FST-B-19), fixed after the round.
 - A recovered chain (`cargo build … || echo failed`, overall exit 0) has
   a green status dot beside "stage 1 failed": a warning dot or "exit 0"
   in text is needed.
