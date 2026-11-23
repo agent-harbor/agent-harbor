@@ -21,6 +21,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
 
@@ -234,4 +235,17 @@ export const InPage: Story = {
 export const FullScreen: Story = {
   render: () =>
     sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell', expanded: true }),
+};
+
+/** A row's progress pie pressed: the progress popup (milestones) opens beside it. */
+export const PiePopupOpen: Story = {
+  ...Default,
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const [pie] = await canvas.findAllByRole('button', { name: / milestones$/ });
+    await userEvent.click(pie!);
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('task-progress-viewer'),
+    ).toBeVisible();
+  },
 };

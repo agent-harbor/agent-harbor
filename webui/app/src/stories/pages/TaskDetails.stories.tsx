@@ -19,19 +19,12 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
-import { AppFrame } from '../../components/layout/AppFrame';
-import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
-import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
-import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
-import {
-  createMockTaskDetailsServices,
-  defaultTaskDetailsFixture,
-  type TaskDetailsFixture,
-} from './task-details-mock-services';
+import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import { page } from './task-details-page';
 import { recordedTaskDetailsFixture } from './recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
@@ -52,22 +45,6 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 /** A story over a recording, with the scenario picker. */
 type RecordedStory = StoryObj<ScenarioArgs>;
-
-/** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
-function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
-  return (
-    <StorybookProviders>
-      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
-      <FakeInboxProvider>
-        <AppFrame>
-          <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-          />
-        </AppFrame>
-      </FakeInboxProvider>
-    </StorybookProviders>
-  );
-}
 
 /**
  * A task with `count` live agents (the live-agents pill): the implementation
@@ -380,6 +357,140 @@ export const ReviewCode: Story = {
 /** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
 export const ReviewTestsWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
+};
+
+// Popups open (the design review's `popups` group, specs/Design-System/WebUI/README.md):
+// each story opens one popup the way the operator does, by clicking (or
+// hovering) its real trigger in a play function, and waits until it shows.
+// The stand-in services drive the popup's content; the page is unchanged.
+
+/** A play function: activate the trigger with test id `trigger`, then wait for the popup. */
+function openPopup(
+  trigger: string,
+  popup: (screen: ReturnType<typeof within>) => Promise<HTMLElement>,
+  how: 'click' | 'hover' | 'focus' = 'click',
+) {
+  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    // Popups may portal out of the story root, so look for them in the whole document.
+    const screen = within(canvasElement.ownerDocument.body);
+    const target = (await canvas.findAllByTestId(trigger))[0]!;
+    // A tick of the strip opens its popup on focus (keyboard) or under the real pointer.
+    if (how === 'focus') target.focus();
+    else if (how === 'hover') await userEvent.hover(target);
+    else await userEvent.click(target);
+    await expect(await popup(screen)).toBeVisible();
+  };
+}
+
+/** The Share popup (share-button): what and how to share, the link, the Download section. */
+export const ShareMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('share-button', s => s.findByTestId('share-menu')),
+};
+
+/** The Open in IDE editor chooser (the chevron beside Open in IDE). */
+export const OpenInIdeMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('open-ide-editor-toggle', s => s.findByTestId('open-ide-editor-menu')),
+};
+
+/** The priority light's menu: urgent, high, normal, low. */
+export const PriorityMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('priority-light', s => s.findByTestId('priority-light-menu')),
+};
+
+/** The workspace switcher at the head of the crumbs, open. */
+export const WorkspaceSwitcherOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('workspace-switcher-trigger', s =>
+    s.findByRole('listbox', { name: 'Select workspace' }),
+  ),
+};
+
+/** The hamburger menu: every navigation destination. */
+export const HamburgerMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('nav-hamburger-menu', s => s.findByTestId('nav-hamburger-menu-panel')),
+};
+
+/** The session crumb's dropdown: the task's sessions as a graph. */
+export const SessionNavigatorOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('breadcrumb-dropdown-session-detail', s => s.findByTestId('session-navigator')),
+};
+
+/** The status bar's bell: the inbox list of what waits for the operator. */
+export const InboxListOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('input-required-trigger', s => s.findByTestId('inbox-list')),
+};
+
+/**
+ * The context chip's popup: the context window's breakdown. The chip shows
+ * from ~1440 px, so the page opens the popup (as MultiModelSpend does) rather
+ * than a play function clicking a chip a narrow test viewport hides.
+ */
+export const ContextPopup: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'context' }),
+};
+
+/** The spend chip's popup with one model (MultiModelSpend shows several). */
+export const CostPopupOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'cost' }),
+};
+
+/** The changes filter's `?` completion: the filter language's keys. */
+export const ChangesFilterHelpOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('changes-filter-input'), '?');
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('history-completion-popup'),
+    ).toBeVisible();
+  },
+};
+
+/** The changes filter's options panel: grouping, status and branch filters. */
+export const ChangesFilterOptionsOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('changes-filter-advanced-toggle', s => s.findByTestId('changes-filter-panel')),
+};
+
+/** The left sidebar's History advanced search panel. */
+export const HistorySearchOptionsOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('history-advanced-toggle', s => s.findByTestId('history-advanced-panel')),
+};
+
+/** The feed row's ⋯ menu. */
+export const RowMenuOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('activity-row-menu-button', s => s.findByTestId('activity-row-menu')),
+};
+
+/** The Advanced Launch dialog, from the composer's ≡ button. */
+export const AdvancedLaunchOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup('options-button', s => s.findByTestId('launch-options-apply')),
+};
+
+/** The timeline strip's popup over a commit marker (focused). */
+export const TimelineMarkerPopupOpen: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: openPopup(
+    'activity-strip-marker-m-commit-1',
+    s => s.findByTestId('activity-strip-popup'),
+    'focus',
+  ),
+};
+
+/** The lightbox: a feedback request's mockup in full screen (FeedbackMockups, then Full screen). */
+export const FeedbackLightboxOpen: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-signin-mockup' }),
+  play: openPopup('feedback-attachment-fullscreen', s => s.findByTestId('feedback-fullscreen')),
 };
 
 // Recorded sessions (stories/fixtures/recorded/README.md): a real scenario run,

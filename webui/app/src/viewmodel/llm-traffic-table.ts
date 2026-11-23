@@ -83,12 +83,8 @@ export function formatCost(usd: number | undefined): string {
   return `$${usd.toFixed(2)}`;
 }
 
-/** `812 B`, `88.4 KB`, `12.4 MB`. */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
+/** The WebUI's one byte format (`812 B`, `~88 KB`, `~12 MB`; webui-shared lib/pipe-bytes.ts). */
+export { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 /** `0.3s`, `2.1s`, `1m12s`. */
 export function formatSeconds(ms: number | undefined): string {

@@ -103,8 +103,10 @@ describe('the task details top bar', () => {
     const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
     expect(trigger.textContent).toContain('agent-harbor');
     fireEvent.click(trigger);
-    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
-    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    // A dialog holding a list of workspace rows (each a button beside its index counters).
+    const list = within(switcher).getByRole('dialog', { name: 'Select workspace' });
+    const rows = within(list).getByRole('list', { name: 'Workspaces' });
+    expect(within(rows).getAllByRole('listitem')).toHaveLength(3);
     fireEvent.click(within(list).getByText('Open Source'));
     expect(trigger.textContent).toContain('Open Source');
     // The services' template picker offers Create Workspace.
@@ -384,9 +386,12 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
       expect(found).toBeTruthy();
       return found!;
     });
-    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
-    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
-    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+    // The byte counters on the pipes (inlay hints): 1,240 bytes out of cat,
+    // 186 out of grep; the tooltip leads with the exact count.
+    const pipeTitle = (i: number) =>
+      pipeline.querySelector(`[data-pipe-bytes="${i}"]`)?.getAttribute('title') ?? '';
+    expect(pipeTitle(0)).toMatch(/^1,240 bytes\b/);
+    expect(pipeTitle(1)).toMatch(/^186 bytes\b/);
   });
 });
 
