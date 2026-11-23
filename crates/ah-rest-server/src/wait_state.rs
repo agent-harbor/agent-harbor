@@ -904,11 +904,20 @@ pub async fn copy_rows_into<'a>(
     state: &crate::state::AppState,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
+    copy_rows_from_pool_into(state.db.pool(), sessions).await;
+}
+
+/// [`copy_rows_into`] for a reader that holds the database's pool rather than
+/// the server state (the plugin `sessions.read` source,
+/// [`crate::plugin_sessions`]).
+pub async fn copy_rows_from_pool_into<'a>(
+    pool: &sqlx::AnyPool,
+    sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
+) {
     let mut sessions = sessions.into_iter().collect::<Vec<_>>();
     if sessions.is_empty() {
         return;
     }
-    let pool = state.db.pool();
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     if let Err(error) = catch_up_statuses(pool, Some(&ids)).await {
         tracing::warn!("catching the wait states up with the session statuses failed: {error:#}");
