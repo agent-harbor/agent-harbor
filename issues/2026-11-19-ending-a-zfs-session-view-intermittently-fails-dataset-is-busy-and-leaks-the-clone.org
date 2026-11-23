@@ -102,6 +102,27 @@
 
 * Notes
 
+  - 2026-11-22, branch =nsp-pickup= (=origin/agents= =2aacafb485b= plus a
+    docs commit and a test), same host and daemon: two whole-package
+    =ah-git-materializer= runs at =-j 4= (load average about 40) failed
+    the same way, and the first shows the NSP6 file is affected too:
+    =e2e_nsp6_caches_follow_the_prefixes= ending its composable focused
+    session (=nsp6-c=), then =e2e_nsp4_contracted_session_reads_no_excluded_bytes=
+    and =e2e_nsp4_contraction_record_is_in_the_admitted_contract=. A
+    third run at =-j 1= passed 33 of 33. The release-on-panic guards did
+    not remove what the failing destroys left, still present after the
+    runs (none mounted):
+    - clones =zfs_root/AH_test_zfs/test_dataset-ah_wa3_nsp6-c-10491401795309048541989270=,
+      =…-ah_wa3_nsp4-hosted-16216581795309931099063838=,
+      =…-ah_wa3_nsp4-focus-16216581795309932522918576=,
+      =…-ah_wa3_nsp4-full-16240381795309932486742150=
+    - snapshots =test_dataset@ah_wa3_nsp-kf7412ee345669bee6f849fee7350fc10-7d63b319a6ecc49532327a92=,
+      =test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-{0e2b3d5769a7ecef6eef534e,
+      5363453fb5db614eba701de8}=
+    The clones and snapshots listed above in "Observed" (2026-11-19) were
+    all still present on 2026-11-22, three days after their leases expired,
+    so the daemon's reaper does not remove them.
+
   - Related: [[file:2026-11-14-closing-a-cow-overlay-branch-leaves-an-undestroyable-zfs-dataset-busy-with-no-holder.org][2026-11-14: closing a ZFS cow-overlay branch leaves an undestroyable dataset busy with no holder]]
     (same daemon symptom on the =ah branch rm= path, before NSP4; its leaks
     were reaped by the daemon after about 40 minutes).

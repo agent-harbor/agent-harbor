@@ -68,6 +68,11 @@ pub struct AhAgentStartStarter {
     /// Makes the Manager session's row before the launch, which reads it
     /// ([`ManagerSessionRecorder::open_manager`]); `None` makes none.
     pub recorder: Option<Arc<dyn ManagerSessionRecorder>>,
+    /// The environment overrides every agent the server spawns gets
+    /// ([`crate::config::ExecutionConfig::agent_env_overrides`]): the Manager's
+    /// process is one of them, so it sees the same state roots, credentials
+    /// and capture settings as the executor's launches.
+    pub env: Vec<(String, String)>,
 }
 
 impl AhAgentStartStarter {
@@ -168,22 +173,26 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
 }
 
 impl AhAgentStartStarter {
+    /// How the process whose Manager session is `session` is started.
+    fn host_config(&self, session: &str) -> AcpHostConfig {
+        AcpHostConfig {
+            program: self.ah.clone(),
+            args: self.args(session),
+            env: self.env.clone(),
+            env_remove: Vec::new(),
+            working_dir: self.workdir.clone(),
+            stderr_log: Some(self.log_dir.join(format!("{session}.stderr.log"))),
+            request_timeout: self.request_timeout,
+        }
+    }
+
     /// Launch the process whose Manager session is `session`.
     async fn launch(&self, session: &str) -> anyhow::Result<StartedAgent> {
         let session = session.to_string();
         std::fs::create_dir_all(&self.log_dir).map_err(|error| {
             anyhow::anyhow!("could not create {}: {error}", self.log_dir.display())
         })?;
-        let config = AcpHostConfig {
-            program: self.ah.clone(),
-            args: self.args(&session),
-            env: Vec::new(),
-            env_remove: Vec::new(),
-            working_dir: self.workdir.clone(),
-            stderr_log: Some(self.log_dir.join(format!("{session}.stderr.log"))),
-            request_timeout: self.request_timeout,
-        };
-        let mut host = AcpForkHost::start(config)
+        let mut host = AcpForkHost::start(self.host_config(&session))
             .await
             .map_err(|error| error.context("could not start the Manager's ACP agent"))?;
         if let Some(meta) = self.session_meta() {
@@ -335,7 +344,21 @@ mod tests {
             log_dir: "/var/log/ah/manager-acp-host".into(),
             request_timeout: Duration::from_secs(1800),
             recorder: None,
+            env: vec![("AH_HOME".into(), "/srv/ah-home".into())],
         }
+    }
+
+    /// The process gets the server's agent environment overrides, as every
+    /// agent the executor launches does.
+    #[test]
+    fn the_process_gets_the_servers_agent_environment() {
+        let config = starter(ManagerAcpAgentKind::ClaudeCodeAcp).host_config("m-3");
+        assert_eq!(
+            config.env,
+            [("AH_HOME".to_string(), "/srv/ah-home".to_string())]
+        );
+        assert_eq!(config.program, std::path::Path::new("/opt/ah/bin/ah"));
+        assert_eq!(config.working_dir, std::path::Path::new("/srv/manager"));
     }
 
     /// claude-code-acp starts as the agreed command line: an ACP launch that

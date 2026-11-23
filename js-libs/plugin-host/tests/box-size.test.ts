@@ -306,11 +306,24 @@ describe('the promotion monitor renders its TUI frame for the reported box', () 
       expect(lines.length, frame).toBeLessThanOrEqual(PANEL_MIN_SIZE.h);
       for (const line of lines) expect(visible(line), line).toBeLessThanOrEqual(PANEL_MIN_SIZE.w);
     }
-    // Vacuity guard: the refreshed title fills exactly the 40 columns (it was
-    // cut to fit), so a 78-column layout would not have passed the bound above.
+    // Vacuity guard: the refreshed title took its 40-column form, which keeps
+    // the refresh time ("00:00 UTC") but drops the date; a 78-column layout
+    // prints "Promotions  3 repos · refreshed 1970-01-01 00:00 UTC" (52
+    // columns), which would not have passed the bound above. (Before PMON-M2's
+    // narrow title the line was cut at exactly 40 columns, losing the time.)
     const title = tui[1]!.split('\r\n')[0]!;
-    expect(visible(title)).toBe(PANEL_MIN_SIZE.w);
-    expect(title).toContain('…');
+    // eslint-disable-next-line no-control-regex
+    const titleText = title.replace(/\u001b\[[0-9;]*m/g, '');
+    expect(titleText).toContain('00:00 UTC');
+    expect(titleText).not.toContain('1970-01-01');
+    expect(
+      visible(
+        renderTui(panelState({ rows: [], refreshedAt: '1970-01-01T00:00:00.000Z' }), {
+          cols: 78,
+          rows: 6,
+        }).split('\r\n')[0]!,
+      ),
+    ).toBeGreaterThan(PANEL_MIN_SIZE.w);
   });
 
   it('reads a resize event as a box and ignores anything else', () => {

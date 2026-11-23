@@ -481,6 +481,7 @@ pub async fn launch(
         runtime_env: req.runtime_env.clone(),
         session_id: Some(session_id.clone()),
         session_deadline_unix: Some(session_deadline),
+        fs_snapshots: req.fs_snapshots.clone(),
     };
     // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
     // that keeps a `session_instance` lease commits its intent here and names
@@ -4776,6 +4777,7 @@ mod tests {
             runtime_env: BTreeMap::new(),
             session_id: None,
             session_deadline_unix: None,
+            fs_snapshots: None,
         }
     }
 

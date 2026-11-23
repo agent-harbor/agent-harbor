@@ -1163,6 +1163,21 @@ impl AgentHarborFsProvider {
                         tracing::info!("FSKit available: auto-selecting FSKit mode");
                         AgentHarborFsMode::FSKit
                     } else {
+                        // FSKit was not auto-selected on a macOS host. The
+                        // fallback to interpose is otherwise silent and
+                        // indistinguishable from "interpose is the intended
+                        // default here" (issue 2026-11-17: silent FSKit
+                        // downgrade). Emit a warn that names which condition
+                        // failed (version gate vs extension-not-registered) and
+                        // its remedy.
+                        let reason = agentharborfs::modes::fskit_unavailable_reason()
+                            .unwrap_or_else(|| "FSKit is unavailable on this host".to_string());
+                        tracing::warn!(
+                            requested_mode = "Auto",
+                            chosen_mode = "Interpose",
+                            reason = %reason,
+                            "AgentHarborFS Auto downgraded from FSKit to interpose on macOS"
+                        );
                         AgentHarborFsMode::Interpose
                     }
                 }
@@ -1558,6 +1573,25 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     {
                         let _ = repo;
                         score = 70;
+                        // Surface which AgentHarborFS transport this macOS host
+                        // resolves to, so `ah health` can distinguish a working
+                        // FSKit host from one silently downgraded to interpose
+                        // (issue 2026-11-17: silent FSKit downgrade). The spec
+                        // (CLI-FS-Snapshot-Provider-Selection.md) requires
+                        // reporting the notes of every probed provider, and a
+                        // detected-but-unusable FSKit is otherwise invisible.
+                        #[cfg(target_os = "macos")]
+                        match agentharborfs::modes::fskit_unavailable_reason() {
+                            None => notes.push(
+                                "FSKit available on macOS 15.4+ (native Apple framework); \
+                                 AgentHarborFS Auto selects FSKit"
+                                    .into(),
+                            ),
+                            Some(reason) => notes.push(format!(
+                                "FSKit unavailable: {reason}. AgentHarborFS Auto resolves \
+                                 to interpose on this host"
+                            )),
+                        }
                     }
                 } else {
                     // Even without the experimental flag, score FSKit on macOS —
@@ -1789,6 +1823,18 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 }
             };
 
+            // In a devcontainer the entrypoint's daemon is the branch provider
+            // (Devcontainer-Design.md § Requirements on a devcontainer
+            // definition, item 5). When it does not answer, report why
+            // instead of starting a daemon of our own: the entrypoint
+            // restarts it, and after giving up it records the reason.
+            if harness.is_none() && crate::devcontainer_daemon::marked_devcontainer() {
+                if let Some(state) = crate::devcontainer_daemon::DevcontainerDaemonState::from_env()
+                {
+                    return Err(Error::provider(state.unavailable_message()));
+                }
+            }
+
             // If no harness yet, try to query the ah-fs-snapshots-daemon for the interpose socket
             let harness = harness.or_else(|| {
                 // First, determine the daemon socket path
@@ -1991,8 +2037,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     let mut client = harness.connect().map_err(|e| {
                         provider_error("connect to the AgentHarborFS daemon control socket", e)
                     })?;
+                    // Snapshot the session's branch by id, as the FUSE arm
+                    // below does: with no id the daemon snapshots the
+                    // caller's own branch, and this launcher is not
+                    // necessarily bound to the session's.
                     let snapshot = client
-                        .snapshot_create(label.map(|s| s.to_string()), None)
+                        .snapshot_create(label.map(|s| s.to_string()), Some(branch_id.clone()))
                         .map_err(|e| provider_error("AgentHarborFS snapshot_create", e))?;
 
                     // Update session's latest snapshot.

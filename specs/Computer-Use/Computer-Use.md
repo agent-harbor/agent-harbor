@@ -586,7 +586,9 @@ grant, so such builds are development-only and `ah health` says so (grants given
 to them do not carry over). The fleet's pinned app is no longer one of them
 once it is signed: by the operator's decision of 2026-11-21
 ([Packaging.md PKG-AREQ7](../Packaging.md#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)),
-CI signs and notarizes it with the Developer ID after its Nix build, and
+CI signs and notarizes it with the Developer ID after its Nix build (in the
+dispatched workflow of the operator's decision of 2026-11-22,
+[PKG-AREQ9](../Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)), and
 fleet Macs install that signed copy at `/Applications/Agent Harbor.app`, so
 it has the stable identity above and its grants survive a pin bump. ☐ Not
 implemented: until then the fleet's app is ad-hoc signed and stays

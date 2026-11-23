@@ -519,9 +519,31 @@ The macOS half of the matrix — the SIP shells reached through the rewrite — 
   [the issue](../issues/2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org):
   the `write`/`writev`/`sendmsg` hooks still build their `CommandChunk` on the heap when the
   program writes to a traced stdout or stderr from a signal handler, and the `exec` family's hooks
-  still allocate (they rewrite the argument vector and environment) when called from one. A hook's
-  first call resolves the real function with `dlsym(RTLD_NEXT)`, and for bash that first `waitpid`
-  is often the one in its `SIGCHLD` handler.
+  still allocate (they rewrite the argument vector and environment) when called from one. With
+  several copies of the shim loaded, a later copy still resolves the real function behind its
+  exported hook with `dlsym` on that hook's first call (`crates/stackable-hooks/DESIGN.md`, Linux,
+  item 3); with one copy the real function is resolved in the hooks' registration constructors
+  (next item), so bash's first `waitpid`, often the one in its `SIGCHLD` handler, no longer calls
+  `dlsym`.
+- **A hook does not take the dynamic loader's lock on a thread that has nothing to report.** glibc's
+  `dlopen` holds `GL(dl_load_lock)` for the whole of a library's constructors, and a constructor
+  may start threads and wait for them: LTTng-UST's, which CoreCLR loads, so every `dotnet` SDK
+  command, starts listener threads whose first act is to `close` a socket. A hook on such a thread
+  that took the lock deadlocked the process (the closed issue
+  `issues/2026-11-06-the-dotnet-sdk-hangs-at-startup-under-the-command-trace-shim.org`, whose cause
+  section the fixing commit added).
+  Two things in a hook take it: `dlsym`, and the first access on a thread to a thread-local with a
+  destructor, which glibc registers with `__cxa_thread_atexit_impl` under that lock
+  ([`stdlib/cxa_thread_atexit_impl.c`](https://sourceware.org/git/?p=glibc.git;a=blob;f=stdlib/cxa_thread_atexit_impl.c)).
+  So the hook layer resolves each real function when the hooks register, in the shim's
+  constructors, not on the first call; and the per-thread recorder connection's slot (a
+  thread-local with a destructor) is first accessed only by a thread that connects, to report
+  something. The `close`, `dup2`, `dup3`, `close_range` and `closefrom` hooks on a thread that never
+  accessed it know it holds no connection and leave it alone, as does a trace operation on such a
+  thread when there is no recorder to connect to or it is the child of a multithreaded `fork`. A
+  thread that does report (a spawn, an exit, output to a traced stdout or stderr) still registers
+  the slot on its first report; a constructor that waits for a thread doing that would still
+  deadlock, which no known program does.
 
 ### 10. Images that run under a seccomp filter (Linux)
 
@@ -553,6 +575,7 @@ test failed that way.
 - **Signal-context safety (`ah-command-trace-shim/tests/signal_context_wait.rs`)**: a program under the shim, with a live recorder, reaps its children with `waitpid(-1, WNOHANG)` from a `SIGCHLD` handler while its main loop only allocates, grows and frees heap blocks, and forks 3000 children that exit at once, each with its own code; it exits cleanly, and the recorder receives every child's `CommandEnd` with that child's exit code. Before the fix it aborted with heap corruption in every run. The same file runs the issue's bash reproduction (3000 process substitutions, each read into an array). The shim's unit tests cover the child table and the end queue (collisions, holes, a full table, an owner other than the draining process), and `ah-command-trace-proto` checks that the stack-built `CommandEnd` frame equals the SSZ encoding.
 - **Shim crate integration (`ah-command-trace-shim/tests/recorder_fd_ownership.rs`)**: a program under the shim closes the recorder connection (the `close_range(3, ~0)` system call or C library wrapper, `closefrom(3)`, `close`, or a `dup2` over it), puts its own TCP socket at that number and writes to stdout; the socket's peer receives exactly the program's bytes, and the stdout still reaches the recorder. The shim's unit tests run the `closefrom` fallbacks for a C library without one in a forked child and check that exactly the range is closed.
 - **Shim crate integration (`ah-command-trace-shim/tests/child_preload_preservation.rs`)**: a program under the shim, with a recorder listening, starts a child with `execve` and with `posix_spawn`, passing it an `LD_PRELOAD` with other libraries (the C library and its math library) before, around or without the shim, or no `LD_PRELOAD` at all; the child's `/proc/self/environ` holds those libraries in their order with the shim once, and its loader mapped each of them. `stackable-hooks`' unit tests cover the merge rule itself (order, a shim already named, space separators, an absent variable).
+- **Loader-lock safety (`ah-command-trace-shim/tests/dlopen_constructor_thread.rs`, Linux)**: a program under the shim `dlopen`s a library whose constructor starts a thread whose first act is to `close` a socket, and joins it; the program exits 0, with and without a recorder named, both when the main thread has closed a descriptor before and when the thread's `close` is the first of the process. The program checks that the shim is loaded, and a run is killed at 10 s. Before the fix every run deadlocked on `GL(dl_load_lock)` (§ 9).
 - **Shim crate integration (`ah-command-trace-shim/tests/stacked_shim_copies_macos.rs`, macOS)**: a program run with `DYLD_INSERT_LIBRARIES` naming the shim and a second file of it, in either order, with a recorder listening, spawns `/bin/zsh -c 'exit 0'` (a SIP-protected image, which the spawn hook probes) and a traced child that loads both copies itself; it exits 0 (it died with `SIGSEGV` before the copies were guarded), and the recorder receives the same number of `CommandStart` and `CommandEnd` events for each process as with one copy. The same holds for a program given one copy that loads the second with `dlopen` before it spawns (it died with `SIGSEGV` while a late copy considered itself active). A stand-in for a copy built before the role section (a C library with the shim's install name, the propagation registry and a forwarding `posix_spawn` interposer, without the section) is elected by load order: inserted before the shim, the shim is active and the counts equal one copy's; inserted after it, the spawns reach the stand-in and the shim, inactive, reports nothing. `stackable-hooks`' unit tests (`copy_election.rs`) play the orderings of a copy deciding while another is loaded, and four copies deciding at once on threads of their own, and check that exactly one runs its hooks.
 - **E2E tests (`ah-command-trace-e2e-tests`)**:
   - `shim_injection_smoke_with_socket`: ensures the shim can preload, connect, and register a simple helper binary end-to-end.

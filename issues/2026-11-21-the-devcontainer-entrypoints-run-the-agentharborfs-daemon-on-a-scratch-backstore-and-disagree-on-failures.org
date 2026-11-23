@@ -1,0 +1,71 @@
+#+TITLE: The devcontainer entrypoints run the AgentHarborFS daemon on a scratch backstore, as root, the two families disagree on failures, and Family A ends the container when the daemon dies
+
+* Issue
+  :PROPERTIES:
+  :status: fixed, pending review (WA3f, 2026-11-21, uncommitted on bg-packaging): one shared entrypoint (packaging/devcontainers/shared/ah-container-entrypoint.sh) in both families runs the daemon on Persistent as agent with the item-5 failure policy; verified by the shell, NixOS and Docker tests listed in WA3f. ah branch create with a mutation in the branch moved to WA3g/WA3b (issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org)
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; unchanged at 777ceebd36ef
+  :area: nix/sc28-devcontainer-images.nix (entrypointShim); packaging/devcontainers/*/scripts/ah-container-entrypoint.sh; .devcontainer/devcontainer.json
+  :END:
+
+* Observed
+  - Family A (=nix/sc28-devcontainer-images.nix:362-565=) starts
+    =agentharborfs-daemon= whenever it is on PATH (=:368=), with
+    =--backstore-mode HostFs= (=:489-490=), a scratch mode. It =exit 1=s on
+    any state-directory, lock, socket, readiness or timeout failure
+    (=:375-519=), and ends the container with a non-zero status when the
+    daemon dies during the workload (=:550-565=).
+  - The Family B and nix-on-ubuntu entrypoints
+    (=packaging/devcontainers/{ubuntu-base,nix-on-ubuntu-base}/scripts/ah-container-entrypoint.sh:37-45=)
+    start it in the background on =/var/lib/agentharborfs-daemon= with
+    =HostFs=, with no readiness check, and never fail. Their comment claims a
+    git fallback.
+  - Both start the daemon as the entrypoint's own user, which under the Agent
+    Harbor launcher (=--user root=) is root.
+  - On a scratch backstore, a daemon restart loses every branch, so neither
+    entrypoint can meet a restart policy that keeps committed branches.
+  - =AGENTHARBORFS_INTERPOSE_SOCKET= is exported only into the entrypoint's
+    own process tree, so =docker exec= and VS Code terminals do not find the
+    socket.
+  - Under VS Code the reference =.devcontainer/devcontainer.json= adds
+    =SYS_ADMIN= and =/dev/fuse= to every container, which the daemon does not
+    need.
+
+* Expected
+  Devcontainer-Design.md § Requirements on a devcontainer definition (D11′
+  with P6, approved 2026-11-21), item 5:
+  - the daemon runs in every container on =Persistent=, as the =agent= user,
+    never as root;
+  - its socket is named in the image =ENV=;
+  - a failure at start is fatal;
+  - a death during the workload is restarted on the same store, and ends
+    the container only after three restarts within 60 s and only when the
+    sessions requested an =agentharborfs*= provider;
+  - both families behave identically;
+  - item 7: no added capability or device.
+
+* Fix plan (test first)
+  1. *Tests first,* in
+     =nix/nixos-modules/tests/ah-devcontainer-agentharborfs-entrypoint-test.nix=:
+     - a running daemon on =Persistent=, owned by =agent=, with no request;
+     - the socket usable from a =docker exec=-like process that did not
+       inherit the entrypoint's environment;
+     - a fatal start;
+     - a restart that preserves a branch;
+     - the give-up path, with and without a request;
+     - the keep-alive;
+     - the cost record (VmRSS after readiness and after 60 s idle, and the
+       readiness time).
+
+     Keep the existing hardening assertions.
+  2. *Family B test.* A Docker-free shell test of the shared script, run
+     under =bash= with a fake daemon on PATH, over the same matrix.
+  3. *Implementation.*
+     - Make one shared entrypoint script that implements item 5, and install
+       it in both families.
+     - Switch to =Persistent=, drop to =agent= for the daemon, and add the
+       socket to the image =ENV=.
+     - Fix the comments.
+     - Drop the reference =runArgs=.
+  4. *Gate.* =nix build .#checks.<linux>.ah-devcontainer-agentharborfs-entrypoint-test=
+     on a Linux builder, and the shell test locally.

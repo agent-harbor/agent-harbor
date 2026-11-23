@@ -1734,9 +1734,11 @@ fn should_use_acp_socket_forwarding(
 /// * any other socket — e.g. the ephemeral `tm-<pid>-<n>.sock` a local
 ///   `ah task create` owns and removes when it exits right after opening the
 ///   task window — is not the daemon's, may already be **gone**, and will
-///   never come back. Waiting for it would only delay a doomed connect, so such
-///   launches keep the daemon-client route they used before the direct route
-///   existed.
+///   never come back. Waiting for it would only delay a doomed connect, so
+///   such launches are handed the daemon's own socket instead
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]); before that they kept
+///   the daemon-client route, a second sequenced producer the daemon dropped
+///   as replays.
 ///
 /// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
 /// executor or a harness that owns its socket) is not affected: this only
@@ -1765,6 +1767,15 @@ fn recording_daemon_pid_file() -> PathBuf {
     std::env::var_os("AH_DAEMON_PID_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(ah_server::paths::default_pid_file_path)
+}
+
+/// The control socket of that daemon (`ah_tui::record`'s
+/// `daemon_control_socket_path_for_recording`), under the same rule: read
+/// before the daemon coordinates are scrubbed.
+fn recording_daemon_control_socket() -> PathBuf {
+    std::env::var_os("AH_DAEMON_CONTROL_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
 /// The task-manager sockets the daemon recorded in `pid_file` owns or is
@@ -1815,21 +1826,55 @@ enum RecordedAcpEventRoute {
     /// names the daemon (its PID file) so the wrapper can wait for a socket
     /// the daemon is still binding and stop waiting once the daemon is gone.
     DirectToDaemon { daemon_pid_file: PathBuf },
-    /// The socket is not the daemon's: keep the daemon-client route.
-    DaemonClient,
+    /// The recorder's socket is not the daemon's (a local `ah task create`'s
+    /// short-lived one): the wrapper is handed the direct route to the
+    /// daemon's own socket instead of the recorder's, naming the daemon as
+    /// [`Self::DirectToDaemon`] does. Its events then join the recording the
+    /// recorder streams to that daemon as unsequenced frames. The
+    /// daemon-client route would make the wrapper a second sequenced
+    /// producer of the session beside the recorder, whose frames the daemon
+    /// drops as replays of the recorder's (`specs/ACP.md` § "Which daemon a
+    /// recorded launch reports to").
+    DirectToDaemonSocket {
+        daemon_pid_file: PathBuf,
+        daemon_socket: PathBuf,
+    },
+    /// Neither socket is known: the daemon runs and advertises no
+    /// task-manager socket. Keep the daemon-client route, to the daemon this
+    /// launch's recorder reports to. Its coordinates are handed to the
+    /// wrapper explicitly ([`ah_core::task_manager_wire::AcpClientDaemon`]):
+    /// the wrapper runs after the `AH_HOME` scrub, and its own discovery
+    /// would name the default daemon of whatever `HOME` it has.
+    DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon,
+    },
 }
 
+/// `daemon_socket` is the daemon's own task-manager socket, when one is known
+/// ([`daemon_task_manager_socket_candidates`]).
 fn recorded_acp_event_route(
     caller_requested_direct: bool,
     adds_direct_route: bool,
     daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    daemon_socket: Option<PathBuf>,
 ) -> RecordedAcpEventRoute {
     if caller_requested_direct {
         RecordedAcpEventRoute::DirectAsRequested
     } else if adds_direct_route {
         RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
+    } else if let Some(daemon_socket) = daemon_socket {
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file,
+            daemon_socket,
+        }
     } else {
-        RecordedAcpEventRoute::DaemonClient
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: daemon_pid_file,
+                control_sock: daemon_control_sock,
+            },
+        }
     }
 }
 
@@ -3733,6 +3778,23 @@ pub struct AgentStartArgs {
     #[arg(long = "read-only-workspace")]
     pub read_only_workspace: bool,
 
+    /// Hide a path inside the sandbox (repeatable): a directory is covered by
+    /// an empty one, a file by an empty file. A `--mount-rw`, `--mount-ro` or
+    /// workspace path below it stays reachable with its own class. Needs the
+    /// Linux sandbox in the static posture (`--sandbox --sandbox-mode
+    /// static`), the only posture that hides; refused otherwise rather than
+    /// ignored. The REST server passes a task's `sandbox.blacklist-paths` here.
+    #[arg(long = "blacklist", value_name = "PATH")]
+    pub blacklist: Vec<PathBuf>,
+
+    /// Bind a path read-only onto itself inside the sandbox (repeatable),
+    /// sealed after the writable areas are opened; below a `--blacklist` path
+    /// it stays readable while its siblings are hidden. Needs the Linux
+    /// sandbox (`--sandbox`). The REST server passes a task's
+    /// `sandbox.ro-paths` here.
+    #[arg(long = "mount-ro", value_name = "PATH")]
+    pub mount_ro: Vec<PathBuf>,
+
     /// Custom prompt text to pass to the agent (overrides task/session prompt)
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
@@ -5014,6 +5076,78 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
     )
+}
+
+/// Why `--blacklist` / `--mount-ro` cannot be applied to this launch, or `None`.
+///
+/// Both are enforced by the Linux sandbox's mount plan alone, and a hidden
+/// path only by its static posture (`sandbox_fs::policy`: the dynamic posture
+/// hides nothing it is given). A launch that could not enforce them is refused
+/// rather than started without them, because the caller asked for a path to be
+/// hidden or unwritable and would otherwise believe it was. Each path must name
+/// one absolute directory (`ah_config_types::sandbox::sandbox_path_entry_problem`).
+pub(crate) fn sandbox_path_classes_problem(
+    linux_sandbox: bool,
+    mode: crate::sandbox::SandboxModeArg,
+    blacklist: &[PathBuf],
+    mount_ro: &[PathBuf],
+) -> Option<String> {
+    if blacklist.is_empty() && mount_ro.is_empty() {
+        return None;
+    }
+    if !linux_sandbox {
+        return Some(
+            "--blacklist and --mount-ro need the Linux sandbox (--sandbox); without it the \
+             paths would stay readable and writable"
+                .to_string(),
+        );
+    }
+    if !blacklist.is_empty() && mode != crate::sandbox::SandboxModeArg::Static {
+        return Some(
+            "--blacklist needs the static posture (--sandbox-mode static): the dynamic \
+             posture hides nothing"
+                .to_string(),
+        );
+    }
+    let entries = blacklist
+        .iter()
+        .map(|path| ("blacklist-paths", path))
+        .chain(mount_ro.iter().map(|path| ("ro-paths", path)));
+    for (key, path) in entries {
+        let Some(text) = path.to_str() else {
+            return Some(format!("sandbox.{key}: {path:?} is not valid UTF-8"));
+        };
+        if let Some(problem) = ah_config_types::sandbox::sandbox_path_entry_problem(key, text) {
+            return Some(problem);
+        }
+    }
+    None
+}
+
+/// The paths `ah agent start`'s Linux sandbox binds read-only onto themselves
+/// (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`), sealed after the
+/// writable areas are re-opened: the granted directory data sources (SDS7), the
+/// workspace when `--read-only-workspace` names it (so its own read-write bind
+/// does not re-open it, while `--mount-rw` paths outside it stay writable), and
+/// each `--mount-ro` path. A read-only bind is carried into a `--blacklist`
+/// ancestor and stays readable there (`sandbox_core::fs_policy`,
+/// `hide_carrying`), which is how a task's `ro-paths` shows one directory of a
+/// hidden root.
+///
+/// Gated to where it is used: only the Linux sandbox path calls it, and its
+/// tests (which are pure path arithmetic, worth running everywhere) call it
+/// under `cfg(test)`. Without the gate a macOS build sees a function with no
+/// caller outside the tests, and `-D warnings` makes that dead_code an error.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sandbox_read_only_paths(
+    data_sources: &[PathBuf],
+    read_only_workspace: Option<&std::path::Path>,
+    mount_ro: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut paths = data_sources.to_vec();
+    paths.extend(read_only_workspace.map(std::path::Path::to_path_buf));
+    paths.extend(mount_ro.iter().cloned());
+    paths
 }
 
 impl AgentStartArgs {
@@ -8305,6 +8439,8 @@ impl AgentStartArgs {
         // alone no longer catches them there.
         if self.sandbox
             || self.read_only_workspace
+            || !self.blacklist.is_empty()
+            || !self.mount_ro.is_empty()
             || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
@@ -10023,13 +10159,13 @@ impl AgentStartArgs {
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
         // The outer recorder already owns the daemon's sequence counter.
-        // Give the Harbor ACP wrapper its supplied direct route so metadata
-        // (e.g. `model_selected`) joins that recording without a second
-        // sequenced producer — but only when the recorder's socket is the
-        // daemon's own task-manager socket, and naming that daemon so the
-        // wrapper waits for its socket only while it is running or starting.
-        // See `recorded_acp_requests_direct_route` for why any other socket
-        // must keep the daemon-client path. Decided here, before
+        // Give the Harbor ACP wrapper the direct route so metadata (e.g.
+        // `model_selected`) joins that recording without a second sequenced
+        // producer: to the recorder's socket when it is the daemon's own, and
+        // otherwise to the daemon's own socket in its place (see
+        // `recorded_acp_requests_direct_route` for why the recorder's other
+        // socket cannot serve), naming that daemon so the wrapper waits for
+        // its socket only while it is running or starting. Decided here, before
         // `scrub_internal_env_vars` removes the daemon coordinates the
         // decision reads; only a recorded ACP launch reads the daemon's PID
         // file for it. The wrapper strips both variables before spawning the
@@ -10038,8 +10174,12 @@ impl AgentStartArgs {
         std::env::remove_var(
             ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
         );
+        for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
+            std::env::remove_var(key);
+        }
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
             let daemon_pid_file = recording_daemon_pid_file();
+            let daemon_control_sock = recording_daemon_control_socket();
             let candidates = daemon_task_manager_socket_candidates(
                 &daemon_pid_file,
                 ah_core::task_manager_wire::task_manager_socket_path(),
@@ -10053,6 +10193,8 @@ impl AgentStartArgs {
                     &candidates,
                 ),
                 daemon_pid_file,
+                daemon_control_sock,
+                candidates.first().cloned(),
             );
             match &route {
                 RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
@@ -10073,12 +10215,43 @@ impl AgentStartArgs {
                          task-manager socket"
                     );
                 }
-                RecordedAcpEventRoute::DaemonClient => tracing::info!(
-                    socket = ?self.task_manager_socket,
-                    daemon_sockets = ?candidates,
-                    "Recorded ACP launch keeps the daemon-client event route: its task-manager \
-                     socket is not the daemon's"
-                ),
+                RecordedAcpEventRoute::DirectToDaemonSocket {
+                    daemon_pid_file,
+                    daemon_socket,
+                } => {
+                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+                    std::env::set_var(
+                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                        daemon_pid_file,
+                    );
+                    // The wrapper's `--task-manager-socket`; the recorder
+                    // keeps its own.
+                    config = config.task_manager_socket(daemon_socket.clone());
+                    tracing::info!(
+                        recorder_socket = ?self.task_manager_socket,
+                        daemon_socket = %daemon_socket.display(),
+                        daemon_pid_file = %daemon_pid_file.display(),
+                        "Recorded ACP launch uses the direct event route to the daemon's own \
+                         task-manager socket: the recorder's socket is not the daemon's"
+                    );
+                }
+                RecordedAcpEventRoute::DaemonClient { daemon } => {
+                    // Not `AH_HOME` or `AH_DAEMON_*`: those are scrubbed
+                    // below and stay scrubbed. Only the two coordinates the
+                    // wrapper's discovery needs, in variables the wrapper
+                    // strips before the vendor process
+                    // (`ACP_AGENT_FORBIDDEN_ENV_KEYS`).
+                    for (key, value) in daemon.env_pairs() {
+                        std::env::set_var(key, value);
+                    }
+                    tracing::info!(
+                        socket = ?self.task_manager_socket,
+                        daemon_sockets = ?candidates,
+                        daemon_pid_file = %daemon.pid_file.display(),
+                        "Recorded ACP launch keeps the daemon-client event route: the \
+                         daemon advertises no task-manager socket"
+                    );
+                }
             }
         }
 
@@ -11075,10 +11248,11 @@ impl AgentStartArgs {
                 // writable areas are re-opened, so the workspace's own
                 // read-write bind does not re-open it, while `--mount-rw`
                 // paths outside it stay writable.
-                let mut read_only_paths = self.directory_exposure.read_only.clone();
-                if self.read_only_workspace {
-                    read_only_paths.push(config.working_dir.clone());
-                }
+                let read_only_paths = sandbox_read_only_paths(
+                    &self.directory_exposure.read_only,
+                    self.read_only_workspace.then_some(config.working_dir.as_path()),
+                    &self.mount_ro,
+                );
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -11092,6 +11266,7 @@ impl AgentStartArgs {
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
                     &read_only_paths,
+                    &self.blacklist,
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
@@ -14239,6 +14414,13 @@ impl AgentStartArgs {
                  workspace would stay writable"
             );
         }
+        sandbox_path_classes_problem(
+            self.sandbox && cfg!(target_os = "linux"),
+            self.sandbox_mode,
+            &self.blacklist,
+            &self.mount_ro,
+        )
+        .map_or(Ok(()), |problem| Err(anyhow::anyhow!(problem)))?;
         if let Some(AllowedToolsArg(tools)) = &self.allowed_tools {
             if !agent_software.supports_tool_allow_list() {
                 anyhow::bail!(
@@ -19716,18 +19898,13 @@ pub(crate) async fn render_host_sse_session_events(
         base_url.trim_end_matches('/'),
         session_id
     );
-    // The same insecure-TLS toggle the rest of the in-VM pool honors —
-    // SC8 demos against the dev REST server use `AH_INSECURE_TLS=1`,
-    // and the SSE endpoint runs on the same listener as
-    // `vm-sessions/launch`, so reusing the toggle keeps the demo
-    // ergonomic without leaking the option into production builds.
-    // Trusts the CA the server's catalog entry names (`ca_cert_file`); the
-    // toggle below stays for dev servers and is off in production.
-    let mut builder = ah_rest_client::trust::client_builder(base_url)
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`) and
+    // nothing else: there is no switch that turns certificate verification
+    // off (the former `AH_INSECURE_TLS` toggle was removed, operator decision
+    // 2026-11-21). A hub with an internal or self-signed certificate is
+    // trusted by registering its CA file in the catalog entry.
+    let builder = ah_rest_client::trust::client_builder(base_url)
         .connect_timeout(std::time::Duration::from_secs(5));
-    if std::env::var_os("AH_INSECURE_TLS").is_some() {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
     let client = builder.build().context("build SSE reqwest client")?;
 
     tracing::debug!(url = %url, session_id, "SC8: opening host SSE session-events stream");

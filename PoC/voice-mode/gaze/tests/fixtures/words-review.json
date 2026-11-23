@@ -1,0 +1,15 @@
+{
+  "description": "Word timestamps (as an ASR with word_timestamps: true gives them) for \"this hunk drops frames and on the spec here\", spoken over trace-review.json.",
+  "utterance": { "start_ms": 2000, "end_ms": 3600 },
+  "words": [
+    { "word": "this", "start_ms": 2050, "end_ms": 2200 },
+    { "word": "hunk", "start_ms": 2200, "end_ms": 2450 },
+    { "word": "drops", "start_ms": 2450, "end_ms": 2700 },
+    { "word": "frames", "start_ms": 2700, "end_ms": 2900 },
+    { "word": "and", "start_ms": 2950, "end_ms": 3050 },
+    { "word": "on", "start_ms": 3050, "end_ms": 3120 },
+    { "word": "the", "start_ms": 3120, "end_ms": 3180 },
+    { "word": "spec", "start_ms": 3180, "end_ms": 3350 },
+    { "word": "here", "start_ms": 3380, "end_ms": 3550 }
+  ]
+}

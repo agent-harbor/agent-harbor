@@ -21,9 +21,18 @@
 #   - perSystem.packages.ah-oss-hub-image-postgresql
 #       the same for the postgresql profile.
 #
-# The qcow2 is the one image format built. Other providers' formats (AWS
-# raw/VHD import, the Azure fixed VHD, the GCE `disk.raw` tarball, the OCI
-# import) are conversions of it that nothing builds yet; see milestone M6.
+#   - perSystem.packages.ah-oss-hub-image-{aws,azure,gce,oci,hetzner}
+#       the provider containers of that ONE built qcow2 (nix/image-formats.nix,
+#       which says where each format's contract comes from): AWS the raw disk,
+#       Azure the fixed VHD, GCE `disk.raw` in a tar.gz, OCI the qcow2 itself,
+#       Hetzner the raw.xz. Each is a plain file conversion (no VM, no second
+#       evaluation of the configuration); the qcow2 is the only image built
+#       with a VM. The files are named `ah-oss-hub-<x86_64|arm64>.<ext>`.
+#   - perSystem.packages.ah-oss-hub-images-release
+#       the directory of all five files under those names and a SHA256SUMS.
+#       `nix build .#ah-oss-hub-images-release` on x86_64-linux for x86_64.
+#       Their conversions are checked on a small synthetic disk by
+#       checks.ah-oss-hub-image-formats-test.
 #
 # As in nix/sc27-base-images.nix, the flake's own `ah` is overlaid into the
 # configuration's `pkgs`, because a bare nixpkgs has no `ah` attribute.
@@ -53,8 +62,14 @@ let
         ++ profileModules;
       }
     );
+  # The build-time PostgreSQL profile (retired by the runtime selection spec,
+  # which realises PostgreSQL at boot in a later stage): it keeps the
+  # build-time path, because the runtime selection realises SQLite only so far.
   postgresqlProfile = {
-    services.agent-harbor.fleet-hub.database.backend = "postgresql";
+    services.agent-harbor.fleet-hub = {
+      database.backend = "postgresql";
+      runtimeSelection.enable = false;
+    };
   };
 in
 {
@@ -66,10 +81,25 @@ in
   );
 
   perSystem =
-    { system, ... }:
+    { pkgs, system, ... }:
+    let
+      imageFormats = import ./image-formats.nix { inherit lib pkgs; };
+      config = self.nixosConfigurations."ah-oss-hub-${system}".config;
+      formats = imageFormats.mkFormats {
+        inherit system;
+        qcow2 = config.system.build.image;
+        qcow2File = config.image.fileName;
+      };
+    in
     {
       packages = lib.optionalAttrs (lib.elem system systems) {
-        ah-oss-hub-image = self.nixosConfigurations."ah-oss-hub-${system}".config.system.build.image;
+        ah-oss-hub-image = config.system.build.image;
+        ah-oss-hub-image-aws = formats.aws;
+        ah-oss-hub-image-azure = formats.azure;
+        ah-oss-hub-image-gce = formats.gce;
+        ah-oss-hub-image-oci = formats.oci;
+        ah-oss-hub-image-hetzner = formats.hetzner;
+        ah-oss-hub-images-release = formats.release;
         ah-oss-hub-image-postgresql =
           self.nixosConfigurations."ah-oss-hub-postgresql-${system}".config.system.build.image;
       };

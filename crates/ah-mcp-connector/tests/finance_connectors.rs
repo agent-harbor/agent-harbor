@@ -34,7 +34,9 @@ use serde_json::{Value, json};
 const SUITE: &str = "finance_connectors";
 
 const STRIPE_TOKEN: &str = "ah_broker_ref:stripe:stripe-restricted-key";
-const QBO_TOKEN: &str = "ah_broker_ref:quickbooks:qbo-oauth";
+/// QuickBooks has no session credential: only the executor gives the
+/// connector one (operator option 4).
+const QBO_TOKEN: &str = "ah_broker_ref:quickbooks:qbo-write-oauth";
 const XERO_TOKEN: &str = "ah_broker_ref:xero:xero-oauth";
 const MERCURY_TOKEN: &str = "ah_broker_ref:mercury:mercury-read-token";
 const BREX_TOKEN: &str = "ah_broker_ref:brex:brex-read-token";
@@ -301,15 +303,57 @@ async fn stripe_reads_replay_the_documented_endpoints_and_normalise_them() {
     );
 }
 
+/// QuickBooks serves a read only as the approved call of a process the
+/// executor started, once per process (operator option 4, 2026-11-21:
+/// `specs/Department-SaaS-Connectors.md` § Finance connector handlers,
+/// "QuickBooks: every call is an approved call"). Each call here therefore
+/// runs in a process of its own, started with `AH_CONNECTOR_APPROVED_CALL`
+/// as the executor starts it, and carries that key; the requests of every
+/// process are collected in order.
+struct ApprovedQuickBooks {
+    requests: Vec<RecordedRequest>,
+    calls: u32,
+}
+
+impl ApprovedQuickBooks {
+    fn new() -> Self {
+        Self {
+            requests: Vec::new(),
+            calls: 0,
+        }
+    }
+
+    /// The approved call of `tool`; the whole answer.
+    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.calls += 1;
+        let key = format!("prop_01JE0000000000000000QB{:04}", self.calls);
+        let mut s = start_session(
+            &format!("quickbooks-{}", self.calls),
+            &["quickbooks", "--mode", "write-gated"],
+            finance_fixtures("quickbooks-reads.json"),
+            &[
+                ("QUICKBOOKS_ACCESS_TOKEN", QBO_TOKEN),
+                (ah_mcp_connector::APPROVED_CALL_ENV, key.as_str()),
+            ],
+        )
+        .await;
+        let answer = s.call_keyed(tool, arguments, &key).await;
+        self.requests.extend(s.finish().await);
+        answer
+    }
+
+    /// The approved call of `tool`, which must succeed; its structured
+    /// content.
+    async fn read(&mut self, tool: &str, arguments: Value) -> Value {
+        let answer = self.call(tool, arguments).await;
+        assert_eq!(answer["result"]["isError"], false, "{tool}: {answer}");
+        answer["result"]["structuredContent"].clone()
+    }
+}
+
 #[tokio::test]
 async fn quickbooks_reads_replay_the_documented_endpoints_and_flatten_reports() {
-    let mut s = start_session(
-        "quickbooks",
-        &["quickbooks", "--mode", "write-gated"],
-        finance_fixtures("quickbooks-reads.json"),
-        &[("QUICKBOOKS_ACCESS_TOKEN", QBO_TOKEN)],
-    )
-    .await;
+    let mut s = ApprovedQuickBooks::new();
 
     let accounts = s
         .read(
@@ -429,18 +473,35 @@ async fn quickbooks_reads_replay_the_documented_endpoints_and_flatten_reports() 
         let answer = s.call(tool, arguments).await;
         assert_eq!(answer["error"]["code"], -32602, "{tool}: {answer}");
     }
-    let held = s
-        .call(
+
+    // A process the executor did not start (a session's) runs neither a read
+    // nor a write: each is the not-executed tool error and sends nothing.
+    let mut session = start_session(
+        "quickbooks-session",
+        &["quickbooks", "--mode", "write-gated"],
+        finance_fixtures("quickbooks-reads.json"),
+        &[("QUICKBOOKS_ACCESS_TOKEN", QBO_TOKEN)],
+    )
+    .await;
+    for (tool, arguments) in [
+        (
             "quickbooks.journal_entries.create",
             json!({"realm_id": REALM}),
-        )
-        .await;
-    assert_eq!(
-        held["result"]["structuredContent"]["details"]["executed"], false,
-        "{held}"
+        ),
+        ("quickbooks.accounts.list", json!({"realm_id": REALM})),
+    ] {
+        let held = session.call(tool, arguments).await;
+        assert_eq!(
+            held["result"]["structuredContent"]["details"]["executed"], false,
+            "{tool}: {held}"
+        );
+    }
+    assert!(
+        session.finish().await.is_empty(),
+        "the session process sent nothing"
     );
 
-    let requests = s.finish().await;
+    let requests = s.requests;
     let prefix = format!("/v3/company/{REALM}");
     assert_eq!(
         assert_reads(&requests, "quickbooks.api.intuit.com", QBO_TOKEN),

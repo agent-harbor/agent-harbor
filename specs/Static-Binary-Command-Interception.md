@@ -42,7 +42,7 @@ Labs, `~/m/dev`, not vendored here):
   `fork`s, the child does `PTRACE_TRACEME`+`execve`, and the parent injects a
   **zero-`DT_NEEDED` self-contained runtime** via `/proc/<pid>/mem` and runs its
   constructor by driving `RIP` to `DT_INIT_ARRAY` under an `INT3` trap, then
-  detaches. (`codetracer-native-recorder/ct_cli/.../static_inject*`.)
+  detaches. (Prior art: a native-code recorder's static-binary injector.)
 - The injected runtime cannot depend on the libc it interposes, so it carries its
   own raw-syscall stubs, a bump allocator (no `malloc`), futex-based sync (no
   `pthread`), initial-exec TLS (no `__tls_get_addr`), and a `/proc/self/maps`

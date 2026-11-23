@@ -18,14 +18,27 @@
 //! - [`contraction`]: sessions that keep only some of a starting point's
 //!   repositories, with the caches that follow them and the contraction
 //!   record of their admitted contract (NSP4).
+//! - [`delivery`]: a target's declaration of whether it offers reusable
+//!   images, the delivery path that follows, and delivering a session's
+//!   starting point as a bundle to a target that offers none (NSP7).
+//! - [`aws_delivery`]: an AWS session's starting point: the session base
+//!   image where the account and region hold it, a plain base image and a
+//!   bundle where they do not (NSP10), and a session run on a plain base
+//!   instance (CVA-AREQ3).
+//! - [`session_guest`]: turning a plain Ubuntu machine into a session guest
+//!   over a delivery channel: the image template's provisioning and the
+//!   enrollment payload's transient handoff (CVA-AREQ3).
 
 #![deny(missing_docs)]
 
+pub mod aws_delivery;
 pub mod catalog;
 pub mod contraction;
 pub mod definition;
+pub mod delivery;
 pub mod prepare;
 pub mod resolve;
+pub mod session_guest;
 pub mod stale;
 
 pub use catalog::{CatalogEntry, DefinitionCatalog};
@@ -37,6 +50,11 @@ pub use contraction::{
 pub use definition::{
     CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
     parse_definition,
+};
+pub use delivery::{
+    DeliveryBundle, DeliveryError, DeliveryPath, DeliveryReport, LocalTarget, SessionDelivery,
+    SshTarget, TargetChannel, TargetDeclaration, TargetOutput, choose_delivery, deliver,
+    export_delivery,
 };
 pub use prepare::{
     PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,

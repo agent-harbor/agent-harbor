@@ -370,6 +370,14 @@ were weighed against the goal of stopping the prompt at a pin bump:
    each update as below. The decision names the app only: the fleet's
    standalone `ah` stays ad-hoc signed unless the same CI step signs it, and
    keeps asking once per update.
+   Amended by the operator's decision of 2026-11-22
+   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
+   the same CI step also signs and notarizes the fleet's standalone `ah` with
+   the team's Developer ID and the hardened runtime, under the fixed
+   identifier `com.agentharbor.ah`, and fleet Macs install that signed copy
+   next to the app. Option 5 therefore applies to the fleet's standalone
+   `ah` too, and it stops asking at each update. ☐ Not implemented; until
+   then it asks as above.
 6. _A local signing identity applied outside the Nix build._ An install or
    activation step (home-manager, nix-darwin, the app installer) creates a
    self-signed code-signing certificate once, keeps its private key in the
@@ -405,7 +413,9 @@ were weighed against the goal of stopping the prompt at a pin bump:
    signing happens in CI, whose signing key and notarization credentials are
    CI secrets that no host holds ("Do not put them on any host"), so no
    same-user process on a fleet Mac can use the key, and the same-build CLI
-   record is produced by the CI signing step.
+   record is produced by the CI signing step. Since 2026-11-22 that step
+   also signs the fleet's standalone `ah`, and it writes the record from the
+   signed `ah`.
 
 So an ad-hoc-signed install asks once per update for each of its binaries
 that reads the key: the standalone `ah` and the app's daemon. That cost is
@@ -3125,9 +3135,13 @@ is written. The response carries no titles or content.
 
 #### Search box
 
+- Its placeholder names what it filters and ends with "Type ? for help"
+  ("Filter branches… Type ? for help"; amendment below).
 - Typing a known key prefix at the start of a term opens a completion popup
   listing the matching keys with a one-line description. Accepting one inserts
-  `key:`.
+  `key:`. Typing `?` at the start of a term opens the menu of all the box's
+  keys, and the sigils `#`, `@` and `!` and `-` negation are shortcuts for
+  keys and their exclusion (the 2026-11-19 amendment below).
 - After `key:`, the popup lists that key's values: the enumerations for
   `kind`, `origin` and `has`, and facet values for the others, ordered by count
   and narrowed by what has been typed. Accounts and profiles show their
@@ -3156,6 +3170,8 @@ the query, which is the quickest way to browse one account.
 
 The query is reflected in the URL (`?q=` on the history route), so a filtered
 view survives a reload and can be bookmarked.
+
+<a id="filter-language-shortcuts"></a>
 
 #### ☐ Amended (operator, 2026-11-19): shortcuts, the `?` key menu, negation, and the changes filter
 
@@ -3191,6 +3207,12 @@ completion (`webui/shared/src/lib/filter-language.ts`; `history-query.ts` and
   reload is stable.
 - **The advanced panels** edit the same terms (the changes panel's Status and
   Branch controls write `status:` and `branch:`).
+- **Help in the placeholder** (operator, 2026-11-19: "The filter input boxes
+  need placeholder text. It should end with "Type ? for help"."). Every box
+  that speaks the language has a placeholder naming what it filters and ending
+  with "Type ? for help" ("Filter branches… Type ? for help", "Filter
+  requirements… Type ? for help"). The boxes' look is the WebUI's
+  ([WebUI-PRD.md → WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
 
 The keys each box maps:
 

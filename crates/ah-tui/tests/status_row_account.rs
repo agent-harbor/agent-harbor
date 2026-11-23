@@ -693,8 +693,9 @@ fn default_layout() -> StatusBarLayout {
 // The runway segment
 // ---------------------------------------------------------------------------
 
-/// The model the test session's usage ledger names.
-const MODEL: &str = "claude-opus-5-5";
+/// The model the test session's usage ledger names (`claude-opus-5-5`), as
+/// the `model` widget names it (assets/model-names.json).
+const MODEL: &str = "Opus 5.5";
 
 /// One state of the native live recorder's row: the left (global
 /// shortcuts), centre (indicators) and right (contextual shortcuts) groups,
@@ -710,15 +711,15 @@ struct RowState {
 /// {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer}
 /// {tools} {switch} {leader}`; the inbox, shared and tools widgets have no
 /// source), widest first, as § "When the row is too narrow" narrows it
-/// (SVSB-AREQ14): the leader caption, the switch, the halts and changes
-/// labels shorten (steps 1 to 4); then New conversation (global, tier 3),
-/// the switch (contextual, tier 2) and All shortcuts (global, tier 2) drop,
-/// the caption with the last leader command; then the indicators: the
-/// spending rate, the runway, the changes, the halts, the model, the cost.
+/// (SVSB-AREQ14): the leader caption, the halts and changes labels shorten
+/// (steps 1 to 4); then New conversation (global, tier 3) and All shortcuts
+/// (global, tier 2) drop, the caption with the last leader command; then the
+/// indicators: the spending rate, the runway, the changes, the halts, the
+/// model, the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
+/// 6 change nothing.
 fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
     let mut states = Vec::new();
     let (mut new, mut help, mut rate, mut model, mut cost) = (true, true, true, true, true);
-    let mut switch = Some("t Switch to AH TUI");
     let mut caption = "Ctrl+6 then key";
     let mut halts = Some("0 halts prevented");
     let mut changes = Some("0 changes recorded \u{b7} 0 MB");
@@ -727,14 +728,14 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         match step {
             0 => {}
             1 => caption = "Ctrl+6 \u{2026}",
-            2 => switch = Some("AH TUI"),
+            2 => {}
             3 => {
                 halts = Some("0 halts");
                 changes = Some("0 changes \u{b7} 0 MB");
             }
             4 => changes = Some("0 changes"),
             5 => new = false,
-            6 => switch = None,
+            6 => {}
             7 => help = false,
             8 => rate = false,
             9 => runway = None,
@@ -745,7 +746,7 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         }
         let mut left = Vec::new();
         if new {
-            left.push("Ctrl+N New conversation");
+            left.push("n New conversation");
         }
         if help {
             left.push("? All shortcuts");
@@ -764,9 +765,9 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         centre.push("0% ctx".to_string());
         centre.extend(halts.map(str::to_string));
         centre.extend(changes.map(str::to_string));
-        let mut right: Vec<&'static str> = switch.into_iter().collect();
-        // The caption is shown while a leader command is (all three are).
-        if new || help || switch.is_some() {
+        let mut right: Vec<&'static str> = Vec::new();
+        // The caption is shown while a leader command is (both are).
+        if new || help {
             right.push(caption);
         }
         states.push(RowState {

@@ -40,10 +40,11 @@
  *   path, query, fragment or absolute route is refused with a structured reason.
  *
  * Every form accepts `?surface=app|tui` (AUL-AREQ2, decision L1). `app` (the
- * default) opens the Electron window. `tui` names the TUI dashboard, which is
- * not available yet: such a link opens in the app and the result carries a
- * {@link LinkNotice} so the caller can tell the user (the fail-soft rule of
- * Handling-AH-URL-Scheme.md, decision L4).
+ * default) opens the Electron window. `tui` names the user's primary TUI
+ * dashboard: with `tuiAvailable` the result's surface is `tui` and the caller
+ * delivers it (`tui-delivery.ts`); without, the link opens in the app and the
+ * result carries a {@link LinkNotice} so the caller can tell the user (the
+ * fail-soft rule of Handling-AH-URL-Scheme.md, decision L4).
  *
  * @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
  */
@@ -120,8 +121,9 @@ export interface PortalPageEntry {
   /** The WebUI route the app loads. Always `/portal/<page>`. */
   readonly route: string;
   /**
-   * Whether the TUI dashboard shows this page. No page does yet, so a
-   * `surface=tui` link for a page falls back to the app with a notice.
+   * Whether the TUI dashboard shows this page. A `surface=tui` link for a page
+   * it does not show, or with no primary dashboard, falls back to the app with
+   * a notice. The limits page is in the TUI (AL43).
    */
   readonly tui: boolean;
 }
@@ -130,7 +132,7 @@ export interface PortalPageEntry {
  * The portal pages a link may open. Pages not listed here are refused.
  */
 export const PORTAL_PAGES: readonly PortalPageEntry[] = Object.freeze([
-  { page: 'account-limits', route: ACCOUNT_LIMITS_ROUTE, tui: false },
+  { page: 'account-limits', route: ACCOUNT_LIMITS_ROUTE, tui: true },
 ]);
 
 /** Lookup by exact page name. A Map, so names such as `constructor` never resolve. */
@@ -162,7 +164,7 @@ export type UrlActionType = 'task' | 'shared' | 'account-limits' | 'portal';
 export interface TaskUrlAction {
   type: 'task';
   taskId: string;
-  /** Whether to also launch TUI follow view (future work) */
+  /** Whether to also launch a TUI follow view (`tui=1`; not implemented). */
   launchTui: boolean;
   /** The feedback request to open on the task page, when given. */
   feedbackId?: string;

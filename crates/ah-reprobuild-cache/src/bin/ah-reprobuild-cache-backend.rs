@@ -55,6 +55,14 @@ struct ReproArgs {
     /// `--tool-provisioning` for every graph command.
     #[arg(long)]
     tool_provisioning: Option<String>,
+    /// A directory with static `nix` and `zstd` that delivery bundles carry
+    /// for targets without Nix.
+    #[arg(long)]
+    bootstrap_tools: Option<PathBuf>,
+    /// The zstd store path a delivery's restore realizes when the target has
+    /// none (`repro bundle create --zstd`).
+    #[arg(long)]
+    delivery_zstd: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -113,6 +121,11 @@ fn main() {
                 repro: repro.repro,
                 repro_store_root: repro.repro_store_root,
                 tool_provisioning: repro.tool_provisioning,
+                delivery: ah_reprobuild_cache::delivery::DeliveryConfig {
+                    bootstrap_tools: repro.bootstrap_tools,
+                    zstd: repro.delivery_zstd,
+                    ..Default::default()
+                },
             };
             let backend = open(&config, &store, mode.into()).unwrap_or_else(|error| {
                 usage_error(format!(

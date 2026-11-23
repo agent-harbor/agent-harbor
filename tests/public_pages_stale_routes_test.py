@@ -2,11 +2,12 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""The README, the docs site and docs/ name only install routes that exist (IS-M8).
+"""The README, the public sites and docs/ name only install routes that exist (IS-M8).
 
 milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org, IS-M8,
-Verification: "a search of README.md, apps/docs.agent-harbor.com and docs/ for
-the stale names". Operator answer of 2026-11-20, item 7 (Q5).
+Verification: "a search of README.md, llms.txt, llms-full.txt, every public
+site under apps/ and docs/ for the stale names". Operator answer of
+2026-11-20, item 7 (Q5).
 
 Every name below was once printed as a way to get Agent Harbor and no longer
 leads anywhere a reader can follow:
@@ -26,8 +27,15 @@ leads anywhere a reader can follow:
   ``metacraft-labs/metacraft-desktop-packages`` holds no Agent Harbor
   manifest, winget-pkgs has no ``AgentHarbor`` entry, and release.yml publishes
   to neither.
-- ``ghcr.io/blocksense-network/agent-harbor`` -- the image is pushed to
-  ``ghcr.io/agent-harbor/agent-harbor`` (release.yml, ``github.repository_owner``).
+- ``ghcr.io/blocksense-network/agent-harbor`` -- an image Agent Harbor never
+  published under that name.
+- ``ghcr.io/agent-harbor/agent-harbor`` -- the end-user Docker image is
+  discontinued (specs/Packaging.md, "Discontinued: the Docker image"; approved
+  by Zahary Karadjov, 2026-11-21). No release job builds or pushes it, and the
+  tags already pushed get no updates. Linux users install the portable tarball
+  or a native package. The pattern ends at the repository name, so the
+  devcontainer base images (``ghcr.io/agent-harbor/agent-harbor-nixos-
+  devcontainer-base`` and the like) are not taken for it.
 
 A line that names one of them fails the test unless ALLOWED lists it, by file
 and by an exact substring of the line, with the reason. An ALLOWED entry that
@@ -50,10 +58,19 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# What the check reads, relative to the repository root. README.md and the docs
-# site are published (.github/workflows/sync-docs.yml also publishes llms.txt
-# and llms-full.txt); docs/ is the repository's own documentation.
-SCANNED = ("README.md", "llms.txt", "llms-full.txt", "apps/docs.agent-harbor.com", "docs")
+# What the check reads, relative to the repository root, besides the public
+# sites (site_dirs). README.md is published (.github/workflows/sync-docs.yml
+# also publishes llms.txt and llms-full.txt); docs/ is the repository's own
+# documentation.
+SCANNED = ("README.md", "llms.txt", "llms-full.txt", "docs")
+# A directory of apps/ is a public site when it has a `public/` directory: the
+# static files that Next.js serves from the site's root
+# (https://nextjs.org/docs/app/api-reference/file-conventions/public-folder).
+# Both sites keep copies of llms.txt and llms-full.txt there, and their pages
+# are published too, so the whole site directory is read. A site added later
+# is read without editing this file.
+APPS_DIR = "apps"
+SITE_MARKER = "public"
 # Build output and installed dependencies are not pages.
 SKIPPED_DIRS = {"node_modules", ".next", "out", ".turbo"}
 TEXT_SUFFIXES = {".md", ".mdx", ".txt", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".html", ".json",
@@ -89,7 +106,9 @@ STALE = (
     Stale("a Winget package", re.compile(r"winget\s+install\b.*AgentHarbor", re.IGNORECASE),
           "nothing: Agent Harbor is not in winget-pkgs"),
     Stale("the blocksense-network image", re.compile(r"ghcr\.io/blocksense-network/agent-harbor"),
-          "ghcr.io/agent-harbor/agent-harbor"),
+          "the portable tarball or a native package (https://install.agent-harbor.com)"),
+    Stale("the discontinued Docker image", re.compile(r"ghcr\.io/agent-harbor/agent-harbor(?![\w-])"),
+          "the portable tarball or a native package (https://install.agent-harbor.com)"),
     # install.agent-harbor.com/windows serves the POSIX install script, so
     # `irm ... | iex` fails (issues/2026-11-20-install-agent-harbor-com-windows-
     # serves-the-posix-install-script-so-the-documented-powershell-install-fails.org).
@@ -132,6 +151,17 @@ ALLOWED = (
             "the Nix-built macOS app, for organisation members"),
     Allowed("docs/vm-setup-guide.md", "nix build github:agent-harbor/agent-harbor#ah-followerd",
             "a fleet-testing VM built by organisation members, not a user install"),
+    # IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
+    # added these contributor guides for the PowerShell installer it is
+    # building. They tell release engineers how to host and sign it, and say
+    # that no release is installable through it yet; they offer no user a
+    # route. docs/ is not published.
+    Allowed("docs/contributors/how-to-add-windows-signing-secrets.md",
+            "script** (`irm https://install.agent-harbor.com/windows | iex`): the script",
+            "the IS-M11 signing guide, for release engineers"),
+    Allowed("docs/contributors/how-to-set-up-install-script-hosting.md",
+            "(`irm https://install.agent-harbor.com/windows | iex`).",
+            "the IS-M11 hosting guide, for release engineers"),
 )
 
 
@@ -143,10 +173,20 @@ class Hit:
     stale: Stale
 
 
+def site_dirs(root: Path) -> list[str]:
+    """Each public site directory under apps/ (one with a `public/` directory),
+    relative to root."""
+    apps = root / APPS_DIR
+    if not apps.is_dir():
+        return []
+    return [path.relative_to(root).as_posix() for path in sorted(apps.iterdir())
+            if (path / SITE_MARKER).is_dir()]
+
+
 def pages(root: Path) -> list[Path]:
-    """Every text file under SCANNED, skipping build output."""
+    """Every text file under SCANNED and the public sites, skipping build output."""
     found: list[Path] = []
-    for rel in SCANNED:
+    for rel in (*SCANNED, *site_dirs(root)):
         top = root / rel
         if top.is_file():
             found.append(top)
@@ -203,6 +243,7 @@ def case_scanner_catches_every_stale_name() -> None:
         "a Scoop bucket": "scoop install metacraft/agent-harbor",
         "a Winget package": "winget install AgentHarbor.AgentHarbor",
         "the blocksense-network image": "docker pull ghcr.io/blocksense-network/agent-harbor:latest",
+        "the discontinued Docker image": "docker pull ghcr.io/agent-harbor/agent-harbor:latest",
         "the unpublished PowerShell installer": "irm https://install.agent-harbor.com/windows | iex",
     }
     assert set(samples) == {s.name for s in STALE}, "every stale name needs a fixture line"
@@ -212,7 +253,9 @@ def case_scanner_catches_every_stale_name() -> None:
         "brew install agent-harbor/tap/agent-harbor",
         'inputs.nixpkgs.url = "github:agent-harbor/nixpkgs/nixos-26.05-agent-harbor";',
         "git clone https://github.com/agent-harbor/agent-harbor-public.git",
-        "docker pull ghcr.io/agent-harbor/agent-harbor:latest",
+        # The devcontainer base images and the executor image are kept.
+        "FROM ghcr.io/agent-harbor/agent-harbor-nixos-devcontainer-base:latest",
+        "docker pull ghcr.io/agent-harbor/executor:latest",
         "Visit https://get.agent-harbor.com for the website.",
     ]
     with tempfile.TemporaryDirectory() as tmp:
@@ -220,10 +263,17 @@ def case_scanner_catches_every_stale_name() -> None:
         (root / "docs").mkdir()
         (root / "apps/docs.agent-harbor.com/app/x").mkdir(parents=True)
         (root / "apps/docs.agent-harbor.com/node_modules/pkg").mkdir(parents=True)
+        (root / "apps/docs.agent-harbor.com/public").mkdir()
+        (root / "apps/site.example/public").mkdir(parents=True)
+        # An app without public/ is not a site, so its files are not pages.
+        (root / "apps/native").mkdir()
         (root / "README.md").write_text("\n".join(current) + "\n", encoding="utf-8")
         (root / "docs/page.md").write_text("\n".join(samples.values()) + "\n", encoding="utf-8")
         (root / "apps/docs.agent-harbor.com/app/x/page.mdx").write_text(
             "curl https://get.agent-harbor.com/sh\n", encoding="utf-8")
+        (root / "apps/site.example/public/llms.txt").write_text(
+            "irm https://install.agent-harbor.com/windows | iex\n", encoding="utf-8")
+        (root / "apps/native/notes.md").write_text("cachix\n", encoding="utf-8")
         # Installed dependencies are not pages.
         (root / "apps/docs.agent-harbor.com/node_modules/pkg/README.md").write_text(
             "cachix\n", encoding="utf-8")
@@ -232,7 +282,8 @@ def case_scanner_catches_every_stale_name() -> None:
         assert not unused
         found = sorted((h.path, h.stale.name) for h in hits)
         expected = sorted([("docs/page.md", n) for n in samples]
-                          + [("apps/docs.agent-harbor.com/app/x/page.mdx", "get.agent-harbor.com/sh")])
+                          + [("apps/docs.agent-harbor.com/app/x/page.mdx", "get.agent-harbor.com/sh"),
+                             ("apps/site.example/public/llms.txt", "the unpublished PowerShell installer")])
         assert found == expected, f"scanner found {found}, expected {expected}"
 
         allow = (Allowed("docs/page.md", "Verify Cachix token", "fixture"),
@@ -259,11 +310,18 @@ def case_every_allowance_still_matches() -> None:
 
 def case_the_scan_reads_the_named_trees() -> None:
     """Vacuity guard: the scanned trees exist and hold the pages that carried the
-    stale names, so the scan cannot pass by reading nothing."""
+    stale names, so the scan cannot pass by reading nothing; and every public/
+    directory under apps/ is read."""
     names = {p.relative_to(ROOT).as_posix() for p in pages(ROOT)}
     for page in ("README.md", "apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx",
-                 "docs/Release-Checklist.md"):
+                 "docs/Release-Checklist.md",
+                 "apps/agent-harbor.com/public/llms.txt", "apps/agent-harbor.com/public/llms-full.txt",
+                 "apps/docs.agent-harbor.com/public/llms.txt",
+                 "apps/docs.agent-harbor.com/public/llms-full.txt"):
         assert page in names, f"{page} is not scanned"
+    for public in sorted((ROOT / APPS_DIR).glob(f"*/{SITE_MARKER}")):
+        rel = public.relative_to(ROOT).as_posix()
+        assert any(name.startswith(rel + "/") for name in names), f"{rel} is not scanned"
 
 
 def case_ci_runs_this_check() -> None:

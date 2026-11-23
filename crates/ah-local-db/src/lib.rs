@@ -439,9 +439,10 @@ pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
 };
 pub use repository_fetcher::{
-    BackoffSettings, BranchMove, CheckoutRemote, MirrorKind, RemoteRecord, RemoteRegistration,
-    RemoteState, RemoteTier, RepositoryFetcherStore, RepositoryFetcherStoreError,
-    RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded, backoff_secs,
+    BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
+    MirrorKind, RemoteRecord, RemoteRegistration, RemoteState, RemoteTier, RepositoryFetcherStore,
+    RepositoryFetcherStoreError, RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded,
+    backoff_secs,
 };
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
@@ -521,11 +522,11 @@ pub use session_obligations::{
     ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
     AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
     ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission,
-    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, LaunchFence, LaunchFenceAbsenceProof,
-    LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities,
-    NewSessionObligation, ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof,
-    RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
-    RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
+    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, InstructionConsumption, LaunchFence,
+    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
+    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
     StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     redact_launch_arguments,

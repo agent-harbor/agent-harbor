@@ -51,6 +51,11 @@ pub mod leak_gc;
 
 mod agentharborfs;
 
+/// The devcontainer's AgentHarborFS daemon as the image entrypoint leaves it:
+/// its socket, store and the reason it is not running
+/// (`specs/Nix-Devcontainer/Devcontainer-Design.md`, item 5).
+pub mod devcontainer_daemon;
+
 /// Deadline-bounded execution for operations that touch a live AgentHarborFS mount.
 ///
 /// Anything that resolves a path served by a user-mode filesystem host — even

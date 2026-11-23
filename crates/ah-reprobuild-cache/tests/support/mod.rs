@@ -289,6 +289,12 @@ pub fn suite_fixture(parent: &Path, path_dependent: &[&str]) -> SuiteFixture {
             alternate_toolchain: BTreeMap::from([("zig".to_string(), "0.14.2".to_string())]),
             tenant: "org-nsp8-a".to_string(),
             alternate_tenant: "org-nsp8-b".to_string(),
+            // The projects' outputs are their declared build outputs, not a
+            // copy of their directories, so no path subset is declared: a
+            // cut to `paths` is checked by identity. Not a Reprobuild
+            // workspace (no `repos/`), so not deliverable.
+            path_subset: None,
+            deliverable: false,
         },
         projects,
     }

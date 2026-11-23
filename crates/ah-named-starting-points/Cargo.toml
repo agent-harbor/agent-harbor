@@ -13,6 +13,10 @@ publish = false
 
 [dependencies]
 ah-cache-algebra = { workspace = true }
+# NSP10: the AWS launcher's session image lookup and plain base launch, which
+# decide and carry an AWS session's starting point (`aws_delivery`).
+ah-cloud-bootstrap = { workspace = true }
+ah-cloud-vm = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
@@ -21,6 +25,7 @@ ah-project-materializer = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # NSP3: preparation publishes WA3 baselines and uses its abort points.
 ah-session-view = { workspace = true }
+ah-vm = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -118,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         inbox: None,
         // Nor an account picker source: the Account rows keep the default.
         account_picker: None,
+        open_targets: None,
     };
 
     // Run the dashboard (handles its own signal/panic handling)

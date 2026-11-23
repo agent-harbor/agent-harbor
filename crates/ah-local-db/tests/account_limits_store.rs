@@ -4065,7 +4065,7 @@ fn test_the_spec_documents_the_tested_counting_queries() {
 // ---------------------------------------------------------------------------
 
 /// The migration that adds `account_limit_latest_bindings` (milestone EWS10).
-const LATEST_BINDINGS_VERSION: i64 = 20261121000100;
+const LATEST_BINDINGS_VERSION: i64 = 20261123000100;
 
 fn binding(
     account_id: &str,

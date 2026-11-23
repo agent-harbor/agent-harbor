@@ -17,6 +17,17 @@
 //! § Finance connector handlers, "Approved execution"; § Approval Proposals,
 //! "The stdio executor").
 //!
+//! QuickBooks' reads take the same path (operator option 4, 2026-11-21: the
+//! session holds no QuickBooks credential, § Finance connector handlers,
+//! "QuickBooks: every call is an approved call"): an approved read runs once
+//! with the executor's `qbo-write-oauth`, and its records reach the session
+//! through the receipt, in the proposal artifact in its workspace and in the
+//! REST `Proposal` (§ Approval Proposals, "What the session receives").
+//! So do `cms-social-publisher`'s WordPress.com reads (operator option 2,
+//! 2026-11-23: the session holds no WordPress.com credential, § Marketing and
+//! CRM connector handlers, "WordPress.com: every call is an approved call"),
+//! with the executor's `wordpress-com-write-oauth`.
+//!
 //! What is real: the REST handlers over a real (in-memory) database, the
 //! server's Extension store with its built-in catalog, the proposal store and
 //! approver credential, the `ah` this crate builds (`AH_BIN`) running the
@@ -56,7 +67,7 @@ use ah_rest_api_contract::{CreateProposalRequest, DecideProposalRequest, Proposa
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::handlers::proposals::{
-    APPROVER_HEADER, approve_proposal, create_proposal, read_approver_token,
+    APPROVER_HEADER, approve_proposal, create_proposal, get_proposal, read_approver_token,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
@@ -86,6 +97,7 @@ const QUICKBOOKS_WRITE_TOKEN: &str = "qbo-M45+WRITE/quickbooks-executor=4";
 const XERO_WRITE_TOKEN: &str = "xero-M45+WRITE/xero-executor=5";
 const HUBSPOT_WRITE_TOKEN: &str = "pat-na1-M45+WRITE/hubspot-executor=2";
 const WEBFLOW_WRITE_TOKEN: &str = "wf_M45+WRITE/webflow-executor=3";
+const WORDPRESS_WRITE_TOKEN: &str = "wpcom-M45+WRITE/wordpress-executor=6";
 
 /// Sets the process environment the in-process server (and the `ah` it
 /// starts) runs with, and restores it when dropped. The tests of this file
@@ -118,7 +130,7 @@ impl Drop for EnvGuard {
 }
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     mock: MockSaas,
     log: PathBuf,
     state: AppState,
@@ -132,6 +144,11 @@ impl Fixture {
         {
             let _ = writeln!(file, "{text}");
         }
+    }
+
+    /// The session's workspace, which the proposal artifacts are written in.
+    fn workspace(&self) -> PathBuf {
+        self.tmp.path().join("workspace")
     }
 
     /// The requests the mock received for `method target`.
@@ -226,29 +243,38 @@ async fn fixture(name: &str, sealed: &[Sealed], hosts: &[&str], responder: Respo
         ..CredentialsConfig::default()
     };
     for credential in sealed {
+        // A service with an OAuth sign-in profile is sealed as the token
+        // bundle the sign-in leaves; one without (WordPress.com, Webflow, X,
+        // LinkedIn) is sealed as `ah credentials add --kind
+        // oauth_subscription` seals a token the operator supplies: the token
+        // itself.
         let input = match credential.kind {
-            ServiceCredentialKind::OauthSubscription => ServiceCredentialInput::new(
-                credential.name.into(),
-                credential.service.into(),
-                ServiceCredentialKind::OauthSubscription,
-                json!({
-                    "schema": "ah.service_credential.oauth.v1",
-                    "access_token": credential.secret,
-                    "refresh_token": format!("refresh-{}", credential.name),
-                    "expires_at": now_unix() + 3600,
-                    "allowed_egress_hosts": [credential.host],
-                    // The broker binds a sign-in only with its provider's
-                    // token endpoint, where the connector service has one.
-                    "token_url": profile_for(credential.service)
-                        .map(|profile| profile.token_url.to_string())
-                        .unwrap_or_else(|| format!("https://{}/oauth/token", credential.host)),
-                    "client_id": "m45-client-id",
-                    "client_secret": null,
-                    "client_auth": "body",
-                    "scopes": [],
-                })
-                .to_string(),
-            ),
+            ServiceCredentialKind::OauthSubscription
+                if profile_for(credential.service).is_some() =>
+            {
+                ServiceCredentialInput::new(
+                    credential.name.into(),
+                    credential.service.into(),
+                    ServiceCredentialKind::OauthSubscription,
+                    json!({
+                        "schema": "ah.service_credential.oauth.v1",
+                        "access_token": credential.secret,
+                        "refresh_token": format!("refresh-{}", credential.name),
+                        "expires_at": now_unix() + 3600,
+                        "allowed_egress_hosts": [credential.host],
+                        // The broker binds a sign-in only with its provider's
+                        // token endpoint.
+                        "token_url": profile_for(credential.service)
+                            .map(|profile| profile.token_url.to_string())
+                            .unwrap_or_default(),
+                        "client_id": "m45-client-id",
+                        "client_secret": null,
+                        "client_auth": "body",
+                        "scopes": [],
+                    })
+                    .to_string(),
+                )
+            }
             kind => {
                 let mut input = ServiceCredentialInput::new(
                     credential.name.into(),
@@ -282,7 +308,7 @@ async fn fixture(name: &str, sealed: &[Sealed], hosts: &[&str], responder: Respo
         .expect("session row");
 
     let fx = Fixture {
-        _tmp: tmp,
+        tmp,
         mock,
         log,
         state,
@@ -479,6 +505,126 @@ async fn approving_a_held_quickbooks_journal_entry_runs_the_write_function_once(
         "nothing else was sent, and the proposal id is the requestid: {:#?}; log: {log}",
         fx.mock.requests()
     );
+}
+
+/// M4, operator option 4: approving a held `quickbooks.accounts.list` of the
+/// built-in `quickbooks-accounting` (a read: the session holds no QuickBooks
+/// credential, so every QuickBooks call is an approved call) runs it once
+/// through the real executor and the production `ah-mcp-connector`: Intuit
+/// receives one `GET` of the query endpoint with the executor's
+/// `qbo-write-oauth` sign-in and nothing else, the proposal is executed, and
+/// the normalised records reach the session through the receipt: whole in
+/// the REST `Proposal` (`execution.receipt.response`, what `ah proposals
+/// show --json` prints) and in the `## Execution receipt` of the artifact in
+/// the session's workspace. No token is in either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records() {
+    let query_path = format!("/v3/company/{REALM}/query");
+    let responder: Responder = {
+        let query_path = query_path.clone();
+        Arc::new(move |method: &str, target: &str| {
+            let path = target.split('?').next().unwrap_or_default();
+            if method == "GET" && path == query_path {
+                (
+                    200,
+                    json!({"QueryResponse": {"Account": [
+                        {"Id": "35", "SyncToken": "0", "Name": "Checking", "FullyQualifiedName": "Checking",
+                         "AcctNum": "1010", "Active": true, "Classification": "Asset", "AccountType": "Bank",
+                         "AccountSubType": "Checking", "CurrentBalance": 1201.0,
+                         "CurrencyRef": {"value": "USD", "name": "United States Dollar"}}
+                    ], "startPosition": 1, "maxResults": 1}, "time": "2026-11-21T09:00:00.000-07:00"})
+                    .to_string(),
+                )
+            } else {
+                (
+                    404,
+                    json!({"Fault": {"type": "ValidationFault"}}).to_string(),
+                )
+            }
+        })
+    };
+    let fx = fixture(
+        "approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records",
+        &[Sealed {
+            name: "qbo-write-oauth",
+            service: "quickbooks",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: QUICKBOOKS_WRITE_TOKEN,
+            host: "quickbooks.api.intuit.com",
+        }],
+        &["quickbooks.api.intuit.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "quickbooks-accounting",
+        "quickbooks.accounts.list",
+        json!({"realm_id": REALM, "max_results": 1}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+
+    let target = format!(
+        "{query_path}?query=select%20%2A%20from%20Account%20STARTPOSITION%201%20MAXRESULTS%201&minorversion=75"
+    );
+    let read = fx.requests("GET", &target);
+    assert_one_write_with(&fx, &read, QUICKBOOKS_WRITE_TOKEN);
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "one read and nothing else: {:#?}; log: {log}",
+        fx.mock.requests()
+    );
+
+    // The REST `Proposal` (`ah proposals show --json`) carries the whole
+    // answer.
+    let Json(shown) = get_proposal(
+        Extension(ah_local_db::TenantContext::default()),
+        State(fx.state.clone()),
+        AxumPath(done.id.clone()),
+    )
+    .await
+    .expect("the proposal");
+    let receipt = shown.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let records = &receipt.response["result"]["structuredContent"]["records"];
+    assert_eq!(
+        records,
+        &json!([{"source": "quickbooks", "kind": "account", "source_id": "35", "name": "Checking",
+                 "fully_qualified_name": "Checking", "number": "1010", "classification": "Asset",
+                 "type": "Bank", "subtype": "Checking", "currency": "USD", "balance": "1201",
+                 "active": true}]),
+        "the normalised records are in the receipt; log: {log}"
+    );
+
+    // The artifact in the session's workspace carries them too.
+    let artifact = std::fs::read_to_string(fx.workspace().join(&shown.artifact_path))
+        .expect("the proposal artifact in the session's workspace");
+    assert!(
+        shown.artifact_path.starts_with("departments/finance/inbox/quickbooks/reads/"),
+        "{}",
+        shown.artifact_path
+    );
+    let receipt_section = artifact
+        .split("## Execution receipt")
+        .nth(1)
+        .unwrap_or_else(|| panic!("an execution receipt in the artifact: {artifact}"));
+    assert!(
+        receipt_section.contains("\"source_id\": \"35\"")
+            && receipt_section.contains("\"balance\": \"1201\""),
+        "{receipt_section}"
+    );
+
+    let shown_text = serde_json::to_string(&shown).unwrap();
+    for text in [&shown_text, &artifact] {
+        assert!(
+            !leaks(text.as_bytes(), QUICKBOOKS_WRITE_TOKEN),
+            "the executor's token is in what the session can read; log: {log}"
+        );
+    }
 }
 
 /// M4: approving a held `xero.bills.create_draft` of the built-in
@@ -685,4 +831,158 @@ async fn approving_a_held_webflow_publication_runs_the_write_function_once() {
         1,
         "nothing else was sent; log: {log}"
     );
+}
+
+/// The four executor credentials `cms-social-publisher` declares, every one of
+/// which a call of it binds: WordPress.com's with `wordpress`, the others with
+/// tokens no request may carry.
+fn cms_social_executor_credentials(wordpress: &'static str) -> [Sealed; 4] {
+    [
+        Sealed {
+            name: "wordpress-com-write-oauth",
+            service: "wordpress-com",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: wordpress,
+            host: "public-api.wordpress.com",
+        },
+        Sealed {
+            name: "webflow-write-token",
+            service: "webflow",
+            kind: ServiceCredentialKind::BearerToken,
+            secret: "wf-M45-unused",
+            host: "api.webflow.com",
+        },
+        Sealed {
+            name: "x-write-oauth",
+            service: "x",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: "x-M45-unused",
+            host: "api.x.com",
+        },
+        Sealed {
+            name: "linkedin-write-oauth",
+            service: "linkedin",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: "linkedin-M45-unused",
+            host: "api.linkedin.com",
+        },
+    ]
+}
+
+/// M5, operator option 2 (2026-11-23): approving a held
+/// `wordpress.posts.list` of the built-in `cms-social-publisher` for the
+/// scheduled queue (`status: future`; a read: the session holds no
+/// WordPress.com credential, so every WordPress.com call is an approved
+/// call) runs it once through the real executor and the production
+/// `ah-mcp-connector`: WordPress.com receives one `GET` of the site's posts
+/// with the executor's `wordpress-com-write-oauth` sign-in and nothing else
+/// (no other provider is called, no other executor token is sent), the
+/// proposal is executed, and the normalised posts reach the session through
+/// the receipt: whole in the REST `Proposal` (`execution.receipt.response`,
+/// what `ah proposals show --json` prints) and in the `## Execution receipt`
+/// of the artifact under `departments/marketing/inbox/wordpress/reads/` in
+/// the session's workspace. No token is in either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts() {
+    const POSTS: &str = "/wp/v2/sites/example.wordpress.com/posts";
+    let responder: Responder = Arc::new(|method: &str, target: &str| {
+        let path = target.split('?').next().unwrap_or_default();
+        if method == "GET" && path == POSTS {
+            (
+                200,
+                json!([{"id": 4127, "date_gmt": "2026-11-27T14:00:00", "modified_gmt": "2026-11-20T10:02:11",
+                        "slug": "q4-launch-recap", "status": "future", "type": "post",
+                        "link": "https://example.wordpress.com/?p=4127",
+                        "title": {"rendered": "Q4 launch recap"}}])
+                .to_string(),
+            )
+        } else {
+            (
+                404,
+                json!({"code": "rest_no_route", "message": "No route was found"}).to_string(),
+            )
+        }
+    });
+    let fx = fixture(
+        "approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts",
+        &cms_social_executor_credentials(WORDPRESS_WRITE_TOKEN),
+        &["public-api.wordpress.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "cms-social-publisher",
+        "wordpress.posts.list",
+        json!({"site": "example.wordpress.com", "status": "future", "per_page": 1}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+
+    let read = fx.requests("GET", &format!("{POSTS}?per_page=1&page=1&status=future"));
+    assert_one_write_with(&fx, &read, WORDPRESS_WRITE_TOKEN);
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "one read and nothing else: {:#?}; log: {log}",
+        fx.mock.requests()
+    );
+    for request in fx.mock.requests() {
+        for unused in ["wf-M45-unused", "x-M45-unused", "linkedin-M45-unused"] {
+            assert!(
+                !leaks(&request.raw, unused),
+                "{unused} reached WordPress.com; log: {log}"
+            );
+        }
+    }
+
+    // The REST `Proposal` (`ah proposals show --json`) carries the whole
+    // answer.
+    let Json(shown) = get_proposal(
+        Extension(ah_local_db::TenantContext::default()),
+        State(fx.state.clone()),
+        AxumPath(done.id.clone()),
+    )
+    .await
+    .expect("the proposal");
+    assert_eq!(shown.approval_category, "publication.approve");
+    let receipt = shown.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let records = &receipt.response["result"]["structuredContent"]["records"];
+    assert_eq!(
+        records,
+        &json!([{"source": "wordpress_com", "kind": "post", "source_id": 4127, "site": "example.wordpress.com",
+                 "status": "future", "title": "Q4 launch recap", "slug": "q4-launch-recap",
+                 "link": "https://example.wordpress.com/?p=4127",
+                 "published_at": "2026-11-27T14:00:00Z", "modified_at": "2026-11-20T10:02:11Z"}]),
+        "the normalised posts are in the receipt; log: {log}"
+    );
+
+    // The artifact in the session's workspace carries them too.
+    assert!(
+        shown.artifact_path.starts_with("departments/marketing/inbox/wordpress/reads/"),
+        "{}",
+        shown.artifact_path
+    );
+    let artifact = std::fs::read_to_string(fx.workspace().join(&shown.artifact_path))
+        .expect("the proposal artifact in the session's workspace");
+    let receipt_section = artifact
+        .split("## Execution receipt")
+        .nth(1)
+        .unwrap_or_else(|| panic!("an execution receipt in the artifact: {artifact}"));
+    assert!(
+        receipt_section.contains("\"source_id\": 4127")
+            && receipt_section.contains("\"status\": \"future\""),
+        "{receipt_section}"
+    );
+
+    let shown_text = serde_json::to_string(&shown).unwrap();
+    for text in [&shown_text, &artifact] {
+        assert!(
+            !leaks(text.as_bytes(), WORDPRESS_WRITE_TOKEN),
+            "the executor's token is in what the session can read; log: {log}"
+        );
+    }
 }

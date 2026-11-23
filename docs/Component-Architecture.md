@@ -414,8 +414,10 @@ produces a tarball with no system-wide install.
 
 ### 1.4.3 Linux containers — GHCR images
 
-`packaging/docker/` + `packaging/devcontainers/` produce the OCI
-images published to `ghcr.io/agent-harbor/...`. The full inventory
+`packaging/devcontainers/` produces the OCI images published to
+`ghcr.io/agent-harbor/...`. The end-user image built from
+`packaging/docker/` is discontinued, and the directory is gone
+([`Packaging.md`](../specs/Packaging.md#discontinued-the-docker-image)). The full inventory
 (VM bases, devcontainer bases, KubeVirt container-disk images) is
 documented in [`Cloud-VM-Base-Images.md`](../specs/Cloud-VM-Base-Images.md)
 and [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Nix-Devcontainer/Devcontainer-Design.md).
@@ -3159,8 +3161,8 @@ described in Part 1.4.2.
 
 ## 14.2 Container images (GHCR)
 
-`packaging/docker/`, `packaging/devcontainers/`,
-`packaging/sc27-base-images/` produce:
+`packaging/devcontainers/` and `packaging/sc27-base-images/`
+produce:
 
 - `ghcr.io/agent-harbor/cloud-vm-base-<arch>` — Family A and Family
   B Layer-2 VM bases (also serves as KubeVirt containerDisk source).

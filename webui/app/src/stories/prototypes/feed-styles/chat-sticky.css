@@ -1,0 +1,153 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * FST-B-30: the human message in effect, stuck to the top of the chat
+ * feed's scroll area (ChatSticky.tsx). A zero-height sticky anchor holds an
+ * absolutely placed 32 px band: an opaque strip of the feed's surface with
+ * the collapsed bubble inside (28 px, its author's 8 % tint and 32 % edge
+ * over the surface) on the bubbles' geometry: left at the feed's text
+ * start (12 px in), right at a drawn avatar's float (--cs-reserve: the
+ * 24 px avatar + 8 px gap, FST-B-34/36), the avatar at the x of every
+ * drawn avatar.
+ * A 12 px fade below the band softens the row scrolling under it. Tokens
+ * only.
+ */
+
+.cs-anchor {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  height: 0;
+}
+
+.cs-bar {
+  position: absolute;
+  top: 0;
+  /* The band spans the scroller; the bubble (::before) the feed's 12 px column. */
+  left: 0;
+  right: 0;
+  height: 32px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* The bubble's padding (12) inside its edges (12 left; the text edge right). */
+  padding: 2px calc(24px + var(--cs-reserve, 32px)) 2px 24px;
+  border: 0;
+  background: var(--surface-section);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  animation: cs-in var(--fd-fade, 120ms) ease-out;
+}
+
+/* The collapsed bubble: the band minus 2 px above and below. */
+.cs-bar::before {
+  content: '';
+  position: absolute;
+  inset: 2px calc(12px + var(--cs-reserve, 32px)) 2px 12px;
+  /* As the bubbles: the corner nearest the avatar is the small one. */
+  border-radius: 12px 4px 12px 12px;
+  background: color-mix(in oklch, var(--cr-author) 8%, var(--surface-section));
+  border: 1px solid color-mix(in oklch, var(--cr-author) 32%, transparent);
+  box-shadow: 0 2px 6px -2px color-mix(in oklch, var(--surface-page) 70%, transparent);
+  transition: background-color var(--fd-fade, 120ms) ease-out;
+}
+
+/* The row scrolling under the band fades out instead of peeking as a half line. */
+.cs-bar::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
+  background: linear-gradient(var(--surface-section), transparent);
+  pointer-events: none;
+}
+
+.cs-bar:hover::before {
+  background: color-mix(in oklch, var(--cr-author) 14%, var(--surface-section));
+}
+
+.cs-bar:focus-visible {
+  outline: none;
+}
+
+.cs-bar:focus-visible::before {
+  outline: 2px solid var(--fd-focus, var(--cr-author));
+  outline-offset: 1px;
+}
+
+.cs-bar > * {
+  position: relative;
+}
+
+.cs-bar[data-leaving] {
+  pointer-events: none;
+  animation: cs-out var(--fd-fade, 120ms) ease-out forwards;
+}
+
+/* The avatar column: the feed's 12 px padding in from the right, 24 px wide. */
+.cs-bar > .cs-mark {
+  position: absolute;
+  top: 4px;
+  right: 12px;
+}
+
+.cs-name {
+  flex: none;
+  max-width: 30%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cr-author);
+}
+
+.cs-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.cs-time {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+@keyframes cs-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes cs-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-bar,
+  .cs-bar[data-leaving] {
+    animation: none;
+  }
+
+  .cs-bar[data-leaving] {
+    display: none;
+  }
+
+  .cs-bar::before {
+    transition: none;
+  }
+}

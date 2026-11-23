@@ -152,7 +152,7 @@ fn stop_cleanly_on_signal(core: Arc<agentharborfs_core::FsCore>) {
                 component = COMPONENT,
                 "Refusing to start: cannot handle SIGTERM: {e}"
             );
-            std::process::exit(1);
+            exit_after_logging(1);
         }
     };
     thread::spawn(move || {
@@ -170,7 +170,7 @@ fn stop_cleanly_on_signal(core: Arc<agentharborfs_core::FsCore>) {
                     1
                 }
             };
-            std::process::exit(code);
+            exit_after_logging(code);
         }
     });
 }
@@ -186,7 +186,7 @@ fn mount_branch_view(
             component = COMPONENT,
             "Refusing to start: --branch-view requires --backstore-mode Persistent"
         );
-        std::process::exit(1);
+        exit_after_logging(1);
     }
     let core = daemon.lock().unwrap().core().shared();
     let config = core.config().clone();
@@ -205,7 +205,7 @@ fn mount_branch_view(
                 mount_point = %mount_point.display(),
                 "Refusing to start: cannot mount the branch view: {e}"
             );
-            std::process::exit(1);
+            exit_after_logging(1);
         }
     }
 }
@@ -220,7 +220,7 @@ fn mount_branch_view(
         component = COMPONENT,
         "Refusing to start: --branch-view is only available on Linux"
     );
-    std::process::exit(1);
+    exit_after_logging(1);
 }
 
 fn main() {
@@ -235,7 +235,7 @@ fn main() {
             Ok(guard) => guard,
             Err(error) => {
                 let _ = writeln!(std::io::stderr(), "Failed to initialize logging: {error}");
-                std::process::exit(1);
+                exit_after_logging(1);
             }
         };
 
@@ -262,7 +262,7 @@ fn main() {
                     component = COMPONENT,
                     "--backstore-mode Persistent requires --backstore-root"
                 );
-                std::process::exit(1);
+                exit_after_logging(1);
             };
             agentharborfs_core::config::BackstoreMode::Persistent { root }
         }
@@ -275,7 +275,7 @@ fn main() {
                 component = COMPONENT,
                 "Invalid backstore mode: {}", cli.backstore_mode
             );
-            std::process::exit(1);
+            exit_after_logging(1);
         }
     };
 
@@ -293,7 +293,7 @@ fn main() {
                         root = %root,
                         "Refusing to start: cannot attach to the backstore lease: {e}"
                     );
-                    std::process::exit(1);
+                    exit_after_logging(1);
                 }
             }
         }
@@ -350,7 +350,7 @@ fn main() {
                 component = COMPONENT,
                 "Failed to create AgentHarborFS daemon: {:?}", e
             );
-            std::process::exit(1);
+            exit_after_logging(1);
         }
     };
 
@@ -362,7 +362,7 @@ fn main() {
             dirs = ?cli.branch_dirs,
             "Refusing to start: cannot make the session's branch directories: {e}"
         );
-        std::process::exit(1);
+        exit_after_logging(1);
     }
 
     // The branch view serves the same core, so it is mounted before any
@@ -418,7 +418,7 @@ fn main() {
             component = COMPONENT,
             "AgentHarborFS Daemon is not supported on this platform"
         );
-        std::process::exit(1);
+        exit_after_logging(1);
     }
 
     info!(component = COMPONENT, "AgentHarborFS Daemon: shutting down");
@@ -602,4 +602,13 @@ mod tests {
             &std::io::Error::from_raw_os_error(libc::ECONNABORTED)
         ));
     }
+}
+
+/// End the daemon with `code` once the records it logged have reached the
+/// log: `std::process::exit` runs no destructors, so the logging guard's
+/// queue would otherwise be dropped with them, and a refusal to start would
+/// leave no reason (`issues/2026-11-21-agentharborfs-daemon-loses-its-refusal-reason-when-it-exits-at-startup.org`).
+fn exit_after_logging(code: i32) -> ! {
+    ah_logging::flush_before_exit();
+    std::process::exit(code)
 }

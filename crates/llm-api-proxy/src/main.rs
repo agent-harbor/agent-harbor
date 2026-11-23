@@ -2417,6 +2417,13 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         generated = server.generated_ca(),
         "serve-remote listening"
     );
+    // serve-remote always authenticates its clients (a device token), so it
+    // is never `llm_proxy_exposed`.
+    llm_api_proxy::log_events::log_started(
+        "serve-remote",
+        &addr,
+        server.admin_local_addr().is_some(),
+    );
     #[allow(clippy::disallowed_methods)]
     {
         println!(
@@ -5154,6 +5161,8 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
     let proxy = proxy.with_overload_policy(overload);
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
+    // The MITM forwards the agent's own credentials; it holds no provider key.
+    llm_api_proxy::log_events::log_started("raw-tls-mitm", &actual_addr, false);
     #[allow(clippy::disallowed_methods)]
     {
         println!("[llm-api-proxy] Raw TLS MITM listening on {}", actual_addr);
@@ -5547,6 +5556,11 @@ async fn run_proxy_server(
     // notification socket bound below; the LLM spans parent under it.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
 
+    // Any provider the proxy can route to with its own key spends that key
+    // for whoever reaches it (`llm_proxy_exposed`), not only the default one.
+    let holds_provider_key =
+        api_key_configured || config.providers.values().any(|provider| provider.api_key.is_some());
+
     // Create the proxy
     tracing::info!("Creating proxy in live mode");
     let proxy = match LlmApiProxy::new(config).await {
@@ -5868,6 +5882,11 @@ async fn run_proxy_server(
     }
 
     tracing::info!("Server listening on {}:{}", host, actual_port);
+    let bound = SocketAddr::new(bind_host, actual_port);
+    llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
+    // The forwarding proxy has no client authentication: an unknown key is
+    // served with the configured provider key.
+    llm_api_proxy::log_events::warn_if_exposed("proxy", &bound, holds_provider_key, false);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the

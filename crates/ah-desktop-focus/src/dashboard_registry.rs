@@ -63,7 +63,8 @@ pub struct Caller {
 /// What a dashboard tells the daemon about itself when it registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
-    /// The dashboard's id, chosen by the daemon's client.
+    /// The dashboard's id. The daemon chooses it, so no client can name another
+    /// dashboard's entry.
     pub id: String,
     /// The dashboard process.
     pub pid: u32,
@@ -100,6 +101,10 @@ struct Entry {
     registration: Registration,
     /// The daemon's clock when the dashboard registered: the order of "earliest".
     started_at_ms: u64,
+    /// The registry's count of registrations when this one arrived. It orders
+    /// registrations made within the same millisecond, which the clock alone
+    /// cannot, so "earliest" never falls back to the random id.
+    sequence: u64,
     /// The daemon's clock at the last renewal.
     renewed_at_ms: u64,
 }
@@ -110,6 +115,8 @@ pub struct DashboardRegistry {
     owner_uid: u32,
     entries: BTreeMap<String, Entry>,
     claim: Option<String>,
+    /// The sequence number the next registration receives.
+    next_sequence: u64,
 }
 
 impl DashboardRegistry {
@@ -119,11 +126,14 @@ impl DashboardRegistry {
             owner_uid,
             entries: BTreeMap::new(),
             claim: None,
+            next_sequence: 0,
         }
     }
 
-    /// Admits a caller: attested, not sandboxed, and of the owner's uid.
-    fn admit(&self, caller: &Caller) -> Result<(), Refusal> {
+    /// Admits a caller: attested, not sandboxed, and of the owner's uid. Every
+    /// mutation applies it; the daemon applies it to a query of the primary,
+    /// whose answer names a process.
+    pub fn admit(&self, caller: &Caller) -> Result<(), Refusal> {
         if !caller.attested {
             return Err(Refusal::Unattested);
         }
@@ -158,11 +168,14 @@ impl DashboardRegistry {
             return Err(Refusal::OtherUser);
         }
         let id = registration.id.clone();
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
         self.entries.insert(
             id,
             Entry {
                 registration,
                 started_at_ms: now_ms,
+                sequence,
                 renewed_at_ms: now_ms,
             },
         );
@@ -227,15 +240,26 @@ impl DashboardRegistry {
                 (
                     a.registration.session_kind.rank(),
                     a.started_at_ms,
-                    &a.registration.id,
+                    a.sequence,
                 )
                     .cmp(&(
                         b.registration.session_kind.rank(),
                         b.started_at_ms,
-                        &b.registration.id,
+                        b.sequence,
                     ))
             })
             .map(|entry| &entry.registration)
+    }
+
+    /// Removes one registration at once, and its claim, as when the
+    /// dashboard's connection to the daemon closes: a dashboard that exits is
+    /// replaced without waiting for its lease to run out. Returns whether the
+    /// id was registered.
+    pub fn deregister(&mut self, id: &str) -> bool {
+        if self.claim.as_deref() == Some(id) {
+            self.claim = None;
+        }
+        self.entries.remove(id).is_some()
     }
 
     /// Removes every registration that is no longer live, and a claim that

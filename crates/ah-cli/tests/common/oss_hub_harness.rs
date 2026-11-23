@@ -535,7 +535,6 @@ impl ExecutorHost {
                 ah_test_private_daemon::MANAGED_CONFIG_ENV,
                 ah_test_private_daemon::absent_managed_config(&self.home),
             )
-            .env("AH_INSECURE_TLS", "1")
             .env("AH_LOG_FILE", log.process_log(label))
             .env("RUST_LOG", "info")
             // Hermetic: an executor gets only the credentials its enrollment

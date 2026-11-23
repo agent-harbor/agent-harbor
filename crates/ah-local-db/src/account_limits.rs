@@ -24,7 +24,7 @@
 //!   ([`AccountLimitStore::record_batch_with`], [`AccountLimitStore::roster_union`],
 //!   [`AccountLimitStore::device_statuses`]).
 //! * `account_limit_latest_bindings` (migration
-//!   `20261121000100_account_limit_latest_bindings`, milestone EWS10): on a
+//!   `20261123000100_account_limit_latest_bindings`, milestone EWS10): on a
 //!   hub, the latest binding decision per account that a remote proxy pushed
 //!   in its batch's `bindings`, one row per account, the newest `at_ms`
 //!   winning ([`AccountLimitStore::record_batch_with`],

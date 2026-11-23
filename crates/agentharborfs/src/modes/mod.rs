@@ -19,6 +19,7 @@
 
 mod binary_paths;
 mod fskit;
+pub mod fskit_enablement;
 mod fuse;
 mod interpose;
 mod winfsp;
@@ -26,6 +27,7 @@ mod winfsp;
 pub use fskit::FSKIT_INMEMORY_BACKSTORE_MARKER;
 pub use fskit::FSKitMode;
 pub use fskit::enable_fskit_extension;
+pub use fskit::fskit_unavailable_reason;
 pub use fskit::is_fskit_extension_active;
 pub use fskit::is_macos_15_4_or_later;
 pub use fskit::supports_fskit;

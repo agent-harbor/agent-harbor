@@ -181,8 +181,9 @@ the AWS note below the table).
 
 Adapter notes per platform:
 
-- **AWS** — AWS does not use second-stage fetch (§5). The bootstrap
-  payload always travels in band in `UserData`, and the rendered
+- **AWS** — AWS does not use second-stage fetch (§5). A session
+  image's bootstrap payload always travels in band in `UserData` (a
+  plain base image's travels over SSH instead, below), and the rendered
   payload MUST stay ≤ 8 KiB (8,192 bytes). The adapter measures the
   rendered document it puts in `UserData`, the `#cloud-config`
   document, as bytes before the base64 encoding EC2's API applies;
@@ -197,6 +198,25 @@ Adapter notes per platform:
   carriers and bundles. The AWS adapter therefore advertises
   `bootstrap_supports_second_stage = false` (§7) and an in-band
   ceiling of 8 KiB.
+
+  A launch of the **plain base image** carries no bootstrap payload in
+  `UserData` (amended 2026-11-22, with the implementation of
+  [Cloud-VM-Adapters.md CVA-AREQ3](Cloud-VM-Adapters.md#cva-areq3-a-session-whose-image-is-absent-falls-back-to-the-plain-base-image-and-a-bundle)).
+  Its `UserData` is the per-launch SSH access document only, under the
+  same 8 KiB in-band limit. The payload travels over the launcher's
+  pinned SSH channel once the instance is reachable, as a §4
+  **transient handoff**: written to `/var/lib/ah/bootstrap.json` from
+  the channel's standard input (never a command line), `root:root`,
+  mode `0600`, one link. The launcher then starts the bootstrap
+  oneshot, which stages the payload and deletes the handoff (§4 steps
+  5 and 6). The payload therefore never reaches the instance metadata
+  service
+  ([Running a session on a plain base instance](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)).
+  _Why:_ a plain base image runs no Agent Harbor bootstrap at boot, so
+  a payload in its `UserData` would sit unread in the metadata service
+  for the instance's lifetime. The pinned channel exists anyway, to
+  provision the instance, and it delivers the payload only once the
+  oneshot that consumes it is installed.
 
   _Operator decision, 2026-11-16_ (replaces "AWS adapters MUST
   default to second-stage fetch (§5) for any payload > 8 KiB

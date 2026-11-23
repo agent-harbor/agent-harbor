@@ -3845,10 +3845,7 @@ pub(crate) fn merge_session_event_sources(
 
     let mut sql_status_counts = status_counts(&sql_events);
     let mut sql_event_counts = history_replay_filter(&sql_events);
-    let mut merged = Vec::with_capacity(sql_events.len() + ahr_events.len());
-    for event in sql_events {
-        merged.push(event);
-    }
+    let mut ahr_only = Vec::with_capacity(ahr_events.len());
     for event in ahr_events {
         if let SessionEvent::Status(status) = &event {
             if consume_status_count(&mut sql_status_counts, &status.status) {
@@ -3865,9 +3862,40 @@ pub(crate) fn merge_session_event_sources(
                 continue;
             }
         }
-        merged.push(event);
+        ahr_only.push(event);
     }
-    chronologically_sorted_session_events(merged)
+    // Each source is keyed in its own store order before the two are
+    // interleaved: a seconds-era budget event is ordered by the next event
+    // of its own store (`chronological_keys`), never by an event of the
+    // other source that the concatenation happens to put after it (an
+    // approval that is the last SQL row would otherwise take the first
+    // recording-only event, whatever its time, for its successor).
+    interleaved_by_store_keys([sql_events, ahr_only])
+}
+
+/// The events of several stores of one session, interleaved in time order:
+/// each store's events are keyed by [`chronological_keys`] in that store's
+/// order, apart from the others, and the concatenation is stable-sorted by
+/// those keys. A seconds-era budget event so takes its millisecond time from
+/// the next event of its own store, never from the first event of the store
+/// concatenated after it (M5 round E2). A history this function has already
+/// interleaved may be passed as one store: keying it again gives the keys it
+/// was sorted by (see [`chronological_keys`]).
+fn interleaved_by_store_keys<const N: usize>(stores: [Vec<SessionEvent>; N]) -> Vec<SessionEvent> {
+    let mut keyed = Vec::with_capacity(stores.iter().map(Vec::len).sum());
+    for events in stores {
+        let keys = chronological_keys(&events);
+        keyed.extend(keys.into_iter().zip(events));
+    }
+    sorted_by_keys(keyed)
+}
+
+/// A session's merged history with the events of its agent's live native log
+/// added, in time order, as the timeline serves it. The live log is a store
+/// of its own: a seconds-era approval that ends the history is not ordered
+/// by the first live log line of its second (M5 round E2).
+fn with_live_native_log(history: Vec<SessionEvent>, live: Vec<SessionEvent>) -> Vec<SessionEvent> {
+    interleaved_by_store_keys([history, live])
 }
 
 fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
@@ -3875,28 +3903,37 @@ fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<S
     events
 }
 
+/// `keyed`'s events in the order of their keys; the sort is stable, so
+/// events of one key keep the order they are given in.
+fn sorted_by_keys(mut keyed: Vec<(u64, SessionEvent)>) -> Vec<SessionEvent> {
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, event)| event).collect()
+}
+
 /// The boundary below which an event `timestamp` is read as whole seconds
 /// (a millisecond time below it falls in April 1970), as
 /// [`event_timestamp_to_datetime`] reads it.
 const SECONDS_TIMESTAMP_BOUND: u64 = 10_000_000_000;
 
-/// Sort one session's history (in store order: SQL `seq`, then the AHR
-/// events the SQL rows do not already hold) into time order.
+/// Sort the events of one store of one session (in that store's order) into
+/// time order.
 ///
-/// The sort is stable, so events of one time keep their store order, while
-/// mixed SQL/AHR history satisfies the REST contract's timestamp ordering
-/// requirement. The keys are [`chronological_keys`].
+/// The sort is stable, so events of one time keep their order, while the
+/// history satisfies the REST contract's timestamp ordering requirement. The
+/// keys are [`chronological_keys`]. Events of several stores (a SQL history
+/// and an AHR recording, or a merged history and the live native log) are
+/// not concatenated and sorted here: [`interleaved_by_store_keys`] keys each
+/// in its own store order first.
 pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>) {
     let keys = chronological_keys(events);
-    let mut keyed: Vec<(u64, SessionEvent)> = keys.into_iter().zip(events.drain(..)).collect();
-    keyed.sort_by_key(|(key, _)| *key);
-    events.extend(keyed.into_iter().map(|(_, event)| event));
+    let keyed: Vec<(u64, SessionEvent)> = keys.into_iter().zip(events.drain(..)).collect();
+    events.extend(sorted_by_keys(keyed));
 }
 
-/// The time each event of one session's history (in store order) is ordered
-/// by: its `timestamp`, except for the spend circuit-breaker events (a trip,
-/// an approval, a soft warning) recorded before M5 round E, which carried
-/// whole seconds while every other
+/// The time each event of one session's history (the events of one store,
+/// in that store's order) is ordered by: its `timestamp`, except for the
+/// spend circuit-breaker events (a trip, an approval, a soft warning)
+/// recorded before M5 round E, which carried whole seconds while every other
 /// lifecycle event carries milliseconds (`specs/Spend-Circuit-Breakers.md`
 /// § "`SessionStatus::PausedByBudget`", round E). Sorted by those
 /// seconds, a trip and an approval went before every status and resume, so
@@ -3914,9 +3951,21 @@ pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>
 ///   second. The start of the second would not do: it would sort an approval
 ///   before a trip of the same second that it released.
 ///
-/// Applied to a history this order has already sorted, it gives the same
-/// keys, so a reader of [`load_session_events`] may key it again (the task
-/// stream and the paginated history do).
+/// "Follows it in store order" is within the store the event came from: the
+/// SQL rows by their row order, the recording-only AHR events by their
+/// recording order, and (on the timeline) the live native log's events by
+/// their log order. [`interleaved_by_store_keys`] keys the sources apart
+/// before it interleaves them (M5 round E2), so an approval that is the last
+/// SQL row is ordered at the end of its second, not at the first
+/// recording-only event or live log line.
+///
+/// Applied to a history this order has already sorted, merged or not, it
+/// gives the same keys, so a reader of [`load_session_events`] may key it
+/// again (the task stream and the paginated history do): a seconds-era event
+/// keyed at the next event of its store sorts before that event with only
+/// events of the same key between them, so its next event in the sorted
+/// history has its key; one keyed at the last millisecond of its second is
+/// followed by an event of that millisecond or of a later second.
 pub(crate) fn chronological_keys(events: &[SessionEvent]) -> Vec<u64> {
     let mut keys = vec![0; events.len()];
     let mut next_key: Option<u64> = None;
@@ -4070,12 +4119,10 @@ async fn build_timeline_data(
 ) -> ServerResult<TimelineData> {
     let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
-    let mut events = load_session_events(state, session_id).await;
-    events.extend(load_live_native_session_log_events(
-        session_id,
-        &internal_session.session,
-    ));
-    sort_session_events_chronologically(&mut events);
+    let events = with_live_native_log(
+        load_session_events(state, session_id).await,
+        load_live_native_session_log_events(session_id, &internal_session.session),
+    );
 
     let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
     // A hosted session's snapshots are held by its executor; the server holds
@@ -5114,7 +5161,23 @@ pub async fn list_sessions(
             .saturating_add(appended_legacy)
             .saturating_add(appended_fleet)
     };
-    let (start, end, next_page) = session_list_page_window(&filters, total)?;
+    let (mut start, mut end, mut next_page) = session_list_page_window(&filters, total)?;
+    let mut total = total;
+    // `total` comes from the store's count and the reconciliation's
+    // bookkeeping, the rows from separate reads. When they disagree (seen
+    // under load on a test daemon whose reads also failed:
+    // `issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`)
+    // slicing by the count panicked the request. The rows collected are what
+    // the page can show, so the count follows them.
+    if end > filtered_sessions.len() {
+        tracing::warn!(
+            counted = total,
+            collected = filtered_sessions.len(),
+            "the session list counted more sessions than it collected; listing those collected"
+        );
+        total = filtered_sessions.len();
+        (start, end, next_page) = session_list_page_window(&filters, total)?;
+    }
     let listed_from = filters.offset.map(|_| start);
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
@@ -19462,6 +19525,197 @@ mod tests {
             chronological_keys(&[status, trip, approval]),
             vec![1_700_000_000, 1_794_968_486_400, 1_794_968_486_500]
         );
+    }
+
+    /// A log line the agent wrote that only its recording holds (no SQL row),
+    /// at `timestamp`.
+    fn recording_only_log(timestamp: u64) -> SessionEvent {
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "agent output only the recording holds".to_string(),
+            None,
+            timestamp,
+        )
+    }
+
+    /// The history of a session whose seconds-era approval is the last of its
+    /// SQL rows (the dormant resume path stores no `SessionResumed`), merged
+    /// with a recording that holds copies of the SQL rows and one event of
+    /// its own, earlier in the approval's second than the trip it released.
+    /// `(sql, ahr, the merged history in time order)`.
+    fn approval_last_among_the_sql_rows()
+    -> (Vec<SessionEvent>, Vec<SessionEvent>, Vec<SessionEvent>) {
+        let running = SessionEvent::status(SessionStatus::Running, 1_794_968_485_100);
+        let trip = budget_trip_event(CAP, 1_794_968_486_500, 1_794_968_486);
+        let paused = SessionEvent::status(SessionStatus::PausedByBudget, 1_794_968_486_520);
+        let approval = budget_approval_event(1_794_968_486);
+        let log = recording_only_log(1_794_968_486_200);
+        let sql = vec![
+            running.clone(),
+            trip.clone(),
+            paused.clone(),
+            approval.clone(),
+        ];
+        let ahr = vec![
+            running.clone(),
+            log.clone(),
+            trip.clone(),
+            paused.clone(),
+            approval.clone(),
+        ];
+        (sql, ahr, vec![running, log, trip, paused, approval])
+    }
+
+    /// M5 round E2 (`specs/Spend-Circuit-Breakers.md`
+    /// § "`SessionStatus::PausedByBudget`"): a seconds-era approval is ordered
+    /// by the next event of its own store. As the last SQL row it has none, so
+    /// it is ordered at the end of its second: after the trip it released,
+    /// not at the first recording-only event (which is earlier than the trip
+    /// and would sort the approval before it, leaving the trip unreleased).
+    #[test]
+    fn a_seconds_era_approval_last_among_the_sql_rows_is_not_keyed_by_a_recording_event() {
+        let (sql, ahr, expected) = approval_last_among_the_sql_rows();
+        let merged = merge_session_event_sources(sql, ahr);
+        assert_eq!(
+            merged, expected,
+            "the approval follows the trip it released"
+        );
+        assert_eq!(
+            chronological_keys(&merged),
+            vec![
+                1_794_968_485_100,
+                1_794_968_486_200,
+                1_794_968_486_500,
+                1_794_968_486_520,
+                1_794_968_486_999
+            ],
+            "keying the merged history again gives the keys it was sorted by"
+        );
+        let fold = crate::inbox::WaitFold::of(&merged);
+        assert_eq!(
+            fold.waiting().and_then(|waiting| waiting.budget.as_ref()),
+            None,
+            "the approval released the trip: {merged:?}"
+        );
+
+        // With its resume stored after it, in its second, it is ordered just
+        // before the resume, and still after the recording-only event.
+        let resume = SessionEvent::session_resumed(
+            ah_rest_api_contract::SessionDeliverer::Human,
+            1_794_968_486_700,
+        );
+        let late_log = recording_only_log(1_794_968_486_600);
+        let (mut sql, mut ahr, mut expected) = approval_last_among_the_sql_rows();
+        sql.push(resume.clone());
+        ahr.insert(2, late_log.clone());
+        ahr.push(resume.clone());
+        expected.insert(4, late_log);
+        expected.push(resume);
+        let merged = merge_session_event_sources(sql, ahr);
+        assert_eq!(merged, expected, "the approval is just before its resume");
+        assert_eq!(chronological_keys(&merged)[5], 1_794_968_486_700);
+    }
+
+    /// M5 round E2, for a soft warning: a seconds-era warning that is the
+    /// last SQL row is ordered at the end of its second, after the status
+    /// stored before it, not at a recording-only event of its second that
+    /// precedes that status.
+    #[test]
+    fn a_seconds_era_spend_warning_last_among_the_sql_rows_is_not_keyed_by_a_recording_event() {
+        let running = SessionEvent::status(SessionStatus::Running, 1_794_968_485_100);
+        let warning = spend_warning_event(1_794_968_485);
+        let log = recording_only_log(1_794_968_485_050);
+        let merged = merge_session_event_sources(
+            vec![running.clone(), warning.clone()],
+            vec![log.clone(), running.clone()],
+        );
+        assert_eq!(merged, vec![log, running.clone(), warning.clone()]);
+        assert_eq!(
+            chronological_keys(&merged),
+            vec![1_794_968_485_050, 1_794_968_485_100, 1_794_968_485_999]
+        );
+
+        // Stored before the trip of its second, it is ordered just before
+        // the trip, after the recording-only event.
+        let trip = budget_trip_event(CAP, 1_794_968_485_800, 1_794_968_485_800);
+        let late_log = recording_only_log(1_794_968_485_400);
+        let merged = merge_session_event_sources(
+            vec![running.clone(), warning.clone(), trip.clone()],
+            vec![late_log.clone()],
+        );
+        assert_eq!(merged, vec![running, late_log, warning, trip]);
+    }
+
+    /// M5 round E2, on the timeline: the live native log is a store of its
+    /// own. A seconds-era approval that ends the merged history is not
+    /// ordered by the first live log line of its second (earlier than the
+    /// trip it released), so it stays after the trip; the live lines are
+    /// placed by their own times.
+    #[test]
+    fn the_timeline_does_not_key_a_seconds_era_approval_by_a_live_log_line() {
+        // The merged history as `merge_session_event_sources` serves it
+        // (asserted by the test above).
+        let (_, _, history) = approval_last_among_the_sql_rows();
+        let live_early = recording_only_log(1_794_968_486_300);
+        let live_late = recording_only_log(1_794_968_487_000);
+        let timeline =
+            with_live_native_log(history.clone(), vec![live_early.clone(), live_late.clone()]);
+        let mut expected = history;
+        expected.insert(2, live_early);
+        expected.push(live_late);
+        assert_eq!(
+            timeline, expected,
+            "the approval follows the trip it released"
+        );
+        let fold = crate::inbox::WaitFold::of(&timeline);
+        assert_eq!(
+            fold.waiting().and_then(|waiting| waiting.budget.as_ref()),
+            None,
+            "the approval released the trip: {timeline:?}"
+        );
+    }
+
+    /// The paginated history of [`approval_last_among_the_sql_rows`]'s merged
+    /// history, with two recording-only events of one later millisecond (the
+    /// approval stays the last SQL row), pages every event exactly once in
+    /// its merged order, whatever the page size.
+    #[test]
+    fn the_history_cursor_pages_a_merged_history_with_a_seconds_era_approval() {
+        let (sql, mut ahr, mut expected) = approval_last_among_the_sql_rows();
+        let later = SessionEvent::status(SessionStatus::Running, 1_794_968_487_100);
+        let later_log = recording_only_log(1_794_968_487_100);
+        ahr.push(later.clone());
+        ahr.push(later_log.clone());
+        expected.push(later);
+        expected.push(later_log);
+        let merged = merge_session_event_sources(sql, ahr);
+        assert_eq!(merged, expected);
+        for limit in 1..=merged.len() + 1 {
+            let mut seen = Vec::new();
+            let mut before = None;
+            loop {
+                let HistoryPage {
+                    page,
+                    has_more,
+                    oldest_timestamp,
+                } = session_history_page(merged.clone(), before, limit);
+                assert!(
+                    !page.is_empty(),
+                    "limit {limit}: a page before {before:?} is empty"
+                );
+                let mut older_first = page;
+                older_first.append(&mut seen);
+                seen = older_first;
+                if !has_more {
+                    break;
+                }
+                before = Some(oldest_timestamp);
+            }
+            assert_eq!(
+                seen, expected,
+                "limit {limit}: every event is paged exactly once"
+            );
+        }
     }
 
     #[test]

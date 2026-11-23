@@ -41,6 +41,11 @@ vi.mock('../../components/plugins/LivePluginInbox', () => ({
   },
 }));
 
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+
+import { AppFrame } from '../../components/layout/AppFrame';
+import { StorybookProviders } from '../../stories/MockProviders';
+import { FakeInboxProvider } from '../../stories/fixtures/inbox';
 import { DashboardPageView } from '../dashboard/DashboardPageView';
 import { createDashboardPageVM } from '../dashboard/dashboard-page-vm';
 import type { DashboardServices } from '../dashboard/services';
@@ -249,5 +254,50 @@ describe('dashboard View and ViewModel over fake services', () => {
     none.settleAll();
     renderPage(none.services);
     expect(screen.queryByTestId('team-switcher')).toBeNull();
+  });
+
+  it('dashboard_uses_the_one_line_status_bar_of_the_home_and_task_pages', async () => {
+    // TDP-AREQ21 (operator, 2026-11-21): the frame's footer takes the page's
+    // bar, so /dashboard has the home page's one row: the bell and Next in
+    // inbox, New conversation and All shortcuts, then the focused element's hints.
+    const { services, settleAll } = fakeServices();
+    settleAll();
+    const history = createMemoryHistory();
+    history.set({ value: '/dashboard' });
+    render(() => (
+      <MetaProvider>
+        <StorybookProviders>
+          <FakeInboxProvider>
+            <MemoryRouter history={history}>
+              <Route
+                path="/dashboard"
+                component={() => (
+                  <AppFrame>
+                    <DashboardPageView vm={createDashboardPageVM(services)} />
+                  </AppFrame>
+                )}
+              />
+            </MemoryRouter>
+          </FakeInboxProvider>
+        </StorybookProviders>
+      </MetaProvider>
+    ));
+    const footer = await screen.findByTestId('app-footer');
+    const bar = await screen.findByTestId('dashboard-status-bar');
+    expect(footer.contains(bar)).toBe(true);
+    expect(footer.hasAttribute('data-page-bar')).toBe(true);
+    const left = screen.getByTestId('app-footer-left');
+    for (const id of [
+      'input-required-trigger',
+      'inbox-next',
+      'shortcut-new-conversation',
+      'shortcut-all-shortcuts',
+    ])
+      expect(left.contains(screen.getByTestId(id)), id).toBe(true);
+    expect(
+      screen.getByTestId('app-footer-right').contains(screen.getByTestId('app-footer-context')),
+    ).toBe(true);
+    // One row: the page draws no second bar of its own.
+    expect(screen.getAllByRole('contentinfo')).toHaveLength(1);
   });
 });

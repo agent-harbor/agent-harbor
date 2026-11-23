@@ -40,7 +40,7 @@ describe('M0.6: RanCard Component Tests', () => {
       render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const successElement = commandDisplay.querySelector('.text-status-success');
+      const successElement = commandDisplay.querySelector('[data-stage-status="ok"]');
       expect(successElement).toBeTruthy();
       expect(successElement?.textContent).toBe('npm');
     });
@@ -72,7 +72,7 @@ describe('M0.6: RanCard Component Tests', () => {
       render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const successElement = commandDisplay.querySelector('.text-status-success');
+      const successElement = commandDisplay.querySelector('[data-stage-status="ok"]');
       expect(successElement).toBeTruthy();
       expect(successElement?.textContent).toBe('npm');
     });
@@ -81,7 +81,7 @@ describe('M0.6: RanCard Component Tests', () => {
       render(() => <RanCard command="npm test" exitCode={1} timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const errorElement = commandDisplay.querySelector('.text-status-error');
+      const errorElement = commandDisplay.querySelector('[data-stage-status="failed"]');
       expect(errorElement).toBeTruthy();
       expect(errorElement?.textContent).toBe('npm');
     });
@@ -115,7 +115,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const commandDisplay = screen.getByTestId('command-display');
       // All command names should be green (success)
-      const successElements = commandDisplay.querySelectorAll('.text-status-success');
+      const successElements = commandDisplay.querySelectorAll('[data-stage-status="ok"]');
       expect(successElements.length).toBeGreaterThanOrEqual(3);
     });
 
@@ -135,7 +135,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ));
 
       const commandDisplay = screen.getByTestId('command-display');
-      const successElements = commandDisplay.querySelectorAll('.text-status-success');
+      const successElements = commandDisplay.querySelectorAll('[data-stage-status="ok"]');
       expect(successElements.length).toBeGreaterThanOrEqual(2);
     });
 
@@ -150,7 +150,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ));
 
       const commandDisplay = screen.getByTestId('command-display');
-      const errorElement = commandDisplay.querySelector('.text-status-error');
+      const errorElement = commandDisplay.querySelector('[data-stage-status="failed"]');
       expect(errorElement).toBeTruthy();
       expect(errorElement?.textContent).toBe('false');
     });
@@ -172,12 +172,12 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const commandDisplay = screen.getByTestId('command-display');
       // The 'echo' command name should be muted (skipped)
-      const mutedElements = commandDisplay.querySelectorAll('.text-muted');
+      const mutedElements = commandDisplay.querySelectorAll('[data-stage-status="skipped"]');
       const hasSkippedCommand = Array.from(mutedElements).some(el => el.textContent === 'echo');
       expect(hasSkippedCommand).toBe(true);
     });
 
-    it('shows byte count above pipe symbols', () => {
+    it('shows the byte count after the pipe as an inlay hint', () => {
       const stages: PipelineStage[] = [
         { command: 'cat', exitCode: 0, outputBytes: 2048, skipped: false },
         { command: 'head', exitCode: 0, outputBytes: 100, skipped: false },
@@ -194,7 +194,39 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const commandDisplay = screen.getByTestId('command-display');
       // Byte count should appear in the command display
-      expect(commandDisplay.textContent).toContain('2.0KB');
+      // FST-B-33: `|`, then the count (2,048 bytes is exactly 2 KB), then the next command.
+      expect(commandDisplay.textContent).toContain('cat file.txt | 2 KB head');
+      const counter = commandDisplay.querySelector<HTMLButtonElement>(
+        'button[data-pipe-bytes="0"]',
+      )!;
+      expect(counter.textContent).toBe('2 KB');
+      expect(counter.title).toBe('2,048 bytes · ~512 tokens');
+      // No doubled pipes.
+      expect(commandDisplay.textContent!.match(/\|/g)).toHaveLength(1);
+    });
+
+    it('rounds the inlay count with `~` and opens the inspector on click', () => {
+      const stages: PipelineStage[] = [
+        { command: 'rg foo', exitCode: 0, outputBytes: 2150, skipped: false, outputLines: 31 },
+        { command: 'sort', exitCode: 0, outputBytes: 2150, skipped: false },
+      ];
+      render(() => (
+        <RanCard
+          command="rg foo | sort"
+          pipelineStages={stages}
+          exitCode={0}
+          timestamp="10:30:00"
+        />
+      ));
+      const commandDisplay = screen.getByTestId('command-display');
+      expect(commandDisplay.textContent).toContain('rg foo | ~2.1 KB sort');
+      const counter = commandDisplay.querySelector<HTMLButtonElement>(
+        'button[data-pipe-bytes="0"]',
+      )!;
+      expect(counter.title).toBe('2,150 bytes · ~538 tokens · 31 lines');
+      fireEvent.click(counter);
+      const modal = screen.getByTestId('output-inspection-modal');
+      expect(modal.textContent).toContain('2,150 bytes flowed through this pipe');
     });
 
     it('renders simple command without pipeline stages', () => {
@@ -297,7 +329,7 @@ more output`;
 
       const outputDisplay = screen.getByTestId('output-display');
       // Should show byte size and line count
-      expect(outputDisplay.textContent).toMatch(/\d+B/);
+      expect(outputDisplay.textContent).toMatch(/\d+ B/);
       expect(outputDisplay.textContent).toContain('1 lines');
     });
   });
@@ -360,7 +392,7 @@ more output`;
 
       const commandDisplay = screen.getByTestId('command-display');
       // Command name should be colored by exit status (green for success)
-      const successElement = commandDisplay.querySelector('.text-status-success');
+      const successElement = commandDisplay.querySelector('[data-stage-status="ok"]');
       expect(successElement).toBeTruthy();
       expect(successElement?.textContent).toBe('npm');
     });
@@ -369,7 +401,7 @@ more output`;
       render(() => <RanCard command="ls -la" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const yellowElement = commandDisplay.querySelector('.text-yellow-400');
+      const yellowElement = commandDisplay.querySelector('.text-cmd-flag');
       expect(yellowElement).toBeTruthy();
       expect(yellowElement?.textContent).toBe('-la');
     });
@@ -378,7 +410,7 @@ more output`;
       render(() => <RanCard command="cat /etc/hosts" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const blueElement = commandDisplay.querySelector('.text-blue-400');
+      const blueElement = commandDisplay.querySelector('.text-cmd-path');
       expect(blueElement).toBeTruthy();
       expect(blueElement?.textContent).toBe('/etc/hosts');
     });
@@ -387,7 +419,7 @@ more output`;
       render(() => <RanCard command='echo "hello world"' timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const greenElement = commandDisplay.querySelector('.text-green-400');
+      const greenElement = commandDisplay.querySelector('.text-cmd-string');
       expect(greenElement).toBeTruthy();
       expect(greenElement?.textContent).toContain('hello world');
     });

@@ -1,0 +1,1582 @@
+{
+  "note": "PMON-M4 field check, 2026-11-21: the promotion-monitor panel's web-frame rows (two reads, before and after promotion-status --json) and their comparison with promotion-status. Produced by the real plugin host (serve.ts) with the host's gh token handed to the monitor's worker; see milestones/2026-11-04-Promotion-Monitor.milestones.org PMON-M4.",
+  "reads": {
+    "plugin-a": {
+      "startedAt": "2026-11-21T18:45:18.389Z",
+      "frameAt": "2026-11-21T18:45:59.396Z",
+      "refreshedAt": "2026-11-21T18:45:59.361Z",
+      "rows": {
+        "metacraft-labs/codetracer-js-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 20,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 25,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-move-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-11"
+          ],
+          "pr": {
+            "number": 19,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-native-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 1727,
+          "devAhead": 2,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 64,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-e2e": {
+          "phase": "pr-red",
+          "agentsAhead": 74,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": {
+            "number": 10,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-jaeger": {
+          "phase": "pr-red",
+          "agentsAhead": 18,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-17"
+          ],
+          "pr": {
+            "number": 8,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ruby-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 10,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 146,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-shell-recorders": {
+          "phase": "pr-red",
+          "agentsAhead": 13,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-11"
+          ],
+          "pr": {
+            "number": 19,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-solana-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 16,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 18,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-trace-format-nim": {
+          "phase": "pr-red",
+          "agentsAhead": 168,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 22,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-visual-replay": {
+          "phase": "pr-red",
+          "agentsAhead": 32,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": {
+            "number": 11,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-vscode-extension": {
+          "phase": "pr-red",
+          "agentsAhead": 40,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 56,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/isonim-tui": {
+          "phase": "pr-red",
+          "agentsAhead": 35,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-08"
+          ],
+          "pr": {
+            "number": 12,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-evm-recorder": {
+          "phase": "step5-owed",
+          "agentsAhead": 4,
+          "devAhead": 1,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-example-recordings": {
+          "phase": "step5-owed",
+          "agentsAhead": 5,
+          "devAhead": 92,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-codetracer-toolchains": {
+          "phase": "step5-owed",
+          "agentsAhead": 1,
+          "devAhead": 3,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-python-recorder": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-wasm-instrumenter": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 12,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-07"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-wasm-recorder": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 298,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-examples": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 14,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-09"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-platform": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 132,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-07"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nixos-modules": {
+          "phase": "pr-pending",
+          "agentsAhead": 6,
+          "devAhead": 36,
+          "branches": [
+            "agents-to-dev-2026-11-21"
+          ],
+          "pr": {
+            "number": 837,
+            "state": "OPEN",
+            "checks": "running"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-ElevenLabs": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/TermAssert": {
+          "phase": "to-promote",
+          "agentsAhead": 17,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/TermAssertClient": {
+          "phase": "to-promote",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/aztec-avm-runtime": {
+          "phase": "to-promote",
+          "agentsAhead": 17,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-agent-evals": {
+          "phase": "to-promote",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-browser-extension": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-cairo-recorder": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-cardano-recorder": {
+          "phase": "to-promote",
+          "agentsAhead": 7,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ci": {
+          "phase": "to-promote",
+          "agentsAhead": 14,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-design-system": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-image-diff": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-native-backend": {
+          "phase": "to-promote",
+          "agentsAhead": 20,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-private-recordings": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-snapshot-codecs": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-trace-format": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/ctfs-poc": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/io-mon": {
+          "phase": "to-promote",
+          "agentsAhead": 63,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-android": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-docs": {
+          "phase": "to-promote",
+          "agentsAhead": 5,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-freya": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-gpui": {
+          "phase": "to-promote",
+          "agentsAhead": 9,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-tui-serve": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/metacraft-github-actions": {
+          "phase": "to-promote",
+          "agentsAhead": 9,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/ngx-isonim": {
+          "phase": "to-promote",
+          "agentsAhead": 7,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-acp": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-everywhere": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-shm-queue": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-blockchain-development": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/reprobuild-test-adapters": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/runquota": {
+          "phase": "to-promote",
+          "agentsAhead": 79,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/vm-harness": {
+          "phase": "to-promote",
+          "agentsAhead": 13,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Did": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-HeyGen": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-MuseTalk": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-SadTalker": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Synthesia": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Tavus": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Wav2Lip": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-beam-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-circom-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-flow-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-fuel-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-leo-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-marketing": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-miden-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-cli": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-grafana": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-php-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-polkavm-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ton-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/grip-lang": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/grip-lang-pre-bootstrap": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-cocoa": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-render-serve": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-agent-harbor": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-libvterm": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-nim-development": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/term-assert-cmd": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/tracing-formats-benchmarks": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "vivafolio/vivafolio-manifests": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        }
+      }
+    },
+    "plugin-b": {
+      "startedAt": "2026-11-21T18:48:13.998Z",
+      "frameAt": "2026-11-21T18:48:46.163Z",
+      "refreshedAt": "2026-11-21T18:48:46.133Z",
+      "rows": {
+        "metacraft-labs/codetracer-js-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 20,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 25,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-move-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-11"
+          ],
+          "pr": {
+            "number": 19,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-native-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 1727,
+          "devAhead": 2,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 64,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-e2e": {
+          "phase": "pr-red",
+          "agentsAhead": 74,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": {
+            "number": 10,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-jaeger": {
+          "phase": "pr-red",
+          "agentsAhead": 18,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-17"
+          ],
+          "pr": {
+            "number": 8,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ruby-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 10,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 146,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-shell-recorders": {
+          "phase": "pr-red",
+          "agentsAhead": 13,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-11"
+          ],
+          "pr": {
+            "number": 19,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-solana-recorder": {
+          "phase": "pr-red",
+          "agentsAhead": 16,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": {
+            "number": 18,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-trace-format-nim": {
+          "phase": "pr-red",
+          "agentsAhead": 168,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 22,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-visual-replay": {
+          "phase": "pr-red",
+          "agentsAhead": 32,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": {
+            "number": 11,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-vscode-extension": {
+          "phase": "pr-red",
+          "agentsAhead": 40,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-04"
+          ],
+          "pr": {
+            "number": 56,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/isonim-tui": {
+          "phase": "pr-red",
+          "agentsAhead": 35,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-08"
+          ],
+          "pr": {
+            "number": 12,
+            "state": "OPEN",
+            "checks": "failing"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-evm-recorder": {
+          "phase": "step5-owed",
+          "agentsAhead": 4,
+          "devAhead": 1,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-example-recordings": {
+          "phase": "step5-owed",
+          "agentsAhead": 5,
+          "devAhead": 92,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-codetracer-toolchains": {
+          "phase": "step5-owed",
+          "agentsAhead": 1,
+          "devAhead": 3,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-python-recorder": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-wasm-instrumenter": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 12,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-07"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-wasm-recorder": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-12"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 298,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-06"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-examples": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 14,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-09"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-platform": {
+          "phase": "stale-stabilising",
+          "agentsAhead": 132,
+          "devAhead": 0,
+          "branches": [
+            "agents-to-dev-2026-11-07"
+          ],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nixos-modules": {
+          "phase": "pr-pending",
+          "agentsAhead": 6,
+          "devAhead": 36,
+          "branches": [
+            "agents-to-dev-2026-11-21"
+          ],
+          "pr": {
+            "number": 837,
+            "state": "OPEN",
+            "checks": "running"
+          },
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-ElevenLabs": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/TermAssert": {
+          "phase": "to-promote",
+          "agentsAhead": 17,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/TermAssertClient": {
+          "phase": "to-promote",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/aztec-avm-runtime": {
+          "phase": "to-promote",
+          "agentsAhead": 17,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-agent-evals": {
+          "phase": "to-promote",
+          "agentsAhead": 3,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-browser-extension": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-cairo-recorder": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-cardano-recorder": {
+          "phase": "to-promote",
+          "agentsAhead": 7,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ci": {
+          "phase": "to-promote",
+          "agentsAhead": 14,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-design-system": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-image-diff": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-native-backend": {
+          "phase": "to-promote",
+          "agentsAhead": 20,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-private-recordings": {
+          "phase": "to-promote",
+          "agentsAhead": 4,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-snapshot-codecs": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-trace-format": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/ctfs-poc": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/io-mon": {
+          "phase": "to-promote",
+          "agentsAhead": 63,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-android": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-docs": {
+          "phase": "to-promote",
+          "agentsAhead": 5,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-freya": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-gpui": {
+          "phase": "to-promote",
+          "agentsAhead": 9,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-tui-serve": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/metacraft-github-actions": {
+          "phase": "to-promote",
+          "agentsAhead": 9,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/ngx-isonim": {
+          "phase": "to-promote",
+          "agentsAhead": 7,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-acp": {
+          "phase": "to-promote",
+          "agentsAhead": 1,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-everywhere": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-shm-queue": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-blockchain-development": {
+          "phase": "to-promote",
+          "agentsAhead": 6,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/reprobuild-test-adapters": {
+          "phase": "to-promote",
+          "agentsAhead": 2,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/runquota": {
+          "phase": "to-promote",
+          "agentsAhead": 79,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/vm-harness": {
+          "phase": "to-promote",
+          "agentsAhead": 13,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Did": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-HeyGen": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-MuseTalk": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-SadTalker": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Synthesia": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Tavus": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/GuiAssert-Wav2Lip": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-beam-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-circom-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-flow-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-fuel-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-leo-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-marketing": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-miden-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-cli": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-observability-grafana": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-php-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-polkavm-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/codetracer-ton-recorder": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/grip-lang": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/grip-lang-pre-bootstrap": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-cocoa": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/isonim-render-serve": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-agent-harbor": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nim-libvterm": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/nix-nim-development": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/term-assert-cmd": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "metacraft-labs/tracing-formats-benchmarks": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        },
+        "vivafolio/vivafolio-manifests": {
+          "phase": "in-sync",
+          "agentsAhead": 0,
+          "devAhead": 0,
+          "branches": [],
+          "pr": null,
+          "session": "—"
+        }
+      }
+    },
+    "promotion-status": {
+      "startedAt": "2026-11-21T18:46:00Z",
+      "endedAt": "2026-11-21T18:48:13Z",
+      "file": "promotion-status.json"
+    }
+  },
+  "comparison": {
+    "plugin-a": {
+      "plugin_rows": 83,
+      "ps_rows": 83,
+      "plugin_phases": {
+        "in-sync": 30,
+        "pr-pending": 1,
+        "pr-red": 12,
+        "stale-stabilising": 6,
+        "step5-owed": 3,
+        "to-promote": 31
+      },
+      "ps_phases": {
+        "in-sync": 30,
+        "pr-pending": 1,
+        "pr-red": 12,
+        "stale-stabilising": 6,
+        "step5-owed": 3,
+        "to-promote": 31
+      },
+      "plugin_sessions": {
+        "—": 83
+      },
+      "diffs": []
+    },
+    "plugin-b": {
+      "plugin_rows": 83,
+      "ps_rows": 83,
+      "plugin_phases": {
+        "in-sync": 30,
+        "pr-pending": 1,
+        "pr-red": 12,
+        "stale-stabilising": 6,
+        "step5-owed": 3,
+        "to-promote": 31
+      },
+      "ps_phases": {
+        "in-sync": 30,
+        "pr-pending": 1,
+        "pr-red": 12,
+        "stale-stabilising": 6,
+        "step5-owed": 3,
+        "to-promote": 31
+      },
+      "plugin_sessions": {
+        "—": 83
+      },
+      "diffs": []
+    }
+  }
+}

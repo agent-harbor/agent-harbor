@@ -465,8 +465,7 @@ impl RemoteHost {
         let mut prefix = format!(
             "HOME={home} AH_HOME={ah_home} XDG_STATE_HOME={state} XDG_RUNTIME_DIR={runtime} \
              AH_DAEMON_PID_FILE={pid} AH_DAEMON_CONTROL_SOCK={sock} AH_DAEMON_DB_PATH={db} \
-             AH_REST_PORT=0 AH_PREWARM_ENABLED=false AH_BIN={shim} AH_INVOCATION_LOG={log} \
-             AH_INSECURE_TLS=1",
+             AH_REST_PORT=0 AH_PREWARM_ENABLED=false AH_BIN={shim} AH_INVOCATION_LOG={log}",
             home = self.home,
             ah_home = self.ah_home,
             state = self.state,

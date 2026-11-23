@@ -60,7 +60,11 @@
 #   FAKE_UNAME_S, FAKE_UNAME_M  what `uname -s` and `uname -m` say (default:
 #                   Linux and x86_64, whatever the machine running the tests is);
 #   FAKE_INSTALLS   space-separated commands a package install creates
-#                   (default: "ah oq agentharborfs-fuse");
+#                   (default: "ah oq agentharborfs-fuse agent-harbor-gui");
+#                   agent-harbor-gui is the Electron app's launcher, created
+#                   under $AH_ACTIVATED_ROOT/opt/agent-harbor/electron/ (the
+#                   installer's test override of /var/lib/agent-harbor/current,
+#                   which ish_run points at ${work}/activated), not on PATH;
 #   FAKE_REAL_BASH  the bash `apk add bash` links into the fake PATH;
 #   FAKE_READS_STDIN  non-empty: the installed commands read all of their stdin
 #                   (as a program that prompts might), to show the installer
@@ -108,7 +112,12 @@ not_found() {
   return 1
 }
 create_installed() {
-  for c in ${FAKE_INSTALLS-ah oq agentharborfs-fuse}; do
+  for c in ${FAKE_INSTALLS-ah oq agentharborfs-fuse agent-harbor-gui}; do
+    if [ "$c" = agent-harbor-gui ]; then
+      mkdir -p "${AH_ACTIVATED_ROOT:?}/opt/agent-harbor/electron"
+      : >"${AH_ACTIVATED_ROOT}/opt/agent-harbor/electron/agent-harbor-gui"
+      continue
+    fi
     printf '#!/bin/sh\nprintf "RUN %%s %%s\\n" "%s" "$*" >>"${FAKE_LOG:?}"\n[ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null\ncase " ${FAKE_BROKEN:-} " in *" %s "*) exit 1 ;; esac\nprintf "%s 0.0.0-fake\\n"\n' "$c" "$c" "$c" >"${bin}/${c}"
     chmod +x "${bin}/${c}"
   done
@@ -266,13 +275,13 @@ ish_run() {
   case "$how" in
   stdin:*)
     out="$(env -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
-      FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" "${ISH_ENV[@]}" \
+      FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" AH_ACTIVATED_ROOT="${work}/activated" "${ISH_ENV[@]}" \
       "${sh_cmd[@]}" -s -- "$@" <"$script" 2>&1)"
     rc=$?
     ;;
   file:*)
     out="$(env -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
-      FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" "${ISH_ENV[@]}" \
+      FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" AH_ACTIVATED_ROOT="${work}/activated" "${ISH_ENV[@]}" \
       "${sh_cmd[@]}" "$script" "$@" </dev/null 2>&1)"
     rc=$?
     ;;
@@ -296,7 +305,7 @@ ish_run_tty() {
   : >"${work}/fake.log"
   python3 -I "${root}/tests/lib/install-script-tty.py" "$answers" 120 -- \
     "$(command -v env)" -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
-    FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" "${ISH_ENV[@]}" \
+    FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" AH_ACTIVATED_ROOT="${work}/activated" "${ISH_ENV[@]}" \
     "$(command -v "$shell")" "$script" "$@" >"${work}/tty.out" 2>&1 </dev/null
   rc=$?
   # The terminal ends its lines with CR LF.

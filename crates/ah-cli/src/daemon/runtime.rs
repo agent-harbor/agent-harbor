@@ -3370,6 +3370,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
     // it has no backend. Built once; each connection gets a handle.
     let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
+    // M11 (AUL-AREQ2): the user's registry of TUI dashboards, in memory and
+    // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
+    // § "The primary dashboard", decision L6).
+    let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -3384,6 +3388,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
+                let dashboards = dashboards_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter, browser_session_minter) =
                     match credential_minters.clone() {
                         Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
@@ -3395,7 +3400,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
-                        .with_queue_writer(Some(queue_writer));
+                        .with_queue_writer(Some(queue_writer))
+                        .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -3918,9 +3924,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // retry loop runs a pass only while one is unsettled, backing off, and is
     // aborted with the daemon. Only a daemon that started with a declaration
     // runs it; one added later applies at the next start or `ah` poke.
+    // A declared vault join (§3.2.2) runs on the same loop, on its own
+    // schedule (every 30 s while its request waits for an approval).
     let fleet_declared_retry = fleet_context
         .clone()
-        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
@@ -3999,6 +4007,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     {
         idle_holds.push(crate::daemon::idle::idle_hold(|| async {
             Some("a declared fleet enrollment")
+        }));
+    }
+    // A declared vault join (Self-Hosted-Fleet.md §3.2.2) holds it up until
+    // this host is a device of its vault: the daemon is what checks for the
+    // approval, and nothing restarts a daemon that idled out.
+    if let Some(declared) = fleet_context
+        .as_ref()
+        .filter(|ctx| ctx.declared.vault_join.is_some())
+        .map(|ctx| ctx.declared.clone())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let unsettled = declared.vault_join_unsettled();
+            async move { unsettled.then_some("a declared vault join waiting to complete") }
         }));
     }
     let idle_activity = activity.clone();
