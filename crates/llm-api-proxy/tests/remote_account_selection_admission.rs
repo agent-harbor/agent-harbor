@@ -141,6 +141,7 @@ impl Fleet {
             policy: None,
             default_account: None,
             session_affinity,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             exclude: &[],
@@ -332,19 +333,19 @@ fn check_cap_semantics() {
         fleet.local(&weights, &admission, 1).admissions,
         [unavailable]
     );
-    // Two live sessions: the shipped cap, although 25 is configured. The
-    // proxy's load fallback (step 5, not gated) keeps it; the local site
-    // places nothing; nobody waits.
+    // Two live sessions: the shipped cap, although 25 is configured. Since
+    // EWS9 the proxy's load fallback keeps that cap too (the fail-safe holds
+    // at every binding path), so the scheduled opening waits on the cap; the
+    // library's scored selection places nothing.
     for live in [2, 3, 24] {
         let fleet = stale(live);
         let proxy = fleet.proxy(&weights, &admission, None);
-        assert_eq!(names(&proxy.ranked), ["u"]);
+        assert!(proxy.ranked.is_empty(), "{live} live: {:?}", proxy.ranked);
         assert_eq!(
-            proxy.ranked[0].reason,
-            SelectionReason::LoadFallback,
+            proxy.deferred.map(|wait| wait.cause),
+            Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE),
             "{live} live"
         );
-        assert!(proxy.deferred.is_none());
         let local = fleet.local(&weights, &admission, 1);
         assert!(
             local.assignments.is_empty() && local.deferred.is_none(),
@@ -390,8 +391,8 @@ fn check_cap_semantics() {
 /// denial of the at-cap account counts: no fallback ever chooses it, a
 /// scheduled opening waits at both sites with the same wait, and an
 /// interactive one reaches it only by the override. An account that is only
-/// at its cap keeps the shipped fallbacks (the proxy's load fallback; the
-/// local site places nothing and does not wait).
+/// at its cap is not bound by a fallback either (EWS9, the fail-safe cap at
+/// every binding path): a scheduled opening waits on the cap.
 fn check_a_denied_account_at_its_cap_is_never_a_fallback() {
     let full = Spec {
         name: "full",
@@ -437,9 +438,9 @@ fn check_a_denied_account_at_its_cap_is_never_a_fallback() {
     let interactive = site_inputs(LaunchClass::Interactive);
     let proxy = fleet.proxy(&weights, &interactive, None);
     no_fallback_onto_full(&proxy);
-    assert_eq!(names(&proxy.ranked), ["full", "capped"]);
+    // `capped` is at its bound: since EWS9 no fallback binds it.
+    assert_eq!(names(&proxy.ranked), ["full"]);
     assert_eq!(proxy.ranked[0].reason, SelectionReason::FiveHourOverride);
-    assert_eq!(proxy.ranked[1].reason, SelectionReason::LoadFallback);
     let local = fleet.local(&weights, &interactive, 1);
     assert_eq!(local.assignments[0].account_name, "full");
     assert_eq!(
@@ -477,8 +478,7 @@ fn check_a_denied_account_at_its_cap_is_never_a_fallback() {
     for class in [LaunchClass::Interactive, LaunchClass::Scheduled] {
         let proxy = with_free.proxy(&weights, &site_inputs(class), None);
         no_fallback_onto_full(&proxy);
-        assert_eq!(names(&proxy.ranked), ["free", "capped"], "{class:?}");
-        assert_eq!(proxy.ranked[1].reason, SelectionReason::LoadFallback);
+        assert_eq!(names(&proxy.ranked), ["free"], "{class:?}");
         let local = with_free.local(&weights, &site_inputs(class), 1);
         assert_eq!(local.assignments[0].account_name, "free");
         assert_eq!(
@@ -494,10 +494,14 @@ fn check_a_denied_account_at_its_cap_is_never_a_fallback() {
         weekly_reset_hours: 5 * 24,
         live: 3,
     }]);
+    // Only at its cap: since EWS9 the scheduled opening waits on the cap
+    // rather than falling back above it.
     let proxy = only_capped.proxy(&weights, &scheduled, None);
-    assert_eq!(names(&proxy.ranked), ["capped"]);
-    assert_eq!(proxy.ranked[0].reason, SelectionReason::LoadFallback);
-    assert!(proxy.deferred.is_none());
+    assert!(proxy.ranked.is_empty(), "{:?}", proxy.ranked);
+    assert_eq!(
+        proxy.deferred.map(|wait| wait.cause),
+        Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE)
+    );
     let local = only_capped.local(&weights, &scheduled, 1);
     assert!(local.assignments.is_empty() && local.deferred.is_none() && local.denied.is_empty());
 }
@@ -701,8 +705,24 @@ fn check_ungated_bindings_join_the_live_set() {
             live: 0,
         },
     ]);
+    // The affinity of a session still live on `overdue` continues it: it
+    // leads with its reason, ungated. (An affinity of a session no longer
+    // live is a new binding and is not honoured on a denied account since
+    // EWS9: `test_failsafe_cap_holds_at_the_session_affinity`.)
     let admission = site_inputs(LaunchClass::Scheduled);
-    let proxy = fleet.proxy(&weights, &admission, Some("overdue"));
+    let (rotation, limited, snapshots) = (
+        RotationState::default(),
+        HashSet::new(),
+        fleet.book.snapshots(),
+    );
+    let proxy = candidate_order_admitted(
+        &OrderInputs {
+            session_affinity_live: true,
+            ..fleet.inputs(&weights, &rotation, &limited, &snapshots, Some("overdue"))
+        },
+        &admission,
+    )
+    .expect("order");
     assert_eq!(names(&proxy.ranked), ["overdue", "fresh"]);
     assert_eq!(proxy.ranked[0].reason, SelectionReason::SessionAffinity);
     assert_eq!(proxy.ranked[0].admission, None, "not gated");
@@ -994,16 +1014,15 @@ fn check_no_binding_window_takes_the_configured_cap() {
     }
 
     // At the configured cap: no candidate of step 4 at either site, and no
-    // denial (the proxy's load fallback keeps it; the local site places
-    // nothing and does not wait).
+    // denial. Since EWS9 the proxy's load fallback keeps the cap too, so the
+    // scheduled opening waits on it; the library places nothing.
     let fleet = make_fleet(FLEET_CAP, 2);
     let proxy = fleet.proxy(&weights, &scheduled, None);
-    assert!(
-        proxy.ranked.iter().all(|r| r.reason == SelectionReason::LoadFallback),
-        "{:?}",
-        proxy.ranked
+    assert!(proxy.ranked.is_empty(), "{:?}", proxy.ranked);
+    assert_eq!(
+        proxy.deferred.map(|wait| wait.cause),
+        Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE)
     );
-    assert!(proxy.deferred.is_none());
     let local = fleet.local(&weights, &scheduled, 1);
     assert!(local.assignments.is_empty() && local.deferred.is_none() && local.denied.is_empty());
 
@@ -1048,11 +1067,8 @@ fn check_no_binding_window_takes_the_configured_cap() {
     );
     let fleet = unread(2);
     let proxy = fleet.proxy(&weights, &scheduled, None);
-    assert!(
-        proxy.ranked.iter().all(|r| r.reason == SelectionReason::LoadFallback),
-        "{:?}",
-        proxy.ranked
-    );
+    assert!(proxy.ranked.is_empty(), "{:?}", proxy.ranked);
+    assert!(proxy.deferred.is_some());
     assert!(fleet.local(&weights, &scheduled, 1).assignments.is_empty());
 }
 
@@ -1079,4 +1095,420 @@ async fn test_admission_filters_before_the_boost_at_both_sites() {
 #[test]
 fn test_no_binding_window_takes_the_configured_cap_at_both_sites() {
     check_no_binding_window_takes_the_configured_cap();
+}
+
+// ---------------------------------------------------------------------------
+// The fail-safe cap at every binding path of the proxy host (EWS9 Notes
+// 2026-11-17, the manager's direction;
+// `issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org`;
+// `specs/Credentials-Management.md` § Five-hour admission, "Every binding
+// path"; `specs/Remote-LLM-Proxy-Account-Selection.md` steps 2, 3 and 5;
+// SEL-T-136, MUT-120). No account takes a new binding above its concurrency
+// bound except by the reasoned interactive override (`cap_override`), and no
+// hint binds an account the gate refused; the session's own continuing
+// affinity is no new binding. One test per path, so the mutation that removes
+// the check at one path turns exactly that test red.
+// ---------------------------------------------------------------------------
+
+/// The cap of these tests: 3, so a fixture reaches it with a few sessions.
+const SMALL_CAP: u32 = 3;
+
+fn small_cap_weights() -> PolicyWeights {
+    PolicyWeights {
+        max_concurrent_per_account: SMALL_CAP,
+        ..fleet_weights(PolicyWeights::default().w_overdue)
+    }
+}
+
+/// `capped`: an unspent 5-hour window that resets in 30 minutes, so the gate
+/// admits it, and [`SMALL_CAP`] live sessions: at its bound and not refused.
+fn capped() -> Spec {
+    Spec {
+        name: "capped",
+        five_used: 0,
+        five_reset_secs: 30 * 60,
+        weekly_reset_hours: 5 * 24,
+        live: SMALL_CAP,
+    }
+}
+
+/// `free`: unspent, no load.
+fn free() -> Spec {
+    Spec {
+        name: "free",
+        five_used: 0,
+        five_reset_secs: 4 * HOUR,
+        weekly_reset_hours: 6 * 24,
+        live: 0,
+    }
+}
+
+/// `refused`: 95 % of its 5-hour window spent with 4 hours left and one live
+/// session: the gate refuses it.
+fn refused() -> Spec {
+    Spec {
+        name: "refused",
+        five_used: 95,
+        five_reset_secs: 4 * HOUR,
+        weekly_reset_hours: 1,
+        live: 1,
+    }
+}
+
+/// The hints and the held set of one opening.
+#[derive(Clone, Copy, Default)]
+struct Opening<'a> {
+    session_affinity: Option<&'a str>,
+    session_affinity_live: bool,
+    native_session_affinity: Option<&'a str>,
+    associated_account: Option<&'a str>,
+    limited: &'a [&'a str],
+}
+
+/// The proxy host's admitted order for `opening`.
+fn open(fleet: &Fleet, class: LaunchClass, opening: Opening<'_>) -> AdmittedOrder {
+    let weights = small_cap_weights();
+    let (rotation, snapshots) = (RotationState::default(), fleet.book.snapshots());
+    let limited: HashSet<String> = opening.limited.iter().map(|name| name.to_string()).collect();
+    let inputs = OrderInputs {
+        session_affinity: opening.session_affinity,
+        session_affinity_live: opening.session_affinity_live,
+        native_session_affinity: opening.native_session_affinity,
+        associated_account: opening.associated_account,
+        ..fleet.inputs(&weights, &rotation, &limited, &snapshots, None)
+    };
+    candidate_order_admitted(&inputs, &site_inputs(class)).expect("order")
+}
+
+/// No entry of `order` puts a new session on `name` except the reasoned
+/// override.
+fn never_bound_except_by_the_override(order: &AdmittedOrder, name: &str, path: &str) {
+    assert!(
+        order.ranked.iter().all(|ranked| ranked.name != name
+            || matches!(
+                ranked.reason,
+                SelectionReason::CapOverride
+                    | SelectionReason::FiveHourOverride
+                    | SelectionReason::WeeklyOverride
+            )),
+        "the {path} bound a new session on {name} above its bound or past its refusal: {:?}",
+        order.ranked
+    );
+}
+
+/// The scored selection (step 4) never places an account at its bound: a
+/// scheduled opening with only `capped` waits on the cap, and an interactive
+/// one goes above it only with `cap_override` and its warning, logged at
+/// WARN; both sites decide alike through the library.
+#[test]
+fn test_failsafe_cap_holds_at_the_scored_selection() {
+    let fleet = Fleet::record(&[capped()]);
+    let (scheduled, logged) =
+        warnings_while(|| open(&fleet, LaunchClass::Scheduled, Opening::default()));
+    never_bound_except_by_the_override(&scheduled, "capped", "scored selection");
+    assert!(scheduled.ranked.is_empty(), "{:?}", scheduled.ranked);
+    let wait = scheduled.deferred.clone().expect("a scheduled opening waits on the cap");
+    assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
+    assert_eq!(wait.account_name, "capped");
+    assert_eq!(
+        wait.retry_after_ms,
+        ah_credentials::CONCURRENCY_CAP_RETRY_MS
+    );
+    assert!(logged.is_empty(), "a wait is no override: {logged}");
+
+    let (interactive, logged) =
+        warnings_while(|| open(&fleet, LaunchClass::Interactive, Opening::default()));
+    let first = interactive.ranked.first().expect("an interactive opening is never refused");
+    assert_eq!(first.name, "capped");
+    assert_eq!(first.reason, SelectionReason::CapOverride, "{first:?}");
+    assert_eq!(first.reason.as_str(), "cap_override");
+    let overridden = first.admission.expect("the override's outcome");
+    assert_eq!(
+        overridden,
+        SlotAdmission::CapOverridden {
+            live_sessions: SMALL_CAP,
+            bound: SMALL_CAP,
+            window: GatingWindow::FiveHour,
+        }
+    );
+    let line = logged
+        .lines()
+        .find(|line| line.contains("overriding"))
+        .unwrap_or_else(|| panic!("the cap override was not logged at WARN: {logged:?}"));
+    assert!(
+        line.contains("WARN") && line.contains("cap_override"),
+        "{line}"
+    );
+    assert!(
+        line.contains(&overridden.warning().expect("a warning")),
+        "{line}"
+    );
+    assert_eq!(interactive.ranked.len(), 1, "{:?}", interactive.ranked);
+
+    // The local site: the library places nothing at the bound, and its
+    // no-bound-left outcome is the proxy's.
+    let weights = small_cap_weights();
+    let candidates =
+        candidates_with_live_counts(&fleet.accounts, &fleet.live, &fleet.book.snapshots());
+    for (class, proxy) in [
+        (LaunchClass::Scheduled, &scheduled),
+        (LaunchClass::Interactive, &interactive),
+    ] {
+        let local = fleet.local(&weights, &site_inputs(class), 1);
+        assert!(
+            local.assignments.is_empty() && local.deferred.is_none(),
+            "{local:?}"
+        );
+        match ah_credentials::bound_exhausted_outcome(
+            &candidates,
+            &[false],
+            &[1],
+            &weights,
+            &site_inputs(class),
+            now(),
+        ) {
+            Some(ah_credentials::BoundExhausted::Wait(local_wait)) => {
+                assert_eq!(Some(local_wait), proxy.deferred, "site parity of the wait");
+            }
+            Some(ah_credentials::BoundExhausted::Override { index, admission }) => {
+                assert_eq!(candidates[index].account.name, proxy.ranked[0].name);
+                assert_eq!(Some(admission), proxy.ranked[0].admission, "site parity");
+            }
+            None => panic!("no outcome for {class:?}"),
+        }
+    }
+}
+
+/// The step-5 load fallback never binds an account at its bound: with
+/// `capped` at its bound and `resting` backed off (no candidate of the scored
+/// selection) but below its bound, the fallback binds `resting` and never
+/// `capped`. A held (limited) account is no way around the cap: with `capped`
+/// at its bound and `spare` held, a scheduled opening waits on the cap rather
+/// than starting on `spare`; with `spare` alone it is the last resort. An
+/// account at the shipped cap of 2 because its reading is stale is not a
+/// fallback either: a scheduled opening waits.
+#[test]
+fn test_failsafe_cap_holds_at_the_load_fallback() {
+    let mut fleet = Fleet::record(&[
+        capped(),
+        Spec {
+            name: "resting",
+            ..free()
+        },
+    ]);
+    fleet.accounts[1].telemetry.next_verify_after = Some(now() + chrono::Duration::hours(1));
+    for class in [LaunchClass::Scheduled, LaunchClass::Interactive] {
+        let order = open(&fleet, class, Opening::default());
+        never_bound_except_by_the_override(&order, "capped", "load fallback");
+        assert_eq!(names(&order.ranked), ["resting"], "{class:?}");
+        assert_eq!(order.ranked[0].reason, SelectionReason::LoadFallback);
+    }
+
+    let held = Fleet::record(&[
+        capped(),
+        Spec {
+            name: "spare",
+            ..free()
+        },
+    ]);
+    let order = open(
+        &held,
+        LaunchClass::Scheduled,
+        Opening {
+            limited: &["spare"],
+            ..Opening::default()
+        },
+    );
+    never_bound_except_by_the_override(&order, "capped", "load fallback");
+    assert!(order.ranked.is_empty(), "{:?}", order.ranked);
+    assert_eq!(
+        order.deferred.map(|wait| wait.cause),
+        Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE)
+    );
+    let alone = Fleet::record(&[Spec {
+        name: "spare",
+        ..free()
+    }]);
+    let order = open(
+        &alone,
+        LaunchClass::Scheduled,
+        Opening {
+            limited: &["spare"],
+            ..Opening::default()
+        },
+    );
+    assert_eq!(names(&order.ranked), ["spare"]);
+    assert_eq!(order.ranked[0].reason, SelectionReason::LoadFallback);
+
+    let stale = Fleet::record_at(
+        &[Spec {
+            name: "stale",
+            live: 2,
+            ..free()
+        }],
+        NOW_SECS - 20 * 60,
+    );
+    let order = open(&stale, LaunchClass::Scheduled, Opening::default());
+    never_bound_except_by_the_override(&order, "stale", "load fallback");
+    assert_eq!(
+        order.deferred.map(|wait| wait.cause),
+        Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE)
+    );
+}
+
+/// The proxy's affinity record (step 2) puts no NEW session on an account at
+/// its bound or one the gate refused: the opening spills to the scored
+/// selection. A reopening of the AH session whose capture session is still
+/// live there continues that session and keeps its account.
+#[test]
+fn test_failsafe_cap_holds_at_the_session_affinity() {
+    let fleet = Fleet::record(&[capped(), refused(), free()]);
+    for target in ["capped", "refused"] {
+        let order = open(
+            &fleet,
+            LaunchClass::Scheduled,
+            Opening {
+                session_affinity: Some(target),
+                ..Opening::default()
+            },
+        );
+        never_bound_except_by_the_override(&order, target, "session affinity");
+        assert_eq!(order.ranked[0].name, "free", "{:?}", order.ranked);
+        assert_eq!(order.ranked[0].reason, SelectionReason::Policy);
+
+        let continuing = open(
+            &fleet,
+            LaunchClass::Scheduled,
+            Opening {
+                session_affinity: Some(target),
+                session_affinity_live: true,
+                ..Opening::default()
+            },
+        );
+        assert_eq!(continuing.ranked[0].name, target);
+        assert_eq!(
+            continuing.ranked[0].reason,
+            SelectionReason::SessionAffinity
+        );
+    }
+}
+
+/// The conversation record (step 2, `continues_native_session`) is a new
+/// session on its account: never above its bound, never on a refused account.
+#[test]
+fn test_failsafe_cap_holds_at_the_native_session_affinity() {
+    let fleet = Fleet::record(&[capped(), refused(), free()]);
+    for target in ["capped", "refused"] {
+        let order = open(
+            &fleet,
+            LaunchClass::Scheduled,
+            Opening {
+                native_session_affinity: Some(target),
+                // Only the AH session's own affinity is ever continuing.
+                session_affinity_live: true,
+                ..Opening::default()
+            },
+        );
+        never_bound_except_by_the_override(&order, target, "native session affinity");
+        assert_eq!(order.ranked[0].name, "free", "{:?}", order.ranked);
+    }
+}
+
+/// The device's `associated_account` hint (step 3) is a new session on its
+/// account: never above its bound, never on a refused account.
+#[test]
+fn test_failsafe_cap_holds_at_the_associated_account() {
+    let fleet = Fleet::record(&[capped(), refused(), free()]);
+    for target in ["capped", "refused"] {
+        let order = open(
+            &fleet,
+            LaunchClass::Scheduled,
+            Opening {
+                associated_account: Some(target),
+                session_affinity_live: true,
+                ..Opening::default()
+            },
+        );
+        never_bound_except_by_the_override(&order, target, "associated account");
+        assert_eq!(order.ranked[0].name, "free", "{:?}", order.ranked);
+    }
+}
+
+/// End to end through the proxy host's own selection
+/// (`RegistryCredentialSource::select`): with every account at the
+/// configured cap of the host's file and none refused, a scheduled opening
+/// is `409 remote_proxy_admission_deferred` with cause `concurrency_cap`, and
+/// an interactive one binds with `cap_override`.
+#[tokio::test]
+async fn test_every_account_at_its_bound_answers_409_or_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(dir.path().join("credentials")),
+        ..Default::default()
+    };
+    let registry = ah_credentials::AccountRegistry::new(config.clone());
+    registry.load().await.expect("load");
+    for name in ["x", "y"] {
+        let account = Account::new(name.to_string(), AgentSoftware::Claude);
+        registry.add_account(account.clone()).await.expect("add");
+        ah_credentials::storage::write_account_credentials(
+            &config,
+            &account,
+            &serde_json::json!({ "ANTHROPIC_API_KEY": format!("sk-ant-api03-fake-{name}-key") }),
+            None,
+            None,
+        )
+        .await
+        .expect("write credentials");
+    }
+    registry.save().await.expect("save");
+    let settings = dir.path().join("config.toml");
+    std::fs::write(
+        &settings,
+        format!("[credentials.selection]\nmax-concurrent-per-account = {SMALL_CAP}\n"),
+    )
+    .expect("settings");
+    let source =
+        RegistryCredentialSource::new(Some(settings), Some(dir.path().join("credentials")));
+    // Unspent windows resetting in 30 minutes: the gate admits both, so only
+    // the cap binds. The selection reads the wall clock.
+    let book = LimitBook::default();
+    record_into(
+        &book,
+        &[
+            Spec {
+                name: "x",
+                ..capped()
+            },
+            Spec {
+                name: "y",
+                ..capped()
+            },
+        ],
+        Utc::now().timestamp(),
+    );
+    let live: llm_api_proxy::remote::selection::LiveBindings = ["x", "y"]
+        .iter()
+        .map(|name| ((AgentSoftware::Claude, name.to_string()), SMALL_CAP))
+        .collect();
+    let request = |launch_class| SelectionRequest {
+        live: live.clone(),
+        launch_class,
+        ..SelectionRequest::unnamed(AgentSoftware::Claude)
+    };
+    let error = source
+        .select(&request(LaunchClass::Scheduled), &book)
+        .await
+        .expect_err("a scheduled opening with every account at its cap waits");
+    assert_eq!(error.http_status(), 409, "{error:?}");
+    assert_eq!(error.code(), "remote_proxy_admission_deferred");
+    let body: serde_json::Value = serde_json::from_str(&error.json_body()).expect("json");
+    assert_eq!(body["cause"], "concurrency_cap", "{body}");
+    assert_eq!(body["retry_after_ms"], 60_000, "{body}");
+
+    let selected = source
+        .select(&request(LaunchClass::Interactive), &book)
+        .await
+        .expect("an interactive opening is never refused");
+    assert_eq!(selected.reason, SelectionReason::CapOverride);
 }

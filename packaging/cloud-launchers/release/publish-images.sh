@@ -8,6 +8,13 @@
 #
 #   publish-images.sh --provider aws --tag v1.2.3 --arch x86_64 --dry-run
 #
+# The files the plan names are the ones `nix build .#ah-oss-hub-images-release`
+# (nix/image-formats.nix) puts in one directory, all converted from the one
+# qcow2 the appliance build makes: `ah-oss-hub-<arch>.<ext>` with raw for AWS,
+# a fixed vhd for Azure, a tar.gz holding disk.raw for GCP, the qcow2 for OCI
+# and a raw.xz for Hetzner. Where a provider's documentation puts a limit on
+# the image (AWS import-image and ARM64, OCI and UEFI), the plan prints it.
+#
 # Only --dry-run exists. Publishing needs a built image and the provider's
 # credentials, which this repository does not hold: the plan lists the exact
 # steps an operator or the release environment runs, and each is an EXTERNAL
@@ -64,9 +71,23 @@ fi
 version=${tag#v}
 echo "# plan for $provider $arch $tag (nothing is executed)"
 case "$provider" in
+aws) ext=raw ;;
+azure) ext=vhd ;;
+gcp) ext=tar.gz ;;
+oci) ext=qcow2 ;;
+hetzner) ext=raw.xz ;;
+esac
+if [ "$provider" != digitalocean ]; then
+  echo "# image file: ah-oss-hub-$arch.$ext (from: nix build .#ah-oss-hub-images-release, on a host of this architecture)"
+fi
+case "$provider" in
 aws)
-  echo "aws s3 cp ah-oss-hub-$arch.vmdk s3://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.vmdk"
-  echo "aws ec2 import-image --disk-containers Format=vmdk,UserBucket={S3Bucket=\$AH_IMAGE_BUCKET,S3Key=$tag/ah-oss-hub-$arch.vmdk} --boot-mode uefi"
+  # VM Import/Export documents no ARM64 support and no NixOS among its supported
+  # systems, so import-image may refuse the image; the same raw file is what
+  # `aws ec2 import-snapshot` and the EBS direct APIs take (not run).
+  echo "# note: import-image documents no ARM64 and no NixOS support; the raw file also fits import-snapshot"
+  echo "aws s3 cp ah-oss-hub-$arch.raw s3://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.raw"
+  echo "aws ec2 import-image --disk-containers Format=raw,UserBucket={S3Bucket=\$AH_IMAGE_BUCKET,S3Key=$tag/ah-oss-hub-$arch.raw} --boot-mode uefi"
   echo "aws ssm put-parameter --name /agent-harbor/oss-hub/ami/$arch/latest --type String --data-type aws:ec2:image --overwrite --value \$AMI_ID"
   ;;
 gcp)
@@ -82,9 +103,14 @@ gcp)
 azure)
   def=AgentHarborOssHub
   [ "$arch" = arm64 ] && def=AgentHarborOssHub-arm64
-  echo "az sig image-version create --gallery-name agent-harbor-images --gallery-image-definition $def --gallery-image-version $version --resource-group \$AH_IMAGE_RG --os-vhd-uri \$VHD_URI --os-vhd-storage-account \$AH_IMAGE_STORAGE"
+  # A VHD is a page blob.
+  echo "az storage blob upload --account-name \$AH_IMAGE_STORAGE --container-name \$AH_IMAGE_CONTAINER --type page --file ah-oss-hub-$arch.vhd --name $tag/ah-oss-hub-$arch.vhd"
+  echo "az sig image-version create --gallery-name agent-harbor-images --gallery-image-definition $def --gallery-image-version $version --resource-group \$AH_IMAGE_RG --os-vhd-uri https://\$AH_IMAGE_STORAGE.blob.core.windows.net/\$AH_IMAGE_CONTAINER/$tag/ah-oss-hub-$arch.vhd --os-vhd-storage-account \$AH_IMAGE_STORAGE"
   ;;
 oci)
+  # OCI documents that a custom Linux image must be set up for BIOS boot; the
+  # appliance is a UEFI image, so whether OCI boots it is unverified.
+  echo "# note: OCI documents BIOS boot for custom Linux images; this image is UEFI (unverified)"
   echo "oci os object put --bucket-name \$AH_IMAGE_BUCKET --file ah-oss-hub-$arch.qcow2 --name $tag/ah-oss-hub-$arch.qcow2"
   echo "oci compute image import from-object --compartment-id \$AH_COMPARTMENT --namespace \$AH_IMAGE_NAMESPACE --bucket-name \$AH_IMAGE_BUCKET --name $tag/ah-oss-hub-$arch.qcow2 --display-name agent-harbor-oss-hub-$arch --source-image-type QCOW2 --launch-mode PARAVIRTUALIZED"
   ;;

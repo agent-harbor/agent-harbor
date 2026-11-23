@@ -189,11 +189,15 @@ pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
     LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
     PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
-    overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
-    remaining_fraction, reset_ordering_decided, reset_ordering_decided_with_tiers,
-    reset_spend_priority, score_account, select_assignments, select_assignments_with_plan,
-    select_assignments_with_repo_policy, select_assignments_with_tiers, select_permitted_fallback,
-    weekly_expiry,
+    overdue_boost, passes_hard_exclusions, plan_concentrate_to_unlock, plan_reset_spend,
+    rank_load_fallback, remaining_fraction, reset_ordering_decided,
+    reset_ordering_decided_with_tiers, reset_spend_priority, score_account, select_assignments,
+    select_assignments_with_plan, select_assignments_with_repo_policy,
+    select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
+};
+pub use selection::{
+    BoundExhausted, CONCURRENCY_CAP_DEFERRED_CAUSE, CONCURRENCY_CAP_RETRY_MS,
+    bound_exhausted_outcome, new_binding_bound, within_new_binding_bound,
 };
 pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{

@@ -3083,7 +3083,12 @@ fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
     let publish = read("release/publish-images.sh");
     assert!(publish.contains("gcp_arch=X86_64") && publish.contains("gcp_arch=ARM64"));
     assert!(publish.contains("hc_arch=x86") && publish.contains("hc_arch=arm\n"));
-    assert!(publish.contains("Format=vmdk,UserBucket={S3Bucket="));
+    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK.
+    assert!(publish.contains("Format=raw,UserBucket={S3Bucket="));
+    assert!(
+        !publish.contains("vmdk"),
+        "the AWS plan imports raw, not vmdk"
+    );
 }
 
 /// SHA-256 of the DigitalOcean Packer plugin binary, per platform, as pinned in
@@ -3511,6 +3516,42 @@ fn check_release_assembly() {
     }
 }
 
+/// The extension of each provider's published image file, read from the
+/// `extensions` table of `nix/image-formats.nix` (the one place the Nix
+/// outputs, the release directory and the publication plan take names from).
+#[cfg(unix)]
+fn nix_image_extensions() -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(repo_root().join("nix/image-formats.nix")).unwrap();
+    let table = text
+        .split("extensions = {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("nix/image-formats.nix has an `extensions` table");
+    let map: BTreeMap<String, String> = table
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            Some((
+                k.trim().to_string(),
+                v.trim().trim_end_matches(';').trim_matches('"').to_string(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        map.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["aws", "azure", "gce", "hetzner", "oci"],
+        "{map:?}"
+    );
+    map
+}
+
+/// The provider key of nix/image-formats.nix for a launcher provider name
+/// (`gcp` is `gce` there, after the image kind).
+#[cfg(unix)]
+fn nix_provider(provider: &str) -> &str {
+    if provider == "gcp" { "gce" } else { provider }
+}
+
 /// `publish-images.sh` prints a plan per provider and refuses everything else.
 #[cfg(unix)]
 fn check_publish_plans() {
@@ -3585,6 +3626,27 @@ fn check_publish_plans() {
                 assert!(out.contains(want), "{provider}/{arch}: {out}");
             }
             _ => {}
+        }
+        // The plan names the file `nix build .#ah-oss-hub-images-release`
+        // produces for the provider (`ah-oss-hub-<arch>.<ext>`, the extension
+        // from nix/image-formats.nix), and no other format.
+        // (DigitalOcean builds its image with Packer and has no disk file.)
+        if provider != "digitalocean" {
+            let file = format!(
+                "ah-oss-hub-{arch}.{}",
+                nix_image_extensions()[nix_provider(provider)]
+            );
+            assert!(
+                out.contains(&file),
+                "{provider}/{arch} plan does not name {file}: {out}"
+            );
+        }
+        assert!(
+            !out.contains("vmdk"),
+            "{provider}/{arch} plan names a vmdk: {out}"
+        );
+        if provider == "aws" {
+            assert!(out.contains("Format=raw,"), "{out}");
         }
         if let Some(n) = needle {
             let n = if provider == "hetzner" {

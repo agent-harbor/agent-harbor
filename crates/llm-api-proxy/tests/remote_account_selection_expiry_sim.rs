@@ -205,6 +205,7 @@ fn order_inputs<'a>(
         policy: None,
         default_account,
         session_affinity: affinity,
+        session_affinity_live: false,
         native_session_affinity: None,
         associated_account: hint,
         exclude: &inputs.exclude,
@@ -615,8 +616,22 @@ impl SimObserver for AdmittedParity {
                 );
                 let reason_matches = match (p.kind, view.purpose) {
                     (PlacementKind::Scored, _) => scored_reason,
+                    // The override's reason names what it overrode: the gate
+                    // of one window, or the concurrency bound (EWS9).
                     (PlacementKind::FiveHourOverride, _) => {
-                        first.reason == SelectionReason::FiveHourOverride
+                        first.reason
+                            == match library.admission {
+                                Some(SlotAdmission::CapOverridden { .. }) => {
+                                    SelectionReason::CapOverride
+                                }
+                                Some(overridden)
+                                    if overridden.window()
+                                        == ah_credentials::admission::GatingWindow::Weekly =>
+                                {
+                                    SelectionReason::WeeklyOverride
+                                }
+                                _ => SelectionReason::FiveHourOverride,
+                            }
                     }
                     (PlacementKind::LoadFallback(_), DecisionPurpose::Rebind) => scored_reason,
                     (PlacementKind::LoadFallback(decider), DecisionPurpose::Arrival) => {

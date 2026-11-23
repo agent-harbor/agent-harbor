@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Regression test for scripts/assert-ah-webui-embedded.sh, the release check
+# that a Linux or macOS `ah` serves its embedded WebUI.
+#
+# In release dry runs 44977765846 and 44996473048 the macOS check failed with
+# "server did not become reachable within 30s" after more than 60 s of wall
+# time and an empty server output, and in 44885723023 it passed after 69 s.
+# The script spent an unmeasured, unbounded first launch of the fresh binary
+# (its `server start --help` probe) before the 30 s started, and the server
+# logged only to a file under the test home that the script never printed and
+# then deleted. Each readiness poll could also outlast the budget by ten
+# seconds (two 5 s probes) against a listener that does not answer.
+#
+# This test pins the corrected contract: the first launch is timed, reported
+# and bounded on its own; the readiness budget runs from the server's spawn
+# and is kept to within a couple of seconds; a server that exits fails at
+# once with its exit status; and every failure shows the server's output and
+# its own log.
+#
+# Mock justification: the ah under test is a small shell stub, not a real
+# build. The script's contract is with a process that answers HTTP after some
+# delay or does not, and each case (slow first launch, slow server, early
+# exit, silent listener, fallback page) is a stub of a few lines, whereas a
+# real ah cannot be made slow or broken on cue and costs a full Rust build.
+# The real-binary path is exercised by the release workflow itself. The
+# script runs under real bash and curl, with real processes and sockets.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${ASSERT_WEBUI_SH:-${root}/scripts/assert-ah-webui-embedded.sh}"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/assert-webui-sh.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+# Every case runs even after an earlier one fails, so one run shows each
+# broken property; the test fails at the end if any check did.
+failures=()
+fail() {
+  failures+=("$1")
+  printf 'FAIL: %s\n' "$1" >>"$log_file"
+}
+
+for tool in python3 curl timeout; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "${tool} is required (enter the dev shell)" >&2
+    exit 1
+  fi
+done
+
+# A free port per case, so a server leaked by one case cannot satisfy the next.
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+
+# Writes a stub ah to $work/<name>. The `--help` probe sleeps <probe-secs>
+# (a slow first launch) and succeeds. Otherwise the stub records its argv,
+# then runs <body> with $port set from --rest-port and $log from --log-file
+# (/dev/null when the script gives none).
+make_stub() {
+  local name="$1" probe_secs="$2" body="$3"
+  cat >"${work}/${name}" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "--help" ]; then
+    echo \$\$ >"${work}/${name}.probe.pid"
+    exec sleep ${probe_secs}
+  fi
+done
+printf '%s\n' "\$*" >"${work}/${name}.argv"
+env | grep -E '^(AH_WEBUI_DIR|RUST_LOG|AH_LOG_FILE)=' >"${work}/${name}.env" || true
+port=""; log="/dev/null"
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --rest-port) port="\$2"; shift ;;
+    --log-file) log="\$2"; shift ;;
+  esac
+  shift
+done
+${body}
+STUB
+  chmod +x "${work}/${name}"
+}
+
+# After <delay> seconds, serves <html> at /, an empty /health and /a.js, from a
+# directory under $work so the EXIT trap removes it.
+serve_body() {
+  local delay="$1" html="$2"
+  printf '%s' "echo \"stub: migrating for ${delay}s\" >>\"\$log\"; sleep ${delay}; d=\$(mktemp -d \"${work}/srv.XXXXXX\"); printf '%s' '${html}' >\"\$d/index.html\"; : >\"\$d/health\"; : >\"\$d/a.js\"; exec python3 -m http.server \"\$port\" --bind 127.0.0.1 --directory \"\$d\""
+}
+
+spa='<!doctype html><div id="app"></div><script type="module" src="/a.js"></script>'
+
+# run_case <name> <max-wait-secs> [first-launch-max-secs]: runs the script
+# against stub <name>, under a 60 s guard so a hanging script fails the case
+# instead of the test; sets case_status, case_secs, case_port and case_out.
+run_case() {
+  local name="$1" wait="$2" first="${3:-}" port start
+  port="$(free_port)"
+  # The caller's shell may export variables that would point the server at
+  # other assets or move or silence its log; the script must neutralise them.
+  local vars=(AH_WEBUI_PORT="$port" AH_WEBUI_MAX_WAIT_SECS="$wait"
+    AH_WEBUI_DIR="${work}/no-such-webui" RUST_LOG=error AH_LOG_FILE="${work}/elsewhere.log")
+  [ -z "$first" ] || vars+=(AH_WEBUI_FIRST_LAUNCH_MAX_SECS="$first")
+  start=$SECONDS
+  set +e
+  case_out="$(env "${vars[@]}" timeout 60 "$script" "${work}/${name}" 2>&1)"
+  case_status=$?
+  set -e
+  case_secs=$((SECONDS - start))
+  case_port="$port"
+  {
+    echo "=== case ${name} (port ${port}, wait ${wait}s, first ${first:-default}): status ${case_status} after ${case_secs}s"
+    echo "$case_out"
+  } >>"$log_file"
+  [ "$case_status" -ne 124 ] || fail "${name}: the script was still running after 60s"
+}
+
+expect_in_output() {
+  grep -qF -- "$2" <<<"$case_out" || fail "case $1: output lacks: $2"
+}
+
+listening() {
+  python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$1"
+}
+
+# A PID a stub recorded is a leak when it is still that stub's `sleep <secs>`
+# (and not a PID reused since); kill exactly it, nothing matched by pattern.
+reap_if_leaked() {
+  local pid_file="$1" args="$2" pid
+  pid="$(cat "$pid_file" 2>/dev/null || true)"
+  [ -n "$pid" ] || return 1
+  if [ "$(ps -o args= -p "$pid" 2>/dev/null || true)" = "$args" ]; then
+    kill "$pid" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+# 1. A server that answers after 3 s within a 10 s budget: PASS, started as a
+#    foreground `server start` that logs into the test home, with the time it
+#    took reported, and nothing left listening afterwards.
+make_stub slow-ok 0 "$(serve_body 3 "$spa")"
+run_case slow-ok 10
+[ "$case_status" -eq 0 ] || fail "slow-ok: expected PASS, got status ${case_status}"
+expect_in_output slow-ok "PASS"
+expect_in_output slow-ok "answered after"
+grep -qE -- '(^| )server start --no-access-point-loop( |$)' "${work}/slow-ok.argv" ||
+  fail "slow-ok: ah was not started as a foreground 'server start' ($(cat "${work}/slow-ok.argv"))"
+grep -qE -- '(^| )--log-file ' "${work}/slow-ok.argv" ||
+  fail "slow-ok: ah was not given a --log-file inside the test home"
+[ ! -s "${work}/slow-ok.env" ] ||
+  fail "slow-ok: the server inherited $(tr '\n' ' ' <"${work}/slow-ok.env")"
+sleep 1
+! listening "$case_port" || fail "slow-ok: the server was still listening after the script exited"
+
+# 2. A slow first launch (5 s) followed by a server that answers in 1 s, with
+#    a 3 s readiness budget: PASS, because the budget runs from the server's
+#    spawn, and the first launch is reported with its own duration.
+make_stub slow-first-launch 5 "$(serve_body 1 "$spa")"
+run_case slow-first-launch 3
+[ "$case_status" -eq 0 ] || fail "slow-first-launch: expected PASS, got status ${case_status}"
+expect_in_output slow-first-launch "First launch took"
+
+# 3. A server that needs 8 s against a 3 s budget: FAIL near the budget, not
+#    long after it, naming the budget and showing the server's own log.
+make_stub too-slow 0 "$(serve_body 8 "$spa")"
+run_case too-slow 3
+[ "$case_status" -ne 0 ] || fail "too-slow: expected FAIL, got PASS"
+[ "$case_secs" -le 7 ] || fail "too-slow: took ${case_secs}s against a 3s budget"
+expect_in_output too-slow "did not become reachable"
+expect_in_output too-slow "within 3s"
+expect_in_output too-slow "stub: migrating for 8s"
+
+# 4. ah exits at once: fail fast, with what it printed and its exit status.
+make_stub exits 0 'echo "stub: refusing to start" >&2; exit 3'
+run_case exits 60
+[ "$case_status" -ne 0 ] || fail "exits: expected FAIL, got PASS"
+[ "$case_secs" -lt 10 ] || fail "exits: took ${case_secs}s; expected to fail fast, not wait out the deadline"
+expect_in_output exits "stub: refusing to start"
+expect_in_output exits "exit status 3"
+
+# 5. A listener that accepts and never answers, against a 7 s budget: FAIL
+#    near the budget. The budget is chosen so that a probe that is not capped
+#    at the time left overruns it measurably: the stub binds after the first
+#    probe is refused, so 5 s probes start at about 0.6 s and 6.1 s and the
+#    second ends near 11 s: the case takes 12-13 s uncapped against 9 s when
+#    each probe is capped (the budget, the 1 s stop and the diagnostics). A
+#    3 s budget hid that overrun inside the stop's second and the 1 s
+#    resolution of $SECONDS.
+make_stub silent 0 "echo \"stub: listening, never answering\" >>\"\$log\"; exec python3 -c 'import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"127.0.0.1\",int(sys.argv[1]))); s.listen(64); time.sleep(6013)' \"\$port\""
+run_case silent 7
+[ "$case_status" -ne 0 ] || fail "silent: expected FAIL, got PASS"
+[ "$case_secs" -le 11 ] || fail "silent: took ${case_secs}s against a 7s budget"
+expect_in_output silent "did not become reachable"
+expect_in_output silent "stub: listening, never answering"
+
+# 6. A first launch that never ends, bounded at 3 s: FAIL near the bound with
+#    a message naming the first launch, and the probe process killed.
+make_stub first-launch-hangs 6017 "$(serve_body 0 "$spa")"
+run_case first-launch-hangs 10 3
+[ "$case_status" -ne 0 ] || fail "first-launch-hangs: expected FAIL, got PASS"
+[ "$case_secs" -le 8 ] || fail "first-launch-hangs: took ${case_secs}s against a 3s bound"
+expect_in_output first-launch-hangs "first launch"
+sleep 1
+if reap_if_leaked "${work}/first-launch-hangs.probe.pid" "sleep 6017"; then
+  fail "first-launch-hangs: the probe process was still running after the script exited"
+fi
+
+# 7. The fallback page is served: FAIL, naming the missing CSR bundle.
+make_stub serves-fallback 0 "$(serve_body 0 '<html>WebUI not available</html>')"
+run_case serves-fallback 10
+[ "$case_status" -ne 0 ] || fail "serves-fallback: expected FAIL, got PASS"
+expect_in_output serves-fallback "CSR bundle was NOT embedded"
+
+# 8. The readiness budget defaults to what the Windows counterpart allows
+#    (and ah's own clients allow a daemon: DEFAULT_DAEMON_DISCOVERY_TIMEOUT),
+#    so the two release checks cannot drift apart again.
+ps1_script="${ASSERT_WEBUI_PS1:-${root}/scripts/assert-ah-webui-embedded.ps1}"
+sh_wait="$(sed -nE 's/^MAX_WAIT_SECS="\$\{AH_WEBUI_MAX_WAIT_SECS:-([0-9]+)\}"$/\1/p' "$script" | head -1)"
+ps1_wait="$(sed -nE 's/^[[:space:]]*\[int\]\$MaxWaitSecs = ([0-9]+).*/\1/p' "$ps1_script" | head -1)"
+if [ -z "$sh_wait" ] || [ -z "$ps1_wait" ]; then
+  fail "could not read the default budgets (sh '${sh_wait}', ps1 '${ps1_wait}')"
+elif [ "$sh_wait" != "$ps1_wait" ]; then
+  fail "the sh check defaults to ${sh_wait}s and the ps1 check to ${ps1_wait}s"
+fi
+
+if [ "${#failures[@]}" -gt 0 ]; then
+  printf 'assert-webui sh regression failed (%s checks); log: %s (%s bytes)\n' \
+    "${#failures[@]}" "$log_file" "$(wc -c <"$log_file")" >&2
+  printf '  - %s\n' "${failures[@]}" >&2
+  exit 1
+fi
+echo "assert-webui sh regression passed (8 cases); log: ${log_file}"

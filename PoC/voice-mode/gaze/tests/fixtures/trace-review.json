@@ -1,0 +1,25 @@
+{
+  "schema": "ah.gaze.trace.v1",
+  "description": "Synthetic review trace: a tracker and a webcam are both available, so the tracker is chosen and the webcam's samples are ignored. The user reads call.rs 120-134, glances off the code, reads hunk 7c1e with a one-sample excursion to the Approve button, then follows the gaze-record spec section while it scrolls. Samples are the front-end's hit-test answers (refs), never points.",
+  "session_id": "sess-fixture-1",
+  "page_id": "review/task-42",
+  "start_ms": 0,
+  "end_ms": 3700,
+  "config": { "source": "auto", "min_anchor_quality": 0.5, "lead_ms": 800 },
+  "sources": [
+    { "name": "tobii-fixture", "class": "dedicated_tracker", "needs_calibration": true, "calibration_current": true, "permission": "vendor runtime" },
+    { "name": "webcam-fixture", "class": "webcam", "needs_calibration": true, "calibration_current": true, "permission": "camera" }
+  ],
+  "events": [
+    { "type": "baseline", "t_ms": 0, "signal": "selection", "ref": "crates/ah-voice/src/call.rs:1-60" },
+    { "type": "samples", "source": "webcam-fixture", "ref": "report:summary-p2", "from_ms": 1000, "to_ms": 1500, "every_ms": 100, "confidence": 0.5 },
+    { "type": "samples", "source": "tobii-fixture", "ref": "crates/ah-voice/src/call.rs:120-134", "from_ms": 1000, "to_ms": 1600, "every_ms": 50, "confidence": 0.9 },
+    { "type": "samples", "source": "tobii-fixture", "ref": null, "from_ms": 1650, "to_ms": 1700, "every_ms": 50 },
+    { "type": "samples", "source": "tobii-fixture", "ref": "hunk:7c1e", "from_ms": 1750, "to_ms": 2000, "every_ms": 50, "confidence": 0.8 },
+    { "type": "sample", "t_ms": 2050, "source": "tobii-fixture", "ref": "ui:approve", "confidence": 0.8 },
+    { "type": "samples", "source": "tobii-fixture", "ref": "hunk:7c1e", "from_ms": 2100, "to_ms": 2300, "every_ms": 50, "confidence": 0.8 },
+    { "type": "samples", "source": "tobii-fixture", "ref": "specs/Eye-Tracking.md#the-gaze-record", "from_ms": 2400, "to_ms": 2550, "every_ms": 50 },
+    { "type": "samples", "source": "tobii-fixture", "ref": "specs/Eye-Tracking.md#the-gaze-record", "from_ms": 2600, "to_ms": 3000, "every_ms": 50, "scrolled": true },
+    { "type": "samples", "source": "tobii-fixture", "ref": "specs/Eye-Tracking.md#the-gaze-record", "from_ms": 3050, "to_ms": 3400, "every_ms": 50 }
+  ]
+}

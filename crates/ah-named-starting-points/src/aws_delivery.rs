@@ -29,15 +29,27 @@
 //!   ([`deliver`]), which hands the restored roots to the administrator,
 //!   the account that runs the session's builds. A failure after the launch
 //!   terminates the instance.
+//!
+//! [`launch_aws_plain_session`] runs a session on the plain base instance
+//! instead (CVA-AREQ3; `specs/Cloud-VM-Adapters.md` § "Running a session on
+//! a plain base instance"): over the same pinned channel it turns the
+//! instance into a session guest ([`crate::session_guest`]), delivers the
+//! bundle if the session has one, hands over the session's BI1 payload
+//! through the canonical transient handoff (never `UserData`), and removes
+//! its SSH access. From enrollment on, the session is the image path's.
 
 use crate::delivery::{
     DeliveryError, DeliveryPath, DeliveryReport, SessionDelivery, SshTarget, TargetChannel as _,
     TargetDeclaration, choose_delivery, deliver, export_delivery,
 };
+use crate::session_guest::{
+    SESSION_GUEST_ACCOUNT, SessionGuestBinary, SessionGuestError, hand_over_bootstrap,
+    provision_session_guest, revoke_authorized_key,
+};
 use ah_cache_algebra::CacheBackend;
 use ah_cloud_bootstrap::BootstrapPayload;
-use ah_cloud_vm::aws::{AwsEc2Orchestrator, AwsLaunchOptions};
-use ah_cloud_vm::aws_images::{PLAIN_BASE_ADMIN_USER, SessionImageLookup};
+use ah_cloud_vm::aws::{AwsEc2Orchestrator, AwsLaunchOptions, PlainBaseLaunch};
+use ah_cloud_vm::aws_images::{Ec2Image, PLAIN_BASE_ADMIN_USER, SessionImageLookup};
 use ah_cloud_vm::aws_plain_base::PlainBaseAccess;
 use ah_process_output::ReliableOutput as _;
 use ah_vm::{VmCreateOptions, VmError, VmOrchestrator as _};
@@ -58,6 +70,10 @@ pub enum AwsDeliveryError {
     /// The plain base launch's SSH access could not be minted.
     #[error("the plain base launch's SSH access: {0}")]
     Access(String),
+    /// Turning the plain base instance into a session guest was refused or
+    /// failed (before the launch: no `ah` configured for it).
+    #[error(transparent)]
+    SessionGuest(#[from] SessionGuestError),
     /// The launched instance did not become reachable in time.
     #[error("the instance {instance_id} did not become reachable: {reason}")]
     Unreachable {
@@ -189,17 +205,7 @@ pub fn launch_aws_session(
     )?;
     match (choose_delivery(&declaration)?, lookup) {
         (DeliveryPath::Image, SessionImageLookup::Found(image)) => {
-            let vm = VmCreateOptions {
-                image: &image.image_id,
-                ..request.vm.clone()
-            };
-            let instance_id = orchestrator.create_vm_with_launch_options(
-                &vm,
-                request.bootstrap,
-                request.tags,
-                request.idempotency_token,
-                request.launch,
-            )?;
+            let instance_id = launch_session_image(orchestrator, request, &image)?;
             Ok(AwsSessionLaunch::Image {
                 declaration,
                 instance_id,
@@ -208,6 +214,99 @@ pub fn launch_aws_session(
         }
         (DeliveryPath::Bundle, SessionImageLookup::Absent { reason }) => {
             launch_plain_base_with_bundle(orchestrator, request, plain, declaration, reason)
+        }
+        // `declare_aws_target` declares from the lookup, so the two agree.
+        (path, lookup) => Err(AwsDeliveryError::Launcher(VmError::OperationFailed(
+            format!("the declaration chose the {path:?} path, but the lookup says {lookup:?}"),
+        ))),
+    }
+}
+
+/// The image path: `RunInstances` of the session image the lookup found,
+/// with the session's BI1 payload as `UserData`.
+fn launch_session_image(
+    orchestrator: &AwsEc2Orchestrator,
+    request: &AwsSessionRequest<'_>,
+    image: &Ec2Image,
+) -> Result<String, AwsDeliveryError> {
+    let vm = VmCreateOptions {
+        image: &image.image_id,
+        ..request.vm.clone()
+    };
+    Ok(orchestrator.create_vm_with_resolved_image(
+        &vm,
+        image,
+        request.bootstrap,
+        request.tags,
+        request.idempotency_token,
+        request.launch,
+    )?)
+}
+
+/// What [`start_aws_session`] launched.
+#[derive(Debug)]
+pub enum AwsSessionStart {
+    /// The session image, with the session's BI1 payload in `UserData`.
+    Image {
+        /// The instance.
+        instance_id: String,
+        /// The session image.
+        image_id: String,
+    },
+    /// The plain base image, turned into a session guest over SSH
+    /// ([`launch_aws_plain_session`]).
+    PlainBase {
+        /// Why the session image lookup found none.
+        lookup_reason: String,
+        /// The session on the plain base instance.
+        session: AwsPlainSession,
+    },
+}
+
+impl AwsSessionStart {
+    /// The launched instance.
+    pub fn instance_id(&self) -> &str {
+        match self {
+            Self::Image { instance_id, .. } => instance_id,
+            Self::PlainBase { session, .. } => &session.instance_id,
+        }
+    }
+}
+
+/// Start an enrolled AWS session's instance by the path its target declares
+/// (CVA-AREQ3; `specs/Cloud-VM-Adapters.md` § "Running a session on a plain
+/// base instance", "How a launch decides"): the session image when the
+/// lookup of `request.vm.image` finds it (an explicit `ami-…` is found with
+/// no request), the plain base image turned into a session guest when the
+/// lookup answers that the account and region hold none. A lookup that
+/// failed, or a reference that is neither an `ami-…` nor a session base
+/// image reference, is an error and launches nothing.
+///
+/// The payload is checked against AWS's 8 KiB in-band limit before any EC2
+/// request, whichever path follows. `plain` is used on the plain path only;
+/// a session that names no starting point passes no bundle.
+pub fn start_aws_session(
+    orchestrator: &AwsEc2Orchestrator,
+    request: &AwsSessionRequest<'_>,
+    plain: &PlainSessionOptions<'_>,
+) -> Result<AwsSessionStart, AwsDeliveryError> {
+    ah_cloud_vm::aws::session_user_data_b64(request.bootstrap)?;
+    let (declaration, lookup) = declare_aws_target(
+        orchestrator,
+        request.region,
+        request.vm.image,
+        request.launch,
+    )?;
+    match (choose_delivery(&declaration)?, lookup) {
+        (DeliveryPath::Image, SessionImageLookup::Found(image)) => Ok(AwsSessionStart::Image {
+            instance_id: launch_session_image(orchestrator, request, &image)?,
+            image_id: image.image_id,
+        }),
+        (DeliveryPath::Bundle, SessionImageLookup::Absent { reason }) => {
+            Ok(AwsSessionStart::PlainBase {
+                lookup_reason: reason,
+                session: launch_aws_plain_session(orchestrator, request, plain)?,
+            })
         }
         // `declare_aws_target` declares from the lookup, so the two agree.
         (path, lookup) => Err(AwsDeliveryError::Launcher(VmError::OperationFailed(
@@ -231,8 +330,63 @@ fn launch_plain_base_with_bundle(
         export_delivery(plain.backend, plain.delivery, &bundle_path).inspect_err(|_| {
             discard_launch_files(plain.work_dir);
         })?;
-    let access = MintedAccess::mint(plain.work_dir, request.vm.name.unwrap_or("session"))
-        .inspect_err(|_| discard_launch_files(plain.work_dir))?;
+    let reached = on_plain_base(
+        orchestrator,
+        request,
+        &PlainChannel {
+            work_dir: plain.work_dir,
+            ssh_port: plain.ssh_port,
+            reachable_within: plain.reachable_within,
+        },
+        &declaration,
+        PLAIN_BASE_ADMIN_USER,
+        false,
+        |target, _| {
+            Ok(deliver(
+                plain.backend,
+                plain.delivery,
+                &bundle,
+                target,
+                plain.staging,
+            )?)
+        },
+    );
+    let _ = std::fs::remove_file(&bundle.path);
+    let (launched, target, report) = reached?;
+    Ok(AwsSessionLaunch::PlainBase {
+        declaration,
+        lookup_reason,
+        instance_id: launched.instance_id,
+        image_id: launched.image.image_id,
+        target: Box::new(target),
+        report: Box::new(report),
+    })
+}
+
+/// How the launcher reaches a plain base instance.
+struct PlainChannel<'a> {
+    work_dir: &'a Path,
+    ssh_port: u16,
+    reachable_within: Duration,
+}
+
+/// Mint the launch's SSH access, launch the plain base image, wait for its
+/// address and the pinned SSH connection, and run `then` over that channel
+/// (as `session_account`). Any failure after `RunInstances` terminates the
+/// instance and reports [`AwsDeliveryError::AfterLaunch`]; any failure
+/// removes the keys, the pin and the bundle from `channel.work_dir`.
+#[allow(clippy::too_many_arguments)]
+fn on_plain_base<T>(
+    orchestrator: &AwsEc2Orchestrator,
+    request: &AwsSessionRequest<'_>,
+    channel: &PlainChannel<'_>,
+    declaration: &TargetDeclaration,
+    session_account: &str,
+    terminate_on_guest_shutdown: bool,
+    then: impl FnOnce(&mut SshTarget, &MintedAccess) -> Result<T, AwsDeliveryError>,
+) -> Result<(PlainBaseLaunch, SshTarget, T), AwsDeliveryError> {
+    let access = MintedAccess::mint(channel.work_dir, request.vm.name.unwrap_or("session"))
+        .inspect_err(|_| discard_launch_files(channel.work_dir))?;
     let launched = orchestrator
         .launch_plain_base(
             &request.vm,
@@ -240,43 +394,30 @@ fn launch_plain_base_with_bundle(
             request.tags,
             request.idempotency_token,
             request.launch,
+            terminate_on_guest_shutdown,
         )
-        .inspect_err(|_| discard_launch_files(plain.work_dir))?;
+        .inspect_err(|_| discard_launch_files(channel.work_dir))?;
     let instance_id = launched.instance_id.clone();
-    let delivered = (|| {
-        let host = wait_for_address(orchestrator, &instance_id, plain.reachable_within)?;
+    let reached = (|| {
+        let host = wait_for_address(orchestrator, &instance_id, channel.reachable_within)?;
         let mut target = SshTarget {
             declaration: declaration.clone(),
             host,
-            port: plain.ssh_port,
+            port: channel.ssh_port,
             user: PLAIN_BASE_ADMIN_USER.to_string(),
             key: access.client_key.clone(),
             known_hosts: Some(access.known_hosts.clone()),
             host_key_alias: Some(access.alias.clone()),
-            session_account: Some(PLAIN_BASE_ADMIN_USER.to_string()),
+            session_account: Some(session_account.to_string()),
         };
-        wait_for_ssh(&mut target, &instance_id, plain.reachable_within)?;
-        let report = deliver(
-            plain.backend,
-            plain.delivery,
-            &bundle,
-            &mut target,
-            plain.staging,
-        )?;
-        Ok::<_, AwsDeliveryError>((target, report))
+        wait_for_ssh(&mut target, &instance_id, channel.reachable_within)?;
+        let value = then(&mut target, &access)?;
+        Ok::<_, AwsDeliveryError>((target, value))
     })();
-    let _ = std::fs::remove_file(&bundle.path);
-    match delivered {
-        Ok((target, report)) => Ok(AwsSessionLaunch::PlainBase {
-            declaration,
-            lookup_reason,
-            instance_id,
-            image_id: launched.image.image_id,
-            target: Box::new(target),
-            report: Box::new(report),
-        }),
+    match reached {
+        Ok((target, value)) => Ok((launched, target, value)),
         Err(error) => {
-            discard_launch_files(plain.work_dir);
+            discard_launch_files(channel.work_dir);
             let terminated = match orchestrator.delete_vm(&instance_id, true) {
                 Ok(()) => "ok".to_string(),
                 Err(e) => format!("failed: {e}"),
@@ -288,6 +429,132 @@ fn launch_plain_base_with_bundle(
             })
         }
     }
+}
+
+/// A starting point a session run on the plain base receives as a bundle.
+pub struct PlainSessionBundle<'a> {
+    /// The session's cache backend (it writes the bundle).
+    pub backend: &'a dyn CacheBackend,
+    /// The session's delivery.
+    pub delivery: &'a SessionDelivery,
+}
+
+/// How [`launch_aws_plain_session`] runs a session on the plain base image.
+pub struct PlainSessionOptions<'a> {
+    /// The session's starting point as a bundle, when it has one; `None`
+    /// gives the instance the session runtime only, as the session image
+    /// gives it.
+    pub bundle: Option<PlainSessionBundle<'a>>,
+    /// A directory on the executor for this launch alone (the minted keys,
+    /// the host-key pin and the bundle), created readable by its owner only.
+    /// Everything the launch writes there is removed once the instance is
+    /// handed over, and on every failure.
+    pub work_dir: &'a Path,
+    /// The instance's SSH port: 22 on EC2.
+    pub ssh_port: u16,
+    /// How long the instance may take to get an address and accept the
+    /// pinned SSH connection.
+    pub reachable_within: Duration,
+    /// Where the provisioning files are staged on the instance
+    /// ([`crate::session_guest::DEFAULT_PROVISIONING_STAGING`]).
+    pub provisioning_staging: &'a str,
+    /// Where a bundle is staged on the instance
+    /// ([`crate::delivery::DEFAULT_TARGET_STAGING`]).
+    pub bundle_staging: &'a str,
+}
+
+/// What [`launch_aws_plain_session`] did: an instance of the plain base
+/// image, now an enrolling session guest.
+#[derive(Debug)]
+pub struct AwsPlainSession {
+    /// The instance.
+    pub instance_id: String,
+    /// The plain base image it boots.
+    pub image_id: String,
+    /// The `ah` it was given, as checked on both ends (`sha256:<hex>`).
+    pub ah_digest: String,
+    /// The starting point's delivery, when the session had a bundle.
+    pub delivery: Option<Box<DeliveryReport>>,
+}
+
+/// Run a session on the plain base image (CVA-AREQ3; `specs/Cloud-VM-Adapters.md`
+/// § "Running a session on a plain base instance"), for a target whose
+/// declaration chose the bundle path ([`declare_aws_target`]).
+///
+/// Before any EC2 request it refuses a launch without the static `ah`
+/// (`[cloud.aws] plain-base-ah-binary`, [`SessionGuestBinary::prepare`]) and
+/// exports the bundle, if any. It then launches the plain base image with
+/// only the per-launch SSH access in `UserData` (no enrollment payload, no
+/// credential), terminating on a guest-initiated shutdown as a session
+/// image does, and over the pinned channel: provisions the instance as the
+/// session base image template does ([`provision_session_guest`]),
+/// delivers the bundle with [`SESSION_GUEST_ACCOUNT`] as the session
+/// account, hands over `request.bootstrap` through the canonical transient
+/// handoff ([`hand_over_bootstrap`]) and revokes its own key. The session's
+/// keys and pin are then removed: the instance is an enrolling session
+/// guest, which the caller waits for and drives as on the image path. Any
+/// failure after `RunInstances` terminates the instance.
+pub fn launch_aws_plain_session(
+    orchestrator: &AwsEc2Orchestrator,
+    request: &AwsSessionRequest<'_>,
+    options: &PlainSessionOptions<'_>,
+) -> Result<AwsPlainSession, AwsDeliveryError> {
+    let binary = SessionGuestBinary::prepare(
+        orchestrator
+            .effective_launch_options(request.launch)
+            .plain_base_ah_binary
+            .as_deref(),
+    )?;
+    create_private_dir(options.work_dir)?;
+    let bundle = match &options.bundle {
+        Some(source) => {
+            let path = options.work_dir.join(BUNDLE_FILE);
+            Some(
+                export_delivery(source.backend, source.delivery, &path)
+                    .inspect_err(|_| discard_launch_files(options.work_dir))?,
+            )
+        }
+        None => None,
+    };
+    let declaration = TargetDeclaration::without_images(format!("aws-ec2/{}", request.region));
+    let reached = on_plain_base(
+        orchestrator,
+        request,
+        &PlainChannel {
+            work_dir: options.work_dir,
+            ssh_port: options.ssh_port,
+            reachable_within: options.reachable_within,
+        },
+        &declaration,
+        SESSION_GUEST_ACCOUNT,
+        true,
+        |target, access| {
+            provision_session_guest(target, &binary, options.provisioning_staging)?;
+            let report = match (&options.bundle, &bundle) {
+                (Some(source), Some(bundle)) => Some(Box::new(deliver(
+                    source.backend,
+                    source.delivery,
+                    bundle,
+                    target,
+                    options.bundle_staging,
+                )?)),
+                _ => None,
+            };
+            hand_over_bootstrap(target, request.bootstrap)?;
+            revoke_authorized_key(target, PLAIN_BASE_ADMIN_USER, &access.access.authorized_key)?;
+            Ok(report)
+        },
+    );
+    // Handed over or failed, the launch keeps nothing: the session needs no
+    // SSH from here on.
+    discard_launch_files(options.work_dir);
+    let (launched, _target, delivery) = reached?;
+    Ok(AwsPlainSession {
+        instance_id: launched.instance_id,
+        image_id: launched.image.image_id,
+        ah_digest: binary.digest().to_string(),
+        delivery,
+    })
 }
 
 /// The bundle's file name in the launch's work directory.
@@ -399,10 +666,19 @@ fn mint_ed25519(path: &Path, comment: &str) -> Result<String, AwsDeliveryError> 
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AwsDeliveryError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
-        .map_err(|e| AwsDeliveryError::Access(format!("{}: {e}", dir.display())))
+    let created = std::fs::create_dir_all(dir);
+    // Owner-only mode bits exist on Unix only (`std::os::unix`), and the
+    // Windows build compiles this crate too: a missing `unix` module there
+    // failed the Windows x64 release job (release dry run 44977765846,
+    // "could not find `unix` in `os`"). On Windows the directory keeps the ACL
+    // it inherits from its parent, which is how every Windows per-user
+    // directory is protected.
+    #[cfg(unix)]
+    let created = created.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    });
+    created.map_err(|e| AwsDeliveryError::Access(format!("{}: {e}", dir.display())))
 }
 
 /// The instance's address once EC2 reports it running: the public IPv4
@@ -476,5 +752,37 @@ fn wait_for_ssh(
             });
         }
         std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_private_dir;
+
+    /// The directory is created with its parents, and creating it again (the
+    /// work directory of a second delivery) succeeds.
+    #[test]
+    fn private_dir_is_created_with_parents_and_is_idempotent() {
+        let root = tempfile::tempdir().expect("scratch directory");
+        let dir = root.path().join("a").join("b");
+        create_private_dir(&dir).expect("first creation");
+        assert!(dir.is_dir());
+        create_private_dir(&dir).expect("second creation of the same directory");
+    }
+
+    /// On Unix the directory is owner-only whatever the umask, including when it
+    /// already existed with wider permissions. Windows has no mode bits, which is
+    /// why the permission step is gated to Unix.
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("scratch directory");
+        let dir = root.path().join("keys");
+        std::fs::create_dir(&dir).expect("pre-existing directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("widen");
+        create_private_dir(&dir).expect("create_private_dir");
+        let mode = std::fs::metadata(&dir).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-23, 22f8858193) -- the dial; why the handshake goes unanswered is open as 2026-11-22-host-bs-quic-handshake-to-the-fleet-service-is-never-answered.org
   :recorded: 2026-11-16
   :observed_in: ah 0.6.14-dev on both machines of the Fleet-Connect M13 two-machine walk (crates/ah-cli/tests/fleet_connect_acceptance_walk_m13.rs), host A macOS 26 aarch64, host B gpu-server-001 x86_64 Linux
   :area: crates/ah-cli/src/server/enrollment_pool.rs (the dial at 1380 and its two log arms at 1403 and 1540); crates/ah-cli/src/agent/access_point.rs (3377, 3476)
@@ -50,9 +50,10 @@
   failed yet; it is still waiting.
 
   The same operation is bounded on the other path into the fleet: =ah
-  enroll= takes =connect_timeout= (agent/enroll.rs:139, default 60 s) and
-  hands it to =RealQuicBridge::new= (395). The pool path has no equivalent
-  around its dial.
+  enroll= takes =connect_timeout= (agent/enroll.rs:139, default 30 s -- the
+  60 s in that file is a test passing =--connect-timeout 60=) and hands it to
+  =RealQuicBridge::new= (395). The pool path has no equivalent around its
+  dial.
 
 * Expected
 
@@ -72,24 +73,55 @@
     step 5 of 14 and stops; the steps that assert restart and logout
     behaviour have still never executed against a live second host.
 
-* Not done, and why
+* Fix (22f8858193)
 
-  No fix is proposed in code here. The timeout's value is a policy decision
-  (the pool's schedule, the hub's own handshake budget, and =ah enroll='s
-  60 s default all bear on it), and =enrollment_pool.rs= is being actively
-  worked. The first fix is nonetheless clear and small: bound the await at
-  1380 so an unanswered dial becomes =Err= and falls into the backoff that
-  is already there.
+  =PoolConfig::connect_timeout= (default =DEFAULT_CONNECT_TIMEOUT=, 30 s)
+  bounds the dial in the supervisor, and an overrun is an ordinary failed
+  attempt: =Lost=, a recorded "QUIC connect to ... did not complete within
+  ...", one step along the §6.7.1 schedule. 30 s is what =ah enroll
+  --connect-timeout= has always defaulted to for the same operation, and it
+  sits under the schedule's 60 s cap so the retry cadence stays the
+  schedule's.
 
-  *Why the handshake goes unanswered is a separate, still-open question.*
-  Bounding the dial does not answer it -- it makes it diagnosable from a log
-  instead of from a silence. The leading candidate is an address mismatch:
-  the fleet service listens on =0.0.0.0:52773= (access_point.rs:3377) but
-  publishes =fleet_host=127.0.0.1= into the daemon PID file
-  (access_point.rs:3476). B's own mint did carry the correct
-  =https://192.168.100.162:52773=, so it was never confirmed that B dialled
-  the loopback address; that is the next thing to establish, and a bounded
-  dial that reports its target would establish it.
+  Two choices worth keeping:
+
+  - The timeout is in the supervisor, not in =ProductionConnector=. The pool
+    owes its own loop that liveness, and =Connector= is a trait -- it cannot
+    promise that an injected implementation returns. The trait's doc now says
+    so, and warns that a connector is cancelled at an await point, so
+    anything it persists before the dial (the LR4 bootstrap-JWT redemption
+    does) must be safe to find already there on the retry. It is:
+    =redeem_bootstrap_jwt= is guarded by =if !cert_path.exists()=.
+  - A timeout does *not* go through the existing =Err= arm, which consults
+    =last_error_is_revoked()=. That flag is set by identity-load failures and
+    is not cleared on success, so routing a timeout through it could send a
+    silent peer down the revocation-recovery path on the strength of an
+    earlier attempt's flag.
+
+  Regression test:
+  =crates/ah-cli/tests/enrollment_pool_dial_timeout.rs=, a connector that is
+  entered and never returns. Proven by reverting the fix: with the dial
+  unbounded the test fails with "the pool reached attempt 1 with last_error
+  None", which is host B's symptom exactly.
+
+  Not fixed here, and not what B hit: =renew_before_connect= (2445) awaits
+  =renew_if_due()=, an HTTP call, unbounded in the same loop. B logged past
+  it -- its last lines come from inside the connector -- so it is a sibling
+  risk on the same path rather than part of this.
+
+* Still open: why the handshake goes unanswered
+
+  Bounding the dial does not answer it; it makes it diagnosable from a log
+  instead of from a silence, and Fleet-Connect M13's gate stays blocked until
+  it is answered. Split out as
+  =issues/2026-11-22-host-bs-quic-handshake-to-the-fleet-service-is-never-answered.org=
+  so that closing this does not close that with it. The leading candidate is
+  recorded there: the fleet service listens on =0.0.0.0:52773=
+  (access_point.rs:3377) but publishes =fleet_host=127.0.0.1= into the daemon
+  PID file (access_point.rs:3476), while B's own mint carried the correct
+  =https://192.168.100.162:52773= -- so which address B dialled was never
+  established. The timeout warning names =remote_server=, so the next walk
+  establishes it.
 
 * Ruled out
 

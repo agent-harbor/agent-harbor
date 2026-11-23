@@ -1,237 +1,71 @@
-# Claude Code for Web — Integration Notes
+# Claude Code for Web — Integration and `ah cloud`
 
-> This document describes Anthropic's **cloud-based asynchronous coding agent** accessible at claude.ai/code. For the local CLI tool, see [Claude-Code.md](Claude-Code.md).
+> This document describes Anthropic's **cloud-based asynchronous coding agent** accessible at claude.ai/code, what Agent Harbor can read and drive without a browser, and the `ah cloud` surface built on it. For the local CLI tool, see [Claude-Code.md](Claude-Code.md). Other cloud agents: [Cloud-Coding-Agents-Summary.md](Cloud-Coding-Agents-Summary.md).
 
 ## Overview
 
-Claude Code for web is an asynchronous coding agent that runs tasks in Anthropic's secure cloud sandbox. It connects to GitHub repositories and can clone, edit, test, and propose fixes without requiring local setup.
+Claude Code for web runs tasks in Anthropic's cloud sandbox. It connects to GitHub repositories and can clone, edit, test, commit, push a `claude/<slug>-<6 chars>` branch and open pull requests. Sessions are created from the web UI, the mobile app or `claude --cloud`, and can be teleported into a local CLI (`claude --teleport <id>`).
 
 - **Website**: <https://claude.ai/code>
-- **Documentation**: <https://docs.anthropic.com/claude-code/>
-- **Environment**: Anthropic cloud sandbox
-- **Beta Release**: October 2025
-- **Short description**: Cloud-based async coding agent with GitHub integration and mobile support
+- **Environment**: Anthropic cloud sandbox (`environment_kind: anthropic_cloud`); self-hosted environments (the CLI option `--environment`) exist too.
+- **Subscription**: Claude Pro or Max. Usage is charged to the account's weekly and five-hour windows.
+- **GitHub**: the Claude GitHub app is installed per organisation and repository, and each claude.ai account connects its own GitHub identity (`https://claude.ai/code/onboarding`). An account without that connection can start sessions that work and commit locally, but whose push stops at an "attach the repository with push access" approval answerable only in the web UI.
 
-## Key Features
+## Verified programmatic surface (2026-11-19)
 
-### Cloud Execution
+Verified against Claude Code 2.1.322 (binary inspection) and live, read-only, with a full login on macbook-2012 (HTTP 200 on every call below). The earlier assumption that cloud sessions need browser automation is wrong for everything except the items listed under [What still needs the web UI](#what-still-needs-the-web-ui).
 
-- Tasks run in Anthropic's secure cloud containers
-- Asynchronous operation with background task support
-- GitHub integration (clone, branch, commit, PR)
-- Mobile support via Claude iOS app
-- "Teleport" feature to transfer sessions to local CLI
+### Credentials
 
-### Async Background Tasks
+| Credential                                                                            | `claude --cloud` / teleport              | Cloud-session HTTP API                  |
+| ------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------- |
+| Full `claudeAiOauth` login with scopes `user:profile` and `user:sessions:claude_code` | works                                    | works with the access token as a bearer |
+| `claude setup-token` value (`user:inference` only)                                    | fails: `Unable to get organization UUID` | not usable                              |
 
-- Long-running tasks can be pushed to background with `Ctrl+B`
-- Parallel task execution (queue multiple tasks)
-- Continue other work while tasks run in cloud
-- Resume sessions across devices (web, mobile, local CLI)
+`claude` also reads `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` and `CLAUDE_CODE_OAUTH_CLIENT_ID` from the environment. Whether a vault-held refresh token plus the full scope list yields a working `--cloud` login without an interactive `/login` is **unverified** and is milestone CLD-M1's first test.
 
-## GitHub Integration
+### Endpoints (base `https://api.anthropic.com`)
 
-**Setup:**
+Headers: `Authorization: Bearer <access token>`, `anthropic-version: 2023-06-01`, `anthropic-client-platform: cli`.
 
-1. Navigate to <https://claude.ai/code/onboarding>
-2. Click "Connect to GitHub"
-3. Authorize Anthropic GitHub app
-4. Select repositories (all or specific)
-5. Start coding tasks
+| Call                                                             | Gives                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/code/sessions`                                          | `{data, next_cursor, resume_token}`; per session `id`, `title`, `status` (`active`/`archived`), **`worker_status` (`running`, `idle`, `requires_action`)**, `status_bucket`, `status_line` (a one-line summary of the current step), `last_event_at`, `created_at`, `updated_at`, `user_message_count`, `unread`, `tags`, `environment_kind`, `config.sources` (repo and revision), `config.outcomes`, `external_metadata` (`current_branches`, `context_usage`, `task_summary`, `rate_limit_info`, `turn_handoff`) |
+| `GET /v1/code/sessions/{id}`                                     | the same, plus `session_url`, `requires_action_details[_list]` (the pending approval), `post_turn_summary`, `connection_status`                                                                                                                                                                                                                                                                                                                                                                                     |
+| `GET /v1/code/sessions/{id}/events?sort_order=asc\|desc&cursor=` | `{data:[{sequence_num, event_type, payload, created_at, source, sent_by_account_id, event_id}], next_cursor}`. Payload types seen: `user`, `assistant`, `system` (`task_started`, `task_updated`, `task_notification`, `background_tasks_changed`), `control_request` (`can_use_tool`: a pending tool approval), `rate_limit_event`, `env_manager_log`                                                                                                                                                              |
+| `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (**answering an approval this way is unverified**, CLD-M2)                                                                                                                                                                                                                                                                                                  |
+| `GET /v1/code/sessions/watch`                                    | present in the binary; its shape is unverified                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-**Capabilities:**
+The `rate_limit_event` payload carries `rate_limit_info.unifiedWindows.{five_hour,seven_day,seven_day_overage_included}` with `utilization` (0 to 1), `resetsAt` (epoch seconds) and `status`: **per-account usage headroom, read from any live session of the account, with no hub involved**.
 
-- Clone repository to cloud container
-- Create branches
-- Edit files
-- Run tests in sandboxed environment
-- Create pull requests
-- Multi-file changes with context awareness
+`claude --cloud` itself needs a pty (`Error: --cloud requires an interactive terminal` otherwise), an already trusted working directory, and checks the GitHub app for the directory's repository before creating the session. It prints `Created cloud session: <title>`, `View: <url>`, `Resume with: claude --teleport <id>`; creating a session over the HTTP API directly is **unverified** (CLD-M2 decides whether `ah cloud launch` keeps the pty route).
 
-## Task Start-up Methods
+### What still needs the web UI
 
-**Via Web Interface:**
+1. The first interactive login of an account (until CLD-M1 shows a refresh-token route), and the GitHub connection of an account (`/api/oauth/organizations/<org>/sync/github/auth` and `…/code/repos` exist in the CLI; whether they complete the connection without the browser is unverified).
+2. Archiving or deleting a session, if no endpoint exists (none found in the CLI).
+3. Anything the endpoints above turn out not to expose, found by CLD-M2; only then does `ah browser` drive claude.ai.
 
-```
-1. Navigate to https://claude.ai/code
-2. Select connected repository
-3. Describe task in chat interface
-4. Claude Code executes in cloud container
-5. Review proposed changes
-6. Create PR or download changes
-```
+## Requirements: `ah cloud` (CLD-AREQ)
 
-**Background Task Workflow:**
+Operator decisions of 2026-11-19 are marked (operator).
 
-```
-1. Start task in web interface
-2. Press Ctrl+B to background the task
-3. Continue with other work
-4. Claude Code runs task in background
-5. Notification when task completes
-```
+- **CLD-AREQ1 Registry.** Agent Harbor keeps one record per cloud session in the hub's store (and a local fallback store): session id, URL, account, repository and revision, branch(es), batch id, issue or task key, launch host, state, timestamps, last event sequence. Nothing is kept only in a text file.
+- **CLD-AREQ2 States.** Fixed states derived from the API, not from the screen: `running`, `waiting-approval` (`worker_status = requires_action`; the pending tool and command are recorded), `waiting-limit` (a `rate_limit_event` with `status` other than `allowed` and the last turn ended), `waiting-github` (the attach-repository approval), `idle` (idle with no pending request), `finished` (idle and a branch or the task's declared outcome delivered), `archived`, `failed`. The mapping is one tested function; unknown values map to `unknown` and raise a fleet-attention item.
+- **CLD-AREQ3 Commands.** `ah cloud launch | list | status | log | send | approve | archive | teleport | land`, all `--json`-capable. `list` and `status` read the API; `log` prints the event stream (assistant text, commands, results) with `--follow`; `send` posts a user message; `approve` answers a pending `can_use_tool` request only when the repository's policy allows it and records who approved what; `teleport` opens the session in a tmux pane for an operator and is never needed for reading.
+- **CLD-AREQ4 Events.** State transitions are events into the coordinator and fleet-attention (waiting-approval, waiting-limit, waiting-github, finished, failed, silent for longer than a configured time). A batch is complete when each of its sessions is `finished`, `archived` or `failed`.
+- **CLD-AREQ5 Preflight.** Before a batch, per account: login valid with the full scope; GitHub connected; the Claude app reaches every repository of the batch; a test session pushes and deletes `claude/canary-<account>` in the designated scratch repository; usage headroom (the account's `unifiedWindows` against the batch size). Any failure stops the batch for that account and names the failing check. The check is one command, `ah cloud preflight --account A --repos R…`, and `launch` refuses without a passing preflight no older than a configured age.
+- **CLD-AREQ6 Logins without the operator (operator).** The vault holds each account's full login (refresh token) and refreshes it unattended; the interactive login happens once per account, through an AH-managed browser profile ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md) CDP consent flow, extended to the full-login scopes). Re-login on expiry uses the email magic-link channel: the operator dedicates one Gmail account to Agent Harbor that receives Claude's login mail ([Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)); the sender-scoped forwarding rule applies, and TOTP seeds are not stored. Passkeys: the operator reports that Claude recently allowed associating a passkey and could not find where it signs in; CLD-M1 finds out whether a passkey login exists and whether an AH soft-passkey can use it, and the operator decides then. Launch hosts take the login from the vault into a per-account `CLAUDE_CONFIG_DIR` and never use the default `~/.claude`.
+- **CLD-AREQ7 Launching.** Any strong executor holding the account's vault login may launch (operator). Launches go through one launcher per host that owns the pty, the trusted working directory, a per-host concurrency and spacing limit (default: one launch per 20 seconds, at most one in flight, refuse above a load threshold) and the record in CLD-AREQ1. Clones are shared (one clone per repository per host, not per session): the session starts from the remote's revision and needs no local checkout beyond the git remote.
+- **CLD-AREQ8 Several repositories.** A session can push only to what its environment attached. `ah cloud launch --repo A --repo B` attaches several repositories when the API or `--cloud` allows it (CLD-M2 measures); otherwise the session writes a patch bundle beside its issue and `ah cloud land` applies it.
+- **CLD-AREQ9 Landing.** `ah cloud land <session>` fetches the session's `claude/*` branch (or applies its patch bundle) in a checkout on the executor, runs the repository's pre-push gates, and pushes to the landing branch under the repository's rules, never force and never bypassing hooks; it reports each step in the registry.
+- **CLD-AREQ10 Account depletion policy (operator: any account, drained in order).** The launcher chooses the account to drain by: usable (preflight passed, `waiting-limit` not set), then the soonest `seven_day.resetsAt` among accounts with headroom above a floor, tie-broken by lower utilization, and keeps that account busy until its five-hour or weekly window reaches the floor. Utilization is read from the sessions' `rate_limit_event`s and `ah account-limits`; a stale reading (older than 15 minutes) is refreshed by a probe session, never assumed.
+- **CLD-AREQ11 Waiting states.** `waiting-limit` sessions get a follow-up (`send "resume after the limit"`) once the reset time passed; `finished` sessions are archived after `land` succeeded, if archiving is available (CLD-M2); `waiting-approval` sessions are surfaced with the pending command, answered by `approve` under the policy, or handed to fleet-attention.
+- **CLD-AREQ12 Web fallback.** Where the API lacks something CLD-M2 lists, `ah browser` with the account's managed profile reads or does it, through the `ah ask --service claude --browser-profile` machinery of [Browser-Session-Migration.md](../Browser-Session-Migration.md); no scraping is used for anything in the table above.
+- **CLD-AREQ13 Credentials stay put.** The cloud-session API is not added to the remote LLM proxy's path allowlist: devices never hold an account's cloud-session power; launching executors read the login from the vault under the same single-holder lock and journal as other held logins.
 
-**Teleport to Local CLI:**
+## Related documents
 
-```
-1. Complete task in web interface
-2. Use "teleport" feature
-3. Downloads both:
-   - Chat transcript
-   - Edited files
-4. Continue work locally in Claude Code CLI
-```
-
-## Authentication
-
-**Requirements:**
-
-- Claude Pro or Max subscription
-- GitHub account for repository integration
-- GitHub OAuth authorization
-
-**Setup:**
-No API keys needed - uses web-based OAuth flow.
-
-## Agent Harbor Integration Strategy
-
-### Environment bootstrap (implemented)
-
-Like the other hosted providers, Claude Code cloud sessions can run the
-Agent Harbor "go" / `start-work` protocol. The environment's setup script
-runs `claude-code-setup`, which registers `claude-code-session-start` as a
-SessionStart hook. See [docs/Claude-Code-Cloud-Setup.md](../../docs/Claude-Code-Cloud-Setup.md)
-for setup steps and how the legacy `codex-setup` steps map to the cached
-setup-script phase and the per-session hook phase.
-
-### Task submission and monitoring (proposed)
-
-For Claude Code web, Agent Harbor would need **browser automation** (not CLI):
-
-1. **Submit Task via Browser**:
-
-   ```bash
-   ah task --agent claude-code-web \
-     --repo zah/dotfiles-vim \
-     "Add fuzzy finder integration"
-   ```
-
-2. **Implementation**:
-   - Uses Playwright to navigate to claude.ai/code
-   - Selects repository via DOM interaction
-   - Types task description in chat
-   - Captures task session ID
-   - Triggers background mode (Ctrl+B)
-
-3. **Monitor Task**:
-
-   ```bash
-   ah agent follow-cloud-task <SESSION_ID>
-   ```
-
-4. **Implementation**:
-   - Polls web interface via Playwright
-   - Checks for completion notifications
-   - Extracts PR URL when created
-   - Downloads changes if requested
-
-## Monitoring Progress
-
-**Web Interface:**
-
-- Real-time chat updates showing progress
-- File diff view as changes are made
-- Test execution results
-- Error messages and blockers
-
-**Notifications:**
-
-- Browser notifications when background tasks complete
-- Email notifications (if configured)
-- Mobile push notifications (iOS app)
-
-## Pricing & Limits
-
-**Subscription Requirements:**
-
-- Claude Pro: $20/month (includes Claude Code web access)
-- Claude Max: Higher tier with increased usage limits
-
-**Resource Limits:**
-
-- Task duration limits (specific limits not publicly documented)
-- Concurrent task limits based on subscription
-- API usage tied to Claude API quota
-
-## Output Format
-
-**Web Interface:**
-
-- Real-time chat responses (text/markdown)
-- Inline file diffs
-- PR creation confirmation with link
-- Download option for local application
-
-**No Programmatic API:**
-
-- Browser automation required for programmatic access
-- No JSON/structured output mode
-- Screen scraping or Playwright-based interaction needed
-
-## Teleport Feature
-
-**Sync to Local CLI:**
-
-```
-1. Complete task in web interface
-2. Click "Teleport to local"
-3. Receives download with:
-   - .claude-session/ (chat history)
-   - Modified files in proper structure
-4. Open in local Claude Code CLI:
-   claude-code --resume <session-id>
-```
-
-**Benefits:**
-
-- Seamless transition from web to local
-- Preserves full context
-- Continue refining locally with full CLI capabilities
-
-## Known Issues
-
-- **Beta status**: Feature still evolving, may have limitations
-- **Browser required**: No direct API/CLI for cloud tasks
-- **Subscription required**: Requires paid Claude plan
-- **GitHub dependency**: Must use GitHub (no GitLab/Bitbucket)
-- **Mobile limitations**: iOS app has limited functionality vs web
-
-## Verification Status
-
-✅ **Verified cloud execution**: Confirmed to run in Anthropic's cloud containers as of October 2025
-
-## Recent Updates
-
-**October 2025:**
-
-- Initial launch of Claude Code for web
-- GitHub integration
-- Background task support (Ctrl+B)
-- Teleport feature for local sync
-
-**January 2026:**
-
-- iOS app integration
-- Improved async task management
-- Enhanced PR creation workflow
-
-## References
-
-- [Claude Code for web announcement](https://simonwillison.net/2025/Oct/20/claude-code-for-web/)
-- [Claude Code arrives on the web](https://tessl.io/blog/anthropic-brings-claude-code-to-the-web-and-mobile/)
-- [DataCamp Claude Code 2.1 guide](https://www.datacamp.com/tutorial/claude-code-2-1-guide)
-
-## Related Documentation
-
-- **Local CLI**: See [Claude-Code.md](Claude-Code.md) for local execution features
-- **Claude Code Hooks**: See [Claude-Code-Hooks.md](Claude-Code-Hooks.md) for Time Travel integration
+- Milestones: [2026-11-19-Cloud-Sessions.milestones.org](../../milestones/2026-11-19-Cloud-Sessions.milestones.org)
+- Evidence of the manual run (280 sessions, 31 batches): `~/ah/cloud-poc/` on m4 and `/tmp/cloud-batch*/` on macbook-2012; its gaps are the motivation for CLD-AREQ2 to CLD-AREQ11.
+- [Credentials-Management.md](../Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](../Platform-Login-and-Credential-Sync.md)

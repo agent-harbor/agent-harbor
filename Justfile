@@ -1211,6 +1211,27 @@ test-nsp10-plain-ami-bundle-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp10_plain_ami_bundle_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# NSP10 (CVA-AREQ3): an AWS session whose account and region hold no session
+# image runs on the plain base image, through both REST routes
+# (crates/ah-cli/tests/nsp10_plain_ami_fallback.rs). Against a recording EC2
+# endpoint, a locally started `ah server start` launches Canonical's Ubuntu
+# 24.04 image; a local QEMU/KVM VM booted from that launch's user data stands
+# in for the instance, is provisioned over pinned SSH, enrolls and runs the
+# session's agent; the negative controls run first. Needs /dev/kvm, QEMU,
+# cloud-localds and the cloud image (~600 MB, cached under the target
+# directory's tmp/nsp7, or AH_NSP7_BASE_IMAGE). Runs in a transient user
+# service like test-nsp7-bundle-delivery; pass a test name to run one.
+[positional-arguments]
+test-nsp10-plain-ami-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -4821,6 +4842,10 @@ test-portable-linux-tarball-contents:
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
 
+# Validate the Linux/macOS WebUI release check's timing, fail-fast and diagnostics.
+test-assert-webui-sh:
+    @"{{root-dir}}/tests/assert-webui-sh-test"
+
 # Validate that the release dev shell carries the package verifier's extractors.
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
@@ -5007,9 +5032,11 @@ test-nfpm-format-parity:
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
 
-# Validate that the nFPM packages' channel-bearing payloads follow
-# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
-# (IS-M9; no Nix build).
+# Validate that every published ah (the nFPM packages' and the portable and
+# musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
+# before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
+# build), and that every Linux portable tarball job checks its ah serves
+# the embedded WebUI.
 test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
@@ -5021,6 +5048,13 @@ test-lightweight-packages-release-channel:
 [positional-arguments]
 check-nfpm-packages dist="dist" *options:
     python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# Refuse each Linux tarball (portable or musl static) whose bin/ah does not
+# report the given build channel in `ah --version`. release.yml runs it on the
+# tarballs of the runner's own architecture before they are uploaded.
+[positional-arguments]
+check-tarball-ah-channel channel +tarballs:
+    python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
@@ -5126,6 +5160,14 @@ test-ci-reclaim-nix-store:
 test-check-public-channels:
     @"{{root-dir}}/tests/check-public-channels-test"
 
+# Validate the SDK transparency-log carrier's two safety properties: an empty
+# log is never inferred from a failed fetch, and an unsigned tree head never
+# reaches the public origin. Both are statements about what must NEVER happen,
+# so no green release run demonstrates them. Runs against a fake `rclone` and a
+# fake publish gate -- no credentials, no network, no writes to the live bucket.
+test-publish-sdk-transparency-log:
+    @"{{root-dir}}/tests/publish-sdk-transparency-log-test"
+
 # Validate the release gate's retrying probe loop (lagging, converging,
 # unreadable, bounded retries) against recorded channel responses.
 test-public-channels-gate:
@@ -5178,6 +5220,13 @@ test-notify-macos-backend-contract:
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
+# Every Rust target a Windows release job builds must be carried by the rustc
+# its Reprobuild dev env realizes for that runner. Reads the sibling reprobuild
+# checkout (REPROBUILD_SOURCE_ROOT or ../reprobuild); not in CI's lint job,
+# which has no reprobuild checkout.
+test-windows-rust-target-std-contract:
+    @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
@@ -5224,14 +5273,6 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
-
-# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
-# cgroup and kernel-log facts of a failed Yarn install only after it fails,
-# without changing the job's result
-# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
-# Executes the step's script with failing and working stubbed tools.
-test-arm64-yarn-failure-diagnostics-contract:
-    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
 
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,
@@ -7637,7 +7678,17 @@ test-embed:
 # Three steps, and only the middle one is Rust: the SDK package's own `build`
 # script writes `js-libs/embed/dist`, `ah-sdk-release` measures THAT output
 # through `BundleBuilder::conforming` and writes the record the deployment plan
-# reads plus the tree head an auditor fetches, and CI uploads them.
+# reads plus the tree head an auditor fetches, and CI publishes them.
+#
+# The third step is the one that differs between here and CI, and it is the only
+# one: `log.agent-harbor.com` is served out of a private R2 bucket, so uploading
+# to it needs credentials this recipe deliberately does not want. CI brackets
+# this recipe with `scripts/publish-sdk-transparency-log.sh fetch` and
+# `... publish`; locally the same measurer runs over the same log file, which
+# accumulates under `{{out}}` instead of in the bucket. What is NOT different is
+# the gate: the script publishes nothing unless
+# `ah-sdk-release --check-publishable` admits the head, and that is the same
+# decision in both places because it is one function.
 #
 # Everything the record identifies the build by is DERIVED here rather than
 # passed in: the release id from the package's own `version`, the commit and
@@ -7656,7 +7707,7 @@ test-embed:
 # direction is platform -> parent and never the reverse. A checkout without the
 # submodule cannot run this recipe, and it says so rather than measuring
 # nothing.
-sdk-release out="target/sdk-release" channel="preview" release-id="":
+sdk-release out="target/sdk-release" channel="preview" release-id="" log="":
     #!/usr/bin/env bash
     set -euo pipefail
     cd "{{root-dir}}"
@@ -7671,6 +7722,18 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     fi
     commit="$(git rev-parse HEAD)"
     epoch="$(git log -1 --format=%ct HEAD)"
+    # The log's accumulated entries. ALWAYS passed, so the measurer appends this
+    # run's leaf to it and the NEXT run has a previous head to prove consistency
+    # against. An absent file is an empty log and the first release -- which
+    # `load_log` distinguishes from a present-but-unreadable one, because
+    # silently starting a new log is the one thing the append-only property
+    # exists to prevent. In CI the file is downloaded from the served bucket
+    # first (`scripts/publish-sdk-transparency-log.sh fetch`); locally it is
+    # whatever previous local runs left, which is the right local analogue.
+    log_file="{{log}}"
+    if [ -z "$log_file" ]; then
+      log_file="{{out}}/sdk-log.txt"
+    fi
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
     # The dependency first. `@agent-harbor/embed` depends on
@@ -7688,6 +7751,7 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
       --source-commit "$commit" \
       --source-date-epoch "$epoch" \
       --out "{{out}}" \
+      --log "$log_file" \
       --channel "{{channel}}"
 
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
@@ -8333,9 +8397,11 @@ verify-portable-agentharborfs-fuse binary_path="result-agentharborfs-fuse-portab
 #   just verify-portable-ah
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah CLI binary via musl static linking in Nix (Linux only)
+# Build portable ah CLI binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release (the release jobs) builds `.#ah-portable-release`;
+# see scripts/build-channel-output.sh.
 build-portable-ah:
-    {{nix}} build .#ah-portable -o result-ah-portable
+    ./scripts/build-channel-output.sh ah-portable result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
@@ -8384,8 +8450,9 @@ build-portable-ah-mcp-connector:
 # The capture proxy (static musl, the build the native packages ship) for the
 # portable tarball: `ah agent start` looks for it beside its own executable,
 # and the agent-harbor/nixpkgs package installs it from there (IS-M2).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-llm-api-proxy:
-    {{nix}} build .#llm-api-proxy-portable -o result-llm-api-proxy-portable
+    ./scripts/build-channel-output.sh llm-api-proxy-portable result-llm-api-proxy-portable
     @echo "Portable llm-api-proxy binary built: result-llm-api-proxy-portable/bin/llm-api-proxy"
 
 # The shipped connector server is a production build: it refuses the test-only
@@ -8393,9 +8460,10 @@ build-portable-llm-api-proxy:
 verify-portable-ah-mcp-connector binary_path="result-ah-mcp-connector-portable/bin/ah-mcp-connector":
     ./scripts/verify-package-completeness.sh --connector-server "{{binary_path}}"
 
-# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
+# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-ah-fs-snapshots-daemon:
-    {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    ./scripts/build-channel-output.sh ah-fs-snapshots-daemon-portable result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
@@ -8511,9 +8579,10 @@ build-musl-agentharborfs-fuse:
     @file result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
     @ls -lh result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
 
-# Build musl-static ah CLI binary
+# Build musl-static ah CLI binary. AH_BUILD_CHANNEL=release builds
+# `.#ah-musl-release`; see scripts/build-channel-output.sh.
 build-musl-ah:
-    {{nix}} build .#ah-musl -o result-ah-musl
+    ./scripts/build-channel-output.sh ah-musl result-ah-musl
     @echo "Musl static ah built: result-ah-musl/bin/ah"
     @file result-ah-musl/bin/ah
     @ls -lh result-ah-musl/bin/ah

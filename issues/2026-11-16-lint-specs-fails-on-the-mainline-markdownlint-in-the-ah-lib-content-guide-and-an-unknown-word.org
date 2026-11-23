@@ -34,6 +34,14 @@
   and the rest external sites. =lint-specs.sh= treats link checking as
   non-fatal (=just md-links || echo ...=), so it is not part of this failure.
 
+  2026-11-22 (=agents= @ =ab627932d01=, nixos-ci-bare-003, reproduced in a
+  clean worktree of =origin/agents=): the markdownlint step now passes and
+  "WHATWG" no longer fails, but the spelling step still fails, now on
+  "Unknown word (refetches)" at =specs/Account-Limits-Dashboard.md:5241:26=
+  (CSpell: 489 files, 1 issue; =cspell specs/Account-Limits-Dashboard.md=
+  exits 1 on the clean tree). The file's latest changes are =e6c66685256=,
+  =8dd36ddcd66= and =d135f6711a3=.
+
 * Expected
 
   =just lint-specs= is the repository's spec lint gate and is expected to pass

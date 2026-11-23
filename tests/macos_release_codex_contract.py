@@ -112,6 +112,19 @@ def static_violations(workflow: dict, packages_nix: str) -> list[str]:
         found.append(
             f"{JOB}: timeout-minutes must be an integer of at least {MIN_TIMEOUT_MINUTES}, is {timeout!r}"
         )
+    setup_nix = [
+        step
+        for step in job.get("steps") or []
+        if "setup-nix" in str(step.get("uses", ""))
+    ]
+    if not setup_nix:
+        found.append(f"{JOB}: no setup-nix step")
+    elif (setup_nix[0].get("with") or {}).get("nix-github-token") != "${{ steps.submodule-token.outputs.token }}":
+        found.append(
+            f"{JOB}: Setup Nix must pass `nix-github-token: ${{{{ steps.submodule-token.outputs.token }}}}`; "
+            "without it Nix fetches the private platform input anonymously and gets a 404 "
+            "whenever the pin is not already in the runner's store"
+        )
     paths = ai_coding_agents_paths(packages_nix)
     if paths is None:
         found.append("nix/packages.nix: no `ai-coding-agents = pkgs.symlinkJoin { ... paths = [ ... ]; }`")
@@ -132,6 +145,11 @@ def static_mutations(workflow: dict, packages_nix: str):
     default = copy.deepcopy(workflow)
     default["jobs"][JOB]["timeout-minutes"] = 360
     yield f"{JOB} at GitHub's default 360 minutes", default, packages_nix
+    anonymous = copy.deepcopy(workflow)
+    for step in anonymous["jobs"][JOB].get("steps") or []:
+        if "setup-nix" in str(step.get("uses", "")):
+            (step.get("with") or {}).pop("nix-github-token", None)
+    yield f"{JOB} Setup Nix without nix-github-token", anonymous, packages_nix
     reverted = re.sub(
         r"(ai-coding-agents = pkgs\.symlinkJoin \{.*?paths = \[\s*)\S*codex-default-package",
         r"\1pkgs.codex",

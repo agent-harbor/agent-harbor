@@ -315,6 +315,53 @@ async fn serve_remote_rejects_missing_and_unknown_token_before_upstream_connecti
         "no rejected request opened an upstream connection",
     );
 
+    // specs/Fleet-Observability.md § 3.5: each refusal is one WARN that names
+    // the client and, for a token that did not resolve, a prefix of its
+    // digest, never the token; the start names the mode.
+    let output = proxy.output();
+    let refused: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("llm_proxy_request_refused"))
+        .collect();
+    log.line(format!("refusal lines: {refused:#?}"));
+    log.check(
+        refused.len() == 5,
+        "each of the five refusals is logged once",
+    );
+    log.check(
+        refused.iter().all(|line| line.contains("WARN") && line.contains("peer")),
+        "a refusal is a WARN naming the client",
+    );
+    log.check(
+        refused
+            .iter()
+            .filter(|line| line.contains("credential_digest") && !line.contains("not reported"))
+            .count()
+            == 2,
+        "the two refusals of a readable, unknown token name its digest prefix",
+    );
+    log.check(
+        refused.iter().all(|line| line.contains("credential_digest")),
+        "a refusal with no readable token says its digest is not reported",
+    );
+    // The log writer scrubs a token's shape, so the check that matters is
+    // that the digest is cut to its prefix (a full digest identifies the
+    // token as well as the token does).
+    let unknown_sha256 = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(UNKNOWN_TOKEN.as_bytes()))
+    };
+    log.check(
+        output.contains(&unknown_sha256[..8]) && !output.contains(&unknown_sha256),
+        "a refused token is named by its digest prefix, never its full digest",
+    );
+    log.check(
+        output
+            .lines()
+            .any(|line| line.contains("llm_proxy_started") && line.contains("serve-remote")),
+        "the start is logged with its mode",
+    );
+
     // Vacuity guard and negative control: a valid token gets through.
     let response = fetch(
         addr,

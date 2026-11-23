@@ -502,6 +502,9 @@ impl AgentExecutor for AcpAgent {
         // that also has a task-manager socket.
         cmd.env_remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
         cmd.env_remove(DIRECT_SOCKET_DAEMON_PID_FILE_ENV);
+        for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
+            cmd.env_remove(key);
+        }
 
         // Pass task manager socket path for direct event forwarding.
         if let Some(socket_path) = &config.task_manager_socket {
@@ -526,6 +529,15 @@ impl AgentExecutor for AcpAgent {
                     .filter(|pid_file| !pid_file.is_empty())
                 {
                     cmd.env(DIRECT_SOCKET_DAEMON_PID_FILE_ENV, pid_file);
+                }
+            } else if let Some(daemon) = ah_core::task_manager_wire::AcpClientDaemon::from_env() {
+                // The daemon-client route's daemon, which `ah agent start`
+                // resolved before its `AH_HOME` scrub (`AcpClientDaemon`).
+                // Taken from this process only, never from the generic agent
+                // overrides removed above, and stripped again before the
+                // vendor process like the direct route's coordinates.
+                for (key, value) in daemon.env_pairs() {
+                    cmd.env(key, value);
                 }
             }
         }
@@ -1043,6 +1055,101 @@ mod tests {
             "the route's daemon coordinates travel only with the route itself; log={}",
             log_path.display()
         );
+    }
+
+    /// The daemon-client route's daemon (`AcpClientDaemon`), which
+    /// `ah agent start` sets in its own environment past its `AH_HOME` scrub,
+    /// reaches `ah tui acp-client` as both coordinates, and only from there:
+    /// the same values in the generic agent overrides are dropped, and a
+    /// launch on the direct route does not carry them.
+    ///
+    /// @tag acp
+    /// @tag unit
+    /// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
+    async fn acp_wrapper_is_handed_the_daemon_of_its_launch_on_the_daemon_client_route() {
+        use ah_core::task_manager_wire::{
+            ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV as SOCK, ACP_CLIENT_DAEMON_PID_FILE_ENV as PID,
+        };
+        let log_path = create_test_log("acp-wrapper-daemon-client-route-daemon");
+        let temp = TempDir::new().expect("tempdir");
+        let binary_path =
+            create_mock_executable(temp.path(), "fake-acp-agent", "#!/bin/sh\necho 0.1.0\n");
+        let socket_path = temp.path().join("task-manager.sock");
+        let agent = AcpAgent::with_binary(&binary_path);
+        let pid_file = temp.path().join("ah-home/server.pid");
+        let control_sock = temp.path().join("ah-home/control.sock");
+
+        let workdir = temp.path().to_path_buf();
+        let prepare = |direct: bool, from_process: bool, overrides: bool| {
+            let agent = &agent;
+            let workdir = workdir.clone();
+            let binary_path = binary_path.clone();
+            let socket_path = socket_path.clone();
+            let (pid_file, control_sock) = (pid_file.clone(), control_sock.clone());
+            async move {
+                let _direct = if direct {
+                    crate::test_support::EnvVarGuard::set(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "1")
+                } else {
+                    crate::test_support::EnvVarGuard::remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV)
+                };
+                let (_pid, _sock) = if from_process {
+                    (
+                        crate::test_support::EnvVarGuard::set(PID, &pid_file),
+                        crate::test_support::EnvVarGuard::set(SOCK, &control_sock),
+                    )
+                } else {
+                    (
+                        crate::test_support::EnvVarGuard::remove(PID),
+                        crate::test_support::EnvVarGuard::remove(SOCK),
+                    )
+                };
+                let mut config = AgentLaunchConfig::new(&workdir)
+                    .acp_binary(binary_path)
+                    .task_manager_socket(&socket_path);
+                if overrides {
+                    config = config
+                        .env(PID, pid_file.to_string_lossy())
+                        .env(SOCK, control_sock.to_string_lossy());
+                }
+                command_envs(&agent.prepare_launch(config).await.expect("prepare ACP launch"))
+            }
+        };
+        let daemon_client = prepare(false, true, false).await;
+        let from_overrides = prepare(false, false, true).await;
+        let direct = prepare(true, true, false).await;
+        std::fs::write(
+            &log_path,
+            format!(
+                "daemon_client={daemon_client:?}\nfrom_overrides={from_overrides:?}\n\
+                 direct={direct:?}\n"
+            ),
+        )
+        .expect("write the test log");
+
+        assert_eq!(
+            (
+                daemon_client.get(PID).map(String::as_str),
+                daemon_client.get(SOCK).map(String::as_str)
+            ),
+            (
+                Some(pid_file.to_string_lossy().as_ref()),
+                Some(control_sock.to_string_lossy().as_ref())
+            ),
+            "the wrapper learns its launch's daemon; log={}",
+            log_path.display()
+        );
+        for (name, env) in [
+            ("generic overrides", &from_overrides),
+            ("direct route", &direct),
+        ] {
+            assert!(
+                !env.contains_key(PID) && !env.contains_key(SOCK),
+                "{name}: no daemon coordinates for the daemon-client route; log={}",
+                log_path.display()
+            );
+        }
     }
 
     /// Verifies the production `ah grok --acp` path prepares Grok-specific

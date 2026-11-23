@@ -260,6 +260,10 @@ pub struct RemoteStatus {
     /// of the status document, only of the metrics exposition.
     #[serde(skip)]
     pub loss: super::loss_metrics::LossStatus,
+    /// The selection and admission counters (OBS-AREQ17, milestone EWS11);
+    /// only of the metrics exposition, never of the status document.
+    #[serde(skip)]
+    pub selection: SelectionSnapshot,
 }
 
 /// The CA in use (all public: `proxy-ca.json` carries the same).
@@ -643,6 +647,17 @@ impl RemoteStatus {
         // The unspent-limits-loss counters (milestone LSM2): computed from the
         // hub's limit history, never from this proxy's memory.
         let statuses: Vec<AccountStatus> = by_id.into_values().collect();
+        // OBS-AREQ17: every agent the proxy serves is exported at 0 for its
+        // closed label sets before its first event.
+        accounts.selection_counters.seed_agents(
+            accounts
+                .source
+                .served_accounts()
+                .await
+                .iter()
+                .map(|(agent, _)| agent.cli_arg().to_string())
+                .chain(statuses.iter().map(|status| status.agent.clone())),
+        );
         let loss = sources
             .loss
             .collect(&super::loss_metrics::LossInputs {
@@ -679,6 +694,7 @@ impl RemoteStatus {
             verifier: sources.verifier.clone(),
             cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
+            selection: accounts.selection_counters.snapshot(),
         }
     }
 }
@@ -738,6 +754,131 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
             .series
             .iter()
             .map(|series| (labels(series), series.loss_input_token_equivalents)),
+    );
+}
+
+// --- Selection and admission counters (OBS-AREQ17 § 4.9, EWS11): kept apart
+// from the other exporters' code. ---
+
+/// The counters of OBS-AREQ17 (metacraft-pm `infrastructure/fleet-observability.md`
+/// § 4.9, "New proxy counters"; `specs/Remote-LLM-Proxy.md` § Selection and
+/// admission counters): how the account selection and the admission stage
+/// decided, as the recording rules that measure `MAS-AREQ7` (a), `MAS-AREQ2`
+/// and `MAS-AREQ9` read them. They report decisions and never change one.
+///
+/// # Zero-born series
+///
+/// Prometheus' `increase()` does not see the first sample of a series, so a
+/// series born at its first event would hide it, and an absent series must
+/// mean "not exported", not "nothing happened". Every agent the proxy serves
+/// is therefore exported at 0 for the whole closed label set of each family
+/// from the first scrape that knows it ([`Self::seed_agents`], the pattern of
+/// the loss counters, agent-harbor `153a462e9ad`). The set of known agents only
+/// grows and a count only rises, so within one process no series falls or
+/// disappears; a restart starts every counter again at 0, which `increase()`
+/// reads as a counter reset.
+///
+/// # Cardinality (LOSS-INV3)
+///
+/// Labels are the agent, as `account_bindings_total` writes it, and closed
+/// sets: 4 reset-order series per agent. No session id, prompt, model or path.
+#[derive(Debug, Default)]
+pub struct SelectionCounters {
+    inner: std::sync::Mutex<SelectionCounts>,
+}
+
+/// The state behind [`SelectionCounters`].
+#[derive(Debug, Default)]
+struct SelectionCounts {
+    /// Every agent whose closed sets are exported: grow-only.
+    agents: std::collections::BTreeSet<String>,
+    /// New bindings by (agent, reset-order outcome).
+    reset_order: std::collections::BTreeMap<(String, super::selection::ResetOrderOutcome), u64>,
+}
+
+impl SelectionCounters {
+    fn counts(&self) -> std::sync::MutexGuard<'_, SelectionCounts> {
+        self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Export `agents` (the `cli_arg` spelling) at 0 from now on. An agent is
+    /// never taken back.
+    pub fn seed_agents(&self, agents: impl IntoIterator<Item = String>) {
+        self.counts().agents.extend(agents);
+    }
+
+    /// Count one new binding made for `agent` with reset-order `outcome`
+    /// (`account_reset_order_bindings_total`).
+    pub fn record_reset_order(&self, agent: &str, outcome: super::selection::ResetOrderOutcome) {
+        let mut counts = self.counts();
+        counts.agents.insert(agent.to_string());
+        let count = counts.reset_order.entry((agent.to_string(), outcome)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// The counters now, every known agent with its whole closed sets.
+    pub fn snapshot(&self) -> SelectionSnapshot {
+        let counts = self.counts();
+        let reset_order = counts
+            .agents
+            .iter()
+            .flat_map(|agent| {
+                super::selection::ResetOrderOutcome::ALL.into_iter().map(|outcome| {
+                    ResetOrderCount {
+                        agent: agent.clone(),
+                        outcome: outcome.as_str(),
+                        count: counts
+                            .reset_order
+                            .get(&(agent.clone(), outcome))
+                            .copied()
+                            .unwrap_or(0),
+                    }
+                })
+            })
+            .collect();
+        SelectionSnapshot { reset_order }
+    }
+}
+
+/// The selection and admission counters as exported ([`SelectionCounters`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectionSnapshot {
+    /// `account_reset_order_bindings_total`, per agent and outcome.
+    pub reset_order: Vec<ResetOrderCount>,
+}
+
+/// The new bindings of one agent with one reset-order outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOrderCount {
+    /// The agent, as `account_bindings_total` writes it.
+    pub agent: String,
+    /// `earliest`, `blocked`, `other` or `not_applicable`.
+    pub outcome: &'static str,
+    /// New bindings since the start.
+    pub count: u64,
+}
+
+/// Render the selection and admission counters (OBS-AREQ17). Every family
+/// writes its `# HELP` and `# TYPE` lines even with no sample (no agent known
+/// yet), as every family of the exposition does.
+pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &SelectionSnapshot) {
+    text.family(
+        "account_reset_order_bindings_total",
+        MetricKind::Counter,
+        "New capture-session bindings by how they stand against the weekly reset ordering \
+         (MAS-AREQ7 (a)): earliest (bound to the competitor with the earliest weekly reset), \
+         blocked (bound elsewhere because admission or the concurrency cap refused it), other \
+         (bound elsewhere with no such refusal) and not_applicable (a binding the ordering does \
+         not choose, or fewer than two competitors 6 h apart with at least 10% unspent).",
+        snapshot.reset_order.iter().map(|count| {
+            (
+                vec![
+                    ("agent", count.agent.clone()),
+                    ("outcome", count.outcome.to_string()),
+                ],
+                count.count as f64,
+            )
+        }),
     );
 }
 
@@ -816,6 +957,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
     render_cold_cache_loss(&mut text, &status.cold_cache_loss);
+    render_selection_counters(&mut text, &status.selection);
 
     let account_labels = |account: &AccountStatus| {
         vec![
@@ -1294,6 +1436,7 @@ mod tests {
                 unanswered_since: None,
             }),
             loss: super::super::loss_metrics::LossStatus::default(),
+            selection: SelectionSnapshot::default(),
         }
     }
 
@@ -1390,6 +1533,46 @@ mod tests {
                 "{other}: {text}"
             );
         }
+    }
+
+    /// EWS11 T11 (the reset-order family): described with no agent known,
+    /// exactly the closed outcome set per agent once one is, and the
+    /// pre-existing families are unchanged by it.
+    #[test]
+    fn the_reset_order_family_has_its_closed_set_per_agent() {
+        let mut status = status();
+        let plain = render_metrics(&status);
+        assert!(plain.contains("# TYPE ah_llm_proxy_account_reset_order_bindings_total counter"));
+        assert!(!plain.contains("ah_llm_proxy_account_reset_order_bindings_total{"));
+
+        let counters = SelectionCounters::default();
+        counters.seed_agents(["claude".to_string()]);
+        status.selection = counters.snapshot();
+        let text = render_metrics(&status);
+        let outcomes: Vec<&str> = text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(
+                    "ah_llm_proxy_account_reset_order_bindings_total{agent=\"claude\",outcome=\"",
+                )
+            })
+            .map(|rest| rest.split('"').next().expect("outcome"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            ["earliest", "blocked", "other", "not_applicable"],
+            "{text}"
+        );
+        // Every other line is the same as without the counters.
+        let others = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| {
+                    !line.starts_with("ah_llm_proxy_account_reset_order_bindings_total{")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(others(&text), others(&plain));
     }
 
     #[test]

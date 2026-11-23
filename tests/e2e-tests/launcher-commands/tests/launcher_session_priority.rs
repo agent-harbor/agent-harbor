@@ -1609,6 +1609,7 @@ fn e2e_cli_local_task_priority_is_stored_and_changeable() {
         "low",
         "changing one session leaves the others alone"
     );
+    fixture.assert_only_its_own_daemon_state();
 }
 
 /// The twin of [`e2e_cli_local_task_priority_is_stored_and_changeable`] with
@@ -1683,6 +1684,7 @@ fn e2e_cli_local_task_claude_no_record_launch_keeps_task_priority() {
         "Claude Code's requests reached the proxy: {}",
         proxy.log_hint()
     );
+    fixture.assert_only_its_own_daemon_state();
 }
 
 // ---------------------------------------------------------------------------
@@ -2367,6 +2369,9 @@ fn still_running(pids: &[u32], grace: Duration) -> Vec<u32> {
 struct Fixture {
     root: tempfile::TempDir,
     repo: PathBuf,
+    /// The launches' `HOME` (the fixture root), and, for `ah task create`,
+    /// the "real" home of the user they run as (`_AH_TEST_HOME`).
+    home: PathBuf,
     ah_home: PathBuf,
     scenario: PathBuf,
     mock_agent: PathBuf,
@@ -2393,6 +2398,7 @@ impl Fixture {
         git(&repo, &["commit", "-qm", "base"]);
 
         let ah_home = root.path().join("ah-home");
+        let home = root.path().to_path_buf();
         for dir in [&ah_home, &root.path().join("sockets")] {
             std::fs::create_dir_all(dir).expect("create a fixture directory");
         }
@@ -2449,6 +2455,7 @@ impl Fixture {
         Self {
             root,
             repo,
+            home,
             ah_home,
             scenario,
             mock_agent,
@@ -2489,8 +2496,10 @@ impl Fixture {
         let mut invocation = Command::new(resolve_ah_bin());
         invocation
             .current_dir(&self.repo)
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path().join(".config"))
+            .env("HOME", &self.home)
+            // Not inherited: only a task window needs it ([`Self::task_create`]).
+            .env_remove(ah_core::user_home::AH_TEST_HOME_ENV)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             // This fixture's daemon, not whichever one already listens at the
@@ -3077,6 +3086,50 @@ impl Fixture {
         );
     }
 
+    /// Every daemon coordinate under the fixture's home is its own daemon's,
+    /// in `$AH_HOME`: no PID file, spawn lock, control socket or daemon
+    /// database anywhere else.
+    ///
+    /// Regression: each task window's ACP client (`ah tui acp-client`, under
+    /// `ah agent record … -- ah acp client …`) runs after `ah agent start`
+    /// removed `AH_HOME` and `AH_DAEMON_*` from its environment, and resolved
+    /// its daemon from `HOME` instead: the platform default (on macOS a
+    /// dev-mode namespace under `Library/Application Support/agent-harbor`),
+    /// where it took the spawn lock and started a second daemon for its
+    /// session events. With the window's `HOME` the developer's real one, that
+    /// daemon ran in the developer's state with the developer's configuration
+    /// and, when the session's supervised tree missed it, outlived the run
+    /// (`scripts/check-test-daemons.sh` reported it with an empty `AH_HOME`).
+    /// The launch now hands the client the direct route to its own daemon's
+    /// socket (`specs/ACP.md` § "Which daemon a recorded launch reports to").
+    fn assert_only_its_own_daemon_state(&self) {
+        let foreign: Vec<PathBuf> = walk_files(self.root.path())
+            .into_iter()
+            .filter(|path| !path.starts_with(&self.ah_home))
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("server.pid")
+                        || name.starts_with("daemon.sqlite")
+                        || name == "daemon.sock"
+                        || name == "control.sock"
+                })
+            })
+            .collect();
+        self.record(&format!("daemon state outside AH_HOME: {foreign:?}"));
+        assert!(
+            foreign.is_empty(),
+            "every daemon this fixture's launches reach is its own, in {}; found another's \
+             state: {foreign:#?}",
+            self.ah_home.display()
+        );
+        assert!(
+            self.ah_home.join("server.pid").is_file(),
+            "vacuity: the fixture's own daemon published its PID file in {}",
+            self.ah_home.display()
+        );
+    }
+
     /// Stop this fixture's local daemon, if one is running, and wait for it to
     /// exit. (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
@@ -3173,7 +3226,19 @@ impl Fixture {
             PROMPT,
         ];
         argv.extend_from_slice(extra);
-        self.ah(&argv, env)
+        // A local task window runs with the user's *real* home, which the
+        // task manager resolves past `HOME` (`resolve_real_user_home`,
+        // `GenericLocalTaskManager::build_pane_env_vars`). Without this the
+        // window's recorder, its ACP client and everything they start ran with
+        // the developer's home: logs, dev-namespace state and, through a
+        // daemon the ACP client started, the developer's own configuration and
+        // sync servers. The test hook names the fixture's home as the real
+        // one, for `ah task create` only: the other launches here take `HOME`
+        // as given and do not need it.
+        let home = self.home.to_string_lossy().into_owned();
+        let mut env = env.to_vec();
+        env.push((ah_core::user_home::AH_TEST_HOME_ENV, home.as_str()));
+        self.ah(&argv, &env)
     }
 
     /// [`Self::task_create`], which must succeed, and the one session it
@@ -3192,12 +3257,23 @@ impl Fixture {
             "a task stores its level on the session it creates and warns about nothing:\n{}",
             self.describe(&launched)
         );
-        let added: Vec<String> = self
-            .listed_session_states()
-            .into_iter()
-            .map(|listed| listed.id)
-            .filter(|id| !before.contains(id))
-            .collect();
+        // Polled, not read once: the new session has been seen missing from
+        // the list right after `ah task create` returned, until the task
+        // window's launch registered it (`issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`,
+        // mode 4). What is asserted is that one task adds one session.
+        let deadline = Instant::now() + INVOCATION_BUDGET;
+        let added: Vec<String> = loop {
+            let added: Vec<String> = self
+                .listed_session_states()
+                .into_iter()
+                .map(|listed| listed.id)
+                .filter(|id| !before.contains(id))
+                .collect();
+            if !added.is_empty() || Instant::now() >= deadline {
+                break added;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
         assert_eq!(
             added.len(),
             1,
