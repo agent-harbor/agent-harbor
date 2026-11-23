@@ -81,6 +81,7 @@ These shapes were read from the 2.1.322 bundle on 2026-11-23. They are **binary-
   - A page lists its events in the requested order.
   - The `cursor` value comes from the previous page's `next_cursor`, and the listing ends when `next_cursor` is absent.
   - `sequence_num` grows by one per event in a session. A client resuming from a recorded `last_event_seq` reads in ascending order and skips any event at or below it.
+  - Live (read-only `GET`s of 2026-11-23): `sequence_num` is a **digit string** on the wire (`"16"`), numbered contiguously from `"1"` in each session, and a page's `next_cursor` is its last event's `sequence_num` (ascending pages of 15 end at `"15"`, `"30"`, `"45"`; a descending page of 665…656 gives `"656"`). The client still treats the cursor as opaque and reads a number as well as a digit string. A page also carries a `resume_cursor`, which the client does not use.
 - **Sending a user message** is `POST …/events` with the body `{"events": [{"payload": P}]}`.
   - `P` is `{"uuid", "session_id", "type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": <text>}}`.
   - The answer is 200 or 201 with `{"results": [{"sequence_num", "duplicate"?}]}`.
@@ -217,8 +218,8 @@ The client's tests serve fixtures from a real HTTP server bound to localhost, so
 
 - The first set is **hand-made** in the shapes above, and is marked so in `fixtures/README.md`.
 - Scrubbed captures of real responses (`real_*.json`, read-only `GET`s of 2026-11-23: three chained list pages, three single reads, two four-page event streams with a descending page each, and a 400) join it. The hand-made set stays for the shapes not seen live: `waiting-approval`, `failed`, a rejected rate limit and the `POST` answers. `fixtures/README.md` lists the hand edits.
-- The scrubber (`scripts/scrub-cloud-fixture.py`) keeps keys, numbers, booleans, timestamps and the values listed in [Fields the state mapping reads](#fields-the-state-mapping-reads), `rateLimitType` and `overageStatus` included, when they are identifier-shaped.
-  - It replaces every id, title, repository name, branch name, URL, e-mail address, token and free text with a stable placeholder.
+- The scrubber (`scripts/scrub-cloud-fixture.py`) keeps keys, numbers, booleans, timestamps and the values listed in [Fields the state mapping reads](#fields-the-state-mapping-reads), `rateLimitType` and `overageStatus` included, when they are identifier-shaped. It keeps digit-only `sequence_num` and `next_cursor` values: a position in an event stream is not private, and the fixtures need it to resume from a sequence.
+  - It replaces every id, title, repository name, branch name, URL, e-mail address, token and free text with a stable placeholder. An id-shaped key (a UUID, or a prefixed id such as `toolu_01…`) is replaced too, with the placeholder the same id gets as a value.
   - It refuses to write output that still holds a `sk-ant-` token, a JWT-looking string or an e-mail address.
 
 ## Related documents

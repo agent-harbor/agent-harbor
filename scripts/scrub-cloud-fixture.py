@@ -8,8 +8,13 @@ The fixtures live in ``crates/ah-claude-cloud/tests/fixtures/``.
 
 What is kept:
 
-* every key, number, boolean and ``null``;
+* every key that is not id-shaped, and every number, boolean and ``null``;
 * RFC 3339 / ISO 8601 timestamps;
+* the ``sequence_num`` and ``next_cursor`` values that are digit-only strings
+  (live events number ``sequence_num`` from ``"1"`` as a string, and an events
+  page's ``next_cursor`` is its last event's ``sequence_num``): a position in
+  a session's event stream is not private, and the fixtures need it to resume
+  from a recorded sequence;
 * the values of the fields the state mapping reads (``status``,
   ``worker_status``, ``status_bucket``, ``connection_status``,
   ``status_category``; spec § Fields the state mapping reads), the rate-limit
@@ -28,9 +33,17 @@ placeholder) and keeps the shape a parser needs: a ``session_…`` id stays a
 valid session id, a UUID stays a UUID, a ``claude/…`` branch stays a branch,
 a URL stays a URL.
 
+An object key that is id-shaped -- a UUID, or a prefixed id such as
+``toolu_01Ab…``, ``session_…``, ``cse_…``, ``msg_…`` (a lower-case prefix,
+``_``, then at least eight id characters with a digit or an upper-case letter
+among them, which no field name like ``status_category`` has) -- is replaced
+by the same placeholder the string gets as a value, so a map keyed by tool-use
+ids still lines up with the ``tool_use_id`` values that name them.
+
 Before writing anything the output is checked, and refused (exit 3, nothing
 written) if it still holds an ``sk-ant-`` token, a JWT-looking string or an
-e-mail address -- keys are kept verbatim, so a key can carry one.
+e-mail address -- keys that are not id-shaped are kept verbatim, so a key can
+carry one.
 
 Usage::
 
@@ -60,6 +73,9 @@ STRUCTURAL_KEYS = frozenset(
 )
 KEPT_VALUE_KEYS = STATE_KEYS | RATE_LIMIT_KEYS | STRUCTURAL_KEYS
 IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+# Keys whose digit-only values are kept (see the module docstring).
+POSITION_KEYS = frozenset({"sequence_num", "next_cursor"})
+DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
 
 TIMESTAMP_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$"
@@ -69,6 +85,9 @@ URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 # A prefixed id such as session_01AbC, cse_…, toolu_…, req_…, evt_….
 PREFIXED_ID_RE = re.compile(r"^([a-z]{2,12})_[A-Za-z0-9_-]+$")
 BRANCH_RE = re.compile(r"^claude/")
+# An id-shaped object key: a prefixed id whose tail has a digit or an
+# upper-case letter (field names have neither), or a UUID.
+ID_KEY_RE = re.compile(r"^[a-z]{2,12}_(?=[A-Za-z0-9_-]*[0-9A-Z])[A-Za-z0-9_-]{8,}$")
 
 # The refusal check (spec: "refuses to write output that still holds a
 # sk-ant- token, a JWT-looking string or an e-mail address").
@@ -106,15 +125,23 @@ class Scrubber:
         self._seen[value] = out
         return out
 
+    def scrub_key(self, key: str) -> str:
+        """An id-shaped key becomes its placeholder; any other key is kept."""
+        if UUID_RE.match(key) or (ID_KEY_RE.match(key) and len(key) <= 128):
+            return self.placeholder(key)
+        return key
+
     def scrub(self, value: Any, key: str | None = None) -> Any:
         if isinstance(value, dict):
-            return {k: self.scrub(v, k) for k, v in value.items()}
+            return {self.scrub_key(k): self.scrub(v, k) for k, v in value.items()}
         if isinstance(value, list):
             return [self.scrub(v, key) for v in value]
         if isinstance(value, str):
             if TIMESTAMP_RE.match(value):
                 return value
             if key in KEPT_VALUE_KEYS and IDENTIFIER_RE.match(value):
+                return value
+            if key in POSITION_KEYS and DIGITS_RE.match(value):
                 return value
             return self.placeholder(value)
         # Numbers, booleans and null are kept.
@@ -174,9 +201,16 @@ def self_test() -> int:
                 "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 "status_novel": "brand_new_value",
                 "type": "Hello there, a sentence",
+                "sequence_num": "42",
+                "tool_use_id": "toolu_01AbCdEfGh2345",
+                "tool_inputs": {
+                    "toolu_01AbCdEfGh2345": {"command": "ls"},
+                    "6a1f0c3e-1b2c-4d5e-8f90-abcdefabcdef": 1,
+                },
             },
-            {"id": "session_01HandMadeAbc", "status": "a@b.example.org"},
+            {"id": "session_01HandMadeAbc", "status": "a@b.example.org", "sequence_num": "4x2"},
         ],
+        "events": {"data": [{"sequence_num": "16108"}, {"sequence_num": 7}], "next_cursor": "16099"},
         "next_cursor": "opaque-cursor-xyz",
         "uuid": "5f0c8a3e-1b2c-4d5e-8f90-123456789abc",
     }
@@ -189,7 +223,7 @@ def self_test() -> int:
     meta = first["external_metadata"]
 
     # Kept: keys, numbers, booleans, timestamps, state-mapping values.
-    expect(set(first) == set(sample["data"][0]), "keys are kept")
+    expect(set(first) == set(sample["data"][0]), "keys that are not id-shaped are kept")
     expect(first["status"] == "active", "status kept")
     expect(first["worker_status"] == "requires_action", "worker_status kept")
     expect(first["status_bucket"] == "blocked", "status_bucket kept")
@@ -224,6 +258,26 @@ def self_test() -> int:
     expect(first["status_novel"] != "brand_new_value", "an unlisted key's value is replaced")
     expect(first["type"].startswith("scrubbed-"), "a non-identifier value of a kept key is replaced")
     expect(second["status"].startswith("scrubbed-"), "an e-mail under a kept key is replaced")
+    # Positions: digit-only sequence numbers and cursors are kept.
+    expect(first["sequence_num"] == "42", "a digit-string sequence_num is kept")
+    expect(out["events"]["data"] == [{"sequence_num": "16108"}, {"sequence_num": 7}], "sequence numbers kept")
+    expect(out["events"]["next_cursor"] == "16099", "a digit-only next_cursor is kept")
+    expect(second["sequence_num"].startswith("scrubbed-"), "a non-digit sequence_num is replaced")
+
+    # Id-shaped keys are replaced by the placeholder of the same string as a
+    # value; other keys are kept.
+    inputs = first["tool_inputs"]
+    expect("toolu_01AbCdEfGh2345" not in json.dumps(out), "a tool-use id key is replaced")
+    expect(first["tool_use_id"].startswith("toolu_scrubbed"), "a tool-use id value keeps its prefix")
+    expect(first["tool_use_id"] in inputs, "a key gets the same placeholder as the same id as a value")
+    uuid_keys = [k for k in inputs if UUID_RE.match(k)]
+    expect(len(uuid_keys) == 1 and uuid_keys[0] != "6a1f0c3e-1b2c-4d5e-8f90-abcdefabcdef", "a uuid key is replaced as a uuid")
+    probe = Scrubber()
+    for kept in ("session_id", "status_category", "rate_limit_info", "tool_use_id", "worker_status", "parent_tool_use_id"):
+        expect(probe.scrub_key(kept) == kept, f"the field name {kept} is kept as a key")
+    for replaced in ("session_01HandMadeAbc", "cse_01ABCDEFGH", "msg_01XyZ12345", "toolu_vrtx_01AbCdEf"):
+        expect(probe.scrub_key(replaced) != replaced, f"the id key {replaced} is replaced")
+
     text = json.dumps(out)
     expect("sk-ant-" not in text and "eyJ" not in text and "@" not in text, "no token, JWT or e-mail remains")
 

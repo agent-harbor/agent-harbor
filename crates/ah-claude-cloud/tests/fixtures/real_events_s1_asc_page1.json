@@ -21,7 +21,7 @@
       "processing_at": "2026-11-20T06:10:02.088439Z",
       "received_at": "2026-11-20T06:10:02.088439Z",
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-355",
+      "sequence_num": "1",
       "source": "client"
     },
     {
@@ -44,7 +44,7 @@
         "uuid": "00000000-0000-4000-8000-000000000356"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-362",
+      "sequence_num": "2",
       "source": "worker"
     },
     {
@@ -68,7 +68,7 @@
         "uuid": "00000000-0000-4000-8000-000000000363"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-366",
+      "sequence_num": "3",
       "source": "worker"
     },
     {
@@ -93,7 +93,7 @@
         "uuid": "00000000-0000-4000-8000-000000000367"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-371",
+      "sequence_num": "4",
       "source": "worker"
     },
     {
@@ -117,7 +117,7 @@
         "uuid": "00000000-0000-4000-8000-000000000372"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-376",
+      "sequence_num": "5",
       "source": "worker"
     },
     {
@@ -141,7 +141,7 @@
         "uuid": "00000000-0000-4000-8000-000000000377"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-378",
+      "sequence_num": "6",
       "source": "worker"
     },
     {
@@ -164,7 +164,7 @@
         "uuid": "00000000-0000-4000-8000-000000000379"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-381",
+      "sequence_num": "7",
       "source": "worker"
     },
     {
@@ -187,7 +187,7 @@
         "uuid": "00000000-0000-4000-8000-000000000382"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-385",
+      "sequence_num": "8",
       "source": "worker"
     },
     {
@@ -210,7 +210,7 @@
         "uuid": "00000000-0000-4000-8000-000000000386"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-388",
+      "sequence_num": "9",
       "source": "worker"
     },
     {
@@ -258,7 +258,7 @@
         "worker_epoch": 1
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-391",
+      "sequence_num": "10",
       "source": "worker"
     },
     {
@@ -279,7 +279,7 @@
         }
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-393",
+      "sequence_num": "11",
       "source": "worker"
     },
     {
@@ -745,7 +745,7 @@
         "worker_epoch": 1
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-541",
+      "sequence_num": "12",
       "source": "worker"
     },
     {
@@ -764,7 +764,7 @@
         "uuid": "00000000-0000-4000-8000-000000000542"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-543",
+      "sequence_num": "13",
       "source": "worker"
     },
     {
@@ -836,7 +836,7 @@
         }
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-552",
+      "sequence_num": "14",
       "source": "worker"
     },
     {
@@ -875,10 +875,10 @@
         "uuid": "00000000-0000-4000-8000-000000000553"
       },
       "sent_by_account_id": null,
-      "sequence_num": "scrubbed-556",
+      "sequence_num": "15",
       "source": "worker"
     }
   ],
-  "next_cursor": "scrubbed-556",
+  "next_cursor": "15",
   "resume_cursor": "scrubbed-556"
 }

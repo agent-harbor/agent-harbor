@@ -432,9 +432,10 @@ fn real_events_control_requests_are_not_approvals() {
     for stream in ["s1", "s2"] {
         let events = real_events(stream);
         assert_eq!(events.len(), 60, "{stream}");
-        // The API sends `sequence_num` as a string; the scrubber replaced
-        // it, so these events are placed in page order.
-        assert!(events.iter().all(|e| e.sequence_num.is_none()), "{stream}");
+        // The API sends `sequence_num` as a digit string, numbered from 1;
+        // the fixtures carry the real values.
+        let seqs: Vec<Option<u64>> = events.iter().map(|e| e.sequence_num).collect();
+        assert_eq!(seqs, (1..=60).map(Some).collect::<Vec<_>>(), "{stream}");
         for e in &events {
             match e.kind() {
                 Some("control_request") => {

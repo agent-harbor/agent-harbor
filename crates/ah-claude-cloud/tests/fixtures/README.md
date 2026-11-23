@@ -6,16 +6,18 @@ Two kinds of file live here (spec `specs/3rd-Party-Agents/Claude-Code-Web.md`
 - **Real scrubbed captures**, the `real_*.json` files. They are answers to
   read-only `GET`s against a live account on 2026-11-23, put through
   `scripts/scrub-cloud-fixture.py` (run with `python3 -I`). Every id, title,
-  repository, branch, URL, path, cursor and free text is a stable placeholder
-  (the same placeholder stands for the same original string across all of
-  them, since they were scrubbed in one run). The scrubber refuses output that
+  repository, branch, URL, path, opaque cursor and free text is a stable
+  placeholder (the same placeholder stands for the same original string across
+  all of them, since they were scrubbed in one run); event sequence numbers and
+  the events pages' numeric `next_cursor`s are real. The scrubber refuses output that
   still holds a token, a JWT or an e-mail address.
 - **Hand-made fixtures**, every other file. None is a capture. They follow the
   shapes read from the Claude Code 2.1.322 binary and the fields seen live, and
   they stay for what the live account did not show: `waiting-approval` and
   `waiting-github` (no `can_use_tool` request was pending), `failed`,
   `archived`, a `rejected` rate limit, unlisted values, numeric
-  `sequence_num`s for resuming from a recorded sequence, and the `POST`
+  `sequence_num`s (the lenient reader takes a number as well as the live
+  digit string), and the `POST`
   answers (the account may not be written to). Their ids, titles,
   repositories, branches and URLs are invented.
 
@@ -44,13 +46,27 @@ Hand edits after scrubbing, and why:
   `utilization` and `resetsAt` of the `unifiedWindows` entry of that name
   (`seven_day_overage_included` is the one left). `overageStatus` and
   `overageDisabledReason` stay placeholders: their values were not recorded.
-- **`toolu_…` keys replaced.** The scrubber keeps keys, and a few maps are
-  keyed by real tool-use ids; those keys became `toolu_scrubbed_keyN`.
+- **`toolu_…` keys replaced.** The scrubber kept keys verbatim then, and a few
+  maps are keyed by real tool-use ids; those keys became `toolu_scrubbed_keyN`.
+  The scrubber now replaces id-shaped keys itself, with the placeholder the
+  same id gets as a value.
+- **Real `sequence_num` and `next_cursor` values restored (2026-11-23).** The
+  scrubber had replaced them like any string (`scrubbed-N`). They were put back
+  from a second read-only pass the same day over the same two sessions, each
+  page matched to its capture by its exact sequence of payload `type`s. The
+  scrubber now keeps digit-only values of these two keys.
 
-What the captures show that the hand-made set did not: `sequence_num` is a
-string in the live answers (the scrubber replaced it like any string, so the
-real events have no usable sequence and are placed in page order), and an
-events page also carries a `resume_cursor`.
+What the captures show that the hand-made set did not:
+
+- `sequence_num` is a **digit string** on the wire (`"16"`, not `16`), and
+  each session's events are numbered contiguously from `"1"`: the ascending
+  pages hold 1–15, 16–30, 31–45 and 46–60.
+- An events page's `next_cursor` is its last event's `sequence_num`
+  (`"15"`, `"30"`, `"45"`; on the descending pages `"656"` after 665…656 in
+  `s1` and `"16099"` after 16108…16099 in `s2`).
+- An events page also carries a `resume_cursor`. It was scrubbed, but its
+  placeholder is the one its page's `next_cursor` had, so it held the same
+  value on every page whose `next_cursor` was recorded.
 
 ## Hand-made fixtures
 

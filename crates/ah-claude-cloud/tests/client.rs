@@ -600,25 +600,62 @@ async fn real_fixtures_pagination() {
         assert!(s.extra.contains_key(key), "{key} kept in extra");
     }
 
-    // Events: four ascending pages, every event once, in page order.
+    // Events: four ascending pages, every event once, in page order,
+    // numbered 1 to 60 (the live `sequence_num` is a digit string). Each
+    // cursor sent is the previous page's last sequence number, which is what
+    // the live `next_cursor` holds.
     for (id, pages) in &streams {
+        for page in &pages[..pages.len() - 1] {
+            let data = page["data"].as_array().unwrap();
+            let last = &data[data.len() - 1]["sequence_num"];
+            assert!(
+                last.is_string(),
+                "{id}: sequence_num is a string on the wire"
+            );
+            assert_eq!(
+                &page["next_cursor"], last,
+                "{id}: next_cursor is the last sequence"
+            );
+        }
         let before = server.requests().len();
         let events = client.events_since(id, None).await.expect("events");
         let want: Vec<&str> = pages.iter().flat_map(|p| page_ids(p, "event_id")).collect();
         assert_eq!(want.len(), 60);
         let got: Vec<&str> = events.iter().map(|e| e.event_id.as_deref().unwrap()).collect();
         assert_eq!(got, want, "{id}");
+        let seqs: Vec<u64> = events.iter().map(|e| e.sequence_num.unwrap()).collect();
+        assert_eq!(seqs, (1..=60).collect::<Vec<u64>>(), "{id}");
         let reads = &server.requests()[before..];
         assert_eq!(reads.len(), 4, "{id}");
         assert!(reads.iter().all(|r| r.query_values("sort_order") == ["asc"]));
+        let sent: Vec<Vec<&str>> = reads.iter().map(|r| r.query_values("cursor")).collect();
+        assert_eq!(
+            sent,
+            [vec![], vec!["15"], vec!["30"], vec!["45"]],
+            "{id}: each cursor is the previous page's last sequence"
+        );
     }
-    // A descending page: ten events and a cursor to the next.
+    // A resumed walk from a recorded sequence skips what it already has.
+    let resumed = client.events_since(&streams[0].0, Some(50)).await.expect("resume");
+    let seqs: Vec<u64> = resumed.iter().map(|e| e.sequence_num.unwrap()).collect();
+    assert_eq!(seqs, (51..=60).collect::<Vec<u64>>());
+    // A descending page: ten events, strictly decreasing, and a cursor to the
+    // next that is its last (lowest) sequence number.
     let page = client
         .events_page("cse_realdesc", SortOrder::Desc, None, Some(10))
         .await
         .expect("desc");
     assert_eq!(page.data.len(), 10);
-    assert!(page.next_cursor.is_some());
+    let seqs: Vec<u64> = page.data.iter().map(|e| e.sequence_num.unwrap()).collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] > w[1]),
+        "desc is strictly decreasing: {seqs:?}"
+    );
+    assert_eq!(seqs.first(), Some(&665));
+    assert_eq!(
+        page.next_cursor.as_deref(),
+        Some(seqs.last().unwrap().to_string().as_str())
+    );
 
     // The real 400 for a malformed id.
     assert_eq!(code(client.get_session(BAD_ID).await), "invalid_session_id");
