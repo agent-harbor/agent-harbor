@@ -756,6 +756,16 @@ Both styles pass FEED-59 (≤ 65 %) on every recording with the round-3
 additions (times, disclosures, pipelines at rest); the document style
 folds its margin below 560 px of column (all of 1280).
 
+### Round 4: the chat style after the operator's corrections
+
+In the page at 1280, dark, the Compact GUI style (cross-type groups),
+nothing expanded, after the final iteration: `claude_code_all_events`
+1801 px (57 % of 3148), `codex_all_events` 2214 (58 % of 3850),
+`webui_feed_coverage` 865 (55 % of 1580), the multi-author session 2135
+(70 % of round 3's `current` 3068; the session gained the cross-type run,
+three pipelines with stage output and the binary pipe). Previews at rest
+show at most two lines (FST-B-24 keeps their gutter).
+
 ## 6. Review
 
 - **FST-18 Group.** `feed-styles` (README catalogue): each style ×
@@ -813,6 +823,34 @@ Open findings after round 3 (for Phase 2):
   the right sidebar's light theme has dark diff blocks (TDP-42);
   `OutputInspectionModal` reads `isOpen` once, so RanCard's Inspect never
   opens (the prototype's details mount it only while open).
+
+Round 4 (chat only, §R4; two independent reviewers per iteration,
+the whole page, VISUAL / RATING): iteration 1 7/7 and 7/7; iteration 2
+7/7 and 8/8; iteration 3 (final) 8/8 and 8/8. The before/after
+measurements of FST-B-24 pass at 0 px for a read, a command and a
+cross-type group at every width and theme (expanding now leaves follow
+mode, which had pinned the bottom and moved the text).
+
+Open findings after round 4 (chat):
+
+- Executive: the opened turn's events appear above the summary (the
+  clicked row stays put and reads "Hide the turn's N events (above)");
+  both reviewers read FST-B-19's "in place" as below the row. The
+  operator decides which order (open question).
+- A recovered chain (`cargo build … || echo failed`, overall exit 0) has
+  a green status dot beside "stage 1 failed": a warning dot or "exit 0"
+  in text is needed.
+- At 1280 the pipeline line can wrap between arguments, not only at
+  operators; the overall size can read as a pipe counter; "running" can
+  drop to its own line. Meta belongs in a fixed slot.
+- Stage output is clipped at the panel's right edge with too faint an
+  affordance; soft-wrap with a hanging gutter instead.
+- The time slot (≈ 70 px) between text and avatars is mostly empty; the
+  model marks are faint in light.
+- An opened group gains a border and fill (no text moves, but the card
+  appears).
+- Page (production): the right sidebar takes ≈ 800 px at 1920; the light
+  sidebar's dark diff blocks (TDP-42).
 
 Captures (not in git): `~/.cache/ah/design-captures/feed-styles-r3/`
 (`<style>-<recording>-<width>-<theme>-<state>`, 1280/1600/1920 × dark/
