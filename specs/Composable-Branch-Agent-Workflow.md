@@ -102,6 +102,10 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - If not in a branch, the named provider is used
 - `--no-snapshots` and `--fs-snapshots disable` disable snapshot creation entirely
 
+In a devcontainer, `ah branch` creates the branch in the same container. A
+session fork into a new container is specified in
+[Devcontainer-Forking.md](Devcontainer-Forking.md).
+
 ### `ah branch exec` — Execute in Branch
 
 Runs a command in the context of a branch without entering an interactive
