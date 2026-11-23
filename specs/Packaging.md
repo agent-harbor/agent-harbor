@@ -358,7 +358,14 @@ he changed them. They settle what the four points above left open.
    script under `Contents/Resources/cli/`. The dotfiles'
    `installAgentHarborApp`, and later the nix-darwin module, call them and
    do not restate them, so the end user's first launch and the fleet deploy
-   share one implementation.
+   share one implementation. The check is `ah system check-macos-install`
+   (BPP-M4 (c), `crates/ah-macos-install-check`): it exits 1 when a
+   component failed and 0 otherwise, also with warnings or pending consents,
+   and writes its components as JSON
+   (`agent-harbor.check-macos-install.v1`, each component as
+   `{status, component, message}`, as in `deploy-check.json`) to
+   `~/.local/state/agent-harbor/check-macos-install.json`, and to stdout
+   with `--json`, for the deploy to merge into `deploy-check.json`.
 6. **What "loud" means (A2).** A failed check exits non-zero and prints the
    failing component on one line that starts with
    `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
@@ -466,7 +473,9 @@ he changed them. They settle what the four points above left open.
     - fleet monitoring alerts: the check writes the expiry as a metric to
       the node-exporter textfile directory of the fleet Mac
       (`/private/var/lib/prometheus-node-exporter/textfile`, where
-      `metacraft-labs/infra`'s Darwin collectors write theirs), and an alert
+      `metacraft-labs/infra`'s Darwin collectors write theirs) as the gauge
+      `agent_harbor_provisioning_profile_expiry_timestamp_seconds{app,profile,path}`
+      (Unix time) in `agent_harbor_provisioning_profiles.prom`, and an alert
       rule in `metacraft-labs/infra` `services/monitoring/rules/`, with its
       rule test under `services/monitoring/rule-tests/`, warns from 30 days
       before the expiry.
@@ -2855,6 +2864,16 @@ ah-fs-snapshots-daemon start
    /Library/Application Support/Agent Harbor/privileged/versions/<version>/
    ```
    The directory is root-owned and not removed by app-bundle replacement.
+   The daemon is copied from the bundle's `cli/ah-fs-snapshots-daemon`, the
+   one binary both macOS bundles ship (each bundle is one architecture, so
+   there is no arch-suffixed copy), to `bin/ah-fs-snapshots-daemon`, with the
+   bundle's loader-relative dylib closure `cli/lib`, when there is one, as
+   `bin/lib`. `install` never writes inside the app bundle: the bundle is
+   signed, and a changed file in it makes `codesign --verify --deep --strict`
+   reject it (PKG-AREQ7 item 3, PKG-AREQ8). <!-- Amended 2026-11-23 with the
+   fix of issues/2026-11-23-the-privileged-daemons-macos-installer-needs-an-arch-suffixed-binary-no-bundle-ships-and-rewrites-the-signed-bundle.org:
+   the installer replaced the bundle's daemon with a symlink to an
+   arch-suffixed file no bundle ships. -->
 3. Atomically update the privileged `current` pointer.
 4. Copy plist from app bundle to system location. The plist `ProgramArguments`
    point at the privileged stable launcher or current pointer, not directly at
@@ -2874,8 +2893,15 @@ ah-fs-snapshots-daemon start
    ```bash
    launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
-   Falls back to legacy `launchctl load` on older macOS versions.
-7. Wait for daemon socket to appear (verify successful start)
+   Falls back to legacy `launchctl load` on older macOS versions. A daemon
+   that is already loaded is booted out first
+   (`launchctl bootout system/com.agentharbor.daemon`, waiting until launchd
+   has dropped it), so a reinstall runs the newly staged version and plist;
+   `bootstrap` of a loaded service only answers "already loaded".
+7. Wait until launchd runs the daemon and its socket exists (verify
+   successful start); a daemon that does not run within 30 seconds fails
+   the install. Then remove the other versions under
+   `privileged/versions/`, which nothing runs any more.
 8. Exit with code 0 on success, non-zero on failure with descriptive stderr
 
 **2. Electron App Detection and Installation**
@@ -2996,7 +3022,8 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 - Installation only works when app is in `/Applications/` (prevent malicious copies)
 - Daemon binary verifies its own path before installing
-- LaunchDaemon plist has hardcoded path to app bundle (can't be hijacked)
+- LaunchDaemon plist has a hardcoded path to the root-owned staged copy
+  (`privileged/current/bin/ah-fs-snapshots-daemon`), which a user cannot replace
 - osascript shows standard macOS authentication dialog (user sees what's being run)
 
 **Daemon safety:**
