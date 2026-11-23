@@ -910,6 +910,53 @@ h3 {
 }
 
 /* =============================================================================
+ * Chips
+ * =============================================================================
+ * The one status chip (stages, change kinds, file statuses, `stuck`, `wide
+ * blast radius`, `added`): a word in a tinted pill, never colour alone
+ * (WUI-HF-6). `.chip` plus one tone. The text mixes the tone with the
+ * theme's primary text, so it reaches 4.5:1 on its tint in both themes (a
+ * light theme's 600 hues alone do not); 10 px uppercase at 600 (WUI-HF-2).
+ */
+@layer components {
+  .chip {
+    --chip-tone: var(--text-secondary);
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.25rem;
+    height: 1.125rem;
+    padding: 0 0.375rem;
+    border-radius: 0.25rem;
+    background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
+    color: color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary));
+    font-family: var(--font-manrope);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .chip-neutral {
+    background-color: var(--surface-hover);
+    color: var(--text-secondary);
+  }
+  .chip-brand {
+    --chip-tone: var(--brand-primary);
+  }
+  .chip-success {
+    --chip-tone: var(--status-success);
+  }
+  .chip-warning {
+    --chip-tone: var(--status-warning);
+  }
+  .chip-error {
+    --chip-tone: var(--status-error);
+  }
+}
+
+/* =============================================================================
  * Popup surface
  * =============================================================================
  * The one look of every popup, popover, menu, dropdown, completion list and
