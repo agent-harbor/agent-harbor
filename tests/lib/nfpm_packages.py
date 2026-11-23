@@ -64,7 +64,7 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
                              (libdir / "appium", ("package.json",)),
                              (libdir / "claude-code-acp", ("package.json",)),
                              (work / "ah-lib", ("README.md",)),
-                             (work / "electron", ("agent-harbor",))):
+                             (work / "electron", ("agent-harbor-gui",))):
         for name in names:
             (directory / name).write_text(f"stand-in {name}\n")
     # The real trees (claude-code-acp's and Appium's node_modules, the
