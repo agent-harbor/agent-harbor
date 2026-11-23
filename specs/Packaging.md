@@ -1086,17 +1086,23 @@ pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
 names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
 itself never depends on an `oq` on `PATH`.
 
-The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) are
-ordinary workspace Rust packages under the shared Cargo registry policy, with
-no exemption (operator decision 2026-11-19): each runs
-`cargo build --package org-query-cli --bin oq` on the workspace source (less
-the WebUI bundle, which `oq` does not embed) with the workspace `Cargo.lock`, through the same lock policy and crates.io routing
-as every other Rust package, and `tests/cargo_registry_contract.py`
-inventories both. Cargo builds a package's binary only when the package is in
-the workspace's dependency graph, so the workspace member `ah-bundled-oq`
-exists to depend on `org-query-cli` and keep it in `Cargo.lock`, at the
-revision of `org-query`; `nix/packages.nix` refuses a lock whose two entries
-come from different sources.
+The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) build
+`oq` from its pinned upstream revision (operator decision OQ1, 2026-11-23):
+each fetches `github.com/agent-harbor/oq` at the revision `Cargo.lock` pins
+for `org-query`, with the source hash `nix/packages.nix` checks against that
+pin, and runs `cargo build --package org-query-cli --bin oq` on it with oq's
+own `Cargo.lock`, the same lock the cargo-built payloads use
+(`cargo install --locked`). The workspace source changes on every commit, so
+building `oq` from it rebuilt `oq` for every commit in every dev shell and
+release job; from the pinned revision the build is reused until the pin
+moves. Both builds stay under the shared Cargo registry policy: the workspace
+Rust builder, crates.io archives from the static CDN, and the same lock policy
+module, applied to `nix/oq-Cargo.lock`, a checked-in copy of oq's lock at the
+pinned revision (so evaluation needs no import-from-derivation). The build
+refuses a copy that differs from the fetched source's lock, and
+`tests/cargo_registry_contract.py` inventories both builds and refuses a git
+dependency in that lock. A pin move is the `Cargo.lock` change, the source
+revision and hash in `nix/packages.nix`, and a new copy of oq's lock.
 
 The Nix packages and the native Linux packages also put `oq` on `PATH`
 (operator decision 2026-11-17). In the Nix packages it is the package's
