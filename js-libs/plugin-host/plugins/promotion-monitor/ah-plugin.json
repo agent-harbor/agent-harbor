@@ -7,6 +7,19 @@
   "contributes": {
     "panels": [
       { "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 }, "span": "row" }
+    ],
+    "inboxItems": [
+      {
+        "id": "promotion-needs",
+        "kinds": [
+          "promotion.awaiting-input",
+          "promotion.anomaly-several-open",
+          "promotion.pr-red",
+          "promotion.pr-closed-unmerged",
+          "promotion.step5-owed",
+          "promotion.stale-stabilising"
+        ]
+      }
     ]
   },
   "options": [

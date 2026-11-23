@@ -720,7 +720,7 @@ Request (current `CreateTaskRequest` contract):
     "mode": "static",
     "allow-network": true,
     "containers": true,
-    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "blacklist-paths": ["/home/user/.ssh", "/home/user/.gnupg"],
     "limits": {
       "pids-max": 2048,
       "memory-max": "4G"
@@ -941,9 +941,10 @@ Notes:
     - `false`: ptrace disabled.
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
-  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `blacklist-paths`: Array of paths hidden from the sandbox (e.g., `["/home/user/.ssh", "/home/user/.gnupg"]`): a directory is covered by an empty one, a file by an empty file. An `rw-paths` or `ro-paths` entry or the workspace below a hidden directory keeps its own class ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md), "Path classes nested in a hidden path"). Needs `mode: "static"`, the only posture that hides: a task with `blacklist-paths` in another posture is refused with `400`. Each entry must be an absolute path without a `.` or `..` component and not `/`; a `~` is not expanded (the agent's `HOME` is a managed directory, not the caller's), so `"~/.ssh"` is refused with `400`. Linux sandbox only; refused with `400` for an agent launched over ACP.
+  - `ro-paths`: Array of paths bound read-only onto themselves, sealed after the writable areas are opened, so nothing the agent runs can change them; below a `blacklist-paths` entry each stays readable while its siblings are hidden, which is how one session is shown its own directory of a root holding every session's data. Each entry must be an absolute path (the rules above). Linux sandbox only; refused with `400` for an agent launched over ACP.
   - `read-only-workspace`: `true` binds the session's workspace read-only onto itself, sealed after the writable areas are opened, so nothing the agent runs can change it; `rw-paths` outside it stay writable. For a session that reads a repository and only reports (an investigation): with `mode: "static"` the agent then writes only to its `rw-paths`, the private `/tmp` and its own managed home. Linux sandbox only (`ah agent start --read-only-workspace` refuses a launch without it); refused with `400` for an agent launched over ACP, whose launcher carries no sandbox posture.
-  - How the posture reaches the agent: `mode`, each `rw-paths` entry and `read-only-workspace` are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said.
+  - How the posture reaches the agent: `mode`, each `rw-paths` entry, `read-only-workspace`, each `blacklist-paths` entry and each `ro-paths` entry are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`, `--blacklist`, `--mount-ro`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said; `blacklist-paths` was accepted and never passed until 2026-11-18, so nothing it named was hidden.
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
   - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
   - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
@@ -2074,6 +2075,10 @@ part of the session event stream.
     "cacheWrite1hTokens": 0,
     "cacheWriteDefaultTokens": 0,
     "outputTokens": 287,
+    "cacheReadPercent": 99,
+    "cacheWritePercent": 0,
+    "uncachedInputPercent": 0,
+    "outputPercent": 1,
     "compactions": [
       {
         "requestId": "req_011CW...",
@@ -2091,6 +2096,12 @@ part of the session event stream.
   client shows no cost or context chip. `requests` is the number of counted
   requests, and `0` with `usageSource: true` is the `0% ctx` of a session
   before its first main request.
+- `context`'s shares (`cacheReadPercent`, `cacheWritePercent`,
+  `uncachedInputPercent`, `outputPercent`) are each part's whole percent of
+  `tokens`, computed as the TUI computes the `Cached`, `Written`, `Uncached` and
+  `Output` rows of its context breakdown (rounded half up, at most 100).
+  `cacheWritePercent` covers all three cache lifetimes. Each share rounds alone,
+  so the four need not sum to 100.
 - `partial`, `estimated` and `unpricedRequests` are the ledger's
   ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
   stream's estimated usage and requests the price table cannot price, which
@@ -7150,8 +7161,28 @@ by an admin removal), surfaced here from the merged configuration.
   It is absent when no `ah-mcp-connector` server takes a `--mode` argument
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
-  any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is the
+  any scope. `credentials` and `executorCredentials` (connectors only, each
+  omitted when empty) are the manifest's `[[credentials]]` and
+  `[[executor_credentials]]` as written, in manifest order, for the WebUI's
+  **Configure Credentials** wizard: `name`, `service`, `kind`, `scopes`, and
+  `addCommand`, the `ah credentials add` command that seals the credential,
+  the same text the `ah workspace init --with` setup hint prints (M6,
+  operator decision H; this wording agent-proposed, pending human approval):
+
+  ```json
+  "executorCredentials": [
+    {
+      "name": "qbo-write-oauth",
+      "service": "quickbooks",
+      "kind": "oauth_subscription",
+      "scopes": ["com.intuit.quickbooks.accounting"],
+      "addCommand": "ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>"
+    }
+  ]
+  ```
+
+  They are declarations, never a credential's state, and hold no secret:
+  whether a connector's credentials are sealed, expired or missing is the
   credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.

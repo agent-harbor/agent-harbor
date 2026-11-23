@@ -932,8 +932,8 @@ impl UserHost {
             .env("AH_INVOCATION_LOG", &self.invocations)
             // Redemption is plain HTTP to loopback in this harness; the fleet
             // cert is minted by the server's own in-process CA and the daemon
-            // pins the bundle it received at redemption.
-            .env("AH_INSECURE_TLS", "1")
+            // pins the bundle it received at redemption. No certificate
+            // verification is switched off anywhere (there is no such toggle).
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .stdin(Stdio::null());

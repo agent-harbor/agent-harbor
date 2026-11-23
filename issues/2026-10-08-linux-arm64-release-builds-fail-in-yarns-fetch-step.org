@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open for the Windows arm64 half only (the Linux arm64 half is fixed: release dry run 44977765846 passed both Linux arm64 jobs; on 2026-11-22 BPP-M2j's diagnostic was removed and the Linux arm64 jobs were made required again)
   :recorded: 2026-10-08
   :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04); release run 42434308640 (v0.6.17 @ e02ab8096, 2026-11-08), whose diagnostic shows OOM kills; fix in metacraft-labs/infra#2349 (BPP-M2k, 2026-11-15)
-  :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
+  :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64; build-docker-arm64 until 2026-11-21); `just build-webui-csr-embed`
   :END:
 
 * Observed
@@ -607,4 +607,92 @@
     20 GiB guests of infra#2349 are the norm; =tests/arm64_release_
     parallelism_contract.py= pins them until then.
   - The next failure is a different defect: the guests have no Docker (see
-    [[file:2026-11-16-the-linux-arm64-release-guests-have-no-docker-so-the-portable-verification-and-docker-image-steps-cannot-run.org][the Linux arm64 release guests have no Docker]]).
+    the Linux arm64 release guests have no Docker; resolved, in git history:
+    =2026-11-16-the-linux-arm64-release-guests-have-no-docker-so-the-portable-verification-and-docker-image-steps-cannot-run.org=).
+
+* 2026-11-21: build-docker-arm64 is gone
+
+  The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued: the Docker image" (D1, approved by Zahary Karadjov, 2026-11-21)), and its arm64 job
+  with it. Two Linux arm64 jobs remain, =build-portable-linux-aarch64= and
+  =build-electron-linux-arm64=; the temporary Yarn diagnostic (BPP-M2j) runs in
+  both, and =tests/arm64_yarn_failure_diagnostics_contract.py= now pins two.
+  The evidence above that names the Docker arm64 job stays as it was observed.
+
+* 2026-11-22: release dry run 44977765846: both Linux arm64 jobs pass
+
+  Dry run 44977765846 (=agents= @ =d5682cdb09ca=) passed both remaining
+  Linux arm64 jobs:
+
+  - "Build portable Linux binaries (aarch64)" (job 137073472007, runner
+    =garm-pdxv9qtexhce=, 03:01 to 06:25 UTC): Yarn's fetch step "Done with
+    warnings in 25s 697ms"; all five portable packages built; the portable
+    verifications passed; the aarch64 tarball was packaged and its contents
+    checked.
+  - "Build Electron Linux (arm64)" (job 137073472009, runner
+    =garm-vjxfagnom4cp=, 06:27 to 08:50 UTC): fetch step "Done with
+    warnings in 29s 38ms", then =just build-electron-linux-arm64= and
+    =just collect-electron-artifacts arm64= passed.
+
+  So the last "What remains" item of 2026-11-15, a dry run in which the
+  Linux arm64 jobs pass, is met. The issue stays open for what that section
+  and "Consequence" make conditional on it, none of which this run does:
+  remove BPP-M2j's Yarn diagnostic, its contract
+  (=tests/arm64_yarn_failure_diagnostics_contract.py=) and its =ci.yml=
+  step; and restore the Linux arm64 artifacts to the publish job's required
+  set. The Windows arm64 job of the title failed in this run for the reason
+  recorded in =2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org=.
+
+* 2026-11-22: the Linux arm64 follow-ups are done
+
+  Both items the 2026-11-22 dry-run section left open are done in the tree.
+  - BPP-M2j's diagnostic is gone: the step "Diagnose the failed arm64 Yarn
+    install (temporary)" (the =&arm64-yarn-failure-diagnostics= anchor in
+    =build-portable-linux-aarch64= and its alias in
+    =build-electron-linux-arm64=), the two =id: arm64-yarn= markers,
+    =tests/arm64_yarn_failure_diagnostics_contract.py=, its wrapper
+    =tests/arm64-yarn-failure-diagnostics-contract-test=, the Just recipe
+    =test-arm64-yarn-failure-diagnostics-contract= and its =ci.yml= lint
+    step. (The aarch64 job's whole WebUI embed step went with it: its
+    release-channel =ah= must be built from a clean tree, see
+    =2026-11-13-the-published-linux-portable-ah-reports-version-dev-and-channel-dev-instead-of-the-release-version-and-channel.org=.
+    So that job no longer runs a Yarn install at all; the Electron arm64
+    job's "Install dependencies" still does.)
+  - The Linux arm64 jobs are required again ("Consequence"): =publish='s
+    =if:= requires =build-portable-linux-aarch64= and
+    =build-electron-linux-arm64= to succeed, and their artifact downloads
+    there are no longer conditional. =build-and-upload-repos= requires
+    =build-electron-linux-arm64= too: it uploads the APT, YUM, Arch and
+    Alpine repositories, with the arm64 Electron packages, before
+    =publish= runs, so without it a failed arm64 job would publish
+    x64-only repositories for a release that never publishes. Windows
+    arm64 stays best-effort, as its comment in =publish= says.
+
+  *Test first:* =tests/release-linux-repo-packages-test= (=just
+  test-release-linux-repo-packages=, in =ci.yml='s lint job), new section
+  3b: both jobs must need and require the Linux arm64 jobs, must not require
+  =build-windows-arm64=, and =publish= still requires the x64 jobs. Fail
+  first: "publish must require build-portable-linux-aarch64 to succeed
+  (requires: ['build-and-upload-repos', 'build-electron-linux-x64',
+  'build-linux', 'build-macos', 'build-windows-x64',
+  'stage-homebrew-tap-release-assets'])". Pass: "ok: 61 checks". Its
+  republish job-graph check still passes: a republish runs only the
+  repository, Homebrew staging, nixpkgs bump and gate jobs.
+
+  *What keeps this issue open:* the Windows arm64 installer's link failure of
+  the title (coreutils =link= before MSVC's =link.exe= on =PATH=, release
+  run 37760239994). It was observed under the retired =dev-exec=
+  environment; the job now enters the Reprobuild environment and fails
+  earlier, for want of an aarch64 Rust standard library
+  (=2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org=),
+  so whether the link failure still exists is not known. Close this issue
+  when a Windows arm64 job gets past linking the build scripts, or move this
+  paragraph into that issue and close this one.
+
+  *Not verified:* no release run has published with the Linux arm64 jobs
+  required. Every such run now waits for them, so a slow or unserved
+  =eph-linux-arm64= pool delays the publication again
+  (=2026-11-13-the-release-workflow-publishes-only-after-its-best-effort-arm64-jobs-finish-so-a-release-takes-a-day-and-the-run-ends-cancelled.org=,
+  cause 1, which this change makes a required wait rather than a
+  best-effort one). The APT spec's check column (specs/Packaging.md, channel
+  4: "binary-arm64/Packages exists and is empty") predates arm64 packages
+  reaching the repositories and was not changed.

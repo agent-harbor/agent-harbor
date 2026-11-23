@@ -386,6 +386,11 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     const usage = popup.getByTestId('context-popup-usage');
     // The model by its display name, the full id in its tooltip (assets/model-names.json).
     await expect(usage).toContainText('ModelOpus 5.5');
+    // Each part's count and its share of the occupied tokens (the TUI's split).
+    await expect(usage).toContainText('Cached30,000 (90%)');
+    await expect(usage).toContainText('Written2,000 (6%)');
+    await expect(usage).toContainText('Uncached300 (1%)');
+    await expect(usage).toContainText('Output1,100 (3%)');
     await expect(usage).toContainText('Cached30,000');
     await expect(usage).toContainText('Written2,000');
     await expect(usage).toContainText('Uncached300');

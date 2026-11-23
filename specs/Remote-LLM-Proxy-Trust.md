@@ -1547,6 +1547,14 @@ Rejected alternatives:
   revision, so each pin would need a signing run and a committed hash of
   its output; it is the right route for the Homebrew tarball (below), not
   for the pin.
+  _Amended 2026-11-22 (operator):_ this route is now the fleet's. A
+  dispatched workflow signs and notarizes the pinned revision's app and
+  standalone `ah` with the team identity, and the pin records each zip's
+  hash
+  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)).
+  The per-pin signing run is accepted as the cost. Running
+  `just sign-macos-cli` on each Mac remains only for hosts that do not
+  install a fleet pin.
 - _The bundled `ah` of the notarized app._ It is Developer ID-signed, but
   only for released versions, and the fleet pins the flake.
 

@@ -21,6 +21,10 @@
 #      assertions; a clean declaration fails none.
 #   6. Without accounts the module writes no per-account file and enables no
 #      lingering (an existing host is unchanged).
+#   7. A server with joinVault (Self-Hosted-Fleet.md §3.2.2) writes
+#      `join_vault = true`, `vault_fingerprint` and `device_name`; a join
+#      without vaultPassphraseFile, two joining servers, and a pin without
+#      joinVault fail the module's assertions.
 #
 # Run with (see `just test-user-daemon-module-nix`):
 #
@@ -93,6 +97,51 @@ let
         linger = false;
         settings.daemon.accept-remote-tasks = false;
       };
+    };
+  };
+  # Self-Hosted-Fleet.md §3.2.2: a declared vault join.
+  joinConfig = evalWith {
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example.test";
+        apiKeyFile = aliceKey;
+        joinVault = true;
+        vaultFingerprint = "ABCD:EF01:2345:6789";
+        deviceName = "builder";
+      };
+      vaultPassphraseFile = alicePassphrase;
+    };
+  };
+  joinWithoutPassphrase = evalWith {
+    accounts.alice.servers.hub = {
+      url = "https://hub.example.test";
+      apiKeyFile = aliceKey;
+      joinVault = true;
+    };
+  };
+  joinTwice = evalWith {
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example.test";
+        apiKeyFile = aliceKey;
+        joinVault = true;
+      };
+      servers.edge = {
+        url = "https://edge.example.test";
+        apiKeyFile = aliceKey;
+        joinVault = true;
+      };
+      vaultPassphraseFile = alicePassphrase;
+    };
+  };
+  pinWithoutJoin = evalWith {
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example.test";
+        apiKeyFile = aliceKey;
+        vaultFingerprint = "ABCD:EF01:2345:6789";
+      };
+      vaultPassphraseFile = alicePassphrase;
     };
   };
   emptyConfig = evalWith { };
@@ -188,6 +237,33 @@ let
         m: lib.hasInfix "accounts.alice.vaultPassphraseFile" m && lib.hasInfix "not an absolute path" m
       ) failed
     ) (builtins.toJSON (failedAssertions storeConfig)))
+    (check "a declared vault join writes join_vault, the pin and the device name, and passes" (
+      let
+        toml = builtins.fromTOML (
+          builtins.readFile joinConfig.environment.etc."agent-harbor/users/alice.toml".source
+        );
+      in
+      toml.servers.hub.join_vault == true
+      && toml.servers.hub.vault_fingerprint == "ABCD:EF01:2345:6789"
+      && toml.servers.hub.device_name == "builder"
+      && toml.servers.hub.enroll == true
+      && failedAssertions joinConfig == [ ]
+    ) (builtins.toJSON (failedAssertions joinConfig)))
+    (check "a server without joinVault writes no join keys" (
+      !((readToml "alice").servers.hub ? join_vault) && !((readToml "bob").servers.edge ? join_vault)
+    ) (builtins.toJSON (readToml "alice")))
+    (check "a vault join without vaultPassphraseFile fails the module's assertions"
+      (lib.any (
+        m: lib.hasInfix "joinVault needs" m && lib.hasInfix "accounts.alice.vaultPassphraseFile" m
+      ) (failedAssertions joinWithoutPassphrase))
+      (builtins.toJSON (failedAssertions joinWithoutPassphrase))
+    )
+    (check "two servers joining a vault fail the module's assertions" (lib.any (
+      m: lib.hasInfix "at most one server may set joinVault" m
+    ) (failedAssertions joinTwice)) (builtins.toJSON (failedAssertions joinTwice)))
+    (check "a vault pin without joinVault fails the module's assertions" (lib.any (
+      m: lib.hasInfix "apply only with" m && lib.hasInfix "accounts.alice.servers.hub.joinVault" m
+    ) (failedAssertions pinWithoutJoin)) (builtins.toJSON (failedAssertions pinWithoutJoin)))
     (check "without accounts no per-account file is written and no account lingers" (
       !(lib.any (lib.hasPrefix "agent-harbor/users/") (builtins.attrNames emptyConfig.environment.etc))
       && emptyConfig.users.users.alice.linger != true

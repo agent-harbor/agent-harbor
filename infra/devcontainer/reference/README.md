@@ -3,19 +3,28 @@
 <!-- Copyright 2025 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
-This directory contains a reference `devcontainer.json` that demonstrates how to
-set up a development container with Agent Harbor installed via the standard
-installation script.
+This directory contains a reference `devcontainer.json` for a development
+container that starts from an Agent Harbor devcontainer base image.
 
 ## What This Provides
 
 The reference devcontainer:
 
-- Uses the Microsoft base Ubuntu image (`mcr.microsoft.com/devcontainers/base:ubuntu`)
-- Installs Agent Harbor automatically via `postCreateCommand`
+- Starts from the Family B base image
+  (`ghcr.io/agent-harbor/agent-harbor-ubuntu-devcontainer-base`), which ships
+  `ah`, the `agent` and `ah-enroll` accounts, the execution-environment marker
+  and the entrypoint that runs the AgentHarborFS branch provider as `agent`
+  from container start, so `ah branch` works in every container
+- Keeps that entrypoint as PID 1 (`"overrideCommand": false`) and runs as
+  `agent`
+- Requests no capability, device or relaxed confinement, and needs no
+  lifecycle command
 - Forwards the REST access point on port 9080
 - Configures volume mounts for caches and credentials
-- Runs as the non-root `vscode` user
+
+A project that brings its own image must meet the same requirements itself;
+see `specs/Nix-Devcontainer/Devcontainer-Design.md` § Requirements on a
+devcontainer definition.
 
 ## Quick Start
 
@@ -40,7 +49,7 @@ The configuration defines two mounts to persist data across container rebuilds:
 ### Snapshot and Build Cache (Named Volume)
 
 ```
-source=ah-cache,target=/home/vscode/.cache/agent-harbor,type=volume
+source=ah-cache,target=/home/agent/.cache/agent-harbor,type=volume
 ```
 
 This named Docker/Podman volume stores:
@@ -60,7 +69,7 @@ docker volume rm ah-cache        # to start fresh
 ### Configuration Directory (Bind Mount)
 
 ```
-source=${localEnv:HOME}/.config/agent-harbor,target=/home/vscode/.config/agent-harbor,type=bind,consistency=cached
+source=${localEnv:HOME}/.config/agent-harbor,target=/home/agent/.config/agent-harbor,type=bind,consistency=cached
 ```
 
 This bind mount shares the host's AH configuration directory with the container.
@@ -133,37 +142,24 @@ The `ah health --self-check` command performs a comprehensive validation of the
 AH installation, including verifying that the REST access point is listening and
 that the agent can communicate with it.
 
-## Customizing the Base Image
+## Customizing the Image
 
-The reference uses `mcr.microsoft.com/devcontainers/base:ubuntu`, but any base
-image works. The install script supports:
-
-- **Debian/Ubuntu** (APT-based): `ubuntu:24.04`, `debian:bookworm`, etc.
-- **Fedora/RHEL** (DNF/YUM-based): `fedora:40`, `rockylinux:9`, etc.
-- **Alpine** (APK-based, experimental): `alpine:3.20`
-
-To use a different base image, change the `image` field:
+To add project tools, build `FROM` the base image instead of naming it:
 
 ```jsonc
 {
-  "image": "mcr.microsoft.com/devcontainers/base:alpine",
-  "postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh",
-  // ... rest of configuration
+  "build": { "dockerfile": "Dockerfile", "context": "." },
+  // Dockerfile: FROM ghcr.io/agent-harbor/agent-harbor-ubuntu-devcontainer-base:latest
+  "remoteUser": "agent",
+  "overrideCommand": false,
+  // ... mounts and ports as in the reference
 }
 ```
 
-Alternatively, use a `build` section with a custom Dockerfile:
-
-```jsonc
-{
-  "build": {
-    "dockerfile": "Dockerfile",
-    "context": ".",
-  },
-  "postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh",
-  // ... rest of configuration
-}
-```
+The derived image inherits the entrypoint, the accounts and the branch
+provider. Do not override `ENTRYPOINT`, and do not install Agent Harbor from
+a `postCreateCommand`: Agent Harbor's own launcher never runs lifecycle
+commands.
 
 ## Port Forwarding
 
@@ -175,21 +171,3 @@ notification popup).
 If you need to change the port, update both the `forwardPorts` array and the
 `portsAttributes` object. The AH access point port can be configured via
 environment variable or configuration file inside the container.
-
-## Installation Options
-
-The default `postCreateCommand` installs the full Agent Harbor suite. To
-customize, pass options to the install script:
-
-```jsonc
-// No prompts (what a container needs)
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --yes"
-
-// The CLI without the desktop app
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-cli --yes"
-
-// The AgentHarborFS filesystem only
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-fs --yes"
-```
-
-`curl -fsSL https://install.agent-harbor.com | sh -s -- --help` lists all options.

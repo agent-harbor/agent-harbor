@@ -730,8 +730,6 @@ print_unsupported_routes() {
 Nothing was installed. Agent Harbor is also available as:
   - the portable Linux tarball (x86_64, no root needed):
       https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz
-  - the Docker image:
-      docker pull ghcr.io/agent-harbor/agent-harbor
   - on NixOS, the services.agent-harbor module of ${NIXPKGS_FORK_URL}
 Documentation: https://docs.agent-harbor.com/getting-started/installation
 EOF

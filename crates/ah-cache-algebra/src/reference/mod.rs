@@ -28,10 +28,10 @@ pub use store::{ArtifactManifest, EntryManifest, Store};
 use crate::backend::CacheBackend;
 use crate::digest::{canonical_hex, safe_relative_path};
 use crate::protocol::{
-    Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, Compatibility,
-    CompatibleParams, ContractOutcome, ContractParams, ContractPaths, Difference, ErrorCode,
-    ExportParams, ExportResult, ImportParams, ImportResult, Member, PROTOCOL_VERSION,
-    ProduceParams, ProtocolError, SCHEMA_VERSION,
+    Artifact, ArtifactPart, BackendDescription, BundleBackend, BundleManifest, CacheMode,
+    CombineParams, Compatibility, CompatibleParams, ContractOutcome, ContractParams, ContractPaths,
+    Difference, ErrorCode, ExportParams, ExportResult, ImportParams, ImportResult, InspectParams,
+    Member, PROTOCOL_VERSION, ProduceParams, ProtocolError, SCHEMA_VERSION,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -46,23 +46,36 @@ pub enum Fault {
     /// The identity of a combined artifact is taken over its entries in the
     /// order they were given instead of as a set.
     OrderDependentCombine,
-    /// `contract` returns the artifact unchanged, keeping the excluded
-    /// repositories' entries.
+    /// `contract` (without `paths`) returns the artifact unchanged, keeping
+    /// the excluded repositories' entries.
     ContractKeepsExcluded,
     /// Entry identities are computed as if the configuration were empty.
     IdentityOmitsConfiguration,
     /// `export` writes every artifact of the store into the bundle, not only
     /// the requested ones.
     ExportIncludesUnrequested,
+    /// `contract` with `paths` (schema revision 2) mints the cut entry's own
+    /// identity but copies the whole entry, every directory of the repository
+    /// with it.
+    PathsCutKeepsEverything,
+    /// `inspect` (schema revision 3) reads a bundle without comparing it
+    /// with the digest it is given.
+    InspectSkipsDigest,
+    /// `export` with `delivery` (schema revision 3) writes a plain bundle of
+    /// the artifacts instead of refusing with `delivery-unsupported`.
+    DeliveryAnswersPlainBundle,
 }
 
 impl Fault {
     /// Every fault.
-    pub const ALL: [Fault; 4] = [
+    pub const ALL: [Fault; 7] = [
         Fault::OrderDependentCombine,
         Fault::ContractKeepsExcluded,
         Fault::IdentityOmitsConfiguration,
         Fault::ExportIncludesUnrequested,
+        Fault::PathsCutKeepsEverything,
+        Fault::InspectSkipsDigest,
+        Fault::DeliveryAnswersPlainBundle,
     ];
 
     /// The command-line spelling.
@@ -72,6 +85,9 @@ impl Fault {
             Fault::ContractKeepsExcluded => "contract-keeps-excluded",
             Fault::IdentityOmitsConfiguration => "identity-omits-configuration",
             Fault::ExportIncludesUnrequested => "export-includes-unrequested",
+            Fault::PathsCutKeepsEverything => "paths-cut-keeps-everything",
+            Fault::InspectSkipsDigest => "inspect-skips-digest",
+            Fault::DeliveryAnswersPlainBundle => "delivery-answers-plain-bundle",
         }
     }
 
@@ -486,8 +502,12 @@ impl StoreBackend {
         if !self.store.has_entry(&manifest.identity) {
             let scratch = self.store.scratch()?;
             let outputs = scratch.path().join("outputs");
-            copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
-                .map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
+            let cut = if self.has(Fault::PathsCutKeepsEverything) {
+                crate::digest::copy_tree(&self.store.entry_outputs(&source), &outputs, &[])
+            } else {
+                copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
+            };
+            cut.map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
             self.store.put_entry(manifest.clone(), &outputs)?;
         }
         Ok(manifest.identity)
@@ -628,6 +648,56 @@ impl StoreBackend {
     }
 }
 
+impl StoreBackend {
+    /// The backend's own validity check of a bundle whose digest was
+    /// verified, before anything is unpacked: written by this backend, and
+    /// every identity recomputed from the inputs it claims.
+    fn check_bundle(&self, verified: &bundle::VerifiedBundle) -> Result<(), ProtocolError> {
+        let bundle_invalid =
+            |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
+        if verified.index.backend != self.name() {
+            return Err(bundle_invalid(format!(
+                "the bundle was written by {}, not {}",
+                verified.index.backend,
+                self.name()
+            )));
+        }
+        // The backend's own validity check, before anything is unpacked:
+        // every identity is recomputed from the inputs it claims.
+        let mut entry_ids = BTreeSet::new();
+        for entry in &verified.index.entries {
+            let manifest = &entry.manifest;
+            if manifest.backend != self.name()
+                || self.entry_identity(manifest)? != manifest.identity
+            {
+                return Err(bundle_invalid(format!(
+                    "the entry {} does not have the identity of its inputs",
+                    manifest.identity
+                )));
+            }
+            if self.mode == CacheMode::Composable && manifest.members.len() != 1 {
+                return Err(bundle_invalid(format!(
+                    "the entry {} covers more than one repository",
+                    manifest.identity
+                )));
+            }
+            entry_ids.insert(manifest.identity.clone());
+        }
+        for artifact in &verified.index.artifacts {
+            if artifact.entries.is_empty()
+                || artifact.entries.iter().any(|entry| !entry_ids.contains(entry))
+                || self.artifact_identity(&artifact.entries)? != artifact.identity
+            {
+                return Err(bundle_invalid(format!(
+                    "the artifact {} does not have the identity of its entries",
+                    artifact.identity
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CacheBackend for StoreBackend {
     fn describe(&self) -> Result<BackendDescription, ProtocolError> {
         Ok(BackendDescription {
@@ -729,7 +799,7 @@ impl CacheBackend for StoreBackend {
             });
         }
         if (params.excluded.is_empty() && params.paths.is_none())
-            || self.has(Fault::ContractKeepsExcluded)
+            || (self.has(Fault::ContractKeepsExcluded) && params.paths.is_none())
         {
             return Ok(ContractOutcome::Contracted { artifact: wire });
         }
@@ -758,6 +828,19 @@ impl CacheBackend for StoreBackend {
     }
 
     fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError> {
+        if params.delivery.is_some() && !self.has(Fault::DeliveryAnswersPlainBundle) {
+            // The shipped backends' bundles are imported by a backend; they
+            // carry no checkouts, no software and no restore entry, so a
+            // target without images cannot use one
+            // (`specs/Named-Starting-Points.md` § "Transport without images").
+            return Err(ProtocolError::new(
+                ErrorCode::DeliveryUnsupported,
+                format!(
+                    "the {} backend cannot write a delivery bundle for a target without images",
+                    self.name()
+                ),
+            ));
+        }
         let destination = PathBuf::from(&params.destination);
         if !destination.is_absolute() {
             return Err(invalid(format!(
@@ -782,7 +865,12 @@ impl CacheBackend for StoreBackend {
             .iter()
             .map(|identity| self.store.artifact(identity))
             .collect::<Result<Vec<_>, _>>()?;
-        let digest = bundle::write_bundle(&self.store, self.name(), manifests, &destination)?;
+        let writer = bundle::Writer {
+            name: self.name(),
+            version: env!("CARGO_PKG_VERSION"),
+            mode: self.mode,
+        };
+        let digest = bundle::write_bundle(&self.store, &writer, manifests, &destination)?;
         Ok(ExportResult {
             bundle: params.destination,
             digest,
@@ -792,47 +880,9 @@ impl CacheBackend for StoreBackend {
 
     fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
         let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+        self.check_bundle(&verified)?;
         let bundle_invalid =
             |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
-        if verified.index.backend != self.name() {
-            return Err(bundle_invalid(format!(
-                "the bundle was written by {}, not {}",
-                verified.index.backend,
-                self.name()
-            )));
-        }
-        // The backend's own validity check, before anything is unpacked:
-        // every identity is recomputed from the inputs it claims.
-        let mut entry_ids = BTreeSet::new();
-        for entry in &verified.index.entries {
-            let manifest = &entry.manifest;
-            if manifest.backend != self.name()
-                || self.entry_identity(manifest)? != manifest.identity
-            {
-                return Err(bundle_invalid(format!(
-                    "the entry {} does not have the identity of its inputs",
-                    manifest.identity
-                )));
-            }
-            if self.mode == CacheMode::Composable && manifest.members.len() != 1 {
-                return Err(bundle_invalid(format!(
-                    "the entry {} covers more than one repository",
-                    manifest.identity
-                )));
-            }
-            entry_ids.insert(manifest.identity.clone());
-        }
-        for artifact in &verified.index.artifacts {
-            if artifact.entries.is_empty()
-                || artifact.entries.iter().any(|entry| !entry_ids.contains(entry))
-                || self.artifact_identity(&artifact.entries)? != artifact.identity
-            {
-                return Err(bundle_invalid(format!(
-                    "the artifact {} does not have the identity of its entries",
-                    artifact.identity
-                )));
-            }
-        }
         let staging = self.store.scratch()?;
         let dirs = verified.unpack(staging.path())?;
         for (entry, dir) in verified.index.entries.iter().zip(dirs) {
@@ -853,6 +903,56 @@ impl CacheBackend for StoreBackend {
         }
         artifacts.sort_by(|a, b| a.identity.cmp(&b.identity));
         Ok(ImportResult { artifacts })
+    }
+
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        let digest = if self.has(Fault::InspectSkipsDigest) {
+            // The bundle's own digest, whatever the caller was given.
+            crate::digest::file_address(Path::new(&params.bundle))
+                .map_err(|error| internal(format!("{}: {error}", params.bundle)))?
+        } else {
+            params.digest.clone()
+        };
+        let verified = bundle::read_bundle(Path::new(&params.bundle), &digest)?;
+        self.check_bundle(&verified)?;
+        let index = &verified.index;
+        let (Some(version), Some(mode)) = (&index.backend_version, index.backend_mode) else {
+            return Err(ProtocolError::new(
+                ErrorCode::BundleInvalid,
+                "the bundle records no backend version or mode (written before cache backend schema revision 3)",
+            ));
+        };
+        let tenants: BTreeSet<&str> =
+            index.entries.iter().map(|entry| entry.manifest.tenant.as_str()).collect();
+        let tenant = match tenants.into_iter().collect::<Vec<_>>().as_slice() {
+            [one] => one.to_string(),
+            other => {
+                return Err(ProtocolError::new(
+                    ErrorCode::BundleInvalid,
+                    format!(
+                        "the bundle's entries are of {} tenants, not one",
+                        other.len()
+                    ),
+                ));
+            }
+        };
+        let mut artifacts: Vec<String> =
+            index.artifacts.iter().map(|artifact| artifact.identity.clone()).collect();
+        artifacts.sort();
+        Ok(BundleManifest {
+            backend: BundleBackend {
+                name: index.backend.clone(),
+                version: version.clone(),
+                mode,
+            },
+            tenant,
+            artifacts,
+            repositories: Vec::new(),
+            software: false,
+            roots: Vec::new(),
+            restore: None,
+            activate: None,
+        })
     }
 }
 

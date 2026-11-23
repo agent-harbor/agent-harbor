@@ -55,7 +55,7 @@
 * Related
 
   - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
-  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org= (resolved, in git history)
     (what happens after the package manager upgrades; a different defect).
 
 * Resolution

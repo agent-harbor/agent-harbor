@@ -85,6 +85,34 @@ fn the_earliest_registered_live_local_dashboard_is_primary() {
     );
 }
 
+/// Two dashboards that register within the same millisecond keep their
+/// arrival order. The ids are chosen so the first to register sorts last: the
+/// daemon's ids are random, and ordering by id here once sent a target to the
+/// second dashboard (the dashboard_registry_rpc push test, about half the time).
+#[test]
+fn registrations_in_the_same_millisecond_keep_their_arrival_order() {
+    let mut registry = DashboardRegistry::new(OWNER_UID);
+    let procs = FakeProcesses::default().with(10, 100);
+    registry
+        .register(
+            &user_client(),
+            dashboard("zz-first", 10, 100, SessionKind::LocalGui),
+            1_000,
+        )
+        .unwrap();
+    registry
+        .register(
+            &user_client(),
+            dashboard("aa-second", 10, 100, SessionKind::LocalGui),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        primary_id(&registry, 1_000, &procs).as_deref(),
+        Some("zz-first")
+    );
+}
+
 #[test]
 fn a_local_dashboard_beats_an_earlier_remote_one() {
     let mut registry = DashboardRegistry::new(OWNER_UID);
@@ -401,4 +429,43 @@ fn a_registration_must_name_the_uid_of_its_caller() {
         Err(Refusal::OtherUser),
         "the uid in the request must not differ from the caller's"
     );
+}
+
+#[test]
+fn deregistering_the_claimant_drops_its_claim_and_promotes_at_once() {
+    let mut registry = DashboardRegistry::new(OWNER_UID);
+    let procs = FakeProcesses::default().with(10, 100).with(20, 200);
+    registry
+        .register(
+            &user_client(),
+            dashboard("early", 10, 100, SessionKind::LocalGui),
+            0,
+        )
+        .unwrap();
+    registry
+        .register(
+            &user_client(),
+            dashboard("claimed", 20, 200, SessionKind::LocalGui),
+            0,
+        )
+        .unwrap();
+    registry.claim_primary(&user_client(), "claimed", 0, &procs).unwrap();
+
+    // The claimant's process is still alive and its lease current: only the
+    // closed connection says it is gone, and that is enough.
+    assert!(registry.deregister("claimed"));
+    assert_eq!(primary_id(&registry, 0, &procs).as_deref(), Some("early"));
+    assert!(
+        !registry.deregister("claimed"),
+        "a second removal finds nothing"
+    );
+    // A later registration under the old id is not the old claimant.
+    registry
+        .register(
+            &user_client(),
+            dashboard("claimed", 20, 200, SessionKind::LocalGui),
+            1,
+        )
+        .unwrap();
+    assert_eq!(primary_id(&registry, 1, &procs).as_deref(), Some("early"));
 }
