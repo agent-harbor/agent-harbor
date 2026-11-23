@@ -34,6 +34,7 @@ import {
 } from '../../components/changes-sidebar/changes-mock';
 import type {
   AgentHarborFsBranchDiffResponse,
+  AgentHarborFsBranchInfo,
   ContextBreakdown,
   LlmTrafficExchangeDetail,
   LlmTrafficList,
@@ -113,6 +114,12 @@ export interface TaskDetailsFixture {
   timeline?: SessionTimelineResponse;
   /** The task's milestone plan (the breadcrumb's "2/5" progress); none hides it. */
   milestones?: MilestoneProgressResponse;
+  /**
+   * The AgentHarborFS branches listed for the focused session (the status
+   * bar's Fork selector; a fork's own branch names it in its title); none by
+   * default.
+   */
+  branches?: AgentHarborFsBranchInfo[];
   /** The terminal's text as the recording replays it (the Terminal view's .txt download). */
   terminalLines?: string[];
   /**
@@ -154,15 +161,15 @@ export interface TaskDetailsFixture {
    */
   models?: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean };
   /**
-   * The terminal recording (`GET …/pty`'s frames) the TUI view replays for an
-   * ended session, paced by their timestamps. Absent: the browser's own
+   * The terminal recording (`GET …/pty`'s frames) the TUI view receives for
+   * an ended session, all at once as the server's backlog. Absent: the browser's own
    * `EventSource` (which a story has no server for).
    */
   ptyFrames?: RecordedPtyFrame[];
   /** The terminal's keyframes over `ptyFrames`, built when it was recorded (the TUI's seek). */
   keyframes?: RecordedKeyframes;
   /**
-   * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
+   * The session's LLM traffic (the LLM view): `GET …/llm-traffic` and
    * each exchange's detail by id. Absent: no traffic recorded.
    */
   llmTraffic?: StandInLlmTraffic;
@@ -477,7 +484,7 @@ export function defaultTaskDetailsFixture(
     } as TaskSessionsResponse,
     // The centre's three views serve a recorded run (WTA-AREQ13): its wire
     // events (GUI), its terminal (TUI, replayed over the live socket while the
-    // session runs) and its LLM traffic (RAW LLM). No hand-written events.
+    // session runs) and its LLM traffic (LLM). No hand-written events.
     events: recordedEventsWithFileEdits(recording),
     ptyFrames: recording.ptyFrames,
     keyframes: recording.keyframes,
@@ -586,7 +593,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     getTaskSessions: async () => currentSessions(),
     getSession: async () => currentSession(),
     listSessions: async () => ({ items: [currentSession()], total: 1 }),
-    listAgentHarborFsBranches: async () => ({ branches: [] }),
+    listAgentHarborFsBranches: async () => ({ branches: fixture.branches ?? [] }),
     getSessionTimeline: async () =>
       fixture.timeline ?? {
         sessionId,
@@ -1048,7 +1055,7 @@ export interface StandInLlmTraffic {
 }
 
 /**
- * The RAW LLM view's stand-in services: the recorded list and details; the
+ * The LLM view's stand-in services: the recorded list and details; the
  * body search matches an exchange whose request or response holds the words;
  * the stream sends the list as one snapshot and ends (the session is over).
  * Without a recording: an empty list whose availability says none was read.
@@ -1110,42 +1117,87 @@ export function createStandInLlmTraffic(
   };
 }
 
-/** The longest pause the recorded terminal replay keeps between two frames. */
-const PTY_REPLAY_MAX_GAP_MS = 400;
+/**
+ * How the stand-in delivers a recording. By default as the real server sends
+ * a backlog: every frame at once (the TUI view opens on the latest state,
+ * TDP-AREQ7, operator amendment 2026-11-21). `liveTyping` is for a story that
+ * wants a live-typing demo: each frame after the pause the recording had
+ * before it, capped at `maxGapMs`.
+ */
+export interface RecordedReplayOptions {
+  liveTyping?: { maxGapMs: number };
+}
 
 /**
- * The `/pty` stream of an ended session over recorded frames: each frame is a
- * `pty` event, after the pause the recording had before it (capped at
- * `maxGapMs`), and then the stream ends (`error`, as an `EventSource` reports
- * the server closing it), so the panel prints "[end of recording]".
+ * Delivers `frames` to `emit` (all at once, or paced as `liveTyping` asks),
+ * starting once the panel has added its listeners, then calls `done`.
+ * Returns the cancel.
  */
-export function createRecordedPtySource(
+function deliverFrames(
   frames: readonly RecordedPtyFrame[],
-  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
-): RecordingEventSource {
-  const ptyHandlers: Array<(event: { data: string }) => void> = [];
-  const errorHandlers: Array<() => void> = [];
+  emit: (frame: RecordedPtyFrame) => void,
+  done: () => void,
+  options: RecordedReplayOptions,
+  start: () => void = () => undefined,
+): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  const maxGapMs = options.liveTyping?.maxGapMs;
   const step = (index: number) => {
     if (closed) return;
+    if (maxGapMs === undefined) {
+      for (const frame of frames) {
+        if (closed) return;
+        emit(frame);
+      }
+      if (!closed) done();
+      return;
+    }
     if (index >= frames.length) {
-      for (const handler of errorHandlers) handler();
+      done();
       return;
     }
     const frame = frames[index]!;
-    for (const handler of ptyHandlers) handler({ data: JSON.stringify(frame) });
+    emit(frame);
     const next = frames[index + 1];
     const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
     timer = setTimeout(() => step(index + 1), gap);
   };
   // Start once the panel has added its listeners.
-  timer = setTimeout(() => step(0), 0);
-  return {
-    close: () => {
-      closed = true;
-      if (timer) clearTimeout(timer);
+  timer = setTimeout(() => {
+    start();
+    step(0);
+  }, 0);
+  return () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+  };
+}
+
+/**
+ * The `/pty` stream of an ended session over recorded frames: every frame as
+ * a `pty` event, at once (the server's backlog), and then the stream ends
+ * (`error`, as an `EventSource` reports the server closing it), so the panel
+ * prints "[end of recording]".
+ */
+export function createRecordedPtySource(
+  frames: readonly RecordedPtyFrame[],
+  options: RecordedReplayOptions = {},
+): RecordingEventSource {
+  const ptyHandlers: Array<(event: { data: string }) => void> = [];
+  const errorHandlers: Array<() => void> = [];
+  const cancel = deliverFrames(
+    frames,
+    frame => {
+      for (const handler of ptyHandlers) handler({ data: JSON.stringify(frame) });
     },
+    () => {
+      for (const handler of errorHandlers) handler();
+    },
+    options,
+  );
+  return {
+    close: cancel,
     addEventListener: (type: 'pty' | 'error', handler: never) => {
       if (type === 'pty') ptyHandlers.push(handler);
       else errorHandlers.push(handler);
@@ -1155,43 +1207,36 @@ export function createRecordedPtySource(
 
 /**
  * The live terminal socket of a running session over recorded frames: it
- * opens, then sends each frame as the server's `pty` (or `resize`) message
- * after the pause the recording had before it (capped), and stays open, as a
- * session that keeps running. What the viewer types goes nowhere.
+ * opens, then sends every frame as the server's `pty` (or `resize`) message,
+ * at once (the backlog), and stays open, as a session that keeps running.
+ * What the viewer types goes nowhere.
  */
 export function createRecordedTerminalSocket(
   frames: readonly RecordedPtyFrame[],
-  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+  options: RecordedReplayOptions = {},
 ): TerminalSocket {
   const handlers = {
     message: [] as Array<(event: { data: string }) => void>,
     open: [] as Array<() => void>,
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let closed = false;
-  const step = (index: number) => {
-    if (closed || index >= frames.length) return;
-    const frame = frames[index]!;
-    const message =
-      frame.type === 'terminal'
-        ? { type: 'pty', data: frame.data }
-        : { type: 'resize', cols: frame.cols, rows: frame.rows };
-    for (const handler of handlers.message) handler({ data: JSON.stringify(message) });
-    const next = frames[index + 1];
-    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
-    timer = setTimeout(() => step(index + 1), gap);
-  };
-  // Start once the panel has added its listeners.
-  timer = setTimeout(() => {
-    for (const handler of handlers.open) handler();
-    step(0);
-  }, 0);
+  const cancel = deliverFrames(
+    frames,
+    frame => {
+      const message =
+        frame.type === 'terminal'
+          ? { type: 'pty', data: frame.data }
+          : { type: 'resize', cols: frame.cols, rows: frame.rows };
+      for (const handler of handlers.message) handler({ data: JSON.stringify(message) });
+    },
+    () => undefined,
+    options,
+    () => {
+      for (const handler of handlers.open) handler();
+    },
+  );
   return {
     send: () => undefined,
-    close: () => {
-      closed = true;
-      if (timer) clearTimeout(timer);
-    },
+    close: cancel,
     addEventListener: ((type: string, handler: never) => {
       if (type === 'message') handlers.message.push(handler);
       else if (type === 'open') handlers.open.push(handler);
@@ -1267,9 +1312,9 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
-    // The RAW LLM view: the recorded traffic, or none.
+    // The LLM view: the recorded traffic, or none.
     llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
-    // The TUI view's replay of an ended session: the recorded frames, paced.
+    // The TUI view's backlog of an ended session: the recorded frames, at once,
     // and the live socket of a running one, over the same recorded frames.
     ...(fixture.ptyFrames
       ? {

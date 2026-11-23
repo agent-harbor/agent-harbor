@@ -813,4 +813,32 @@ fn llm_traffic_cost_is_the_price_tables_api_equivalent() {
         Some(cost)
     );
     assert_eq!(view.detail("p2").expect("p2").summary.cost_usd, None);
+    assert_eq!(view.detail("p2").expect("p2").summary.cost_breakdown, None);
+
+    // The split by category (LTV-AREQ10): tokens × rate per category, summing
+    // to the cost; without the cache the read tokens cost the input rate.
+    let (rates, _) = table.cost("claude-sonnet-4-5", &tokens, None).expect("priced");
+    let split = p1.cost_breakdown.expect("a cost breakdown");
+    assert_eq!(split.uncached_input.tokens, 100);
+    assert_eq!(split.cache_read.tokens, 80);
+    assert_eq!(split.cache_write.tokens, 0);
+    assert_eq!(split.output.tokens, 12);
+    assert_eq!(split.uncached_input.usd_per_mtok, rates.input);
+    assert_eq!(split.cache_read.usd_per_mtok, rates.cache_read);
+    assert!((split.cache_read.usd - 80.0 * rates.cache_read / 1e6).abs() < 1e-12);
+    let sum =
+        split.uncached_input.usd + split.cache_read.usd + split.cache_write.usd + split.output.usd;
+    assert!((sum - cost).abs() < 1e-12, "{sum} vs {cost}");
+    let without = 180.0 * rates.input / 1e6 + split.output.usd;
+    assert!((split.without_cache_usd - without).abs() < 1e-12);
+    assert!(split.without_cache_usd > cost, "the cache saved money");
+    let wire = serde_json::to_value(&p1).expect("serializes");
+    assert!(
+        wire["costBreakdown"]["cacheRead"]["usdPerMtok"].is_number(),
+        "{wire}"
+    );
+    assert!(
+        wire["costBreakdown"]["withoutCacheUsd"].is_number(),
+        "{wire}"
+    );
 }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * WTA-AREQ13 (specs/WebUI-Testing-Architecture.md): the stand-ins of the GUI,
- * TUI and RAW LLM views replay real recordings. Every recorded fixture names
+ * TUI and LLM views replay real recordings. Every recorded fixture names
  * the scenario file that produced it, and the stories of the three views load
  * only such fixtures, through stand-ins that serve the recording unchanged.
  */

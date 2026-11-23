@@ -270,6 +270,25 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 - **Multiple Window Mode**: Opens separate windows for different tasks/sessions
 - Window state persistence and restoration
 
+**Window controls over the WebUI.** On macOS the main window has no title
+bar (`titleBarStyle: 'hiddenInset'`): the WebUI is drawn up to the window's
+top edge and the OS window controls (the traffic lights) are drawn over its
+top-left corner, at `trafficLightPosition` `{ x: 16, y: 25 }`, which centres
+them on the WebUI top bar's control row. The WebUI **must** keep that corner
+free and provide the window's drag area: at client start, when
+`window.agentHarborConfig` reports the Electron app on `darwin`, it marks the
+root element `data-window-controls="macos-inset"`, and under that mark every
+top bar reserves `--window-controls-inset-start` (80 px) before its first
+control, is draggable (`-webkit-app-region: drag`) and keeps every control in
+it (buttons, links, inputs, menus, the activity strip, popups) `no-drag`; a
+page frame without a top bar draws a blank drag band. In full screen, where
+macOS hides the lights, the main process reports the change and the WebUI
+drops the mark. The window does not set `titleBarOverlay`: the lights'
+position is fixed by the app, so the WebUI needs no `titlebar-area-*`
+`env()` values. On Windows and Linux the window keeps its native frame and
+controls, nothing is drawn over the WebUI and the mark is never set
+([WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) WUI-SH-9).
+
 ### App Navigation
 
 The window's home screen is the WebUI's tasks view (`/`). Its top bar is the
@@ -811,14 +830,14 @@ The rules apply only when `app.isPackaged` is true and the app is in normal
 mode, which is where the app already calls `ensureBackgroundProcessRunning`
 with `registerAutostart: true`. They cover every packaged layout:
 
-| Platform | Packaged builds                                                                                                                | Expected path                                                                                        | Login registration (B6)                     |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)                         | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
-| Linux    | AppImage, `.deb`, `.rpm` (electron-builder). The Nix Linux packages have no GUI; they install `ah-background` beside `ah` (B2) | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
-| Windows  | electron-builder installers                                                                                                    | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
+| Platform | Packaged builds                                                                                                                                                                                                                                                                        | Expected path                                                                                        | Login registration (B6)                     |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| macOS    | DMG and `.pkg` (electron-builder), Nix-built app ([Packaging.md](Packaging.md) §_Nix-Built macOS App_)                                                                                                                                                                                 | `<app>/Contents/Library/LoginItems/Agent Harbor Background Process.app/Contents/MacOS/ah-background` | LaunchAgent, not restarted by launchd       |
+| Linux    | AppImage (electron-builder) and the `agent-harbor` package (`.deb`, `.rpm`, Arch), which carries the same unpacked app in the activated payload ([Packaging.md](Packaging.md) §_Package Hierarchy_). The Nix Linux packages have no GUI; they install `ah-background` beside `ah` (B2) | `<resourcesPath>/cli/ah-background`, which for an AppImage is inside its temporary mount             | `systemd --user` unit, restarted on failure |
+| Windows  | electron-builder installers                                                                                                                                                                                                                                                            | `<resourcesPath>\cli\ah-background.exe`                                                              | `HKCU\…\Run` value, no supervisor           |
 
 The expected path is the one `getBackgroundProcessBinaryPath` returns. These
-rules do not add a second resolver. The Linux electron-builder packages ship
+rules do not add a second resolver. The Linux packages ship
 the binary from BPP-M2 on: `resources/cli/ah-background` is a launcher that runs
 the helper and its bundled runtime in `resources/lib/ah-background/`
 ([Packaging.md](Packaging.md) §_Linux_ binary verification). A Linux packaged
@@ -1337,7 +1356,7 @@ fi
 exec "$self.bin" "$@"
 ```
 
-The `.deb` and `.rpm` are built from the same `linux-unpacked/` tree, so they
+The `agent-harbor` packages carry the same `linux-unpacked/` tree, so they
 get the dispatcher too. Nothing registers the flag there, so it only passes
 the arguments on. The three other
 ways to get a dispatching `AppRun` are worse. A Yarn patch to app-builder-lib

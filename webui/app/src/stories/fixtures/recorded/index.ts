@@ -4,7 +4,7 @@
  *
  * The recorded sessions (README.md in this directory): one real run of a
  * scenario each, in the three shapes the task page's centre column reads: the
- * wire events (GUI), the PTY frames (TUI) and the LLM traffic (RAW LLM). They
+ * wire events (GUI), the PTY frames (TUI) and the LLM traffic (LLM). They
  * are not committed: `ah-recording:<scenario>` (vite/ah-recording-plugin.ts)
  * records each once and serves it from the cache.
  */
@@ -37,7 +37,7 @@ export const WEBUI_FEED_COVERAGE: RecordedFixture = webuiFeedCoverage;
 /** The feed's coalescing rules: a long run of reads, a failure inside a run of commands. */
 export const WEBUI_FEED_RUNS: RecordedFixture = webuiFeedRuns;
 
-/** The scenario every story of a page with the GUI/TUI/RAW LLM switch serves unless it picks another. */
+/** The scenario every story of a page with the GUI/TUI/LLM switch serves unless it picks another. */
 export const DEFAULT_RECORDING = CODEX_ALL_EVENTS;
 
 export const RECORDED_FIXTURES: readonly RecordedFixture[] = [

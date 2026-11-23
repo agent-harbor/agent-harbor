@@ -24,7 +24,29 @@
 //!   directory dev mode gives each worktree; it holds none of the primary's
 //!   own files);
 //! - its log file lies directly in the primary log directory, where the
-//!   primary's `daemon.log` (and its other component logs) live.
+//!   primary's `daemon.log` (and its other component logs) live;
+//! - one of its state directories, its log file or its user configuration
+//!   file lies in one of the **real user's** own locations
+//!   ([`real_user_roots_of_home`]), in a worktree namespace or not.
+//!
+//! # The real user's locations
+//!
+//! The worktree-namespace exemption is not isolation from the user. A
+//! dev-mode daemon in a namespace of the user's own state root still reads
+//! that user's configuration (`config.toml` beside the namespaces on macOS,
+//! `~/.config/agent-harbor` on Linux) and connects to the `[servers.*]` it
+//! names: on 2026-11-19 a test daemon in `repo-<hash>` replicated two test
+//! sessions to the developer's hub
+//! (`issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`).
+//! A test process gets no default state root at all
+//! (`specs/Local-State-Channels.md` § "Test processes", DBISO-AREQ4), so
+//! under the harness the real user's locations are refused whole. The real
+//! user is not `HOME` (a test may point that anywhere, the developer's own
+//! home included): it is [`ah_core::resolve_real_user_home`] (the passwd
+//! entry, or the `_AH_TEST_HOME` stand-in a test supplies) and, always, the
+//! OS account's own home ([`ah_core::user_home::resolve_os_account_home`]),
+//! which no variable moves. Outside the harness nothing changes: the
+//! dev-mode namespace works as before.
 //!
 //! # What counts as the primary
 //!
@@ -58,6 +80,10 @@ pub struct PrimaryLocations {
     pub state_roots: Vec<PathBuf>,
     /// The directory the primary's `daemon.log` is written to.
     pub log_dir: Option<PathBuf>,
+    /// The real user's own locations ([`real_user_roots_of_home`]): nothing
+    /// of a test daemon may lie at or below one of them, worktree namespace
+    /// or not.
+    pub real_user_roots: Vec<PathBuf>,
 }
 
 impl PrimaryLocations {
@@ -82,8 +108,82 @@ impl PrimaryLocations {
         Self {
             state_roots,
             log_dir: ah_logging::primary_log_dir_with(user_env),
+            real_user_roots: Vec::new(),
         }
     }
+
+    /// These locations, plus the real user's own of each of `homes`
+    /// ([`real_user_roots_of_home`]).
+    #[must_use]
+    pub fn with_real_user_homes(mut self, homes: impl IntoIterator<Item = PathBuf>) -> Self {
+        for home in homes {
+            for root in real_user_roots_of_home(&home) {
+                if !self.real_user_roots.contains(&root) {
+                    self.real_user_roots.push(root);
+                }
+            }
+        }
+        self
+    }
+}
+
+/// The homes of the real user this process runs for: the one
+/// [`ah_core::resolve_real_user_home`] names (the `_AH_TEST_HOME` stand-in
+/// when a test sets it) and the OS account's own
+/// ([`ah_core::user_home::resolve_os_account_home`]), which ignores every
+/// variable, so a test that redirected both `HOME` and `_AH_TEST_HOME` still
+/// cannot make the developer's home acceptable.
+pub fn real_user_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    for home in [
+        ah_core::resolve_real_user_home(),
+        ah_core::user_home::resolve_os_account_home(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if home.is_absolute() && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
+/// The locations Agent Harbor keeps a user's state, logs and configuration
+/// in, for the user whose home is `home`: the product's own resolvers asked
+/// with that home and no `XDG_*` variables (the primary state base, the
+/// daemon database's directory and the log directory), and the default user
+/// configuration directory. A dev-mode worktree namespace lies inside them.
+///
+/// - Linux: `~/.local/state/agent-harbor`, `~/.local/share/agent-harbor`
+///   (also the log directory), `~/.config/agent-harbor`;
+/// - macOS: `~/Library/Application Support/agent-harbor` (also the
+///   configuration), `~/Library/Logs`;
+/// - Windows: `%LOCALAPPDATA%\agent-harbor`, `%APPDATA%\agent-harbor` (also the
+///   logs and the configuration) and `~\.config\agent-harbor`, with the
+///   profile's own `AppData` folders.
+pub fn real_user_roots_of_home(home: &Path) -> Vec<PathBuf> {
+    let home_os = home.as_os_str().to_os_string();
+    let roaming = home.join("AppData").join("Roaming").into_os_string();
+    let local = home.join("AppData").join("Local").into_os_string();
+    let env = |key: &str| match key {
+        "HOME" | "USERPROFILE" => Some(home_os.clone()),
+        "APPDATA" => Some(roaming.clone()),
+        "LOCALAPPDATA" => Some(local.clone()),
+        _ => None,
+    };
+    let mut roots = PrimaryLocations::of_user_with(env).state_roots;
+    roots.extend(ah_logging::primary_log_dir_with(env));
+    if !cfg!(target_os = "macos") {
+        roots.push(home.join(".config").join("agent-harbor"));
+    }
+    let mut unique = Vec::new();
+    for root in roots {
+        if root.is_absolute() && !unique.contains(&root) {
+            unique.push(root);
+        }
+    }
+    unique
 }
 
 /// Where a daemon about to start would keep its state and write its log.
@@ -93,6 +193,10 @@ pub struct DaemonLocations {
     pub state_dirs: Vec<(&'static str, PathBuf)>,
     /// The log file, when the daemon logs to one.
     pub log_file: Option<PathBuf>,
+    /// The user configuration file the daemon reads
+    /// (`config_core::paths::resolve_user_config_path`): `$AH_HOME/config.toml`,
+    /// else the platform default.
+    pub config_file: Option<PathBuf>,
 }
 
 impl DaemonLocations {
@@ -100,7 +204,8 @@ impl DaemonLocations {
     /// base (`AH_HOME`, else the platform default with the dev-mode
     /// namespace), the daemon database's directory (`AH_DAEMON_DB_PATH`,
     /// `AH_HOME`, else the default) and the PID file's directory (`pid_file`
-    /// when the command names one, else `AH_DAEMON_PID_FILE` or the default).
+    /// when the command names one, else `AH_DAEMON_PID_FILE` or the default),
+    /// and the user configuration file it reads.
     pub fn resolve(log_file: Option<&Path>, pid_file: Option<&Path>) -> Self {
         let mut state_dirs = Vec::new();
         if let Some(base) = ah_domain_types::ah_state_base_dir() {
@@ -118,15 +223,19 @@ impl DaemonLocations {
         if let Some(dir) = pid_file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             state_dirs.push(("PID file directory", dir.to_path_buf()));
         }
+        let config_file =
+            config_core::paths::resolve_user_config_path(&config_core::paths::system_config_path());
         Self {
             state_dirs,
             log_file: log_file.map(Path::to_path_buf),
+            config_file: Some(config_file),
         }
     }
 }
 
 /// The refusal for a daemon whose locations are the primary's, if any.
 pub fn check(primary: &PrimaryLocations, daemon: &DaemonLocations) -> Result<(), String> {
+    check_real_user(primary, daemon)?;
     for (what, dir) in &daemon.state_dirs {
         let dir_n = normalize(dir);
         for root in &primary.state_roots {
@@ -160,6 +269,38 @@ pub fn check(primary: &PrimaryLocations, daemon: &DaemonLocations) -> Result<(),
     Ok(())
 }
 
+/// The refusal for a daemon with a location at or below one of the real
+/// user's own, if any: namespaced or not (module documentation, "The real
+/// user's locations").
+fn check_real_user(primary: &PrimaryLocations, daemon: &DaemonLocations) -> Result<(), String> {
+    if primary.real_user_roots.is_empty() {
+        return Ok(());
+    }
+    let roots: Vec<(PathBuf, &PathBuf)> =
+        primary.real_user_roots.iter().map(|root| (normalize(root), root)).collect();
+    let config_dir = daemon.config_file.as_ref().and_then(|file| file.parent());
+    let locations = daemon
+        .state_dirs
+        .iter()
+        .map(|(what, path)| (*what, path.as_path()))
+        .chain(daemon.log_file.iter().map(|path| ("log file", path.as_path())))
+        .chain(config_dir.map(|dir| ("configuration directory", dir)));
+    for (what, path) in locations {
+        let path_n = normalize(path);
+        if let Some((_, root)) = roots.iter().find(|(root_n, _)| path_n.starts_with(root_n)) {
+            return Err(refusal(&format!(
+                "its {what} {} is under the real user's own {} (a dev-mode worktree namespace \
+                 there is the user's too: the daemon would read the user's configuration and \
+                 connect to the servers it names; specs/Local-State-Channels.md § \"Test \
+                 processes\")",
+                path.display(),
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn refusal(reason: &str) -> String {
     format!(
         "refusing to start the daemon under the test harness: {reason}. A test daemon must never \
@@ -179,7 +320,7 @@ pub fn check_daemon_under_test(
         return Ok(());
     }
     check(
-        &PrimaryLocations::of_user_with(env),
+        &PrimaryLocations::of_user_with(env).with_real_user_homes(real_user_homes()),
         &DaemonLocations::resolve(log_file, pid_file),
     )
 }
@@ -192,10 +333,11 @@ pub fn check_log_file_under_test(log_file: &Path) -> Result<(), String> {
         return Ok(());
     }
     check(
-        &PrimaryLocations::of_user_with(env),
+        &PrimaryLocations::of_user_with(env).with_real_user_homes(real_user_homes()),
         &DaemonLocations {
             state_dirs: Vec::new(),
             log_file: Some(log_file.to_path_buf()),
+            config_file: None,
         },
     )
 }
@@ -251,6 +393,7 @@ mod tests {
         PrimaryLocations {
             state_roots: vec![PathBuf::from("/u/state/agent-harbor")],
             log_dir: Some(PathBuf::from("/u/logs")),
+            real_user_roots: Vec::new(),
         }
     }
 
@@ -258,6 +401,20 @@ mod tests {
         DaemonLocations {
             state_dirs: vec![("state directory", PathBuf::from(dir))],
             log_file: None,
+            config_file: None,
+        }
+    }
+
+    /// [`primary`] where `/u` is also the real user's home (its roots stand
+    /// in for [`real_user_roots_of_home`]'s).
+    fn primary_of_real_user() -> PrimaryLocations {
+        PrimaryLocations {
+            real_user_roots: vec![
+                PathBuf::from("/u/state/agent-harbor"),
+                PathBuf::from("/u/logs"),
+                PathBuf::from("/u/config/agent-harbor"),
+            ],
+            ..primary()
         }
     }
 
@@ -301,6 +458,7 @@ mod tests {
         let log = |file: &str| DaemonLocations {
             state_dirs: Vec::new(),
             log_file: Some(PathBuf::from(file)),
+            config_file: None,
         };
         assert!(check(&primary(), &log("/u/logs/daemon.log")).is_err());
         assert!(check(&primary(), &log("/u/logs/acp-access-point.log")).is_err());
@@ -339,6 +497,98 @@ mod tests {
                 vec![PathBuf::from("/u/Library/Application Support/agent-harbor")]
             );
             assert_eq!(primary.log_dir, Some(PathBuf::from("/u/Library/Logs")));
+        }
+    }
+
+    /// Under the real user's own locations the worktree namespace is no
+    /// exemption: a namespace of the real user's state root, a log in a
+    /// namespace of the real user's log directory and the real user's
+    /// configuration are all refused (issue of 2026-11-20).
+    #[test]
+    fn the_real_users_locations_are_refused_namespaced_or_not() {
+        for dir in [
+            "/u/state/agent-harbor/repo-75cb4d66",
+            "/u/state/agent-harbor/wt-deadbeef/run",
+            "/u/state/agent-harbor",
+        ] {
+            let refusal = check(&primary_of_real_user(), &state(dir)).expect_err(dir);
+            assert!(refusal.contains(dir), "{refusal}");
+            assert!(
+                refusal.contains("real user's own /u/state/agent-harbor"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("Test processes"), "{refusal}");
+        }
+        let log = DaemonLocations {
+            state_dirs: Vec::new(),
+            log_file: Some(PathBuf::from(
+                "/u/logs/agent-harbor/repo-75cb4d66/agent-harbor.log",
+            )),
+            config_file: None,
+        };
+        let refusal = check(&primary_of_real_user(), &log).expect_err("namespaced log");
+        assert!(refusal.contains("its log file"), "{refusal}");
+        let config = DaemonLocations {
+            state_dirs: vec![("state directory", PathBuf::from("/t/ah-home"))],
+            log_file: Some(PathBuf::from("/t/ah-home/daemon.log")),
+            config_file: Some(PathBuf::from("/u/config/agent-harbor/config.toml")),
+        };
+        let refusal = check(&primary_of_real_user(), &config).expect_err("user configuration");
+        assert!(refusal.contains("its configuration directory"), "{refusal}");
+    }
+
+    /// Outside the real user's locations nothing changes: an isolated home,
+    /// and a namespace of a `HOME` that is not the real user's (a test's
+    /// scratch home), are allowed.
+    #[test]
+    fn a_namespace_outside_the_real_users_home_is_still_allowed() {
+        let primary = PrimaryLocations {
+            real_user_roots: vec![PathBuf::from("/real/state/agent-harbor")],
+            ..primary()
+        };
+        let daemon = DaemonLocations {
+            state_dirs: vec![(
+                "state directory",
+                PathBuf::from("/u/state/agent-harbor/repo-75cb4d66"),
+            )],
+            log_file: Some(PathBuf::from(
+                "/u/logs/agent-harbor/repo-75cb4d66/agent-harbor.log",
+            )),
+            config_file: Some(PathBuf::from("/u/state/agent-harbor/config.toml")),
+        };
+        assert_eq!(check(&primary, &daemon), Ok(()));
+        assert_eq!(
+            check(&primary, &state("/t/ah-home")),
+            Ok(()),
+            "an isolated home"
+        );
+    }
+
+    /// The real user's roots are the product's own locations of that home,
+    /// never the home itself, so a test directory elsewhere in it is not
+    /// refused.
+    #[test]
+    fn the_real_users_roots_are_the_products_locations_of_the_home() {
+        let roots = real_user_roots_of_home(Path::new("/r"));
+        assert!(!roots.contains(&PathBuf::from("/r")), "{roots:?}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                roots,
+                vec![
+                    PathBuf::from("/r/.local/state/agent-harbor"),
+                    PathBuf::from("/r/.local/share/agent-harbor"),
+                    PathBuf::from("/r/.config/agent-harbor"),
+                ]
+            );
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                roots,
+                vec![
+                    PathBuf::from("/r/Library/Application Support/agent-harbor"),
+                    PathBuf::from("/r/Library/Logs"),
+                ]
+            );
         }
     }
 }

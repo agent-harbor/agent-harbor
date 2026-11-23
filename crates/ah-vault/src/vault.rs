@@ -17,8 +17,8 @@
 
 use crate::device::{
     DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant, EnrollmentRequest,
-    EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend, PendingDeviceEnrollment,
-    ThisDevice, generate_device, sign_device_invite, verify_device_invite,
+    EnrollmentUpload, Fingerprint, GeneratedDevice, InvitedDeviceKeys, PassphraseBackend,
+    PendingDeviceEnrollment, ThisDevice, generate_device, sign_device_invite, verify_device_invite,
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
@@ -655,6 +655,10 @@ impl Vault {
     ///
     /// The grant is verified exactly as by `join_with_grant`, including that
     /// it is for the vault this host holds when its `umk.json` can be read.
+    /// A `umk.json` that is a dangling symlink ([`Self::umk_is_dangling_symlink`])
+    /// cannot be read and pins nothing here; the caller pins such a join by
+    /// the roster ([`Self::held_vault_signed_devices`]), and the link is moved
+    /// aside like any membership file, as the link, never followed.
     /// Only then are the files of this host's membership
     /// ([`VaultPaths::device_membership_files`]) **moved aside**: renamed,
     /// together, into a new `vault/displaced/<stamp>/` directory of the same
@@ -871,6 +875,45 @@ impl Vault {
     /// Whether the vault directory (`vault/`) is itself a symbolic link.
     pub fn vault_dir_is_symlink(&self) -> bool {
         fs::symlink_metadata(self.paths.vault_dir()).is_ok_and(|meta| meta.file_type().is_symlink())
+    }
+
+    /// Whether `vault/umk.json` is a **dangling** symbolic link: the entry is
+    /// a link and following it finds nothing (`NotFound`). That is the key file
+    /// of a held vault whose deployment stopped deploying it (a secrets
+    /// manager's link into a mount that no longer carries the file): the vault
+    /// key is gone, while the rest of the vault may still be on the host.
+    ///
+    /// Precisely that, and nothing that merely fails to read: a regular file
+    /// that cannot be read or parsed, a link whose target exists but cannot be
+    /// read, a link loop (`ELOOP`) and a target behind a directory this user
+    /// may not search (`EACCES`) are all `false`, so that reading the key
+    /// reports them as errors ([`Self::vault_fingerprint`]).
+    pub fn umk_is_dangling_symlink(&self) -> bool {
+        let umk = self.paths.umk_file();
+        fs::symlink_metadata(&umk).is_ok_and(|meta| meta.file_type().is_symlink())
+            && fs::metadata(&umk).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// The invited devices of the roster this host holds
+    /// (`vault/devices.json`, [`DeviceRoster::invited_device_keys`]): what is
+    /// left on disk of **which vault** a host held once its `umk.json` is gone
+    /// ([`Self::umk_is_dangling_symlink`]), checkable against a grant without
+    /// unlocking anything ([`InvitedDeviceKeys`]). Empty when there is no
+    /// roster, or when it lists only a self-enrolled first device. A roster
+    /// that exists but cannot be read or parsed is an error, not an empty
+    /// list: it is not evidence either way.
+    pub fn held_vault_signed_devices(&self) -> Result<Vec<InvitedDeviceKeys>> {
+        let path = self.paths.devices_file();
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::io(&path, error)),
+            Ok(_) => {}
+        }
+        // Present (possibly a link): read through it, so that a dangling or
+        // unreadable roster is an error rather than "no roster".
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        let roster: DeviceRoster = serde_json::from_slice(&bytes)?;
+        Ok(roster.invited_device_keys())
     }
 
     /// Put the files [`Self::move_membership_aside`] moved into `dir` back,

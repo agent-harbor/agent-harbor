@@ -1727,6 +1727,9 @@ and is reclaimed after its last canonical/parent alias is deleted; the next
 store mutation also sweeps temporary and unreferenced bundle files left by an
 interrupted publication.
 
+A devcontainer started for a session fork is such an ephemeral executor
+([Devcontainer-Forking.md](Devcontainer-Forking.md)).
+
 This durability boundary is intentionally per alias, not a transactional
 multi-alias commit: a crash can expose the completed canonical alias before its
 parent aliases are published. Fresh failed-capture reservation markers have no

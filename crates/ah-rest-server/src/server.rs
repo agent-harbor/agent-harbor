@@ -339,6 +339,19 @@ impl Server {
         // regenerate the host-file projection FROM configuration (survives restart),
         // rather than only mutating the ephemeral in-memory enablement registry.
         crate::plugin_tenancy::register_plugin_db(&state.db);
+        // Protocol 1.3 `sessions.read` (PMON-M3): the supervised plugin host's
+        // `sessions/query` lines are answered from this server's session store,
+        // per tenant, with the wait state the session list shows. Registered
+        // weakly (see `StoreSessionsSource`); only a plugin granted the
+        // capability is ever answered, and only behind `experimental.plugins`
+        // (no host runs otherwise).
+        crate::plugin_sessions::register_plugin_sessions_source(std::sync::Arc::new(
+            crate::plugin_sessions::StoreSessionsSource::new(
+                &state.session_store,
+                crate::wait_state::rows_kept(&state).then_some(&state.db),
+                crate::handlers::sessions::allow_unscoped_sessions(&state),
+            ),
+        ));
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
@@ -1084,6 +1097,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Authenticated deployment facts (not a probe: no auth exemption).
+            .route("/server/status", get(handlers::health::server_status))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(

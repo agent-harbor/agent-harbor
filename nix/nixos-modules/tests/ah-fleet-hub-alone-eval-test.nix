@@ -86,12 +86,23 @@ let
     };
   };
 
+  runtimeSelection = {
+    services.agent-harbor.fleet-hub = {
+      dataVolume.enable = true;
+      tls.enable = true;
+      runtimeSelection.enable = true;
+    };
+  };
+
   check = name: result: lib.optional (!result.success) "${name}: evaluation failed";
 
   evalProblems =
     check "the hub module imported alone (sqlite)" (evaluate hubAlone)
     ++ check "the hub module imported alone (postgresql profile)" (
       evaluate (hubAlone ++ [ postgresProfile ])
+    )
+    ++ check "the hub module imported alone (runtime selection)" (
+      evaluate (hubAlone ++ [ runtimeSelection ])
     )
     ++ check "the hub module beside ah-postgresql.nix (same path, deduplicated)" (
       evaluate (hubAlone ++ [ ../ah-postgresql.nix ])

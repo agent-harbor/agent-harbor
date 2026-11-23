@@ -201,6 +201,11 @@ export interface ActivityRow {
    * model by its name (AFP-AREQ5), as in the agent rows of the transcript.
    */
   model?: string;
+  /**
+   * For a sub-agent: the prompt it was started with (its call's `prompt`
+   * argument), shown with its report when the row is opened (FST-B-44).
+   */
+  prompt?: string;
 }
 
 export interface PresentOptions {
@@ -379,7 +384,10 @@ interface Fact {
 interface SubagentFacts {
   name: string;
   agentId: string;
+  /** The prompt, whitespace-normalized (matched against the sub-agent's first input). */
   prompt: string;
+  /** The prompt as the call gave it (its line breaks and markdown kept). */
+  promptText: string;
   promptTaken?: boolean;
   /** The sub-agent's final report, once a completion named it. */
   result?: string;
@@ -604,6 +612,7 @@ function mergeSubagents(facts: Fact[], events: readonly AnyEvent[], rules: Subag
       name: (pick(rules.nameArgs) ?? '').trim(),
       agentId,
       prompt: normText(pick(rules.promptArgs) ?? ''),
+      promptText: (pick(rules.promptArgs) ?? '').trim(),
     };
     spawns.push(fact);
   }
@@ -930,6 +939,7 @@ function describeSubagent(
   const rules = table.subagents!;
   row.tool = fact.tool ?? '';
   row.title = `Agent(${sub.name || row.tool || 'sub-agent'})`;
+  if (sub.promptText) row.prompt = sub.promptText;
   if (sub.result !== undefined) row.text = sub.result;
   row.clampLines = level.outputLines;
   if (failed) {

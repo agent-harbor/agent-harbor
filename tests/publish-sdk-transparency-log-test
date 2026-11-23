@@ -111,8 +111,36 @@ cat >"${work}/bin/gate-too-old" <<'FAKE'
 printf 'ah-sdk-release: `--check-publishable` is not a flag\n' >&2
 exit 2
 FAKE
+# The two fake `cargo`s, for the FALLBACK branch of `check_publishable` -- the
+# one taken in CI, where AH_SDK_RELEASE_BIN is unset and the gate is built from
+# source. `run` is a trap in both: reaching it after a failed `build`, or
+# without the gate flag, must look different from either real outcome.
+cat >"${work}/bin/cargo-build-fails" <<'FAKE'
+#!/usr/bin/env bash
+if [ "$1" = build ]; then
+  printf 'error[E0425]: cannot find value `nope` in this scope\n' >&2
+  exit 101
+fi
+printf 'cargo: `run` reached although `build` failed: %s\n' "$*" >&2
+exit 99
+FAKE
+cat >"${work}/bin/cargo-gate-admits" <<'FAKE'
+#!/usr/bin/env bash
+case "$1" in
+build) exit 0 ;;
+run)
+  for a in "$@"; do
+    [ "$a" = --check-publishable ] && exit 0
+  done
+  printf 'cargo: `run` without the gate flag: %s\n' "$*" >&2
+  exit 64
+  ;;
+esac
+printf 'cargo: unexpected subcommand: %s\n' "$*" >&2
+exit 64
+FAKE
 chmod +x "${work}/bin/rclone" "${work}/bin/gate-admit" "${work}/bin/gate-refuse" \
-  "${work}/bin/gate-too-old"
+  "${work}/bin/gate-too-old" "${work}/bin/cargo-build-fails" "${work}/bin/cargo-gate-admits"
 
 export RCLONE="${work}/bin/rclone"
 # Fake, and never read by the fake rclone: present so `require_credentials`
@@ -372,6 +400,70 @@ check "every rclone invocation goes through the RCLONE hook" \
   bash -c 'count="$(grep -cE "^[[:space:]]*(\"\\\$\{RCLONE\}\"|.*\\\$\{RCLONE\})" "$1")"
     [ "$count" -ge 3 ] && ! grep -nE "^[[:space:]]*rclone |[^A-Z_]rclone (lsf|copyto|copy|sync) " "$1"' \
   _ "$script"
+
+# --- 5. a gate that could not be BUILT is not a verdict about the head -------
+#
+# The fallback branch runs when AH_SDK_RELEASE_BIN is unset, which is how CI
+# runs it. A bare `cargo run` made a compile error and a signed-ness refusal
+# arrive as the same non-zero status, and the caller announced the refusal --
+# so a broken build was reported as "the tree head is NOT publishable", a claim
+# about a head that nothing had examined. Both still refuse to upload; what is
+# asserted here is that they are DISTINGUISHABLE, because the operator's next
+# action differs.
+
+# fallback_publish_scenario NAME CARGO-FAKE CHANNEL
+fallback_publish_scenario() {
+  local name="$1" cargo_fake="$2" channel="$3"
+  local dir="${work}/${name}"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  printf '%s' "$signed_head" >"${dir}/sdk-tree-head.json"
+  printf 'deadbeef\n' >"${dir}/sdk-log.txt"
+  printf 'fetched' >"${dir}/sdk-log.txt.origin"
+  export FAKE_TRANSFERS="${dir}/transfers"
+  : >"${FAKE_TRANSFERS}"
+  # AH_SDK_RELEASE_BIN is explicitly EMPTY: that is what selects the fallback.
+  out="$(FAKE_MODE=empty AH_SDK_RELEASE_BIN= CARGO="${work}/bin/${cargo_fake}" \
+    bash "$script" publish --out "$dir" --log "${dir}/sdk-log.txt" \
+    --channel "$channel" 2>&1)"
+  rc=$?
+  {
+    printf '\n--- fallback %s (cargo %s, channel %s, rc %s) ---\n' \
+      "$name" "$cargo_fake" "$channel" "$rc"
+    printf '%s\n' "$out"
+    printf 'transfers: %s\n' "$(tr '\n' ';' <"${FAKE_TRANSFERS}")"
+  } >>"$log"
+  transfers="$(cat "${FAKE_TRANSFERS}")"
+}
+
+# The positive control FIRST, or "nothing was uploaded" below is not evidence
+# about the build: it could just be a fallback branch that never works.
+fallback_publish_scenario fallback-admitted cargo-gate-admits production
+check "the FALLBACK branch can publish at all: a built gate that admits uploads both keys" \
+  bash -c '[ "$1" = 0 ] &&
+    [ "$(printf "%s" "$2" | sed -n 1p | grep -c "sdk-log.txt -> r2:.*sdk-log.txt")" = 1 ] &&
+    [ "$(printf "%s" "$2" | sed -n 2p | grep -c "sdk-tree-head.json -> r2:.*sdk-tree-head.json")" = 1 ]' \
+  _ "$rc" "$transfers"
+
+# THE residual this section closes.
+fallback_publish_scenario fallback-build-fails cargo-build-fails production
+check "a gate that cannot be BUILT uploads NOTHING and exits non-zero" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ]' _ "$rc" "$transfers"
+check "it says the gate could not be BUILT, and does NOT call the head unpublishable" \
+  bash -c 'printf "%s" "$1" | grep -q "could not be BUILT" &&
+    printf "%s" "$1" | grep -q "NOT a verdict about the tree head" &&
+    ! printf "%s" "$1" | grep -q "the tree head is NOT publishable"' _ "$out"
+# And the build really was the thing that failed: the trap in the fake proves
+# `run` was never reached, so the refusal cannot have come from a gate verdict.
+check "the gate binary is never RUN once its build failed" \
+  bash -c '! printf "%s" "$1" | grep -q "reached although .build. failed"' _ "$out"
+
+# The fallback must be spelled through the CARGO hook only, for the same reason
+# every transfer goes through RCLONE: a bare `cargo` would run the real
+# toolchain and this test would stop being hermetic.
+check "every cargo invocation goes through the CARGO hook" \
+  bash -c 'grep -q "CARGO=\"\${CARGO:-cargo}\"" "$1" &&
+    ! grep -nE "^[[:space:]]*cargo (build|run) " "$1"' _ "$script"
 
 # --- result ------------------------------------------------------------------
 

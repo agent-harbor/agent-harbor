@@ -1474,7 +1474,10 @@ it exits on its own once it has been idle for a configured period. The service
 manager keeps listening on the socket, and the next client connection starts
 whatever `ExecStart` the unit names at that moment. An upgrade therefore swaps
 the binary at the first idle period after the package switch, on every host,
-without a separate restart step and without interrupting live work.
+without a separate restart step and without interrupting live work. Where the
+init system has no socket activation (OpenRC, on Alpine), the daemon is
+replaced by **idle re-exec** instead
+([below](#under-openrc-idle-re-exec)).
 
 Rules:
 
@@ -1528,6 +1531,129 @@ Tests:
 - NixOS VM test: switch the package while a client holds a connection, check
   that the old binary keeps serving it, then check that after the idle period
   the next request is served by the new binary.
+
+#### Under OpenRC: idle re-exec
+
+<!-- Decided by Zahary Karadjov on 2026-11-21 (IS-M6 O1 (c)): a full hot
+upgrade under OpenRC, as close to idle exit as OpenRC allows, over a restart
+on upgrade. Text approved by Zahary Karadjov on 2026-11-23
+(bpp-answers-2026-11-23.md Part 2: S1-S3; Q1, SIGHUP is the trigger; Q2, a
+signal, not a timer; Q4, macOS and the development daemon out of scope). The
+bound on the wait for the idle predicate (Q3) was changed by the operator to
+a deadline and awaits approval of its value and behaviour
+(bpp-is-m6-q3-deadline-question.md). -->
+
+OpenRC has no socket activation. `supervise-daemon` starts the daemon, the
+daemon binds the socket itself, and once it exits nothing accepts
+connections, and `supervise-daemon` restarts it after any exit, clean or not.
+So under OpenRC the daemon does not exit: at the first moment it has no live
+work after an upgrade request, it replaces its own image. It `execve`s the
+service's stable launcher with the arguments it was started with, keeping its
+process ID and its listening socket. `supervise-daemon` sees no exit, so it
+neither respawns the daemon nor counts a restart. The socket is never closed,
+so no connection is refused.
+
+Rules:
+
+- **Opt-in by flag, own socket only.** `--replace-via <path>` enables it, and
+  names the program to execute: the stable launcher, which resolves the
+  activated payload when it runs. The daemon disables the feature, and logs
+  that it did, when the path is not absolute, not a regular file, owned by
+  neither root nor the daemon's own user, or writable by group or others. (A
+  file the daemon's own user owns grants nothing that user lacks; under the
+  OpenRC service the daemon runs as root, so only root's files pass.) It
+  ignores the flag, and logs that it
+  did, when a service manager owns its socket. There, idle exit applies. The
+  OpenRC service passes `--replace-via /usr/bin/ah-fs-snapshots-daemon`; the
+  systemd units do not pass the flag.
+- **Upgrade request.** SIGHUP requests a replacement.
+  `rc-service ah-fs-snapshots-daemon upgrade` sends it through
+  `supervise-daemon --signal HUP`. The package's upgrade hook runs that
+  command after it has activated the new payload, and only when the service is
+  started. Requests coalesce. The launcher resolves the payload at the moment
+  of replacement, so the daemon moves to the latest activated version. A
+  daemon started without `--replace-via` ignores SIGHUP, as every earlier
+  build does. For such a daemon, `upgrade` sends nothing and says that the
+  daemon is replaced at `rc-service ah-fs-snapshots-daemon restart`.
+- **Idle predicate.** It is the predicate of idle exit, and the daemon never
+  replaces its image while live work exists. There is no idle period, because
+  a re-exec refuses no connection and restarts nothing. The daemon checks the
+  predicate when the request arrives and then once a second. While live work
+  holds the request, it logs `operation="replacement_deferred"` once, naming
+  the kinds of live work. The deadline on this wait, and what the daemon
+  reports when live work outlasts it, await approval (IS-M6 Q3).
+- **No lost connections.** As for idle exit, the daemon stops polling the
+  listener and re-checks the predicate. Then it executes the launcher.
+  Connections that arrive meanwhile wait in the kernel backlog of the
+  listener, which stays open across `execve`, and the next image accepts
+  them. Before executing, the daemon does three things:
+  - it marks every other descriptor close-on-exec and clears close-on-exec on
+    the listener;
+  - it ignores SIGHUP, so that a second request during the exec cannot end
+    the process;
+  - it names the listener to the next image in
+    `AH_FS_SNAPSHOTS_DAEMON_LISTEN_FD`, with its own process ID in
+    `AH_FS_SNAPSHOTS_DAEMON_LISTEN_PID`.
+
+  The next image adopts the descriptor only when that process ID is its own,
+  the descriptor is a listening Unix stream socket, and the socket is bound to
+  `--socket-path`. Otherwise it closes the descriptor and binds the socket
+  itself. It marks an adopted listener close-on-exec, so no child inherits it.
+  It owns the socket path as a daemon that bound it does, and it can be
+  replaced again.
+
+- **Validation and failure.** Before executing, the daemon runs the launcher
+  with `--version`, bounded to 10 seconds. If that fails, or `execve`
+  returns, the daemon restores the listener, logs
+  `operation="idle_reexec_failed"` with the reason, clears the request, and
+  resumes accepting on the same listener. The old binary keeps serving, and
+  the next request retries. A new image that fails after the exec is a failed
+  service: `supervise-daemon` restarts it, and that start binds the socket
+  afresh.
+- **Arguments.** The next image receives the arguments the running daemon was
+  started with. Changes to `/etc/conf.d/ah-fs-snapshots-daemon` or to the
+  init script's arguments take effect at
+  `rc-service ah-fs-snapshots-daemon restart`, as for any OpenRC service. A
+  release's daemon must accept the arguments the previous release's init
+  script passes.
+- **Stop.** `rc-service ah-fs-snapshots-daemon stop` is unchanged, before and
+  after a replacement.
+- **Payload retention.** As for idle exit. After the replacement, no process
+  executes from the old payload.
+- **Observability.** The replaced image logs `operation="idle_reexec"` with
+  its version, its payload root, how long it waited for the predicate and the
+  launcher it executes. It passes its version to the next image in
+  `AH_FS_SNAPSHOTS_DAEMON_REPLACED_VERSION`. The next image logs that version
+  beside its own at start.
+- **Scope.** Idle re-exec serves the OpenRC service only. The macOS
+  LaunchDaemon (until launchd socket check-in gives it idle exit) and the
+  unsupervised development daemon do not use it; extending it to either is a
+  separate spec change.
+
+Tests:
+
+- unit-test the `--replace-via` path checks; the adoption checks (process ID,
+  socket kind, listening state, bound path); that only the listener stays
+  inheritable; and the idle predicate's hold on a replacement, one case for
+  each condition;
+- integration-test the real daemon with a test launcher that pauses before it
+  executes the daemon. After SIGHUP:
+  - the process ID is unchanged;
+  - a stream of requests sees no failure, and the requests sent during the
+    pause are served by the new image;
+  - it does not replace while a client connection, a live mount host or an
+    unconsumed token exists, and it does once they end;
+  - a launcher that fails `--version` leaves the old image serving;
+  - the new image holds no inherited descriptor but the listener;
+  - a daemon without the flag ignores SIGHUP;
+- container-test the Alpine package under OpenRC. Upgrade the `.apk` from N
+  to N+1 while one client holds a connection and another sends requests
+  continuously. Check:
+  - the old binary keeps serving while the connection is held;
+  - after it closes, the same process runs the N+1 payload;
+  - `supervise-daemon` did not respawn the daemon;
+  - no request failed;
+  - `rc-service stop` then stops the new image.
 
 ### macOS
 

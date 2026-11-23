@@ -123,6 +123,11 @@ export function requestedCapabilities(caps: unknown): string[] {
   }
   if (c['webhook'] === true) out.push('webhook');
   if (c['poll'] === true) out.push('poll');
+  // Protocol 1.3: read-only visibility of the tenant's sessions, prompted for on
+  // its own (never folded into `data.read`).
+  if (Array.isArray(c['sessions']) && (c['sessions'] as unknown[]).includes('read')) {
+    out.push('sessions.read');
+  }
   return out;
 }
 

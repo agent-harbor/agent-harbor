@@ -19,6 +19,7 @@
 
 mod binary_paths;
 mod fskit;
+pub mod fskit_enablement;
 mod fuse;
 mod interpose;
 mod winfsp;

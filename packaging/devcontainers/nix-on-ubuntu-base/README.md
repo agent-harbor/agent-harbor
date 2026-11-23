@@ -31,6 +31,13 @@ NixOS image; it is an Ubuntu image with a Nix single-user install).
 > - `agent-harbor-nix-base:latest` (legacy alias; removed in the
 >   release after next)
 
+The image carries neither `ah` nor `agentharborfs-daemon`; both come
+from the project image built on it (Layer 3). Started on its own, the
+image refuses to start and names the missing daemon, because a
+container that cannot branch is not an Agent Harbor devcontainer
+(`specs/Nix-Devcontainer/Devcontainer-Design.md`, § Requirements on a
+devcontainer definition, item 5).
+
 ## Old → new name map
 
 | Old name (SC11)            | New name (SC28)                         | Status              |

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_recorder::{AhrSnapshot, LineIndex, Snapshot, TerminalState};
 use ah_tui::Msg;
+use ah_tui::settings::KeyboardOperation;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{
@@ -1044,9 +1045,10 @@ fn test_dismiss_overlay_operation() {
     feed_lines(&mut view_model, &["Initial content"]);
     record_snapshot(&mut view_model, "test_snapshot");
 
-    // Show task entry by using NewDraft operation (Ctrl+N)
-    let ctrl_n_key = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    let _ = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+    // Show task entry with New conversation: in the live recorder its `n`
+    // follows the leader, which runs the operation (operator decision Q3 of
+    // 2026-11-21); a bare `n` is the agent's.
+    let _ = view_model.run_operation(KeyboardOperation::NewConversation);
     assert!(view_model.task_entry_visible);
     assert!(!view_model.exit_confirmation_armed);
 
@@ -1057,7 +1059,7 @@ fn test_dismiss_overlay_operation() {
     assert!(result.is_empty());
 }
 
-/// Verifies Ctrl+N shows task entry at latest snapshot.
+/// Verifies New conversation shows task entry at latest snapshot.
 #[test]
 fn test_new_draft_operation() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -1071,15 +1073,14 @@ fn test_new_draft_operation() {
     // Initially no task entry visible
     assert!(!view_model.task_entry_visible);
 
-    // Press 'Ctrl+N' should show task entry at latest snapshot
-    let ctrl_n_key = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    let result = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+    // New conversation shows the task entry at the latest snapshot
+    let result = view_model.run_operation(KeyboardOperation::NewConversation);
     assert!(view_model.task_entry_visible);
     assert_eq!(view_model.current_snapshot_index, Some(4)); // Latest snapshot
     assert!(result.is_empty());
 
-    // Pressing 'Ctrl+N' again should not create another task entry (already visible)
-    let result = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+    // New conversation again creates no second task entry
+    let result = view_model.run_operation(KeyboardOperation::NewConversation);
     assert!(view_model.task_entry_visible);
     assert_eq!(view_model.current_snapshot_index, Some(4));
     assert!(result.is_empty());
@@ -1190,9 +1191,8 @@ fn test_minor_mode_integration() {
     view_model.exit_confirmation_armed = false;
     view_model.status_bar.exit_confirmation_message = None;
 
-    // Test NewDraft (Ctrl+N) - should show task entry
-    let ctrl_n_key = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    let result = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+    // Test New conversation - should show task entry
+    let result = view_model.run_operation(KeyboardOperation::NewConversation);
     assert!(view_model.task_entry_visible);
     assert_eq!(view_model.current_snapshot_index, Some(9)); // Latest snapshot
     assert!(result.is_empty());
@@ -1212,7 +1212,7 @@ fn test_minor_mode_integration() {
     view_model.search_state = None; // Reset search state
 
     // Show task entry first
-    let _result = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+    let _result = view_model.run_operation(KeyboardOperation::NewConversation);
     assert!(view_model.task_entry_visible);
 
     // Now Ctrl+S should still start search (because it's in TERMINAL_NAVIGATION_MODE)
@@ -2643,13 +2643,12 @@ fn test_esc_overlay_priority_chain() {
     }
 
     let esc = key_event(KeyCode::Esc, KeyModifiers::empty());
-    let ctrl_n = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
 
     // Phase 1: Open task entry overlay.
-    let _ = vm.update(SessionViewerMsg::Key(ctrl_n));
+    let _ = vm.run_operation(KeyboardOperation::NewConversation);
     assert!(
         vm.task_entry_visible,
-        "Ctrl+N must show task entry; {}",
+        "New conversation must show task entry; {}",
         common::format_log_hint(&log_path, &mut log)
     );
 
@@ -2702,7 +2701,7 @@ fn test_esc_overlay_priority_chain() {
     assert!(result.is_empty());
 
     // Phase 3: Re-open overlay while armed.
-    let _ = vm.update(SessionViewerMsg::Key(ctrl_n));
+    let _ = vm.run_operation(KeyboardOperation::NewConversation);
     assert!(vm.task_entry_visible);
 
     // ESC must dismiss overlay, NOT quit (even though armed).
