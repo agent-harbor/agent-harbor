@@ -2487,7 +2487,7 @@
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS5
    :complexity: medium
    :requires: os.linux
@@ -2507,76 +2507,76 @@
    proposal and are unverified: the executor audits them against the code before using them.
 
 *** Deliverables
-    - [ ] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
+    - [X] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
       =LatestBinding= members), =#[serde(default, skip_serializing_if = "Vec::is_empty")]=, accepted only from a
       proxy credential (a batch from any other sender that carries one is refused), at most one element per
       account, the newest =at_ms= wins. The proxy host sends the records it wrote since the hub last
       acknowledged them (it already has the batch plumbing: =account-limits:write= service token).
-    - [ ] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
+    - [X] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
       =GET /api/v1/account-limits= (and the single-account route), beside =five_hour_limit=, same =serde(default,
       skip_serializing_if)= rule; omitted by a hub that predates it and for an account never bound through a
       proxy. The SSE stream is unchanged (the dashboard refetches the snapshot, as it does for pacing).
-    - [ ] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
+    - [X] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
       existing account id), with its migration; the =account_limit_observations= history is untouched.
-    - [ ] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
+    - [X] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
       reset and the unspent share; nothing is shown when the field is absent.
-    - [ ] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
+    - [X] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
       no =deny_unknown_fields=); an older client ignores the new answer field; a newer WebUI on an older hub
       shows nothing for it.
-    - [ ] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
+    - [X] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
       with this entry), =specs/REST-Service/API.md= (Account Limits, the two fields, added with this entry),
       =public-repo/api/openapi.json= regenerated from the contract crate, =js-libs/rest-client/src/types.ts=
       mirrored, the contract round-trip test and an old-payload test (a body without the field parses).
-    - [ ] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
+    - [X] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
       the WebUI (the manager passes it to agent-upgrades, who do the pin rollout).
 
 *** Verification
     - test_name: test_binding_fields_round_trip_and_an_old_payload_parses
       file: crates/ah-rest-api-contract/tests/account_limits_bindings.rs
       description: A batch with =bindings= and an answer with =latest_binding= round-trip through serde; a batch body and an answer body written without the fields parse (the old shapes).
-      status: pending
+      status: passing
       allowed_mocks: none
-      falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
+      falsifying_mutation: =#[serde(default)]= is removed from =bindings= (the old batch no longer parses), or =skip_serializing_if= is removed from =latest_binding= (a never-bound account is served =null= and the old answer re-encodes differently): red. (Removing =default= from =latest_binding= alone cannot go red: serde reads a missing =Option= member as =None=; amended 2026-11-23, see Notes.)
       vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
     - test_bindings_are_accepted_only_from_a_proxy_credential
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
-      status: pending
+      status: passing
       allowed_mocks: none (the real route and credential check)
       falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
       vacuity_guard: at least one accepted and three refused senders per run.
     - test_hub_keeps_one_row_per_account_and_the_newest_wins
       file: crates/ah-account-limits-hub/tests/latest_binding.rs
       description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
-      status: pending
+      status: passing
       allowed_mocks: none (the real store and migration)
       falsifying_mutation: the oldest wins, or a row is appended per upload: red.
       vacuity_guard: at least three accounts, three uploads each, at least one out of order.
     - test_answer_carries_latest_binding_only_for_a_bound_account
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
-      status: pending
+      status: passing
       allowed_mocks: none
       falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
       vacuity_guard: one bound and one never-bound account in the same answer.
     - test_mixed_version_matrix_degrades_silently
       file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
       description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
-      status: pending
+      status: passing
       allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
       falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
       vacuity_guard: all four rows run and each asserts the outcome it names.
     - test_proxy_sends_the_unacknowledged_bindings
       file: crates/llm-api-proxy/tests/remote_binding_upload.rs
       description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
-      status: pending
+      status: passing
       allowed_mocks: none (the real proxy sender over a fake hub that records batches)
       falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
       vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
     - test_webui_shows_the_ordering_decision_beside_the_weekly_reset
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
-      status: pending
+      status: passing
       allowed_mocks: none (the real view model and component over contract-typed fixtures)
       falsifying_mutation: the cell is shown whenever the field is present regardless of =reset_ordering_decided=, or shown for an absent field: red.
       vacuity_guard: three fixtures (true, false, absent) per run.
@@ -2594,6 +2594,38 @@
       =GET /api/v1/account-limits/bindings= (strictly more surface for the same data: the same upload and table,
       plus a route, a second request per refresh and an access grant on every client), and the WebUI reading the
       proxy host directly (a new trust boundary).
+    - 2026-11-23, completed (=ews10@selection-and-accounts=, nixos-ci-bare-002). Four slices, each reviewed by a
+      second agent and committed separately: (1+2) the contract fields, the hub table
+      =account_limit_latest_bindings= with its SQLite and Postgres migrations =20261121000100=, the
+      proxy-credential-only ingest and =latest_binding= on the list and single-account answers; (3) the remote
+      proxy's sender (=llm-api-proxy= =IngestBufferSink::with_binding_store=), which keeps the bindings the
+      hub has not acknowledged and sends them, one per account and the newest, until an answer's =accepted=
+      names =bindings=; (4) the WebUI line "ordering decided this binding, reason: ..." in the weekly-reset
+      cell of the account-limits dashboard. All seven named tests pass, and each falsifying mutation was
+      applied and turned its test red, except the one amended above. Beyond the named tests: an older hub
+      gets the bindings again until one acknowledges them; 507 accounts go out as 500 + 7; a restarted proxy
+      sends its records once more; a network error, 408, 429 or 5xx settles nothing, a permanent 4xx settles
+      the bindings as it drops the observations. =public-repo/api/openapi.json= regenerates byte-identical.
+      The mixed-version matrix runs rows (a), (b) and (d) in Rust; row (c), a new WebUI on an old answer, is
+      the "absent" fixture of =test_webui_shows_the_ordering_decision_beside_the_weekly_reset=.
+    - Spec amendments made with this work (refinements of the approved text, none widens it):
+      =specs/Account-Limits-Dashboard.md= § "Push: every collection point to the hub", Bindings: a batch naming
+      one account twice is refused (=400=) and stores nothing; at most 500 bindings per batch (more is =400=);
+      a sender other than a proxy service token with =account-limits:write= is refused (=403=) and nothing is
+      stored; an equal =at_ms= changes nothing; =at_ms= is not corrected for clock skew; =accepted= names
+      =bindings= once stored; the proxy keeps what the hub acknowledged in memory only (a restarted proxy
+      host sends every record once more, a no-op under newest-wins), and a batch the hub refuses for good
+      settles the bindings it carried. =specs/REST-Service/API.md= § Account Limits: the same rules in short.
+      =specs/Remote-LLM-Proxy.md= (=account_bindings_total=): =account-bindings.json= is now uploaded to the hub.
+    - Found on the way: =crates/ah-local-db/tests/migration_back_dated_allowance.rs= built its "older" database
+      with every migration after the spend ledger, so any newer migration made the upgrade see
+      =20261120000500= as back-dated; fixed in the test harness (the older build now also drops the later
+      migrations). Package suites were compared with a clean =origin/agents= tree on the same host by
+      failing-test name sets: no failure in =ah-rest-server=, =ah-tui=, =llm-api-proxy=, =ah-cli= or the
+      WebUI unit suite is caused by this work.
+    - Deploy order (for the manager and agent-upgrades, who do the pin rollout): the hub first, then the
+      proxy host, then the WebUI. Each step is safe alone: an older hub ignores =bindings= (the proxy keeps
+      resending until a new hub acknowledges them) and a WebUI on an older hub shows nothing.
 
 * Decisions that shape later campaigns
 
