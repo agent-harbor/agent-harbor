@@ -8,8 +8,9 @@
 # It executes the exact generated entrypoint as root and as `agent`, in a
 # NixOS VM with the image's accounts (agent 605, ah-enroll 602, group
 # ah-enroll-client 604), and checks: the daemon's arguments (Persistent store,
-# no branch view) and its uid (605, also when the entrypoint is root);
-# ownership and modes (state directory and store 2750, socket 0660,
+# no branch view), its uid (605, also when the entrypoint is root) and its
+# no-new-privileges flag (set, except when agentharborfs-fuse is named);
+# ownership and modes (state directory 2750, store 0700, socket 0660,
 # agent:ah-enroll-client, nothing owned by root); effective access; the
 # restart policy and the give-up rule with and without a request; fatal start
 # failures; dispatch without a command; signal forwarding; and the hardening
@@ -320,7 +321,10 @@ pkgs.testers.runNixOSTest {
     def assert_contract(state_dir, socket):
         m = marks(state_dir)
         machine.succeed(f"test \"$(stat -c '%U:%G:%a' {state_dir})\" = agent:ah-enroll-client:2750")
-        machine.succeed(f"test \"$(stat -c '%U:%G:%a' {state_dir}/store)\" = agent:ah-enroll-client:2750")
+        # W1 (Zahary Karadjov, 2026-11-23): the store is the daemon's alone.
+        machine.succeed(f"test \"$(stat -c '%U:%G:%a' {state_dir}/store)\" = agent:ah-enroll-client:700")
+        # W3 (Zahary Karadjov, 2026-11-23): no-new-privileges on the daemon.
+        machine.succeed(f"grep -E '^NoNewPrivs:[[:space:]]+1$' /proc/$(cat {m}/agentharborfs.pid)/status")
         machine.succeed(f"test \"$(stat -c '%U:%G:%a' {socket})\" = agent:ah-enroll-client:660")
         machine.succeed(f"test -z \"$(find {state_dir} -user 0)\"")
         machine.succeed(
@@ -355,6 +359,23 @@ pkgs.testers.runNixOSTest {
     )
     machine.succeed(f"grep -E 'agentharborfs-daemon ready in [0-9]+ ms' {root_log}")
     stop_and_assert_clean("ah-entrypoint-root", root_state, root_socket, "HUP", root_log)
+
+    # W3: a container whose sessions named agentharborfs-fuse keeps setuid
+    # helpers (fusermount3) usable for the daemon: no no-new-privileges.
+    fuse_state = "/run/ah-agentharborfs-fuse"
+    fuse_log = "/tmp/ah-devcontainer-agentharborfs-entrypoint-fuse.log"
+    start_service(
+        "ah-entrypoint-fuse", None, fuse_state, fuse_log,
+        extra_env="--setenv=AH_FS_SNAPSHOTS=agentharborfs-fuse",
+    )
+    wait_for_workload("ah-entrypoint-fuse", fuse_state, fuse_log)
+    machine.succeed(
+        f"grep -E '^NoNewPrivs:[[:space:]]+0$' /proc/$(cat {marks(fuse_state)}/agentharborfs.pid)/status"
+    )
+    machine.succeed(
+        f"test \"$(stat -c '%u' /proc/$(cat {marks(fuse_state)}/agentharborfs.pid))\" = 605"
+    )
+    stop_and_assert_clean("ah-entrypoint-fuse", fuse_state, f"{fuse_state}/agentharborfs.sock", "TERM", fuse_log)
 
     # INT is forwarded to the workload and both children are reaped.
     int_state = "/run/ah-agentharborfs-int"
@@ -484,10 +505,12 @@ pkgs.testers.runNixOSTest {
         "ah-entrypoint-giveup", None, giveup_state, giveup_log,
         "--setenv=FAKE_AGENTHARBORFS_DIE_AFTER_READY_SECONDS=1",
     )
-    machine.wait_until_succeeds(f"test -s {giveup_state}/agentharborfs-daemon.unavailable", timeout=60)
-    machine.succeed(
+    # The file also holds "...; restarting" between a death and the next
+    # successful start, so wait for the give-up reason itself.
+    machine.wait_until_succeeds(
         f"grep -F 'exited with status 42 while the container workload was running; "
-        f"gave up after 3 restarts within 60s' {giveup_state}/agentharborfs-daemon.unavailable"
+        f"gave up after 3 restarts within 60s' {giveup_state}/agentharborfs-daemon.unavailable",
+        timeout=60,
     )
     machine.succeed(f"test \"$(stat -c '%U' {giveup_state}/agentharborfs-daemon.unavailable)\" = agent")
     machine.succeed("sleep 2; systemctl is-active --quiet ah-entrypoint-giveup.service")
@@ -728,6 +751,11 @@ pkgs.testers.runNixOSTest {
     assert status != 0, f"a container without the daemon must not start (status {status})"
     machine.succeed(f"grep -Fx 'server bootstrap-from-carrier --allow-missing-carrier' {no_agentharborfs_ah_log}")
     machine.succeed(f"grep -F 'agentharborfs-daemon is not on PATH' {no_agentharborfs_log}")
+    # W2 (a): the refusal tells a hybrid-based image where the daemon belongs.
+    machine.succeed(
+        "grep -F 'an image built on agent-harbor-nix-on-ubuntu-base must add the daemon in its own layer' "
+        f"{no_agentharborfs_log}"
+    )
     machine.succeed("test ! -e /run/no-agentharborfs.workload.pid")
 
     # A malformed carrier failure still prevents dispatch.

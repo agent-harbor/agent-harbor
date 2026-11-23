@@ -125,6 +125,9 @@ TREE_HEAD_KEY="${TREE_HEAD_KEY:-sdk-tree-head.json}"
 # overridden.
 RCLONE="${RCLONE:-rclone}"
 AH_SDK_RELEASE_BIN="${AH_SDK_RELEASE_BIN:-}"
+# Injected so the behavioural test can drive the FALLBACK branch of
+# `check_publishable` -- the one that builds the gate -- without a toolchain.
+CARGO="${CARGO:-cargo}"
 
 RED=''
 GREEN=''
@@ -186,6 +189,8 @@ Environment Variables:
   AH_SDK_RELEASE_BIN      Optional path to the ah-sdk-release binary that hosts
                           the unsigned-publish gate (default: cargo run)
   RCLONE                  Optional rclone command (default: rclone)
+  CARGO                   Optional cargo command used only by the gate's fallback
+                          build (default: cargo)
 EOF
 }
 
@@ -379,15 +384,38 @@ do_fetch() {
 # `ah_platform_api::sdk_release_job::admit_tree_head_for_publication`, not here:
 # whether a head is signed is a fact about the record schema, and the schema is
 # Rust's. See that function's doc comment.
+# Set by `check_publishable` to say WHICH question its non-zero answer answers:
+#   verdict  a gate RAN and refused the head
+#   build    no gate ran, because it could not be built
+# Both are refusals -- an unbuildable gate is no permission to publish -- but
+# the operator's next action is completely different, so the caller must be
+# able to tell them apart.
+GATE_FAILURE_CAUSE=""
+
 check_publishable() {
   local head="$1"
+  GATE_FAILURE_CAUSE="verdict"
 
   if [[ -n "${AH_SDK_RELEASE_BIN}" ]]; then
     "${AH_SDK_RELEASE_BIN}" --check-publishable "${head}"
     return $?
   fi
 
-  cargo run --locked --manifest-path "${REPO_ROOT}/platform/Cargo.toml" \
+  # The gate is BUILT as its own step, and this is the point of the split. A
+  # bare `cargo run` collapses two unrelated failures into one exit status: a
+  # compile error and a signed-ness refusal both arrive as non-zero, and the
+  # caller then reports whichever it assumed. It reported the refusal, so a
+  # broken build was announced as "the tree head is NOT publishable" -- a
+  # statement about the head that nothing had examined.
+  if ! "${CARGO}" build --locked --manifest-path "${REPO_ROOT}/platform/Cargo.toml" \
+    -p ah-platform-api --bin ah-sdk-release; then
+    GATE_FAILURE_CAUSE="build"
+    return 1
+  fi
+
+  # Only now is a non-zero status the binary's own verdict, because the build
+  # it would otherwise have included has already succeeded.
+  "${CARGO}" run --locked --manifest-path "${REPO_ROOT}/platform/Cargo.toml" \
     -p ah-platform-api --bin ah-sdk-release -- --check-publishable "${head}"
 }
 
@@ -463,6 +491,14 @@ do_publish() {
   # infra behind it. Checked BEFORE the credentials are even assembled, so a
   # refusal cannot be a partial upload.
   if ! check_publishable "${head}"; then
+    if [[ "${GATE_FAILURE_CAUSE}" == "build" ]]; then
+      log_error "the publish gate could not be BUILT (compiler output above)."
+      log_error "This is NOT a verdict about the tree head: no gate ran, so nothing here"
+      log_error "established whether the head is signed. Uploading NOTHING, because an"
+      log_error "unbuildable gate is no permission to publish."
+      log_error "Fix the build, or point AH_SDK_RELEASE_BIN at an ah-sdk-release binary."
+      exit 1
+    fi
     log_error "the tree head is NOT publishable (see the refusals above); uploading NOTHING"
     exit 1
   fi

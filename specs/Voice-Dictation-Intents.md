@@ -1,7 +1,7 @@
 ---
 title: Voice Dictation Intents
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-23
 ---
 
 # Voice Dictation Intents
@@ -78,6 +78,7 @@ viewport. The read-back shows each anchor and its source. An anchored item is se
 ```typescript
 interface Anchor {
   item: number;
+  span: [number, number]; // the item's text in the read-back's corrected text, [start, end)
   ref: string; // file:line-range, hunk id, spec section or resource URI
   source: 'gaze' | 'selection' | 'cursor' | 'viewport';
   gaze_quality?: number; // [0, 1], from the gaze record (Eye-Tracking.md)

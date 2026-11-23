@@ -197,8 +197,9 @@ toolchain" and not implemented; until it is, the templates install only the
 The macOS image additionally has the **two interactive steps**
 described in layered-image-architecture.md §"Headless dev-mode
 activation" pre-baked (Packer-side AppleScript provisioner clicks
-through the dev-mode dialog at build time). Whether that works on the
-SIP-enabled base the template forks is open (§3.2, P8).
+through the dev-mode dialog at build time). On the SIP-enabled base the
+template forks, FSKit is enabled by the per-user enabled-modules file instead
+(§3.2, P8, decided 2026-11-23).
 
 ### 3.0 The AWS session base image
 
@@ -276,7 +277,7 @@ A base image does **not** contain:
 <!-- provenance: developer -->
 
 Approved by Zahary Karadjov, 2026-11-21 (D10-a to D10-e, D12, D13, D14, the
-macOS guest change and P7 of the G6 v5 draft; P8 is open, below).
+macOS guest change and P7 of the G6 v5 draft; P8 decided 2026-11-23, below).
 
 A session in a VM guest takes its branches and snapshots with the guest OS's
 configured provider, which `auto` selects
@@ -358,17 +359,27 @@ the infrastructure repository, which must not carry WinFsp.
 - The image ships no OpenZFS. ZFS on macOS is experimental and hidden
   ([CLI-FS-Snapshot-Provider-Selection.md § Providers](CLI-FS-Snapshot-Provider-Selection.md#providers-supported)).
 
-**Open point (P8): activating FSKit with no person present.** The Tart
-template forks cirruslabs' SIP-enabled macOS base. Whether the FSKit extension
-can be activated there with no person at the guest is under investigation and
-not decided. The routes being examined are a configuration profile delivered
-as MDM would deliver it, a different SIP state, and a golden image baked after
-one consent. Until it is decided, the rule of
+**P8: activating FSKit with no person present.** Decided 2026-11-23 by
+Zahary Karadjov (P8-1): "O1 APPROVED (write the per-user enabled-modules file
+at image build), with the loud check that proves a real mount, snapshot and
+branch." The Tart template forks cirruslabs' SIP-enabled macOS base. SIP is
+not the obstacle: FSKit enablement is a per-user election, and no MDM or
+configuration-profile payload covers it. At image build, after installing the
+Developer ID-signed app, registering it and restarting `fskitd`, the build
+runs `ah system enable-extensions` as `agent`, which writes that user's
+enabled-modules file and signals `fskit_agent`. Apple calls the file an
+implementation detail, so this step bypasses the consent rather than
+performing it, and the rule of
 [Packaging.md § PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
-applies to the image build: a step that needs one-time consent is named, never
-silently skipped. A build that cannot complete the activation fails the build
-gate below and names that step. It does not publish an image whose FSKit
-extension is not enabled, and the guest does not fall back to interpose.
+applies: the build names the step, and a step that does not take fails the
+build. The loud check runs on every bake: the module is listed and enabled
+for `agent`, and a real AgentHarborFS mount, a write, a snapshot and a branch
+succeed under `/Users/agent` through `ah-fs-snapshots-daemon`. An image whose
+check fails is not published, and the guest does not fall back to interpose.
+A golden baked after one enablement, a scripted click of the System Settings
+toggle through the hypervisor's screen, and in-guest GUI automation are
+follow-ups, taken up only if this route's result calls for them (the
+Workspace and Execution Profiles plan, WA3i).
 
 #### The build gate (all three)
 

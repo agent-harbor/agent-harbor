@@ -55,9 +55,9 @@ pub mod vault;
 
 pub use device::{
     DeviceKeypair, DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant,
-    EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend,
-    PendingDeviceEnrollment, ThisDevice, UnlockBackend, generate_device, new_enrollment_request,
-    sign_device_invite, verify_device_invite,
+    EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice, InvitedDeviceKeys,
+    PassphraseBackend, PendingDeviceEnrollment, ThisDevice, UnlockBackend, generate_device,
+    identity_signed_all, new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use environment::{
     VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
