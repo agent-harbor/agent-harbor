@@ -129,6 +129,16 @@ pub struct SessionList {
     pub complete: bool,
 }
 
+/// The events of one [`CloudClient::events_walk`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventsWalk {
+    /// The events after the floor, ascending, each once.
+    pub events: Vec<crate::api::Event>,
+    /// The cursor that read the walk's last page (`None` when that was the
+    /// first page): a later walk of the same session starts there.
+    pub resume_cursor: Option<String>,
+}
+
 /// The answer to a posted user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOutcome {
@@ -314,9 +324,24 @@ impl CloudClient {
         id: &str,
         after_seq: Option<u64>,
     ) -> Result<Vec<crate::api::Event>, CloudError> {
+        Ok(self.events_walk(id, after_seq, None).await?.events)
+    }
+
+    /// [`Self::events_since`], starting at `start_cursor` (a
+    /// [`EventsWalk::resume_cursor`] of an earlier walk of the same session)
+    /// instead of the first page. A repeated poll (`ah cloud log --follow`)
+    /// resumes this way, so each poll reads from the last page it reached
+    /// rather than the whole stream again. The cursor stays opaque: it is
+    /// only ever one the server named.
+    pub async fn events_walk(
+        &self,
+        id: &str,
+        after_seq: Option<u64>,
+        start_cursor: Option<&str>,
+    ) -> Result<EventsWalk, CloudError> {
         let mut floor = after_seq;
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut events = Vec::new();
+        let mut cursor: Option<String> = start_cursor.map(str::to_owned);
         let mut used_cursors = std::collections::HashSet::new();
         loop {
             let page = self.events_page(id, SortOrder::Asc, cursor.as_deref(), None).await?;
@@ -325,9 +350,11 @@ impl CloudClient {
                     (Some(seq), Some(f)) if seq <= f => {}
                     (Some(seq), _) => {
                         floor = Some(seq);
-                        out.push(event);
+                        events.push(event);
                     }
-                    (None, _) if after_seq.is_none() => out.push(event),
+                    (None, _) if after_seq.is_none() && start_cursor.is_none() => {
+                        events.push(event);
+                    }
                     (None, _) => {}
                 }
             }
@@ -341,7 +368,15 @@ impl CloudClient {
                     }
                     cursor = Some(next);
                 }
-                None => return Ok(out),
+                // The last page read is where the next walk starts: it is
+                // read again and what it already gave is skipped by the
+                // sequence floor.
+                None => {
+                    return Ok(EventsWalk {
+                        events,
+                        resume_cursor: cursor,
+                    });
+                }
             }
         }
     }

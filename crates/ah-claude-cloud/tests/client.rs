@@ -137,6 +137,42 @@ async fn events_cursor_roundtrip() {
     assert_eq!(last.query_values("limit"), ["3"]);
 }
 
+/// A repeated walk (`ah cloud log --follow`) resumes at the page the last
+/// walk reached: one request, not the whole stream again.
+#[tokio::test]
+async fn events_walk_resumes_at_the_last_page() {
+    let server = FixtureServer::start(events_routes()).await;
+    let client = client_for(&server);
+    let first = client.events_walk("session_events01", None, None).await.expect("walk");
+    assert_eq!(first.events.len(), 8);
+    assert_eq!(first.resume_cursor.as_deref(), Some("events-cursor-3"));
+    assert_eq!(server.requests().len(), 3);
+
+    let again = client
+        .events_walk("session_events01", Some(8), first.resume_cursor.as_deref())
+        .await
+        .expect("resumed walk");
+    assert!(again.events.is_empty(), "nothing after 8");
+    assert_eq!(again.resume_cursor.as_deref(), Some("events-cursor-3"));
+    let reads = server.requests();
+    assert_eq!(reads.len(), 4, "one page read to resume, not three");
+    assert_eq!(reads[3].query_values("cursor"), ["events-cursor-3"]);
+
+    // A walk that ends on its first page has no cursor to resume from.
+    let one = FixtureServer::start(vec![Route::get(
+        EVENTS_PATH,
+        200,
+        r#"{"data":[{"sequence_num":1,"payload":{"type":"user"}}]}"#,
+    )])
+    .await;
+    let walk = client_for(&one)
+        .events_walk("session_events01", None, None)
+        .await
+        .expect("walk");
+    assert_eq!(walk.events.len(), 1);
+    assert_eq!(walk.resume_cursor, None);
+}
+
 #[tokio::test]
 async fn events_listing_that_repeats_a_cursor_is_an_error() {
     let looping = r#"{"data":[{"sequence_num":1,"payload":{"type":"user"}}],"next_cursor":"same"}"#;

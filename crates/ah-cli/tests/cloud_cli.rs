@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use ah_cli::cloud::registry::Registry;
-use ah_domain_types::cloud_session::CloudSessionState;
+use ah_domain_types::cloud_session::{CloudSessionRecord, CloudSessionState};
 use ah_process_output::ReliableOutput;
 use axum::http::Method;
 use common::{FAR_FUTURE_MS, FixtureServer, Route, TOKEN, config_dir_with_credentials, fixture};
@@ -185,6 +185,10 @@ fn chain(path: &str, pages: &[Value], routes: &mut Vec<Route>) {
 /// The invented account label of the config dir's `.claude.json`.
 const ACCOUNT: &str = "cloud-cli-test@example.invalid";
 
+/// The invented label a launcher recorded for the `status` session before any
+/// read, which differs from [`ACCOUNT`].
+const LAUNCHER_ACCOUNT: &str = "launcher-label";
+
 /// The arguments as `&str`s.
 fn refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
@@ -271,6 +275,25 @@ async fn cloud_cli_json_outputs() {
     let with = |args: &[&str]| -> Vec<String> {
         args.iter().chain(cd.iter()).map(|a| (*a).to_owned()).collect()
     };
+
+    // A launcher recorded the status session under its own label before any
+    // read. A read without --account keeps that label (spec § Commands:
+    // the default is the account already recorded for the session), so it
+    // never conflicts with the launcher's record.
+    std::fs::create_dir_all(env.ah_home()).expect("AH_HOME");
+    {
+        let registry = Registry::open(&env.ah_home().join("state.db"), None)
+            .await
+            .expect("open the local registry");
+        let launched = CloudSessionRecord {
+            session_id: status_id.clone(),
+            account: LAUNCHER_ACCOUNT.to_owned(),
+            state: CloudSessionState::Running,
+            observed_at_ms: 1,
+            ..CloudSessionRecord::default()
+        };
+        registry.record(&launched).await.expect("the launcher's record");
+    }
 
     // list: one row per session, over the three real pages; all are
     // finished (each has a pushed branch). Every session is recorded.
@@ -446,9 +469,20 @@ async fn cloud_cli_json_outputs() {
         run.stderr
     );
 
-    // A different --account for a recorded session is a launch-fact
-    // conflict: the registry refuses it (exit 5) and nothing is printed as
-    // a result.
+    // The same label given explicitly is no conflict.
+    let args = with(&[
+        "status",
+        status_id.as_str(),
+        "--json",
+        "--account",
+        LAUNCHER_ACCOUNT,
+    ]);
+    let run = env.run(&refs(&args), None, &mut log).await;
+    assert_eq!(run.status, 0, "{}", run.stderr);
+
+    // An explicit --account that differs from the recorded one is a
+    // launch-fact conflict: the registry refuses it (exit 5) and nothing is
+    // printed as a result.
     let args = with(&["status", status_id.as_str(), "--json", "--account", "other"]);
     let run = env.run(&refs(&args), None, &mut log).await;
     assert_eq!(run.status, 5);
@@ -534,9 +568,13 @@ async fn cloud_cli_json_outputs() {
     let status_record = registry.get_local(&status_id).await.unwrap().expect("status record");
     assert_eq!(status_record.state, CloudSessionState::Finished);
     assert_eq!(status_record.last_event_seq, Some(665));
-    assert_eq!(status_record.account, ACCOUNT, "the .claude.json label");
+    assert_eq!(
+        status_record.account, LAUNCHER_ACCOUNT,
+        "list and status without --account kept the launcher's label"
+    );
     assert_eq!(status_record.branches, ["claude/scrubbed-3"]);
     let log_record = registry.get_local(&log_id).await.unwrap().expect("log record");
+    assert_eq!(log_record.account, ACCOUNT, "the .claude.json label");
     assert_eq!(log_record.last_event_seq, Some(60));
     let archived = registry.get_local(archived_id).await.unwrap().expect("archived record");
     assert_eq!(archived.state, CloudSessionState::Archived);

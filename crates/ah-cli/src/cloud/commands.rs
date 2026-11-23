@@ -42,8 +42,8 @@ use crate::config::Config;
 use crate::rest_cli::write_stdout_line;
 use crate::server_access::ServerAccessContext;
 
-/// The account label when neither `--account` nor the config dir's
-/// `.claude.json` names one.
+/// The account label when neither `--account`, the session's local record
+/// nor the config dir's `.claude.json` names one.
 pub const DEFAULT_ACCOUNT: &str = "default";
 /// A tool result longer than this many characters is cut in `log`'s text
 /// output unless `--raw` is given.
@@ -83,8 +83,10 @@ pub enum CloudCommands {
 #[derive(Args, Clone, Debug, Default)]
 pub struct CloudCommonArgs {
     /// The account label recorded on the session's record (default: the
-    /// `oauthAccount.emailAddress` of the config dir's `.claude.json`, else
-    /// `default`)
+    /// label already recorded for the session in the local registry, else
+    /// the `oauthAccount.emailAddress` of the config dir's `.claude.json`,
+    /// else `default`). Only a given label that differs from the recorded
+    /// one is a conflict (exit 5).
     #[arg(long, value_name = "LABEL")]
     pub account: Option<String>,
     /// The Claude config dir holding `.credentials.json` (default:
@@ -244,18 +246,14 @@ impl Ctx {
             .map_err(|e| self.fail_cloud(&e))
     }
 
-    /// `--account`, else `oauthAccount.emailAddress` of the config dir's
-    /// `.claude.json`, else [`DEFAULT_ACCOUNT`].
-    fn account(&self, common: &CloudCommonArgs) -> String {
-        common
-            .account
-            .clone()
-            .filter(|a| !a.trim().is_empty())
-            .or_else(|| {
-                resolve_config_dir(common.claude_config_dir.as_deref(), &self.env)
-                    .and_then(|dir| account_label(&dir))
-            })
-            .unwrap_or_else(|| DEFAULT_ACCOUNT.to_owned())
+    /// The account label a read records ([`AccountChoice`]).
+    fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
+        AccountChoice {
+            explicit: common.account.clone().filter(|a| !a.trim().is_empty()),
+            fallback: resolve_config_dir(common.claude_config_dir.as_deref(), &self.env)
+                .and_then(|dir| account_label(&dir))
+                .unwrap_or_else(|| DEFAULT_ACCOUNT.to_owned()),
+        }
     }
 
     async fn registry(&self) -> CmdResult<Registry> {
@@ -270,6 +268,29 @@ impl Ctx {
 
     fn print_line(&self, text: impl AsRef<str>) -> CmdResult<()> {
         write_stdout_line(text).map_err(|e| self.fail_output(&e))
+    }
+}
+
+/// The account label a read records on a session (spec § Commands, first
+/// paragraph): `--account` when given; else the label the local registry
+/// already holds for the session, so a plain read never conflicts with the
+/// label the launcher recorded; else `oauthAccount.emailAddress` of the
+/// config dir's `.claude.json`, else [`DEFAULT_ACCOUNT`]. Only an explicit
+/// `--account` that differs from the recorded one is a launch-fact conflict.
+struct AccountChoice {
+    /// `--account`, when given and not blank.
+    explicit: Option<String>,
+    /// The config dir's label, else [`DEFAULT_ACCOUNT`].
+    fallback: String,
+}
+
+impl AccountChoice {
+    /// The label to record on the session whose local copy is `local`.
+    fn for_session(&self, local: Option<&CloudSessionRecord>) -> String {
+        self.explicit
+            .clone()
+            .or_else(|| local.map(|l| l.account.clone()).filter(|a| !a.is_empty()))
+            .unwrap_or_else(|| self.fallback.clone())
     }
 }
 
@@ -414,11 +435,12 @@ async fn write_record(
     registry: &Registry,
     session: &Session,
     derived: &DerivedState,
-    account: &str,
+    account: &AccountChoice,
     last_event_seq: Option<u64>,
 ) -> CmdResult<Sharing> {
     let local = registry.get_local(&session.id).await.map_err(|e| ctx.fail_registry(&e))?;
-    let record = record_of(session, derived, account, last_event_seq, local.as_ref());
+    let account = account.for_session(local.as_ref());
+    let record = record_of(session, derived, &account, last_event_seq, local.as_ref());
     let written = registry.record(&record).await.map_err(|e| ctx.fail_registry(&e))?;
     warn_unshared(&written.sharing);
     Ok(written.sharing)
@@ -464,7 +486,8 @@ async fn list(ctx: &Ctx, args: &ListArgs) -> CmdResult<()> {
     for session in &walk.sessions {
         let derived = derive_state(session, &EventFacts::default());
         let local = registry.get_local(&session.id).await.map_err(|e| ctx.fail_registry(&e))?;
-        let record = record_of(session, &derived, &account, None, local.as_ref());
+        let label = account.for_session(local.as_ref());
+        let record = record_of(session, &derived, &label, None, local.as_ref());
         let state = record.state;
         records.push(record);
         let wanted = match args.state {
@@ -713,8 +736,18 @@ async fn log(ctx: &Ctx, args: &LogArgs) -> CmdResult<()> {
     let mut after = args.since;
     let mut highest: Option<u64> = None;
     let mut fact_events: Vec<Event> = Vec::new();
+    // Each `--follow` poll resumes at the page the previous one reached,
+    // instead of reading the whole stream again every interval.
+    let mut resume: Option<String> = None;
     loop {
-        let events = client.events_since(&args.id, after).await.map_err(|e| ctx.fail_cloud(&e))?;
+        let walk = client
+            .events_walk(&args.id, after, resume.as_deref())
+            .await
+            .map_err(|e| ctx.fail_cloud(&e))?;
+        if walk.resume_cursor.is_some() {
+            resume = walk.resume_cursor;
+        }
+        let events = walk.events;
         for event in &events {
             if ctx.json {
                 let line = serde_json::to_string(event)
