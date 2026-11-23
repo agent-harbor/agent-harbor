@@ -112,7 +112,7 @@ export function ActivityCompactRow(props: {
             ⎿
           </span>
           <pre
-            class="min-w-0 whitespace-pre-wrap break-words font-mono text-xs"
+            class="min-w-0 whitespace-pre-wrap break-words font-mono text-(length:--content-code-size) leading-(--content-code-line)"
             classList={{ 'text-status-error': props.row.state === 'failed' }}
           >
             {props.row.state === 'failed' ? props.row.detail : clamp().shown}

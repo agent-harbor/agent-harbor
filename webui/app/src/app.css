@@ -427,6 +427,22 @@
 }
 
 /* =============================================================================
+ * Content type scale (feed-styles.md FST-B-45/46)
+ * =============================================================================
+ * One prose size and one code size for every CONTENT area of the task page:
+ * the activity feed (prose, code blocks, file and command output), the
+ * instruction composer's text, the changes pane's diffs and the AREQ card
+ * bodies. Chrome (headers, badges, counters, labels) may stay smaller.
+ */
+
+:root {
+  --content-prose-size: 14px;
+  --content-prose-line: 1.55;
+  --content-code-size: 12.5px;
+  --content-code-line: 1.5;
+}
+
+/* =============================================================================
  * Body and Base Styles
  * =============================================================================
  * Default styles using semantic tokens.

@@ -28,8 +28,8 @@
   /* The shared blocks, chat's way (feed-detail.css). */
   --fd-radius: 8px;
   --fd-radius-sm: 6px;
-  --fd-code-size: 12.5px;
-  --fd-code-line: 1.5;
+  --fd-code-size: var(--content-code-size, 12.5px);
+  --fd-code-line: var(--content-code-line, 1.5);
   --fd-label-size: 11px;
   --fd-value-size: 12px;
   --fd-gap: 8px;
@@ -115,7 +115,7 @@
    */
   padding: 12px 12px 16px;
   container-type: inline-size;
-  font-size: 14px;
+  font-size: var(--content-prose-size, 14px);
   color: var(--text-primary);
 }
 
@@ -538,12 +538,13 @@
 /* ---- Prose (agent turns, FST-B-2) ---------------------------------------- */
 
 .cr-prose {
-  font-size: 14px;
+  font-size: var(--content-prose-size, 14px);
 }
 
+/* FST-B-46: the content prose size and line, shared with the composer. */
 .cr-prose .ah-markdown {
-  font-size: 14px !important;
-  line-height: 1.55 !important;
+  font-size: var(--content-prose-size, 14px) !important;
+  line-height: var(--content-prose-line, 1.55) !important;
 }
 
 .cr-prose--sub,
@@ -874,7 +875,7 @@
 
 .cr-mono {
   font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
+  font-size: var(--content-code-size, 12.5px);
 }
 
 .cr-subject.cr-mono {
@@ -932,7 +933,7 @@
 .cr-out {
   padding: 0 0 2px 20px;
   font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
+  font-size: var(--content-code-size, 12.5px);
   line-height: 18px;
   color: var(--cr-output);
 }
@@ -1258,6 +1259,12 @@ button.cr-divider-label:hover {
   padding: 3px 0;
   line-height: 18px;
   white-space: normal;
+}
+
+/* A one-kind run names its subjects (FST-B-39): its short title stays whole; the subjects truncate. */
+.cr-verb--group:has(+ .cr-subject) {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .cr-line:has(> .cr-verb--group) > .cr-detail {

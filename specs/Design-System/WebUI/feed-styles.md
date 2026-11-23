@@ -592,6 +592,36 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   "Response" with the report; production's toggle shows both
   (`activity-feed-recordings.test.tsx`).
 
+- **FST-B-45 The composer writes at the feed's prose size.** "The font
+  size within the instruction composer should be the same as the font
+  size in the activity feed." The instruction composer's text area
+  (production's `InstructionsCard`, which the In Page stories render)
+  uses the feed's prose font and size — Manrope at
+  `--content-prose-size` (14 px) / `--content-prose-line` (1.55), was 11
+  px mono — as CARD-46 already asked: what the user types looks like the
+  bubble it becomes.
+  _Check:_ the composer's computed font size equals a chat prose
+  paragraph's (14 px) in every In Page story.
+- **FST-B-46 One content type scale.** "Is the font size in the changes
+  pane larger? Would it be better to use consistent font size in the
+  content area in your opinion?" It was: the changes pane's diffs were 14
+  px mono (`text-sm`) beside the feed's 12.5 px output, and the feed's
+  markdown 13 px beside chat's 14 px. In our opinion, yes — one prose
+  size and one code size across the content area reads as one document
+  and lets the eye compare a diff with the output that produced it.
+  Defined once in `webui/app/src/app.css`: `--content-prose-size` 14 px
+  / `--content-prose-line` 1.55 and `--content-code-size` 12.5 px /
+  `--content-code-line` 1.5. Prose: the chat feed, production's markdown
+  (`.ah-markdown`: the feed's turns, the index), the composer, AREQ card
+  bodies (summary, criteria, their editor). Code: the chat feed's code,
+  output and diffs (`CodeLines`, `--fd-code-size`), markdown code blocks,
+  production's feed output (`ActivityRows`) and the changes pane's diffs
+  (`DiffViewer`). Chrome — headers, badges, counters, labels, gutters,
+  times — keeps its smaller sizes.
+  _Check:_ a diff line in the changes pane, a feed output line and a
+  fenced code block in agent prose have the same computed font size
+  (12.5 px); the composer, chat prose and an AREQ body have 14 px.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

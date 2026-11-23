@@ -515,7 +515,8 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
   return (
     <div
-      class="font-mono text-sm leading-relaxed"
+      // FST-B-46: the content code size (12.5 px), as the feed's output and code blocks.
+      class="font-mono text-(length:--content-code-size) leading-(--content-code-line)"
       role="table"
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
