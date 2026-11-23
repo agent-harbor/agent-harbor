@@ -1,0 +1,11 @@
+{
+  "id": "sessions-shared",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": {
+    "panels": [{ "id": "panel", "title": "Shared sessions probe", "scope": "shared" }]
+  },
+  "capabilities": { "sessions": ["read"] }
+}

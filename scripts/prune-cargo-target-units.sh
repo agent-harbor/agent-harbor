@@ -109,6 +109,11 @@
 # build can start in it while units are removed; when a build already holds
 # it, the profile is deferred to the next run instead of waiting. The holder
 # scan runs after that lock is taken, immediately before deleting.
+# A run that hangs would hold that .cargo-lock, and every build into the
+# target would wait for it: so the run is bounded (--max-run-seconds, default
+# 3600), and the run lock's holder records itself so that a later run can
+# report one held past its bound (CTL-AREQ11;
+# scripts/lib/cargo-target-run-bound.sh).
 #
 # STAYS INSIDE THE ROOT
 # ---------------------
@@ -141,7 +146,11 @@
 # See --help for the options and their defaults.
 
 set -euo pipefail
-# No `< <(...)` anywhere in this script (see scripts/lib/cargo-target-holders.sh).
+# No `< <(...)` and no here-string (`<<<`) anywhere in this script: a loop walks
+# a listing with ah_split_lines. A here-string is a pipe that this process
+# writes in full before reading it, and when the kernel does not let the pipe
+# hold it all the write blocks for ever -- here, while holding a profile's
+# .cargo-lock. Both are explained in scripts/lib/cargo-target-holders.sh.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
@@ -149,6 +158,8 @@ self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/cargo-target-run-bound.sh
+. "$script_dir/lib/cargo-target-run-bound.sh"
 
 target_arg=""
 cap_spec="${AH_CARGO_TARGET_PRUNE_CAP:-}"
@@ -156,6 +167,7 @@ min_age_minutes=60
 max_unused_days=""
 report_file=""
 min_interval_minutes=""
+max_run_seconds=3600
 dry_run=0
 background=0
 apparent=0
@@ -208,6 +220,12 @@ Usage: scripts/prune-cargo-target-units.sh [options]
                         the record.
   --background          Launch detached (niced, idle I/O class), log to
                         <target>/.unit-prune/prune.log, and return at once.
+  --max-run-seconds=N   Stop the pruning, and every process it started, after
+                        N seconds (default 3600; 0 turns the bound off), which
+                        releases the run lock and the profile's .cargo-lock.
+                        Needs timeout(1). A later run that finds the run lock
+                        held past its holder's bound reports it as stale and
+                        exits 75; it never stops the holder.
   --apparent-size       Measure apparent sizes instead of allocated blocks.
                         For tests: ZFS reports a new file's blocks only seconds
                         after it is written.
@@ -238,6 +256,7 @@ for arg in "$@"; do
   --max-unused-days=*) max_unused_days="${arg#*=}" ;;
   --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
+  --max-run-seconds=*) max_run_seconds="${arg#*=}" ;;
   --suite-start) suite_mode=start ;;
   --suite-end) suite_mode=end ;;
   --run-id=*) run_id="${arg#*=}" ;;
@@ -278,6 +297,7 @@ if [[ -n "$max_unused_days" ]]; then
   fi
 fi
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
+require_whole --max-run-seconds "$max_run_seconds"
 [[ -z "$owner_pid" ]] || require_whole --owner-pid "$owner_pid"
 if [[ -n "$suite_mode" ]]; then
   if [[ ! "$run_id" =~ ^[A-Za-z0-9._-]+$ || "$run_id" == . || "$run_id" == .. ]]; then
@@ -442,13 +462,14 @@ if [[ -n "$suite_mode" ]]; then
     # that switches back finds it fresh and writes nothing for it, and only
     # the record keeps it from being pruned while that suite runs.
     new_entries=""
+    profile_list=()
+    ah_split_lines profile_list "$(list_profiles)"
     if [[ -f "$stamp" ]]; then
-      while IFS= read -r profile; do
-        [[ -n "$profile" ]] || continue
+      for profile in "${profile_list[@]}"; do
         new_entries+="$(cd "$target/$profile/.fingerprint" 2>/dev/null &&
           find . -mindepth 2 -maxdepth 2 -newer "$stamp" -printf '%h\n' 2>/dev/null |
           sort -u | awk -v p="$profile" '{ print p, substr($0, 3) }')"$'\n'
-      done <<<"$(list_profiles)"
+      done
     else
       echo "prune-cargo-target-units: no use-stamp for suite $run_id; recording only the previous use of its checkout"
     fi
@@ -458,12 +479,11 @@ if [[ -n "$suite_mode" ]]; then
     # another hash. (A record names thousands of units; nothing here may cost
     # a process per entry, because the suite's time bound covers it.)
     kinds=""
-    while IFS= read -r profile; do
-      [[ -n "$profile" ]] || continue
+    for profile in "${profile_list[@]}"; do
       kinds+="$(cd "$target/$profile/.fingerprint" 2>/dev/null &&
         find . -mindepth 2 -maxdepth 2 -name '*.json' -printf '%h %f\n' 2>/dev/null |
         awk -v p="$profile" '{ print p, substr($1, 3), $2 }')"$'\n'
-    done <<<"$(list_profiles)"
+    done
     printf '%s\n' "$new_entries" >"$record.new-$$"
     kept_entries="$(
       [[ -f "$record" ]] || exit 0
@@ -537,6 +557,29 @@ if ((background)); then
   exit 0
 fi
 
+# ── A bound on the whole run (CTL-AREQ11) ─────────────────────────────────
+# The pruning runs again under timeout(1), so a hang cannot hold the run lock
+# or, worse, a profile's .cargo-lock for ever: every build into this target
+# waits for that one (scripts/lib/cargo-target-run-bound.sh). The use-stamp
+# and the record are done by now, in this process, so the bounded run gets
+# the pruning arguments only, and its owner pid is never the timeout.
+# Default 3600 s: the longest run measured, the scheduled entry point's dry
+# run on nixos-ci-bare-001 (2026-11-13), took about 11 minutes, nearly all of
+# it inventorying one 945 GiB target dir
+# (docs/contributors/Cargo-Target-Disk-Policy.md).
+run_args=()
+for a in "${forward_args[@]:-}"; do
+  case "$a" in
+  --suite-start | --suite-end | --run-id=* | --checkout=* | --owner-pid=* | --no-prune | --target=*) ;;
+  *) [[ -n "$a" ]] && run_args+=("$a") ;;
+  esac
+done
+run_args+=("--target=$target")
+lock_for_report=""
+((dry_run)) || lock_for_report="$lock_file"
+ah_run_bounded prune-cargo-target-units "$max_run_seconds" "$lock_for_report" \
+  "$BASH" "$self" "${run_args[@]}"
+
 # ── Preconditions for deleting anything ───────────────────────────────────
 if unavailable="$(ah_holders_unavailable)"; then
   echo "prune-cargo-target-units: $unavailable; nothing pruned"
@@ -556,11 +599,10 @@ if ((!dry_run)); then
     mkdir -p "$state_dir"
     restore_mtime "$target" "$target_mtime"
   fi
-  exec 9>>"$lock_file"
-  if ! flock -n 9; then
-    echo "prune-cargo-target-units: another run holds $lock_file; skipping"
-    exit 0
-  fi
+  # Fd 9, with a record of the holder in $state_dir/lock-holder; a later run
+  # reports a holder past its bound as stale and never stops it.
+  ah_run_lock_take prune-cargo-target-units "$lock_file" "$state_dir/lock-holder"
+  trap ah_run_lock_drop_record EXIT
 fi
 if ! run_is_due; then
   echo "prune-cargo-target-units: rate limit: last run $(minutes_since_last_run) min ago (< ${min_interval_minutes} min); skipping"
@@ -584,7 +626,7 @@ unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 cd /
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'ah_run_lock_drop_record; rm -rf "$work"' EXIT
 
 # ── Live suites ───────────────────────────────────────────────────────────
 # A stamp whose owner is gone (or whose pid now names another process) is a
@@ -609,7 +651,7 @@ for stamp in "$suites_dir"/*; do
   fi
 done
 shopt -u nullglob
-[[ -z "$live_stamps" ]] || live_since="$(sort -g <<<"$live_stamps" | sed '/^$/d' | head -1)"
+[[ -z "$live_stamps" ]] || live_since="$(printf '%s' "$live_stamps" | sort -g | sed '/^$/d' | head -1)"
 
 # Records: "<profile> <unit> <epoch> <live 0|1>" for every recorded unit. An
 # entry is used as of its record's mtime, or at its own epoch when a newer
@@ -635,12 +677,15 @@ shopt -u nullglob
 # another way. Returns non-zero when some process may hold everything.
 hold_all=""
 scan_holders() {
-  local pid how path rel prefix desc
+  local pid how path rel prefix desc entry entries=() _rec_a _rec_b _rec_c
   local -A comm_of=() desc_of=()
   : >"$work/held"
   : >"$work/held-inodes"
   hold_all=""
-  while IFS=$'\t' read -r pid how path; do
+  ah_split_lines entries "$(ah_holder_scan "$canonical_target/" "$target/")"
+  for entry in "${entries[@]}"; do
+    ah_split_record "$entry"
+    pid="$_rec_a" how="$_rec_b" path="$_rec_c"
     [[ -n "$pid" ]] || continue
     if [[ "$pid" == ALL ]]; then
       hold_all="$how"
@@ -657,7 +702,7 @@ scan_holders() {
       [[ -z "$rel" ]] || desc_of["$prefix$rel"]="$desc"
       break
     done
-  done <<<"$(ah_holder_scan "$canonical_target/" "$target/")"
+  done
   # The inodes of every held path, in one stat: a running build's argv alone
   # names hundreds of paths.
   if ((${#desc_of[@]})); then
@@ -666,15 +711,15 @@ scan_holders() {
         printf '%s\t%s\n' "$ino" "${desc_of[$path]:-held}"
       done >>"$work/held-inodes"
   fi
-  while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
+  ah_split_lines entries "$(ah_mount_points_under "$canonical_target/" "$target/")"
+  for path in "${entries[@]}"; do
     for prefix in "$canonical_target/" "$target/"; do
       [[ "$path" == "$prefix"* ]] || continue
       rel="${path#"$prefix"}"
       printf '%s\t%s\n' "${rel%/}" "mount point" >>"$work/held"
       break
     done
-  done <<<"$(ah_mount_points_under "$canonical_target/" "$target/")"
+  done
   [[ -z "$hold_all" ]]
 }
 
@@ -712,7 +757,7 @@ fingerprint_graph() {
     # "<unit> 0x<big-endian hex>" per fingerprint, then one printf turns every
     # pair into decimal (bash's printf reads 0x as unsigned 64-bit; awk's
     # doubles cannot hold a u64).
-    mapfile -t pairs <<<"$(find . -mindepth 2 -maxdepth 2 -type f -name '*.json' -printf '%p\0' |
+    ah_split_lines pairs "$(find . -mindepth 2 -maxdepth 2 -type f -name '*.json' -printf '%p\0' |
       sed -z 's/\.json$//' | xargs -0 -r grep -H -E '^[0-9a-f]{16}$' 2>/dev/null |
       sed -E 's#^\./([^/ ]+)/[^:]*:(..)(..)(..)(..)(..)(..)(..)(..)$#\1 0x\9\8\7\6\5\4\3\2#;t;d')"
     [[ -n "${pairs[0]:-}" ]] || exit 0
@@ -900,12 +945,15 @@ age_rule_for_profile() {
   [[ -n "$age_days" ]] || return 0
   live="$(ah_live_cargo_for_target "$target")"
   [[ -n "$live" ]] || return 0
-  read -r lc_pid lc_name lc_how <<<"$live"
+  local fields=()
+  ah_split_words fields "$live"
+  lc_pid="${fields[0]:-}" lc_name="${fields[1]:-}" lc_how="${fields[2]:-}"
   echo "profile $1: age rule deferred: a live cargo uses this target: pid $lc_pid ($lc_name) through its $lc_how"
   max_unused_days=""
 }
-while IFS= read -r profile; do
-  [[ -n "$profile" ]] || continue
+profile_list=()
+ah_split_lines profile_list "$profiles"
+for profile in "${profile_list[@]}"; do
   pdir="$target/$profile"
   # Hold the profile's .cargo-lock while working on it, so that no build
   # starts in it; a build that holds it already defers the profile.
@@ -928,6 +976,11 @@ while IFS= read -r profile; do
       continue
     fi
   fi
+  # Test hook: hang here, holding the profile's .cargo-lock, the way the m3
+  # sweep hung holding its lock. Only under a throwaway root.
+  if [[ -n "${AH_CARGO_TARGET_UNITS_TEST_SELF_DEADLOCK:-}" ]] && ((!dry_run)); then
+    ah_test_self_deadlock "$state_dir/test-self-deadlock.fifo"
+  fi
   age_rule_for_profile "$profile"
   inventory "$profile" >"$work/inv"
   total_kib="$(awk -F'\t' -v a="$apparent" '{ s += a ? int(($6 + 1023) / 1024) : $5 } END { printf "%d\n", s }' "$work/inv")"
@@ -948,7 +1001,9 @@ while IFS= read -r profile; do
     deferred=$((deferred + 1))
     continue
   fi
-  read -r _ _ p_entries p_units <<<"$(grep '^TOTAL' "$work/plan" | tr '\t' ' ')"
+  plan_fields=()
+  ah_split_words plan_fields "$(grep '^TOTAL' "$work/plan")"
+  p_entries="${plan_fields[2]:-}" p_units="${plan_fields[3]:-}"
   if ((total_kib > cap_kib)); then
     over="over the cap"
   else
@@ -957,7 +1012,8 @@ while IFS= read -r profile; do
   echo "profile $profile: $(gib "$total_kib") in ${p_entries:-0} entries, ${p_units:-0} units and caches, $over"
   awk -F'\t' '$1 == "PRUNE" { print "prune  " $2 }' "$work/plan"
   awk -F'\t' '$1 == "KEEP" { n[$2]++ } END { for (r in n) printf "  kept %d (%s)\n", n[r], r }' "$work/plan"
-  read -r _ pruned pruned_kib <<<"$(grep '^SUM' "$work/plan" | tr '\t' ' ')"
+  ah_split_words plan_fields "$(grep '^SUM' "$work/plan")"
+  pruned="${plan_fields[1]:-}" pruned_kib="${plan_fields[2]:-}"
   if [[ -n "$report_file" ]] && ((${pruned:-0} > 0)); then
     printf 'prune\t%s\t%s\t%s\t%s\n' "${target##*/}" "$profile" "$pruned" "${pruned_kib:-0}" >>"$report_file"
   fi
@@ -990,7 +1046,7 @@ while IFS= read -r profile; do
   [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
   pruned_total=$((pruned_total + ${pruned:-0}))
   pruned_total_kib=$((pruned_total_kib + ${pruned_kib:-0}))
-done <<<"$profiles"
+done
 
 verb="pruned"
 ((dry_run)) && verb="would prune"

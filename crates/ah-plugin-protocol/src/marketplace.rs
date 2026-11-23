@@ -200,6 +200,15 @@ pub fn requested_capabilities(caps: &Value) -> Vec<String> {
     if obj.get("poll").and_then(Value::as_bool).unwrap_or(false) {
         out.push("poll".to_string());
     }
+    // Protocol 1.3: read-only visibility of the tenant's sessions, prompted
+    // for on its own (never folded into `data.read`).
+    if obj
+        .get("sessions")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v == "read"))
+    {
+        out.push("sessions.read".to_string());
+    }
     out
 }
 
