@@ -78,6 +78,28 @@
 # in a refused boot, so the test asserts what holds (sshd answers and refuses
 # the key) and the milestone records the clash.
 #
+# Operator-supplied certificate (spec § 8 scenario custom, § 6 refusals for it;
+# stage 3 of the selector). Two more machines carry a document that names
+# certificate and key files, which the document's own `write_files` puts on the
+# instance (the operator's files; the launcher only passes their paths):
+#
+# * `custom`: a throwaway CA and a server certificate (made in this file with
+#   openssl; nothing of it is a real credential) at /etc/ah/tls, with
+#   AH_PUBLIC_DOMAIN=hub.example.test and the mode left at `auto`, so the
+#   precedence "custom files first" is what selects. nginx must serve exactly
+#   the operator's chain (compared certificate by certificate), the client
+#   trusts only the throwaway CA, port 80 answers 308 to the domain, no
+#   `identity/tls-internal` and no `acme/` exist, the ACME units were never
+#   started, the token carries no `_fp_` suffix, the hub is healthy, the files
+#   are read again at each nginx start (replaced, then nginx restarted) and a
+#   reboot keeps the record byte for byte;
+# * `customrefused`: the same files plus a wrong key, a PKCS#1 and a SEC1 key
+#   and a chain in the wrong order; each spec § 6 refusal for custom is shown
+#   in place by rewriting hub-launcher.env and restarting the selection (a
+#   refusal writes no record, so the next case selects again), and the last
+#   case selects ACME, which this image does not realise yet (stage 5) and the
+#   unit refuses after the selector.
+#
 # No mocks of the system under test: the real appliance configuration, systemd,
 # cloud-init, udev, ext4, nginx, sshd and the real `ah` binary. The test-only
 # facts are the machine layout, the snakeoil SSH key pair, the documentation
@@ -166,7 +188,15 @@ let
       ]
       (builtins.readFile (launcherDir + "/hetzner/cloud-init.yaml"));
 
-  awsDocument =
+  awsDocumentWith =
+    {
+      vmId ? "ah-hub-aws",
+      mode ? "auto",
+      domain ? "",
+      email ? "",
+      certificateFile ? "",
+      keyFile ? "",
+    }:
     builtins.replaceStrings
       [
         "\${vm_id}"
@@ -180,17 +210,71 @@ let
         "\${custom_key_file}"
       ]
       [
-        "ah-hub-aws"
+        vmId
         operatorKey
         "127.0.0.0/8"
         publicAddress
-        "auto"
-        ""
-        ""
-        ""
-        ""
+        mode
+        domain
+        email
+        certificateFile
+        keyFile
       ]
       (builtins.readFile (launcherDir + "/terraform/aws/user-data.yaml.tftpl"));
+  awsDocument = awsDocumentWith { };
+
+  # The operator's files, as the document would find them on the instance: the
+  # launcher passes only paths, so the test's document carries the files in its
+  # own `write_files` (the marker is replaced by `mkSeed`).
+  tlsDir = "/etc/ah/tls";
+  withOperatorFiles =
+    document: builtins.replaceStrings [ "fs_setup:" ] [ "@@EXTRA_WRITE_FILES@@\nfs_setup:" ] document;
+  customDocument = withOperatorFiles (awsDocumentWith {
+    vmId = "ah-hub-custom";
+    domain = "hub.example.test";
+    certificateFile = "${tlsDir}/server-chain.crt";
+    keyFile = "${tlsDir}/server.key";
+  });
+  # The first refusal of the series: a key that is not the certificate's. The
+  # script rewrites hub-launcher.env for the others.
+  customRefusedDocument = withOperatorFiles (awsDocumentWith {
+    vmId = "ah-hub-customrefused";
+    certificateFile = "${tlsDir}/server-chain.crt";
+    keyFile = "${tlsDir}/other.key";
+  });
+
+  # A throwaway CA and certificates for the custom scenario (made at build
+  # time; real credentials never appear in the test). `server` and `renewed`
+  # are two certificates of the same CA for the same names with different
+  # keys: the test replaces the first by the second to show that the files are
+  # read again at each nginx start. All keys are PKCS#8, which is what the
+  # selector can match against the certificate; `pkcs1.key` and `sec1.key` are
+  # the two forms it refuses with the conversion command.
+  tlsFixtures = pkgs.runCommand "ah-custom-tls-fixtures" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir -p "$out"
+    cd "$out"
+    ec() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
+    ec ca.key
+    openssl req -x509 -new -key ca.key -sha256 -days 36500 \
+      -subj "/CN=Operator Test CA" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+    leaf() {
+      ec "$1.key"
+      openssl req -new -key "$1.key" -subj "/CN=hub.example.test" -out "$1.csr"
+      printf 'subjectAltName=DNS:hub.example.test,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$1.ext"
+      openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -set_serial "$2" \
+        -days 36500 -sha256 -extfile "$1.ext" -out "$1.crt"
+      cat "$1.crt" ca.crt > "$1-chain.crt"
+    }
+    leaf server 101
+    leaf renewed 102
+    ec other.key
+    cat ca.crt server.crt > wrong-order-chain.crt
+    openssl genrsa -traditional -out pkcs1.key 2048
+    openssl ecparam -name prime256v1 -genkey -noout -out sec1.key
+    rm -f ./*.csr ./*.ext ca.key
+  '';
 
   # The refusal variants of the AWS document (see the header). The unknown key
   # goes in front of the first key of `hub-launcher.env`; the absent file is the
@@ -209,14 +293,77 @@ let
 
   # A NoCloud seed (https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html):
   # a file system labelled `cidata` holding user-data and meta-data.
+  # `files` are written by the document's own `write_files` at the line that
+  # holds `@@EXTRA_WRITE_FILES@@` (see `withOperatorFiles`), base64 encoded so
+  # a PEM needs no YAML indentation.
   mkSeed =
-    name: userData:
-    pkgs.runCommand "ah-hub-seed-${name}.iso" { nativeBuildInputs = [ pkgs.xorriso ]; } ''
-      mkdir seed
-      cp ${pkgs.writeText "user-data" userData} seed/user-data
-      printf 'instance-id: iid-ah-hub-%s\nlocal-hostname: ah-hub\n' ${name} > seed/meta-data
-      xorriso -as genisoimage -output "$out" -volid cidata -joliet -rock seed
-    '';
+    name: userData: files:
+    pkgs.runCommand "ah-hub-seed-${name}.iso"
+      {
+        nativeBuildInputs = [
+          pkgs.xorriso
+          pkgs.gawk
+        ];
+      }
+      ''
+        mkdir seed
+        : > extra.yaml
+        ${lib.concatMapStringsSep "\n" (file: ''
+          {
+            printf '  - path: %s\n    permissions: "0600"\n    owner: root:root\n    encoding: b64\n    content: ' ${lib.escapeShellArg file.path}
+            base64 -w0 ${file.source}
+            printf '\n'
+          } >> extra.yaml
+        '') files}
+        awk 'BEGIN { while ((getline line < "extra.yaml") > 0) extra = extra line "\n" }
+             $0 == "@@EXTRA_WRITE_FILES@@" { printf "%s", extra; next }
+             { print }' ${pkgs.writeText "user-data" userData} > seed/user-data
+        printf 'instance-id: iid-ah-hub-%s\nlocal-hostname: ah-hub\n' ${name} > seed/meta-data
+        xorriso -as genisoimage -output "$out" -volid cidata -joliet -rock seed
+      '';
+
+  operatorFiles =
+    names:
+    map (n: {
+      path = "${tlsDir}/${n.target}";
+      source = "${tlsFixtures}/${n.source}";
+    }) names;
+  customFiles = operatorFiles [
+    {
+      target = "server-chain.crt";
+      source = "server-chain.crt";
+    }
+    {
+      target = "server.key";
+      source = "server.key";
+    }
+  ];
+  customRefusedFiles = operatorFiles [
+    {
+      target = "server-chain.crt";
+      source = "server-chain.crt";
+    }
+    {
+      target = "server.key";
+      source = "server.key";
+    }
+    {
+      target = "other.key";
+      source = "other.key";
+    }
+    {
+      target = "wrong-order-chain.crt";
+      source = "wrong-order-chain.crt";
+    }
+    {
+      target = "pkcs1.key";
+      source = "pkcs1.key";
+    }
+    {
+      target = "sec1.key";
+      source = "sec1.key";
+    }
+  ];
 
   # The blank data volume: a sparse raw file with no signature. `snapshot=on`
   # (below) keeps the store file untouched; writes go to a throw-away overlay.
@@ -310,33 +457,47 @@ pkgs.testers.runNixOSTest {
   nodes = {
     hetzner = mkNode {
       name = "hetzner";
-      seed = mkSeed "hetzner" hetznerDocument;
+      seed = mkSeed "hetzner" hetznerDocument [ ];
       volume = blankVolume;
     };
     aws = mkNode {
       name = "aws";
-      seed = mkSeed "aws" awsDocument;
+      seed = mkSeed "aws" awsDocument [ ];
       volume = blankVolume;
       vendor = "AWS";
       sdfLink = true;
     };
     retained = mkNode {
       name = "retained";
-      seed = mkSeed "retained" awsDocument;
+      seed = mkSeed "retained" awsDocument [ ];
       volume = retainedVolume;
       vendor = "AWS";
       sdfLink = true;
     };
     refused = mkNode {
       name = "refused";
-      seed = mkSeed "refused" awsDocumentUnknownKey;
+      seed = mkSeed "refused" awsDocumentUnknownKey [ ];
       volume = blankVolume;
       vendor = "AWS";
       sdfLink = true;
     };
     absent = mkNode {
       name = "absent";
-      seed = mkSeed "absent" awsDocumentAbsentEnv;
+      seed = mkSeed "absent" awsDocumentAbsentEnv [ ];
+      volume = blankVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    custom = mkNode {
+      name = "custom";
+      seed = mkSeed "custom" customDocument customFiles;
+      volume = blankVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    customrefused = mkNode {
+      name = "customrefused";
+      seed = mkSeed "customrefused" customRefusedDocument customRefusedFiles;
       volume = blankVolume;
       vendor = "AWS";
       sdfLink = true;
@@ -345,11 +506,15 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
 
     VOL = "/var/lib/ah"
     KEY = "${keys.snakeOilEd25519PrivateKey}"
     PUBLIC_ADDRESS = "${publicAddress}"
     RETAINED_UUID = "${retainedUuid}"
+    FIX = "${tlsFixtures}"
+    TLS_DIR = "${tlsDir}"
+    CUSTOM_DOMAIN = "hub.example.test"
 
     ADMIN_SSH = (
         "ssh -i /root/operator-key -o BatchMode=yes -o StrictHostKeyChecking=no "
@@ -481,29 +646,99 @@ pkgs.testers.runNixOSTest {
     def unit_prop(machine, unit, prop):
         return machine.execute(f"systemctl show -p {prop} --value {unit}")[1].strip()
 
-    def check_selection(machine):
-        """Spec scenario internal-ca/sqlite: the choice, its record and markers."""
+    ACME_UNITS = (
+        "ah-hub-acme.service", "ah-hub-acme.timer",
+        "acme-hub.example.test.service", "acme-hub.example.test.timer", "acme-order-renew-hub.example.test.service",
+    )
+
+    def check_no_acme(machine):
+        """Spec section 3: in every mode but `acme` the ACME units are inactive
+        and were never started, and nothing contacted an ACME directory."""
+        for unit in ACME_UNITS:
+            state = unit_prop(machine, unit, "ActiveState")
+            entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
+            if state in ("active", "activating", "reloading") or entered not in ("", "0"):
+                problems.append(f"[{machine.name}] {unit} was started outside acme mode (state {state}, entered {entered})")
+        listed = machine.execute("systemctl list-units --all --plain --no-legend 'acme-*' 'ah-hub-acme*'")[1].strip()
+        for line in listed.splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[2] in ("active", "activating"):
+                problems.append(f"[{machine.name}] an ACME unit is active outside acme mode: {line}")
+        expect(machine, "nothing contacted an ACME directory", "! journalctl -b --no-pager | grep -Eqi 'acme-v02|letsencrypt|lego'")
+
+    def check_selection(machine, custom=False):
+        """Spec scenario internal-ca/sqlite, or custom/sqlite: the choice, its record and markers."""
+        mode = "custom" if custom else "internal-ca"
         expect(machine, "the selection unit succeeded", "systemctl is-active ah-hub-selection.service")
-        expect(machine, "the record names the internal CA", f"grep -qx 'tls_mode = \"internal-ca\"' {RECORD}")
+        expect(machine, f"the record names {mode}", f"grep -qx 'tls_mode = \"{mode}\"' {RECORD}")
         expect(machine, "the record names SQLite", f"grep -qx 'database = \"sqlite\"' {RECORD}")
         expect(machine, "the record's source is the launcher document", f"grep -qx 'source = \"launcher-document\"' {RECORD}")
         expect(machine, "the record is 0600 and the hub account's", f"test \"$(stat -c '%a %U' {RECORD})\" = '600 ah'")
         expect(machine, "the record holds no secret", f"! grep -Eqi 'secret|token|password|PRIVATE' {RECORD}")
-        for marker in ("tls-internal-ca", "db-sqlite", "selection.env", "hub.env"):
+        if custom:
+            expect(machine, "the record names the domain", f"grep -qx 'domain = \"{CUSTOM_DOMAIN}\"' {RECORD}")
+            expect(machine, "the record names the certificate file", f"grep -qx 'custom_cert_file = \"{TLS_DIR}/server-chain.crt\"' {RECORD}")
+            expect(machine, "the record names the key file", f"grep -Eqx 'custom_key_file = \"{TLS_DIR}/(server|other)[.]key\"' {RECORD}")
+        wanted = ("tls-custom" if custom else "tls-internal-ca", "db-sqlite", "selection.env", "hub.env")
+        for marker in wanted:
             expect(machine, f"the marker {marker} exists", f"test -e {RUN}/{marker}")
-        for marker in ("tls-acme", "tls-custom", "db-postgresql", "refusal"):
+        for marker in ("tls-acme", "db-postgresql", "refusal") + (("tls-internal-ca",) if custom else ("tls-custom",)):
             expect(machine, f"the marker {marker} does not exist", f"test ! -e {RUN}/{marker}")
         expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
         expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
         expect(machine, "no PostgreSQL process runs", "! pgrep -x postgres")
         expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
-        expect(machine, "the internal CA exists on the volume", f"test -s {VOL}/identity/tls-internal/root-ca.crt")
-        # The unit that mints the token and the CA ran after the selection.
+        # What each TLS mode creates on the volume (spec section 2): the
+        # internal CA its directory, `acme/` only ACME; custom creates neither.
+        expect(machine, "no acme/ directory exists", f"test ! -e {VOL}/acme")
+        check_no_acme(machine)
+        if custom:
+            expect(machine, "no identity/tls-internal directory exists", f"test ! -e {VOL}/identity/tls-internal")
+            expect(machine, "no CA file exists anywhere on the volume", f"test -z \"$(find {VOL} -name 'root-ca*' -o -name 'server-chain.crt' -o -name 'tls-internal' | head -1)\"")
+            for unit in ("ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.service", "ah-hub-tls-internal-renew.timer"):
+                state = unit_prop(machine, unit, "ActiveState")
+                entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
+                if state in ("active", "activating") or entered not in ("", "0"):
+                    problems.append(f"[{machine.name}] {unit} started in custom mode (state {state}, entered {entered})")
+            expect(machine, "the slot links the operator's certificate", f"test \"$(readlink /run/ah-hub/tls/fullchain.pem)\" = {TLS_DIR}/server-chain.crt")
+        else:
+            expect(machine, "the internal CA exists on the volume", f"test -s {VOL}/identity/tls-internal/root-ca.crt")
+            expect(machine, "the slot links the internal CA's chain", f"test \"$(readlink /run/ah-hub/tls/fullchain.pem)\" = {VOL}/identity/tls-internal/server-chain.crt")
+            expect(machine, "the slot links the internal CA's key", f"test \"$(readlink /run/ah-hub/tls/key.pem)\" = {VOL}/identity/tls-internal/server.key")
+        # The units that mint the token, make the certificate and serve it
+        # ran after the selection, and nginx after the slot.
         selected = int(unit_prop(machine, "ah-hub-selection.service", "ActiveEnterTimestampMonotonic"))
-        for unit in ("ah-hub-tls-internal.service", "ah-hub-first-boot.service", "ah-fleet-hub.service", "nginx.service", "ah-bootstrap-from-carrier.service"):
+        slot_at = int(unit_prop(machine, "ah-hub-tls-slot.service", "ActiveEnterTimestampMonotonic") or 0)
+        units = ["ah-hub-tls-slot.service", "ah-hub-first-boot.service", "ah-fleet-hub.service", "nginx.service", "ah-bootstrap-from-carrier.service"]
+        if not custom:
+            units.insert(0, "ah-hub-tls-internal.service")
+        for unit in units:
             started = int(unit_prop(machine, unit, "ExecMainStartTimestampMonotonic") or 0)
             if not (0 < selected < started):
                 problems.append(f"[{machine.name}] {unit} did not start after the selection (selection active at {selected}, unit started at {started})")
+        nginx_at = int(unit_prop(machine, "nginx.service", "ExecMainStartTimestampMonotonic") or 0)
+        if not (0 < slot_at <= nginx_at):
+            problems.append(f"[{machine.name}] nginx did not start after the TLS slot (slot active at {slot_at}, nginx at {nginx_at})")
+
+    def read_token(machine):
+        out = machine.execute("ah server bootstrap-token", timeout=120)[1]
+        found = re.findall(r"bootstrap_v1_[A-Za-z0-9_]+", out)
+        if len(found) != 1:
+            problems.append(f"[{machine.name}] `ah server bootstrap-token` printed {len(found)} tokens: {out.strip()[-200:]}")
+            return ""
+        return found[0]
+
+    def check_token(machine, root=None):
+        """Spec section 3: the initial token has the root's `_fp_<sha256>` suffix
+        under the internal CA and no suffix in any other mode."""
+        token = read_token(machine)
+        if root is None:
+            if "_fp_" in token:
+                problems.append(f"[{machine.name}] the token carries a `_fp_` suffix without an internal CA: {token[:60]}...")
+        else:
+            want = machine.execute(f"openssl x509 -in {root} -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -hex | sed 's/.*= //'")[1].strip()
+            if not token.endswith("_fp_" + want):
+                problems.append(f"[{machine.name}] the token does not end in _fp_<sha256 SPKI of the root> ({want}): ...{token[-90:]}")
 
     def check_tls_chain(machine):
         """nginx serves the internal CA's chain (spec section 3, internal-ca column)."""
@@ -513,22 +748,33 @@ pkgs.testers.runNixOSTest {
         if not served or served != on_disk:
             problems.append(f"[{machine.name}] nginx does not serve the internal CA's server certificate: served {served!r}, on disk {on_disk!r}")
         expect(machine, "the served certificate verifies under the hub's own root", f"openssl s_client -connect 127.0.0.1:443 -CAfile {tls}/root-ca.crt -verify_return_error </dev/null 2>&1 | grep -q 'Verify return code: 0'")
-        # Only that port 80 redirects to HTTPS: the build-time front end answers 301,
-        # and the spec's 308 (section 3) belongs to the runtime nginx mode (a later stage).
-        expect(machine, "port 80 redirects to HTTPS", "curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1/x | grep -Eq '^30[18] https://'")
+        # Spec section 3: port 80 answers 308 to HTTPS, to the name the request used
+        # when no domain was given (stage 3: the runtime nginx mode).
+        got = machine.execute("curl -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1/x?y=1'")[1].strip()
+        if got != "308 https://127.0.0.1/x?y=1":
+            problems.append(f"[{machine.name}] port 80 did not answer 308 to https://127.0.0.1/x?y=1: {got!r}")
 
     def snapshot_record(machine):
         return machine.execute(f"sha256sum {RECORD}; stat -c '%Y %i' {RECORD}")[1].strip()
 
     LISTEN_FORBIDDEN = {80, 443, 9443, 3001, 5432, 6432}
 
-    def check_refused(machine, key):
-        """Spec section 6: the selection failed closed."""
+    def check_refused(machine, key, problem=None, ssh=True, record_written=False, since=None):
+        """Spec section 6: the selection failed closed. `problem` is a text the
+        message must also hold (it names the file or the remedy). With
+        `record_written` (a choice the selector accepts and the unit refuses
+        afterwards) the record and the selector's markers exist, and nothing
+        else the spec lists does."""
         n = machine.name
         expect(machine, "the selection unit failed", "systemctl is-failed ah-hub-selection.service")
-        message = machine.execute("journalctl -b --no-pager -o cat -u ah-hub-selection.service")[1]
+        # `since` (epoch seconds): only the messages of the case just run.
+        window = f"--since @{since} " if since else ""
+        message = machine.execute(f"journalctl -b --no-pager -o cat {window}-u ah-hub-selection.service")[1]
+        last = message.strip().splitlines()[-12:]
         if f"ah-hub-selection refused: {key}:" not in message:
             problems.append(f"[{n}] the journal does not show a refusal naming {key!r}: {message.strip()[-600:]}")
+        elif problem is not None and not any(f"ah-hub-selection refused: {key}:" in line and problem in line for line in message.splitlines()):
+            problems.append(f"[{n}] the refusal naming {key!r} does not say {problem!r}: {chr(10).join(last)[-600:]}")
         # What is listening, from the kernel (`ss`), not from the firewall rules.
         listening = machine.execute("ss -H -lntu")[1]
         ports = set()
@@ -541,14 +787,21 @@ pkgs.testers.runNixOSTest {
             problems.append(f"[{n}] listeners on {sorted(bad)} in a refused boot:\n{listening}")
         if 22 not in ports:
             problems.append(f"[{n}] sshd is not listening in a refused boot:\n{listening}")
-        for unit in ("ah-fleet-hub.service", "nginx.service", "postgresql.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
+        for unit in ("ah-fleet-hub.service", "nginx.service", "ah-hub-tls-slot.service", "postgresql.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
             state = unit_prop(machine, unit, "ActiveState")
             entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
             if state in ("active", "activating") or entered not in ("", "0"):
                 problems.append(f"[{n}] {unit} started in a refused boot (state {state}, entered {entered})")
-        for path in (RECORD, VOL + "/postgresql", VOL + "/identity/tls-internal/root-ca.crt", VOL + "/identity/tls-internal/server.key", "/run/ah-bootstrap/initial-token", VOL + "/bootstrap/bootstrap-token.hash", "/run/ah-hub/selection/tls-internal-ca", "/run/ah-hub/selection/db-sqlite", "/run/ah-hub/selection/hub.env"):
+        check_no_acme(machine)
+        absent = [VOL + "/postgresql", VOL + "/identity/tls-internal", VOL + "/acme", VOL + "/identity/tls-internal/root-ca.crt", VOL + "/identity/tls-internal/server.key", "/run/ah-bootstrap/initial-token", VOL + "/bootstrap/bootstrap-token.hash", "/run/ah-hub/tls/fullchain.pem", "/run/ah-hub/tls/key.pem", "/run/ah-hub/tls/redirect.conf"]
+        if not record_written:
+            absent += [RECORD, "/run/ah-hub/selection/tls-internal-ca", "/run/ah-hub/selection/tls-custom", "/run/ah-hub/selection/db-sqlite", "/run/ah-hub/selection/hub.env"]
+        for path in absent:
             expect(machine, f"{path} does not exist", f"test ! -e {path}")
-        expect(machine, "the refusal is left for `ah server status`", f"grep -q 'ah-hub-selection refused' {RUN}/refusal")
+        if record_written:
+            expect(machine, "the selector's record exists", f"test -s {RECORD}")
+        else:
+            expect(machine, "the refusal is left for `ah server status`", f"grep -q 'ah-hub-selection refused' {RUN}/refusal")
         expect(machine, "sshd is active", "systemctl is-active sshd.service")
         expect(machine, "sshd is configured as on a booted hub", "sshd -T | grep -qx 'permitrootlogin no'")
         # `cloud-init status` exits 2 for a done-but-degraded boot (the recoverable
@@ -557,6 +810,8 @@ pkgs.testers.runNixOSTest {
         if "status: done" not in status_text and "status: degraded" not in status_text:
             problems.append(f"[{n}] cloud-init did not finish: {status_text.strip()[-200:]}")
         expect(machine, "the break-glass account exists", "id admin")
+        if not ssh:
+            return
         # The key of `admin` is written by the payload consumer, which a
         # refused boot must not start (spec section 4): sshd answers, and
         # refuses, which is all that can be asserted.
@@ -565,6 +820,52 @@ pkgs.testers.runNixOSTest {
         out = machine.execute(ADMIN_SSH + "true 2>&1", timeout=120)
         if "Permission denied (publickey" not in out[1]:
             problems.append(f"[{n}] sshd did not answer a login as admin with a publickey refusal: {out}")
+
+    # -- custom mode (spec scenario 2) --------------------------------------------
+
+    def pem_blocks(text):
+        """The PEM certificates of `text`, in order."""
+        blocks, current = [], None
+        for line in text.splitlines():
+            if line.startswith("-----BEGIN CERTIFICATE-----"):
+                current = [line]
+            elif current is not None:
+                current.append(line)
+                if line.startswith("-----END CERTIFICATE-----"):
+                    blocks.append("\n".join(current))
+                    current = None
+        return blocks
+
+    def served_chain(machine):
+        """The certificates nginx sends on 443 (the "Certificate chain" part of
+        s_client's output: it repeats the leaf as "Server certificate" after it)."""
+        out = machine.execute(f"openssl s_client -connect 127.0.0.1:443 -servername {CUSTOM_DOMAIN} -showcerts </dev/null 2>/dev/null", timeout=60)[1]
+        return pem_blocks(out.split("Server certificate")[0])
+
+    def check_serves_operator_chain(machine, path):
+        """nginx serves EXACTLY the operator's chain (certificate by certificate),
+        and a client that trusts only the throwaway CA accepts it for the domain."""
+        want = pem_blocks(machine.execute(f"cat {path}")[1])
+        got = served_chain(machine)
+        if not want or got != want:
+            problems.append(f"[{machine.name}] nginx does not serve the operator's chain {path}: served {len(got)} certificate(s), file has {len(want)}")
+        served_leaf = machine.execute(f"openssl s_client -connect 127.0.0.1:443 -servername {CUSTOM_DOMAIN} </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256", timeout=60)[1].strip()
+        file_leaf = machine.execute(f"openssl x509 -in {path} -noout -fingerprint -sha256")[1].strip()
+        if not served_leaf or served_leaf != file_leaf:
+            problems.append(f"[{machine.name}] the served leaf is not the operator's: served {served_leaf!r}, file {file_leaf!r}")
+        expect(machine, "the served chain verifies under the throwaway CA for the domain", f"openssl s_client -connect 127.0.0.1:443 -servername {CUSTOM_DOMAIN} -CAfile /root/ca.crt -verify_hostname {CUSTOM_DOMAIN} -verify_return_error </dev/null 2>&1 | grep -q 'Verify return code: 0'")
+        expect(machine, "a client that trusts only the throwaway CA reaches the hub over TLS", f"curl -fsS --cacert /root/ca.crt --resolve {CUSTOM_DOMAIN}:443:127.0.0.1 https://{CUSTOM_DOMAIN}/api/v1/healthz")
+
+    def check_custom_port_80(machine):
+        """Spec section 3: `308` to https://<domain>, whatever name the request used."""
+        for host in (CUSTOM_DOMAIN, "other.example.test", "127.0.0.1"):
+            got = machine.execute("curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: " + host + "' 'http://127.0.0.1/x?y=1'")[1].strip()
+            if got != f"308 https://{CUSTOM_DOMAIN}/x?y=1":
+                problems.append(f"[{machine.name}] port 80 (Host: {host}) did not answer 308 to https://{CUSTOM_DOMAIN}/x?y=1: {got!r}")
+        # A POST keeps its method across a 308 (that is why it is not a 301).
+        code = machine.execute("curl -s -o /dev/null -w '%{http_code}' -X POST -d a=b http://127.0.0.1/x")[1].strip()
+        if code != "308":
+            problems.append(f"[{machine.name}] a POST to port 80 did not answer 308: {code!r}")
 
     def finish(machine):
         # Journal and cloud-init logs belong to the evidence of a failing run.
@@ -590,6 +891,7 @@ pkgs.testers.runNixOSTest {
     check_admin(hetzner)
     check_services(hetzner)
     check_selection(hetzner)
+    check_token(hetzner, root=f"{VOL}/identity/tls-internal/root-ca.crt")
     check_tls_chain(hetzner)
     finish(hetzner)
     hetzner.shutdown()
@@ -605,6 +907,7 @@ pkgs.testers.runNixOSTest {
     check_admin(aws)
     check_services(aws)
     check_selection(aws)
+    check_token(aws, root=f"{VOL}/identity/tls-internal/root-ca.crt")
     check_tls_chain(aws)
     # A reboot keeps the choice and does not rewrite the record (spec section 5).
     before_reboot = snapshot_record(aws)
@@ -660,6 +963,114 @@ pkgs.testers.runNixOSTest {
     expect(absent, "cloud-init wrote no hub-launcher.env", "test ! -e /etc/ah/hub-launcher.env")
     check_refused(absent, "/etc/ah/hub-launcher.env")
     absent.shutdown()
+
+    # ------------------------------------------------------------------- custom
+    # Spec scenario 2: the operator's certificate and key, delivered by the
+    # launcher document's own write_files, named by AH_TLS_CUSTOM_*_FILE, with a
+    # domain and the mode left at `auto`.
+    boot(custom, allow_reboot=True)
+    check_cloud_init(custom)
+    check_host_keys(custom)
+    check_volume(custom)
+    check_bootstrap_consumed(custom)
+    custom.copy_from_host(FIX + "/ca.crt", "/root/ca.crt")
+    custom.copy_from_host(FIX + "/server-chain.crt", "/root/fixture-chain.crt")
+    expect(custom, "the operator's certificate is where the document put it, byte for byte", f"cmp {TLS_DIR}/server-chain.crt /root/fixture-chain.crt")
+    expect(custom, "the operator's key is root-only", f"test \"$(stat -c '%a %U' {TLS_DIR}/server.key)\" = '600 root'")
+    expect(custom, "the document asks for the defaults of the mode (auto) with the files", f"grep -qx 'AH_TLS_MODE=auto' /etc/ah/hub-launcher.env && grep -qx 'AH_TLS_CUSTOM_CERT_FILE={TLS_DIR}/server-chain.crt' /etc/ah/hub-launcher.env")
+    check_admin(custom)
+    check_services(custom)
+    check_selection(custom, custom=True)
+    check_token(custom)
+    check_serves_operator_chain(custom, f"{TLS_DIR}/server-chain.crt")
+    check_custom_port_80(custom)
+    expect(custom, "the REST health endpoint answers on loopback", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
+    failed = custom.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[custom] failed units:\n{failed}")
+    # The files are read at each nginx start (spec section 5): the operator
+    # replaces them, nginx is restarted, and serves the new ones. The record
+    # does not change (the paths are what is recorded, not the contents).
+    first_leaf = custom.execute("openssl s_client -connect 127.0.0.1:443 -servername hub.example.test </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256", timeout=60)[1].strip()
+    record_before = snapshot_record(custom)
+    custom.copy_from_host(FIX + "/renewed-chain.crt", TLS_DIR + "/server-chain.crt")
+    custom.copy_from_host(FIX + "/renewed.key", TLS_DIR + "/server.key")
+    expect(custom, "the replaced key is root-only", f"chmod 600 {TLS_DIR}/server.key")
+    expect(custom, "nginx restarts onto the replaced files", "systemctl restart nginx.service", timeout=120)
+    expect(custom, "nginx is active after the restart", "systemctl is-active nginx.service")
+    check_serves_operator_chain(custom, f"{TLS_DIR}/server-chain.crt")
+    second_leaf = custom.execute("openssl s_client -connect 127.0.0.1:443 -servername hub.example.test </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256", timeout=60)[1].strip()
+    if not second_leaf or second_leaf == first_leaf:
+        problems.append(f"[custom] nginx still serves the replaced certificate after a restart: {first_leaf!r} -> {second_leaf!r}")
+    if snapshot_record(custom) != record_before:
+        problems.append("[custom] replacing the certificate files changed the record")
+    # A reboot keeps the choice, byte for byte, and serves the operator's files.
+    before_reboot = snapshot_record(custom)
+    custom.reboot()
+    custom.wait_for_unit("multi-user.target", timeout=600)
+    custom.execute("cloud-init status --wait", timeout=300)
+    if snapshot_record(custom) != before_reboot:
+        problems.append(f"[custom] the record changed across a reboot: {before_reboot!r} -> {snapshot_record(custom)!r}")
+    expect(custom, "the second boot applied the record", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+    check_selection(custom, custom=True)
+    expect(custom, "the hub is healthy after the reboot", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
+    expect(custom, "nginx serves TLS after the reboot", poll_cmd("curl -fsS --cacert /root/ca.crt --resolve hub.example.test:443:127.0.0.1 https://hub.example.test/api/v1/healthz"), timeout=180)
+    check_serves_operator_chain(custom, f"{TLS_DIR}/server-chain.crt")
+    check_custom_port_80(custom)
+    failed = custom.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[custom] failed units after the reboot:\n{failed}")
+    finish(custom)
+    custom.shutdown()
+
+    # ------------------------------------------------------------- customrefused
+    # Spec section 6, custom mode: each case rewrites hub-launcher.env in place
+    # and restarts the selection (a refusal writes no record, so each case
+    # selects again). The first case is the document's own (a wrong key).
+    def write_launcher_env(machine, mode="auto", domain="", email="", cert="", key=""):
+        machine.succeed(
+            f"printf 'AH_TLS_MODE=%s\\nAH_PUBLIC_DOMAIN=%s\\nAH_ACME_EMAIL=%s\\nAH_TLS_CUSTOM_CERT_FILE=%s\\nAH_TLS_CUSTOM_KEY_FILE=%s\\n' '{mode}' '{domain}' '{email}' '{cert}' '{key}' > /etc/ah/hub-launcher.env"
+        )
+
+    boot(customrefused)
+    check_volume(customrefused)
+    T = TLS_DIR
+    good_c, good_k = f"{T}/server-chain.crt", f"{T}/server.key"
+    customrefused.succeed(f": > {T}/empty.crt")
+    check_refused(customrefused, "AH_TLS_CUSTOM_KEY_FILE", "does not belong to the first certificate")
+    cases = [
+        ("a certificate without its key", dict(cert=good_c), "AH_TLS_CUSTOM_KEY_FILE", "is given without"),
+        ("a key without its certificate", dict(key=good_k), "AH_TLS_CUSTOM_CERT_FILE", "is given without"),
+        ("a missing certificate file", dict(cert=f"{T}/absent.crt", key=good_k), "AH_TLS_CUSTOM_CERT_FILE", f"cannot read {T}/absent.crt"),
+        ("a missing key file", dict(cert=good_c, key=f"{T}/absent.key"), "AH_TLS_CUSTOM_KEY_FILE", f"cannot read {T}/absent.key"),
+        ("an empty certificate file", dict(cert=f"{T}/empty.crt", key=good_k), "AH_TLS_CUSTOM_CERT_FILE", f"{T}/empty.crt is empty"),
+        ("an unreadable certificate (a directory)", dict(cert=T, key=good_k), "AH_TLS_CUSTOM_CERT_FILE", f"cannot read {T}"),
+        ("a certificate file holding no certificate", dict(cert=good_k, key=good_k), "AH_TLS_CUSTOM_CERT_FILE", "holds no PEM certificate"),
+        ("a key file holding no key", dict(cert=good_c, key=good_c), "AH_TLS_CUSTOM_KEY_FILE", "holds no PEM private key"),
+        ("a PKCS#1 key", dict(cert=good_c, key=f"{T}/pkcs1.key"), "AH_TLS_CUSTOM_KEY_FILE", "openssl pkcs8 -topk8 -nocrypt"),
+        ("a SEC1 key", dict(cert=good_c, key=f"{T}/sec1.key"), "AH_TLS_CUSTOM_KEY_FILE", "openssl pkcs8 -topk8 -nocrypt"),
+        ("a chain whose first certificate is not the key's", dict(cert=f"{T}/wrong-order-chain.crt", key=good_k), "AH_TLS_CUSTOM_KEY_FILE", "does not belong to the first certificate"),
+    ]
+    for what, env, key, problem in cases:
+        write_launcher_env(customrefused, **env)
+        stamp = customrefused.succeed("date +%s").strip()
+        # systemd refuses a sixth start within ten seconds (StartLimitBurst): the
+        # operator in the field waits longer than that between a correction and a
+        # restart, the series of cases does not.
+        customrefused.execute("systemctl reset-failed ah-hub-selection.service; systemctl restart ah-hub-selection.service", timeout=120)
+        n_before = len(problems)
+        check_refused(customrefused, key, problem, ssh=False, since=stamp)
+        for i in range(n_before, len(problems)):
+            problems[i] = f"(case: {what}) " + problems[i]
+    # The files are fine but the mode is not realised by this image yet (ACME is
+    # a later stage): the selector accepts and records it, the unit refuses after
+    # it, and nothing the choice would start does.
+    write_launcher_env(customrefused, mode="acme", domain="hub.example.test", email="ops@example.test")
+    stamp = customrefused.succeed("date +%s").strip()
+    customrefused.execute("systemctl reset-failed ah-hub-selection.service; systemctl restart ah-hub-selection.service", timeout=120)
+    check_refused(customrefused, "AH_TLS_MODE", "does not realise tls-acme yet", ssh=False, record_written=True, since=stamp)
+    finish(customrefused)
+    customrefused.shutdown()
 
     assert not problems, "the appliance boot found %d problem(s):\n" % len(problems) + "\n".join(problems)
   '';
