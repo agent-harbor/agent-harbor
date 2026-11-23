@@ -738,12 +738,14 @@
       approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr; bpp-is-m11-powershell-installer-spec-draft.md W1 to W11, WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md; review decisions R1, R2, R4 and R5, already this landed text, approved 2026-11-23 by Zahary Karadjov, bpp-is-m11-review-question.md)
     - spec: specs/Packaging.md
       sections: Windows Install Script step 5 and Error Handling (R3); Windows Packaging, Distribution Formats and Key Source Files (WQ8)
+      commits: 53e40a18cef
       summary: A WinFsp download that cannot be fetched exits 1 before anything is installed (R3 (a)); the MSI appends resources\cli to the user Path and its uninstall removes it (WQ8, the decision approved 2026-11-21, written as spec text).
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; R3 (a) of bpp-is-m11-review-question.md; WQ8 approved 2026-11-21)
     - spec: specs/Packaging.md
       sections: Installation Method Selection (the POSIX script on Git Bash, MSYS2 or Cygwin)
-      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added.
-      approval: pending operator review (amendment found during implementation, reported 2026-11-23)
+      commits: 53e40a18cef
+      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added. An amendment found during implementation, reported to the operator 2026-11-23.
+      approval: pending
 
 *** Verification
     - test_name: just test-install-script-windows-unit
