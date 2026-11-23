@@ -2623,8 +2623,17 @@ fn a_test_process_cannot_start_a_job_in_the_real_hosts_launchd_domain() {
         "refused as a test isolation error naming the start, got {error:?}; {}",
         log.hint()
     );
-    assert_eq!(before, files_under(&fixture.root), "nothing written; {}", log.hint());
-    assert!(runner.recorded().is_empty(), "no launchctl ran; {}", log.hint());
+    assert_eq!(
+        before,
+        files_under(&fixture.root),
+        "nothing written; {}",
+        log.hint()
+    );
+    assert!(
+        runner.recorded().is_empty(),
+        "no launchctl ran; {}",
+        log.hint()
+    );
 
     let redirected = AutostartEngine::new(
         AutostartPlatform::Macos,
@@ -2637,6 +2646,13 @@ fn a_test_process_cannot_start_a_job_in_the_real_hosts_launchd_domain() {
         under_test: true,
         home_redirected: true,
     });
-    redirected.macos_start_now(&fixture.spec()).expect("a redirected test starts the job");
-    assert!(runner.ran_any("launchctl kickstart"), "{:?}; {}", runner.recorded(), log.hint());
+    redirected
+        .macos_start_now(&fixture.spec())
+        .expect("a redirected test starts the job");
+    assert!(
+        runner.ran_any("launchctl kickstart"),
+        "{:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
 }
