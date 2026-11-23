@@ -60,6 +60,22 @@
 # directory), macOS ~/Library/Application Support/agent-harbor and
 # ~/Library/Logs.
 #
+# The real user's locations. The same locations of the REAL user's home are
+# refused whole, a dev-mode worktree namespace in them included: a test
+# daemon there reads that user's configuration (Linux also
+# ~/.config/agent-harbor) and connects to the servers it names
+# (issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org;
+# specs/Local-State-Channels.md § "Test processes": a test process gets no
+# default state root at all). So a daemon of this run is also named when its
+# AH_HOME or its log file lies in one of them, or when it has no AH_HOME (dev
+# mode or not) and its default state, data or configuration directory does.
+# The real homes are `_AH_TEST_HOME` when set (the test hook
+# ah_core::resolve_real_user_home honours) and always the account's own home
+# from the user database (`getent passwd`, macOS `dscl`), which no variable
+# moves; HOME only when neither is found. A daemon's configuration directory
+# is read from its XDG_CONFIG_HOME and HOME as the platform default resolves
+# it; AH_USER_CONFIG_LOCATION is not followed.
+#
 # A daemon whose test ended moments ago may still be shutting down, so a
 # survivor is reported only after AH_TEST_DAEMON_GRACE_SECONDS (default 35).
 # The default covers a whole released shutdown: the binding's one-second poll,
@@ -112,6 +128,55 @@ Darwin)
   primary_log_dir="${HOME:-}/.local/share/agent-harbor"
   ;;
 esac
+
+# The account's own home from the user database, whatever HOME says;
+# nothing when it cannot be read.
+account_home() {
+  local user line
+  user="$(id -un 2>/dev/null)" || return 0
+  if [[ "$(uname -s)" == Darwin ]]; then
+    line="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | head -n 1)" || return 0
+    line=${line#NFSHomeDirectory:}
+    line=${line# }
+  else
+    line="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)" || return 0
+  fi
+  [[ "$line" == /* ]] && printf '%s\n' "$line"
+  return 0
+}
+
+# Every location of the real user's that no test daemon may use, namespaced
+# or not (see "The real user's locations" above).
+real_user_roots=()
+add_real_user_home() {
+  local home="${1%/}"
+  [[ "$home" == /* ]] || return 0
+  case "$(uname -s)" in
+  Darwin)
+    real_user_roots+=("$home/Library/Application Support/agent-harbor" "$home/Library/Logs")
+    ;;
+  *)
+    real_user_roots+=(
+      "$home/.local/state/agent-harbor"
+      "$home/.local/share/agent-harbor"
+      "$home/.config/agent-harbor"
+    )
+    ;;
+  esac
+}
+real_homes_found=0
+if [[ -n "${_AH_TEST_HOME:-}" ]]; then
+  add_real_user_home "$_AH_TEST_HOME"
+  real_homes_found=1
+fi
+account="$(account_home)"
+if [[ -n "$account" ]]; then
+  add_real_user_home "$account"
+  real_homes_found=1
+fi
+if [[ $real_homes_found -eq 0 ]]; then
+  add_real_user_home "${HOME:-}"
+fi
 
 # ── Reading a process: /proc ──────────────────────────────────────────────
 
@@ -285,10 +350,79 @@ in_primary_state() {
   return 1
 }
 
+# The real user's location <path> lies in (at it or anywhere below), if any.
+real_user_root_of() {
+  local path="${1%/}" root
+  for root in "${real_user_roots[@]}"; do
+    if [[ "$path" == "$root" || "$path" == "$root"/* ]]; then
+      printf '%s\n' "$root"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The directories a daemon <pid> without AH_HOME takes by default for its
+# state, data and configuration, before any dev-mode namespace (which lies
+# inside them), from ITS OWN environment.
+default_dirs_of() {
+  local pid="$1" d_home d_state d_data d_db d_config
+  d_home="$(env_of "$pid" HOME)"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    [[ -n "$d_home" ]] && printf '%s\n' "$d_home/Library/Application Support/agent-harbor"
+  else
+    d_state="$(env_of "$pid" XDG_STATE_HOME)"
+    d_data="$(env_of "$pid" XDG_DATA_HOME)"
+    d_db="$(env_of "$pid" AH_DAEMON_DB_PATH)"
+    d_config="$(env_of "$pid" XDG_CONFIG_HOME)"
+    [[ -n "$d_state" || -z "$d_home" ]] || d_state="$d_home/.local/state"
+    [[ "$d_data" == /* || -z "$d_home" ]] || d_data="$d_home/.local/share"
+    [[ -n "$d_config" || -z "$d_home" ]] || d_config="$d_home/.config"
+    [[ -n "$d_state" ]] && printf '%s\n' "$d_state/agent-harbor"
+    if [[ -n "$d_db" ]]; then
+      printf '%s\n' "${d_db%/*}"
+    elif [[ "$d_data" == /* ]]; then
+      printf '%s\n' "$d_data/agent-harbor"
+    fi
+    [[ -n "$d_config" ]] && printf '%s\n' "$d_config/agent-harbor"
+  fi
+  return 0
+}
+
+# Why the daemon <pid> uses the real user's own locations, namespaced or
+# not; nothing if it does not.
+real_user_violation() {
+  local pid="$1" ah_home log root dir
+  ah_home="$(env_of "$pid" AH_HOME)"
+  if [[ -n "$ah_home" ]]; then
+    if root="$(real_user_root_of "$ah_home")"; then
+      echo "its AH_HOME $ah_home is under the real user's own $root"
+      return 0
+    fi
+  else
+    while IFS= read -r dir; do
+      if root="$(real_user_root_of "$dir")"; then
+        echo "it has no AH_HOME, so its state (a dev-mode namespace in it or not) $dir is the real user's own"
+        return 0
+      fi
+    done < <(default_dirs_of "$pid")
+  fi
+  log="$("${mode}_log_file" "$pid")"
+  [[ -n "$log" ]] || log="$(env_of "$pid" AH_LOG_FILE)"
+  if [[ -n "$log" ]] && root="$(real_user_root_of "$log")"; then
+    echo "its log file $log is under the real user's own $root"
+  fi
+}
+
 # Why the daemon <pid> uses the user's own state or log; nothing if it does
 # not.
 primary_violation() {
-  local pid="$1" ah_home dev log
+  local pid="$1" ah_home dev log reason
+  reason="$(real_user_violation "$pid")"
+  if [[ -n "$reason" ]]; then
+    echo "$reason"
+    return 0
+  fi
   ah_home="$(env_of "$pid" AH_HOME)"
   if [[ -n "$ah_home" ]]; then
     if in_primary_state "$ah_home"; then
@@ -301,31 +435,16 @@ primary_violation() {
       # No AH_HOME and no dev-mode namespace: the daemon resolves the
       # platform default from ITS OWN environment, which the suite redirects
       # on Linux (XDG_STATE_HOME, XDG_DATA_HOME). Flag it only when that
-      # default is the user's own, as the daemon's refusal decides.
-      local d_home d_state d_data d_db state_dir
-      local -a dirs=()
-      d_home="$(env_of "$pid" HOME)"
-      if [[ "$(uname -s)" == Darwin ]]; then
-        [[ -n "$d_home" ]] && dirs+=("$d_home/Library/Application Support/agent-harbor")
-      else
-        d_state="$(env_of "$pid" XDG_STATE_HOME)"
-        d_data="$(env_of "$pid" XDG_DATA_HOME)"
-        d_db="$(env_of "$pid" AH_DAEMON_DB_PATH)"
-        [[ -n "$d_state" || -z "$d_home" ]] || d_state="$d_home/.local/state"
-        [[ "$d_data" == /* || -z "$d_home" ]] || d_data="$d_home/.local/share"
-        [[ -n "$d_state" ]] && dirs+=("$d_state/agent-harbor")
-        if [[ -n "$d_db" ]]; then
-          dirs+=("${d_db%/*}")
-        elif [[ "$d_data" == /* ]]; then
-          dirs+=("$d_data/agent-harbor")
-        fi
-      fi
-      for state_dir in "${dirs[@]}"; do
+      # default is the user's own, as the daemon's refusal decides. (Its
+      # configuration directory, on Linux, is never in these roots; it counts
+      # only as the real user's, above.)
+      local state_dir
+      while IFS= read -r state_dir; do
         if in_primary_state "$state_dir"; then
           echo "it has no AH_HOME and no dev-mode namespace, so its state $state_dir is the user's own"
           return 0
         fi
-      done
+      done < <(default_dirs_of "$pid")
     fi
   fi
   log="$("${mode}_log_file" "$pid")"

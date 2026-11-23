@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress: the proxy host's paths and the local launcher's =balanced= strategy are fixed by EWS9 slice S2 (branch =ews9-s2=); the rest of the local launcher is open (milestone EWS9, a follow-up slice); see the Fix section
+  :status: in-progress: fixed by EWS9 slices S2 (the proxy host's paths and the local launcher's =balanced= strategy) and S2b (the local launcher's other strategies and its account resolution); the local continuation's re-binding is open (see the end of the Fix section)
   :recorded: 2026-11-17
   :observed_in: the fleet's remote LLM proxy (Prometheus on high-mem-server, read-only, 2026-11-02 08:50 to 2026-11-17 09:30 UTC); code read on agent-harbor =agents= =57b093c886=
   :area: =crates/llm-api-proxy/src/remote/selection.rs= (=rank_candidates=), =crates/ah-credentials/src/selection.rs= (=rank_load_fallback=)
@@ -87,18 +87,44 @@
   the local launcher's =the_single_account_shortcut_keeps_the_cap_and_the_gate=,
   =the_most_recently_used_fallback_keeps_the_cap=, =the_all_at_limit_fallback_keeps_the_cap=).
 
-  Still open (the local launcher, =crates/ah-cli/src/agent/=), each binding a new session with no
-  concurrency bound and no admission stage:
+  Fixed by EWS9 slice S2b, the local launcher's other strategies and its account resolution
+  (=crates/ah-cli/src/agent/=):
 
-  - =credential_selection.rs= =select_credential_with_admission= for the =default=,
-    =round-robin= and =highest-limit= strategies: its single-account shortcut, its
-    every-account-at-its-limit choice (=AllAtLimit=), and =select_most_recently_used=,
-    =select_round_robin= and =select_highest_limit= themselves;
-  - =account_resolution.rs= =resolve_account_noting=: the single-active-account shortcut
-    (=match active_accounts.len()=, arm =1=, which never reaches =credential_selection.rs=), the
-    task-metadata account hint (=task_account_hint=) and the configured default account
-    (=default_account_for_agent=). Whether these two are operator choices outside the bound, as a
-    named account is (=MAS-INV5=), is a spec decision still to take.
+  - =credential_selection.rs= =select_credential_with_admission= runs the scored selection's
+    admission stage for every strategy; the =default=, =round-robin= and =highest-limit= strategies
+    order only the accounts below their bound that the gate did not refuse, their single-account
+    shortcut likewise, and with none (their every-account-at-its-limit choice included) the launch
+    ends as the scored strategy's does (=decide_scored=);
+  - =account_resolution.rs= =resolve_account_noting=: the single-active-account shortcut goes
+    through the selection; the task-metadata account hint and the configured default account are
+    preferences (=specs/Credentials-Management.md= § Accounts known to be at a limit, rule 2: "a pin
+    is a preference, not an override", and rule 3: "only =--account= overrides"), so they are not
+    honoured at their account's bound or on an account the gate refuses
+    (=implicit_choice_may_bind=), and the launch spills to the selection. The person's pick at the
+    interactive prompt is their choice, as =--account= is, and stays outside the bound.
+
+  Tests (SEL-T-136): =the_default_strategy_keeps_the_cap_and_the_gate=,
+  =the_round_robin_strategy_keeps_the_cap_and_the_gate=,
+  =the_highest_limit_strategy_keeps_the_cap_and_the_gate=,
+  =the_single_account_shortcut_of_every_strategy_keeps_the_cap_and_the_gate=,
+  =the_all_at_limit_choice_of_every_strategy_keeps_the_cap= (=credential_selection.rs=) and
+  =a_task_hint_binds_no_account_at_its_cap_or_refused=,
+  =a_configured_default_binds_no_account_at_its_cap_or_refused=,
+  =the_lone_active_account_goes_above_its_cap_only_by_the_logged_override=
+  (=account_resolution.rs=).
+
+  Still open (found in the review of S2b, code read on =ews9-s2b= at =8625b36304=): a local
+  continuation's re-binding, =crates/ah-cli/src/agent/session_affinity.rs=
+  =LaunchAccountAffinity::rebind_continuation=. A =Dormant= session holds no slot
+  (=LIVE_ACCOUNT_SESSION_STATUSES=), so resuming it binds a new session to its account, which
+  =MAS-INV5= and rule 2 of § Accounts known to be at a limit make a preference bounded like any
+  other hint. The code does not bound it: the persisted account is kept whenever it is active and
+  not at a limit while another is free, and =start.rs= then resolves it as the launch's
+  =explicit_account= (outside the bound like =--account=); its permitted fallback
+  (=ah_credentials::select_permitted_fallback=) ranks with =PolicyWeights::default()= (the shipped
+  cap, not =new_binding_bound=) and runs no admission stage. A fix needs the same bound and refusal
+  there, without touching a session still live on its account (crash restore, =switch-os=), which
+  the spec keeps outside the bound; one test for the re-bound account and one for the fallback.
 
   Per =metacraft-dev-guidelines/policies/recording-issues.md= the issue is closed by deleting this
   file in the commit that lands the last of these fixes. Deploying a proxy that exports
