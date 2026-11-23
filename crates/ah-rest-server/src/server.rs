@@ -1084,6 +1084,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Authenticated deployment facts (not a probe: no auth exemption).
+            .route("/server/status", get(handlers::health::server_status))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(
