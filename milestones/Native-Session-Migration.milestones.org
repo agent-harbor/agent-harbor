@@ -58,7 +58,9 @@ not finish:
   2026-10-12 to 2026-11-23 and cited by about 40 milestone files, with one
   systemic cause: the root issue
   [[file:../issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org][2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack]].
-  Not fixed here.
+  main-manager handed all 23 issues the same day to
+  home-pc:rest-test-fixes@agent-upgrades, which fixes them at their shared
+  cause as one systemic fix. Not fixed here.
 
 * Milestones
 
