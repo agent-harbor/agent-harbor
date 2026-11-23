@@ -119,6 +119,34 @@
   color: var(--text-primary);
 }
 
+/*
+ * FST-B-52: the spacing knob, a personal per-GUI-style setting
+ * (`ui.activity.styles.<style>.spacing`): the prose line height, the gap
+ * between paragraphs (and lists, quotes, tables, code blocks), and what is
+ * added to every gap between rows (4 px in a turn, 12 px between turns,
+ * 8 px at dividers; work lines in a strip stay flush). Comfortable is the
+ * default (the operator, 2026-11-23: "just a little bit more vertical
+ * whitespace"); Tight is the earlier density.
+ */
+.cr-feed,
+.cr-feed[data-spacing='comfortable'] {
+  --feed-line-height: 1.6;
+  --feed-paragraph-gap: 6px;
+  --feed-row-gap: 2px;
+}
+
+.cr-feed[data-spacing='tight'] {
+  --feed-line-height: 1.5;
+  --feed-paragraph-gap: 4px;
+  --feed-row-gap: 0px;
+}
+
+.cr-feed[data-spacing='relaxed'] {
+  --feed-line-height: 1.7;
+  --feed-paragraph-gap: 8px;
+  --feed-row-gap: 4px;
+}
+
 /* ---- Rows ---------------------------------------------------------------- */
 
 .cr {
@@ -540,10 +568,10 @@
   font-size: var(--content-prose-size, 14px);
 }
 
-/* FST-B-46: the content prose size and line, shared with the composer. */
+/* FST-B-46: the content prose size; FST-B-52: the line height of the spacing knob. */
 .cr-prose .ah-markdown {
   font-size: var(--content-prose-size, 14px) !important;
-  line-height: var(--content-prose-line, 1.55) !important;
+  line-height: var(--feed-line-height, var(--content-prose-line, 1.55)) !important;
 }
 
 .cr-prose--sub,
@@ -567,9 +595,9 @@
 .cr-prose .ah-markdown h3 {
   font-size: 14px;
 }
-.cr-prose .ah-markdown :is(p, ul, ol) {
-  margin-top: 4px;
-  margin-bottom: 4px;
+.cr-prose .ah-markdown :is(p, ul, ol, blockquote, table, .md-code, .md-table-wrap) {
+  margin-top: var(--feed-paragraph-gap, 4px);
+  margin-bottom: var(--feed-paragraph-gap, 4px);
 }
 .cr-prose .ah-markdown ul {
   list-style: disc;

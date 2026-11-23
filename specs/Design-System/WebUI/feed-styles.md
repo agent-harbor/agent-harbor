@@ -727,6 +727,29 @@ commands`;
   _Check:_ `chat-round-2/markdown-*.png` in both themes; every code
   block's computed size is 12.5 px; no table widens the column.
 
+- **FST-B-52 A spacing knob, Comfortable by default.** "I think we can
+  afford just a little bit more vertical whitespace between
+  lines/paragraphs in the compact mode (we can also have a configuration
+  knob for it)". The chat feed's vertical rhythm comes from three
+  variables on its root, set by a per-GUI-style personal setting,
+  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; production has no
+  store for it yet, so the In Page stories' **Spacing** arg stands in):
+
+  | Spacing                 | `--feed-line-height` | `--feed-paragraph-gap` | `--feed-row-gap` |
+  | ----------------------- | -------------------: | ---------------------: | ---------------: |
+  | Tight (the old density) |                  1.5 |                   4 px |             0 px |
+  | Comfortable (default)   |                  1.6 |                   6 px |             2 px |
+  | Relaxed                 |                  1.7 |                   8 px |             4 px |
+
+  The line height is the agent's and the humans' prose; the paragraph
+  gap separates paragraphs, lists, quotes, tables and code blocks; the
+  row gap is added to every gap between rows (4 px in a turn, 12 px
+  between turns, 8 px at dividers — FST-B-6); work lines inside one strip
+  stay flush (24 px lines). Every style defaults to Comfortable.
+  _Check:_ the `…--chat-authors-and-models-tight`, the default and
+  `…-relaxed` stories (`chat-round-2/spacing-*.png`); the computed line
+  height of a prose paragraph is 1.5 / 1.6 / 1.7 × 14 px.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

@@ -136,7 +136,16 @@ export interface FeedRendererProps {
    * slot, `t3` time dividers + tooltips, `t4` inline. Undefined = `t1`.
    */
   timeVariant?: TimeVariant | undefined;
+  /**
+   * FST-B-52 (chat): the current GUI style's spacing, a personal per-style
+   * setting (`ui.activity.styles.<style>.spacing`). Undefined = `comfortable`.
+   */
+  spacing?: FeedSpacing | undefined;
 }
+
+/** The chat feed's spacing knob (FST-B-52): line height, paragraph and row gaps. */
+export const FEED_SPACINGS = ['tight', 'comfortable', 'relaxed'] as const;
+export type FeedSpacing = (typeof FEED_SPACINGS)[number];
 
 /** The chat style's time / avatar treatments (FST-B-36/37). */
 export const TIME_VARIANTS = ['t1', 't2', 't3', 't4'] as const;

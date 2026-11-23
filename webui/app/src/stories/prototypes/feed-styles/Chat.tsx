@@ -646,6 +646,9 @@ interface RowProps {
   nested: boolean;
 }
 
+/** A gap between rows, plus the spacing knob's extra (FST-B-52); none stays none. */
+const rowGap = (px: number) => (px > 0 ? `calc(${px}px + var(--feed-row-gap, 0px))` : '0px');
+
 function Row(props: RowProps) {
   const item = () => props.item;
   const strip = () => isStrip(item()) && !props.nested;
@@ -662,7 +665,8 @@ function Row(props: RowProps) {
       tabindex={canOpen(item(), props.ctx) ? undefined : 0}
       class="cr"
       style={{
-        'margin-top': `${props.gap - insideGap()}px`,
+        // FST-B-52: every gap between rows grows by the spacing's `--feed-row-gap`.
+        'margin-top': rowGap(props.gap - insideGap()),
         '--cr-author': authorColor(item().author),
       }}
       onContextMenu={event => {
@@ -694,7 +698,7 @@ function Row(props: RowProps) {
             item().author.role === 'subagent' && item().kind !== 'subagent' ? '' : undefined
           }
           data-sub-call={item().kind === 'subagent' ? '' : undefined}
-          style={{ 'padding-top': `${insideGap()}px` }}
+          style={{ 'padding-top': rowGap(insideGap()) }}
         >
           <RowBody item={item()} ctx={props.ctx} />
         </div>
@@ -1898,6 +1902,7 @@ export function ChatFeed(props: FeedRendererProps) {
       data-testid="proto-chat-feed"
       data-gui-style={guiStyle() ?? 'compact'}
       data-time-variant={ctx.timeVariant}
+      data-spacing={(props as { spacing?: string }).spacing ?? 'comfortable'}
     >
       <RowList items={rows()} ctx={ctx} dividers={ctx.timeVariant === 't3'} />
       <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
