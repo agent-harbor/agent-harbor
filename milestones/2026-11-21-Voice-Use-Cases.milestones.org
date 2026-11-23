@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) and the prototype phrases (VUC-R7), thresholds to be proposed to the operator first. gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) thresholds proposed to the operator (vuc-r6-c9-thresholds-2026-11-24.md); the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -956,19 +956,19 @@
 
 ** VUC-R7: The prototypes follow the approved phrases
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-S14
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The R3 parser's default confirm_words: "send it" replaced by "go ahead" (=PoC/voice-mode/readback/answers.py=); R3's results stay on record as measured with the old words
-    - [ ] The R5 recording script's "send it" lines say "go ahead"
+    - [x] The R3 parser's default confirm_words: "send it" replaced by "go ahead" (=PoC/voice-mode/readback/answers.py=, 71ae91d022e); R3's results stay on record as measured with the old words: =r3_corpus.CONFIRM_WORDS= keeps them, the manifest check compares them and the bench re-scores with them
+    - [x] The R5 recording script's "send it" line says "go ahead" (line 12, vuc-r5-recording-script-2026-11-22.md, with a note to keep any recording made the old way)
 
 *** Verification
-    - test_name: vuc_r7_parser_confirm_words
-      description: The parser's tests pass with "go ahead" as a confirm word, and "send it" is no longer one
-      status: pending
+    - test_name: python3 -m pytest PoC/voice-mode/readback/tests
+      description: vuc_r7_parser_confirm_words. The parser's tests pass with "go ahead" as a confirm word, and "Send it.", "go" and "go ahead and add a test" never commit; check_r3_results.py still re-checks R3's export (92 of 101, PASS) and r3_corpus.py --check reports the corpus OK
+      status: passing 2026-11-24 on m4: 133 passed
 
 ** VUC-I1: Intent parsing (Voice-Dictation-Intents.md)
    :PROPERTIES:
