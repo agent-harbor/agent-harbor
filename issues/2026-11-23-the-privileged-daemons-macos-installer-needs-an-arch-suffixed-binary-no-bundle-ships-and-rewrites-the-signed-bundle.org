@@ -1,0 +1,59 @@
+#+TITLE: The privileged daemon's macOS installer needs an arch-suffixed binary no bundle ships, and rewrites the signed bundle
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: code reading on origin/agents 01e10daab8c, while writing BPP-M4 (b)'s dotfiles deploy step (zah/dotfiles#8); not run on a Mac
+  :area: =crates/ah-fs-snapshots-daemon/src/install.rs= (=install=), =electron-app/src/main/daemon-installer.ts= (=resolveDaemonBinaryPath=), =nix/macos-app.nix= (=cliPortable=), =electron-app/electron-builder.yml= (=extraResources=)
+  :related: [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M4]] (b) step 4 and (c); [[file:2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org]]
+  :END:
+
+* Observed
+
+  Neither macOS bundle can install its privileged daemon with the product's
+  own installers:
+
+  1. =ah-fs-snapshots-daemon install= (=install.rs=) requires
+     =Contents/Resources/cli/ah-fs-snapshots-daemon-arm64= beside itself and
+     fails with "Architecture-specific binary not found" without it. The
+     electron-builder DMG puts the binary at =cli/ah-fs-snapshots-daemon=
+     (=electron-builder.yml=, both architectures), and the Nix app does the
+     same (=nix/macos-app.nix= =cliPortable=). No file anywhere is named
+     =ah-fs-snapshots-daemon-arm64=.
+  2. When that file exists, =install= deletes
+     =Contents/Resources/cli/ah-fs-snapshots-daemon= and replaces it with a
+     symlink. That changes a sealed file of a signed bundle, so
+     =codesign --verify --deep --strict= then rejects
+     =/Applications/Agent Harbor.app=, and the LaunchDaemon plist
+     (=com.agentharbor.daemon.plist=, =ProgramArguments= that same path)
+     runs a file the signature no longer covers.
+  3. The app's first-launch prompt (=daemon-installer.ts=) looks for
+     =cli/ah-fs-snapshots-daemon-arm64= too, and skips with "daemon binary
+     not found", so it never offers the installation either.
+  4. On a reinstall, =launchctl bootstrap= answers "already loaded" and
+     =install= reports success without restarting the daemon, so an updated
+     bundle keeps running the previous daemon until a reboot.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 1 makes the privileged daemon a component of
+  the fleet install, and item 2 requires its (re)registration on each
+  deploy, with a check that it runs from the installed version (BPP-M4 (c):
+  =launchctl print system/com.agentharbor.daemon=). PKG-AREQ7 item 3 and
+  BPP-M4 (b) step 2 verify the installed bundle with =codesign --verify
+  --deep --strict=, which an installer that edits the bundle defeats. The
+  installer should take the binary at the path the bundles ship and the
+  plist names, leave the bundle unmodified, and restart a loaded daemon
+  onto the installed binary (=launchctl kickstart -k
+  system/com.agentharbor.daemon=, or a =bootout= before the =bootstrap=).
+
+* Suggested direction
+
+  Drop the arch-suffixed indirection on macOS (each bundle is one
+  architecture since PKG-AREQ4), in =install.rs= and =daemon-installer.ts=
+  together; restart the daemon when it is already loaded; test-first with a
+  temporary bundle layout as =install.rs= sees it. The dotfiles deploy step
+  of BPP-M4 (b) already calls =ah-fs-snapshots-daemon install= from the
+  installed app and reports its failure as =DEPLOY CHECK FAILED=, so the
+  first signed pin shows this until it is fixed.

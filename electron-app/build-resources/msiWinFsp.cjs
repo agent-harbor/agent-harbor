@@ -37,6 +37,18 @@
 //      abort the install (matching the NSIS "warn, don't hard-block"
 //      behavior). Under silent MDM/Intune installs (/qn) the dialog is
 //      suppressed by the UILevel guard so the deployment never hangs.
+//   3. The CLI on the user's Path (IS-M11, WQ8, Approved by Zahary Karadjov,
+//      2026-11-21: "fix it in the MSI"). A component in APPLICATIONFOLDER
+//      whose <Environment> appends [APPLICATIONFOLDER]resources\cli — where
+//      electron-builder.yml installs ah.exe and oq.exe — to the per-user PATH
+//      (HKCU\Environment; System="no"), and removes it on uninstall
+//      (Permanent="no"). Windows Installer broadcasts WM_SETTINGCHANGE, so a
+//      new terminal finds `ah`. The component's key path is an HKCU registry
+//      value, as a per-user component needs (ICE38), and its GUID is fixed so
+//      a major upgrade and uninstall find the same component. A <ComponentRef>
+//      in ProductFeature, the template's only feature, installs it.
+//      https://wixtoolset.org/docs/v3/xsd/wix/environment/
+//      https://learn.microsoft.com/en-us/windows/win32/msi/environment-table
 //
 // The `.cjs` extension is required: electron-app/package.json declares
 // `type: module`, so a `.js` hook would be parsed as ESM and electron-builder
@@ -115,7 +127,46 @@ function fragment() {
         <![CDATA[NOT Installed AND NOT WINFSPINSTALLED AND UILevel >= 4]]>
       </Custom>
     </InstallUISequence>
+    <!-- agent-harbor: the CLI directory on the user's Path (WQ8) -->
+    <DirectoryRef Id="APPLICATIONFOLDER">
+      <Component Id="${CLI_PATH_COMPONENT}" Guid="${CLI_PATH_COMPONENT_GUID}">
+        <RegistryValue Root="HKCU"
+                       Key="Software\\Agent Harbor\\Installer"
+                       Name="CliOnUserPath"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes"/>
+        <Environment Id="AgentHarborCliUserPathEntry"
+                     Name="PATH"
+                     Value="[APPLICATIONFOLDER]resources\\cli"
+                     Action="set"
+                     Part="last"
+                     System="no"
+                     Permanent="no"/>
+      </Component>
+    </DirectoryRef>
 `;
+}
+
+// The Path component, and the reference that installs it.
+const CLI_PATH_COMPONENT = 'AgentHarborCliUserPath';
+// Fixed for the life of the product: Windows Installer identifies the
+// component by this GUID across upgrades and at uninstall.
+const CLI_PATH_COMPONENT_GUID = '{3FB400B3-D15C-4801-B618-F4A422B28202}';
+
+// Adds <ComponentRef Id=CLI_PATH_COMPONENT/> to <Feature Id="ProductFeature">.
+// Throws when the template has no such feature, rather than build an MSI whose
+// Path component nothing installs.
+function addComponentToProductFeature(wxs) {
+  const feature = /<Feature\s+Id="ProductFeature"[^>]*>/.exec(wxs);
+  if (!feature) {
+    throw new Error(
+      'msiWinFsp: could not find <Feature Id="ProductFeature"> in generated project.wxs — ' +
+        'electron-builder MSI template layout changed; update this hook.',
+    );
+  }
+  const at = feature.index + feature[0].length;
+  return wxs.slice(0, at) + `\n      <ComponentRef Id="${CLI_PATH_COMPONENT}"/>` + wxs.slice(at);
 }
 
 exports.default = async function (projectWxsPath) {
@@ -136,7 +187,11 @@ exports.default = async function (projectWxsPath) {
     );
   }
 
-  wxs = wxs.slice(0, idx) + fragment() + '  ' + wxs.slice(idx);
+  // Both edits are computed before anything is written, so a layout the hook
+  // does not recognise leaves project.wxs untouched.
+  wxs = addComponentToProductFeature(wxs.slice(0, idx)) + fragment() + '  ' + wxs.slice(idx);
   fs.writeFileSync(projectWxsPath, wxs);
-  console.log('msiWinFsp: injected WinFsp prerequisite check into project.wxs');
+  console.log(
+    'msiWinFsp: injected the WinFsp prerequisite check and the user Path entry into project.wxs',
+  );
 };

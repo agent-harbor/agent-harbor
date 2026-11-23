@@ -1037,156 +1037,21 @@ jobs:
           roots="$(cd "$roots" && pwd -P)"
           echo "AH_NIX_JOB_GC_ROOTS_DIR=$roots" >> "$GITHUB_ENV"
 
-      # Prepare the Developer ID Application certificate in two forms:
-      #   - a PEM bundle for rcodesign (used for the host app and DMG)
-      #   - a temporary keychain entry for Apple's codesign (used for the
-      #     ExtensionKit .appex bundle that rcodesign does not recognize)
-      # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
-      # like 'security' which aren't available inside the Nix shell.
-      # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
-      - name: Prepare Code Signing Certificate
-        shell: /bin/bash -eo pipefail {0}
-        env:
-          CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
-          CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-        run: |
-          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          mkdir -p "$CERT_DIR"
-          KEYCHAIN_PATH="$CERT_DIR/app-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(/usr/bin/openssl rand -hex 12)"
-
-          echo "$CERTIFICATE" | base64 --decode > "$CERT_DIR/cert-modern.p12"
-
-          # The .p12 in GitHub Secrets uses modern AES-256 encryption.
-          # rcodesign's PFX parser may not handle modern formats, so we
-          # extract to PEM using macOS LibreSSL (/usr/bin/openssl) which
-          # reads modern PKCS12 natively.
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -out "$CERT_DIR/cert-and-key.pem" \
-              -nodes -passin pass:"$CERTIFICATE_PWD"
-
-          # Split the bundle into leaf cert, private key, and chain certs, then
-          # re-export a normalized PKCS#12 bundle for Apple's `security import`.
-          # The secret blob can be read by `openssl pkcs12`, but `security import`
-          # rejects it on the macOS runner with a PKCS#12 MAC verification error.
-          # Preserving the certificate chain avoids "no valid identity" after
-          # import when macOS evaluates the code-signing trust chain.
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -clcerts -nokeys \
-              -out "$CERT_DIR/leaf-cert.pem" \
-              -passin pass:"$CERTIFICATE_PWD"
-          /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -nocerts -nodes \
-              -out "$CERT_DIR/private-key.pem" \
-              -passin pass:"$CERTIFICATE_PWD"
-          if ! /usr/bin/openssl pkcs12 -in "$CERT_DIR/cert-modern.p12" \
-              -cacerts -nokeys \
-              -out "$CERT_DIR/chain.pem" \
-              -passin pass:"$CERTIFICATE_PWD"; then
-            : > "$CERT_DIR/chain.pem"
-          fi
-
-          if [[ -s "$CERT_DIR/chain.pem" ]]; then
-            /usr/bin/openssl pkcs12 -export \
-                -inkey "$CERT_DIR/private-key.pem" \
-                -in "$CERT_DIR/leaf-cert.pem" \
-                -certfile "$CERT_DIR/chain.pem" \
-                -out "$CERT_DIR/cert-keychain.p12" \
-                -passout pass:"$KEYCHAIN_PASSWORD"
-          else
-            /usr/bin/openssl pkcs12 -export \
-                -inkey "$CERT_DIR/private-key.pem" \
-                -in "$CERT_DIR/leaf-cert.pem" \
-                -out "$CERT_DIR/cert-keychain.p12" \
-                -passout pass:"$KEYCHAIN_PASSWORD"
-          fi
-
-          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          EXISTING_KEYCHAINS=$(
-            /usr/bin/security list-keychains -d user \
-              | /usr/bin/sed 's/^[[:space:]]*"//; s/"$//'
-          )
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
-          /usr/bin/security import "$CERT_DIR/cert-keychain.p12" \
-              -k "$KEYCHAIN_PATH" \
-              -P "$KEYCHAIN_PASSWORD" \
-              -T /usr/bin/codesign \
-              -T /usr/bin/security
-          if [[ -s "$CERT_DIR/chain.pem" ]]; then
-            /usr/bin/security import "$CERT_DIR/chain.pem" \
-                -k "$KEYCHAIN_PATH" \
-                -T /usr/bin/codesign \
-                -T /usr/bin/security || true
-          fi
-          /usr/bin/security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          IDENTITY_OUTPUT="$(
-            /usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
-          )"
-          echo "$IDENTITY_OUTPUT"
-          SIGNING_IDENTITY=$(
-            printf '%s\n' "$IDENTITY_OUTPUT" \
-              | /usr/bin/sed -n 's/.*"\([^"]*\)".*/\1/p' \
-              | /usr/bin/head -1
-          )
-          if [[ -z "$SIGNING_IDENTITY" ]]; then
-            echo "::error::No macOS code signing identity was imported into $KEYCHAIN_PATH"
-            exit 1
-          fi
-
-          # The app is signed with rcodesign --pem-source (keychain-free), so the
-          # keychain identity below is not used for signing on the headless
-          # runner; we still surface the path/identity for any diagnostics.
-          {
-            echo "MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
-            echo "MACOS_SIGNING_IDENTITY=$SIGNING_IDENTITY"
-          } >> "$GITHUB_ENV"
-
-          echo "PEM certificate extracted to $CERT_DIR/"
-          echo "Imported signing identity: $SIGNING_IDENTITY"
-
-      # Provisioning profiles are placed in the Xcode 16+ standard directory.
-      # (The legacy ~/Library/MobileDevice/Provisioning Profiles/ is deprecated.)
-      # The profiles are optional - if secrets are not configured, the build
-      # will succeed but without embedded provisioning profiles (development mode).
-      - name: Install Provisioning Profiles
-        env:
-          PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
-          PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
-        run: |
-          PROFILE_DIR=~/Library/Developer/Xcode/UserData/Provisioning\ Profiles
-          mkdir -p "$PROFILE_DIR"
-
-          # Install host app profile if secret is configured
-          if [[ -n "$PROFILE_APP" ]]; then
-            echo "$PROFILE_APP" | base64 --decode \
-                > "$PROFILE_DIR"/AgentHarbor.provisionprofile
-            echo "Installed host app provisioning profile"
-          else
-            echo "Skipping host app profile (PROVISION_PROFILE_APP secret not configured)"
-          fi
-
-          # Install extension profile if secret is configured
-          if [[ -n "$PROFILE_EXT" ]]; then
-            echo "$PROFILE_EXT" | base64 --decode \
-                > "$PROFILE_DIR"/AgentHarborFS.provisionprofile
-            echo "Installed FSKit extension provisioning profile"
-          else
-            echo "Skipping extension profile (PROVISION_PROFILE_EXTENSION secret not configured)"
-          fi
-
-      # The App Store Connect API key authenticates notarytool without
-      # requiring an Apple ID password or interactive login.
-      - name: Prepare Notarization Key
-        env:
-          API_KEY: ${{ secrets.NOTARY_API_KEY }}
-        run: |
-          mkdir -p ~/private_keys
-          echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
+      # The Developer ID certificate (a PEM bundle for rcodesign and a
+      # temporary keychain, in the runner's temporary directory), the provisioning
+      # profiles in the Xcode 16+ directory (each skipped when its secret is
+      # not configured: the build then embeds none, development mode) and the
+      # App Store Connect key at ~/private_keys/AuthKey.p8. The steps live in
+      # the composite action, which fleet-pin-sign-macos.yml shares
+      # (specs/Packaging.md PKG-AREQ9); "Clean Up Credentials" removes them.
+      - name: Prepare signing credentials
+        uses: ./.github/actions/macos-signing-credentials
+        with:
+          certificate: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          profile-app: ${{ secrets.PROVISION_PROFILE_APP }}
+          profile-extension: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
+          notary-api-key: ${{ secrets.NOTARY_API_KEY }}
 
       - name: Install dependencies
         run: yarn install
@@ -1338,6 +1203,10 @@ jobs:
           # does not carry entitlements into nested bundles, so it gets its own
           # (audio input for hold-to-talk) the same way; without them the
           # hardened runtime denies it the microphone.
+          # The bundled Claude Code (claude-code-acp-runtime/claude) loses
+          # Anthropic's signature here, so it is given the entitlements that
+          # signature carried (entitlements.mac.claude-code.plist); without the
+          # JIT pair its JavaScriptCore cannot run under the hardened runtime.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1374,6 +1243,7 @@ jobs:
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
+              --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \
               "$APP"
 
       # Fail the release when the signed app lacks the Background Process
@@ -1392,6 +1262,26 @@ jobs:
             *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
           esac
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
+      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
+      # agents") runs from the signed app without Nix: the app's executable
+      # started as Node.js under the hardened runtime loads the adapter, and
+      # the adapter runs the bundled Claude Code, which must be the pinned
+      # claude-code-default. Every earlier step would let a broken launcher,
+      # a missing npm tree or a Claude Code signed without its entitlements
+      # through.
+      - name: Check bundled claude-code-acp (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          CLAUDE_CODE_DEFAULT="$(sed -n 's/^ *claude-code-default = "\([^"]*\)";$/\1/p' nix/agent-versions.nix)"
+          [[ -n "$CLAUDE_CODE_DEFAULT" ]] || { echo "::error::no claude-code-default in nix/agent-versions.nix"; exit 1; }
+          ./scripts/check-macos-claude-code-acp.sh \
+              --expect-claude-version "$CLAUDE_CODE_DEFAULT" \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
@@ -1570,13 +1460,7 @@ jobs:
       # This prevents credentials from persisting on the self-hosted runner.
       - name: Clean Up Credentials
         if: always()
-        run: |
-          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          rm -rf "$CERT_DIR" || true
-          rm -f ~/private_keys/AuthKey.p8 || true
-          # Remove provisioning profiles (may not exist if secrets weren't configured)
-          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
-          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
+        uses: ./.github/actions/macos-signing-cleanup
 
       # Drop the roots "Hold Nix GC roots for the job" made, so the outputs are
       # collectable once the job is over. Always, so a failed or cancelled job

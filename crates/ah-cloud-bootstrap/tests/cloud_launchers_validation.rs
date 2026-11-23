@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! M3, M4, M5 and M6 verification of `milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org`:
-//! the AWS CloudFormation, AWS Terraform, GCP Deployment Manager, GCP
-//! Terraform, Azure Bicep/ARM, Azure Terraform, OCI Resource Manager stack and
+//! the AWS CloudFormation, AWS Terraform, GCP
+//! Terraform (with its Cloud Shell walkthrough), Azure Bicep/ARM, Azure Terraform, OCI Resource Manager stack and
 //! OCI Terraform, Hetzner cloud-init, `hcloud` launcher script and Terraform, and
 //! DigitalOcean Packer and Terraform launcher templates under
 //! `packaging/cloud-launchers/` parse with
@@ -15,7 +15,7 @@
 //! production one. What cannot be checked offline is not faked. The only
 //! interpretation done here is a minimal evaluator of the few CloudFormation
 //! intrinsics (`Ref`, `Fn::Sub`, `Fn::If`, `Fn::Base64`, ...) and of
-//! `${name}` substitution in the Terraform and Deployment Manager documents,
+//! `${name}` substitution in the Terraform documents,
 //! needed to see the UserData a cloud would hand the instance; it is limited
 //! to the constructs the templates use and fails loudly on any other. For Azure
 //! the ARM expressions are not evaluated: the test checks that the `customData`
@@ -619,136 +619,6 @@ fn check_cloudformation() {
 }
 
 // ---------------------------------------------------------------------------
-// GCP Deployment Manager
-// ---------------------------------------------------------------------------
-
-fn dm_resource<'a>(t: &'a Value, name: &str) -> &'a Value {
-    t["resources"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"].as_str() == Some(name))
-        .unwrap_or_else(|| panic!("resource {name}"))
-}
-
-fn firewall_rules(ranges: &Value, allowed: &Value) -> Vec<Rule> {
-    let mut out = Vec::new();
-    for a in allowed.as_sequence().unwrap() {
-        for p in a["ports"].as_sequence().unwrap() {
-            for r in ranges.as_sequence().unwrap() {
-                out.push((
-                    str_of(&a["IPProtocol"]),
-                    str_of(p).parse().unwrap(),
-                    str_of(r),
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn check_deployment_manager() {
-    let t = yaml("gcp/deployment.yaml");
-    let names: Vec<&str> = t["resources"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect();
-    // Every $(ref.<resource>.<attr>) names a resource of the config.
-    let text = read("gcp/deployment.yaml");
-    for part in text.split("$(ref.").skip(1) {
-        let r = part.split('.').next().unwrap();
-        assert!(names.contains(&r), "dangling $(ref.{r}...)");
-    }
-
-    let vm = dm_resource(&t, "ah-hub");
-    let vp = &vm["properties"];
-    // Shielded VM: Secure Boot + vTPM (+ integrity monitoring).
-    let sh = &vp["shieldedInstanceConfig"];
-    assert_eq!(sh["enableSecureBoot"], Value::Bool(true));
-    assert_eq!(sh["enableVtpm"], Value::Bool(true));
-    assert_eq!(sh["enableIntegrityMonitoring"], Value::Bool(true));
-
-    // The data disk is a separate persistent disk, attached without
-    // auto-delete under the device name the guest's by-id link is built from.
-    let disk = dm_resource(&t, "ah-hub-data");
-    assert_eq!(str_of(&disk["type"]), "compute.v1.disk");
-    assert!(str_of(&disk["properties"]["type"]).ends_with("/pd-ssd"));
-    assert_eq!(str_of(&disk["properties"]["sizeGb"]), "100");
-    let attached = vp["disks"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|d| d["boot"] == Value::Bool(false))
-        .expect("data disk attached");
-    assert_eq!(attached["autoDelete"], Value::Bool(false), "retained");
-    assert_eq!(str_of(&attached["source"]), "$(ref.ah-hub-data.selfLink)");
-    let device = default_data_volume_device(Platform::Gcp).unwrap();
-    assert_eq!(
-        device.rsplit('/').next().unwrap(),
-        format!("google-{}", str_of(&attached["deviceName"]))
-    );
-    let boot = vp["disks"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|d| d["boot"] == Value::Bool(true))
-        .unwrap();
-    assert_eq!(boot["autoDelete"], Value::Bool(true));
-
-    // Firewall rules: SSH from a range that is not the world, 80/443/9443.
-    let mut rules = Vec::new();
-    for n in ["ah-hub-ssh", "ah-hub-web"] {
-        let p = &dm_resource(&t, n)["properties"];
-        assert_eq!(str_of(&p["direction"]), "INGRESS");
-        assert_eq!(
-            p["targetTags"], vp["tags"]["items"],
-            "rules target the VM's tag"
-        );
-        rules.extend(firewall_rules(&p["sourceRanges"], &p["allowed"]));
-    }
-    assert_eq!(
-        rules.iter().cloned().collect::<BTreeSet<_>>(),
-        expected_rules(CIDR)
-    );
-
-    // Image and machine type come from the crate's mapping.
-    assert_image_mapping_is_complete();
-    let x86 = launcher_image(Platform::Gcp, CpuArch::X86_64).unwrap();
-    assert_eq!(
-        str_of(&boot["initializeParams"]["sourceImage"]),
-        format!(
-            "projects/{GCP_IMAGE_PROJECT}/global/images/family/{}",
-            x86.image_ref
-        )
-    );
-    assert!(str_of(&vp["machineType"]).ends_with(x86.default_machine_type));
-
-    // UserData: the metadata `user-data` item, with the address reference
-    // resolved, is the document the crate renders for the same inputs.
-    let item = vp["metadata"]["items"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|i| i["key"].as_str() == Some("user-data"))
-        .expect("user-data metadata");
-    let text = str_of(&item["value"]).replace("$(ref.ah-hub-address.address)", PUBLIC_IP);
-    assert_user_data_size(Platform::Gcp, &text);
-    let p = params("ah-hub", TlsModeParam::Auto, "", "", &[PUBLIC_IP]);
-    assert_same_cloud_config(Platform::Gcp, &text, &p);
-    assert_eq!(
-        vp["metadata"]["items"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .find(|i| i["key"].as_str() == Some("block-project-ssh-keys"))
-            .map(|i| str_of(&i["value"])),
-        Some("TRUE".to_string())
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Terraform (parsed with hcl-rs)
 // ---------------------------------------------------------------------------
 
@@ -1184,6 +1054,47 @@ fn check_terraform_gcp() {
         inst,
         "${path.module}/user-data.yaml.tftpl",
         false,
+    );
+}
+
+/// Deployment Manager is replaced (2026-11-23, M6): its template is gone from
+/// the repository, from the release artifacts and from the docs, and the
+/// replacement is the Terraform module opened in Cloud Shell with a short
+/// walkthrough. The GCP first-boot document is still compared against the
+/// crate's renderer through the Terraform template (`check_terraform_gcp`).
+fn check_gcp_deployment_manager_replaced() {
+    assert!(
+        !root().join("gcp/deployment.yaml").exists(),
+        "the Deployment Manager template is dropped"
+    );
+    assert!(!root().join("gcp").exists(), "no gcp/ directory remains");
+    for rel in [
+        "release/build_release_artifacts.py",
+        "release/publish-images.sh",
+        "image-manifest.json",
+        "validate-offline.sh",
+    ] {
+        let t = read(rel);
+        assert!(
+            !t.contains("deployment.yaml"),
+            "{rel} names deployment.yaml"
+        );
+        assert!(!t.contains("gcp/deployment"), "{rel}");
+    }
+    // The walkthrough the Cloud Shell link opens: it runs init and apply in
+    // the module directory (the link's cloudshell_workspace).
+    let tutorial = read("terraform/gcp/tutorial.md");
+    assert!(tutorial.contains("terraform init"), "tutorial runs init");
+    assert!(tutorial.contains("terraform apply"), "tutorial runs apply");
+    for required in ["project", "ssh_source_ranges", "ssh_public_key"] {
+        assert!(
+            tutorial.contains(required),
+            "tutorial names variable {required}"
+        );
+    }
+    assert!(
+        !tutorial.contains("deployment-manager"),
+        "the walkthrough does not use Deployment Manager"
     );
 }
 
@@ -2673,8 +2584,8 @@ fn check_digitalocean_image() {
 fn test_aws_and_gcp_cloud_launcher_templates_validate() {
     check_cloudformation();
     check_terraform_aws();
-    check_deployment_manager();
     check_terraform_gcp();
+    check_gcp_deployment_manager_replaced();
 
     // First-boot payloads render for every launcher platform in the carrier
     // the platform uses, well under the ceiling (EC2's 16 KiB; the crate's
@@ -2940,6 +2851,34 @@ const CLI_COMMANDS: &[(&str, bool, &str, &[&str])] = &[
         "hcloud volume delete",
         &[],
     ),
+    // The AWS route (decision 2026-11-23): coldsnap uploads the raw disk through
+    // the EBS direct APIs (coldsnap 0.10.0 `upload --help`), then register-image
+    // makes the AMI (aws-cli 2.34.24 `ec2 register-image help`): UEFI, HVM, ENA
+    // and IMDSv2 are the flags the Nitro appliance needs. `s3 cp` and
+    // `import-image` are the x86_64-only fallback.
+    (
+        "release/publish-images.sh",
+        false,
+        "coldsnap upload",
+        &["wait", "description"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ec2 register-image",
+        &[
+            "name",
+            "architecture",
+            "boot-mode",
+            "virtualization-type",
+            "ena-support",
+            "imds-support",
+            "root-device-name",
+            "block-device-mappings",
+            "query",
+            "output",
+        ],
+    ),
     ("release/publish-images.sh", false, "aws s3 cp", &[]),
     (
         "release/publish-images.sh",
@@ -2977,12 +2916,6 @@ const CLI_COMMANDS: &[(&str, bool, &str, &[&str])] = &[
         false,
         "gcloud compute images add-iam-policy-binding",
         &["project", "member", "role"],
-    ),
-    (
-        "gcp/deployment.yaml",
-        true,
-        "gcloud deployment-manager deployments create",
-        &["config"],
     ),
     (
         "release/publish-images.sh",
@@ -3083,8 +3016,13 @@ fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
     let publish = read("release/publish-images.sh");
     assert!(publish.contains("gcp_arch=X86_64") && publish.contains("gcp_arch=ARM64"));
     assert!(publish.contains("hc_arch=x86") && publish.contains("hc_arch=arm\n"));
-    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK.
+    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK; the
+    // import-image fallback is guarded to x86_64 in the script itself.
     assert!(publish.contains("Format=raw,UserBucket={S3Bucket="));
+    assert!(
+        publish.contains("if [ \"$arch\" = x86_64 ]"),
+        "import-image sits behind an x86_64 guard"
+    );
     assert!(
         !publish.contains("vmdk"),
         "the AWS plan imports raw, not vmdk"
@@ -3284,12 +3222,7 @@ fn files_below(dir: &std::path::Path) -> Vec<String> {
 }
 
 #[cfg(unix)]
-const RELEASE_ARTIFACTS: [&str; 4] = [
-    "stack.zip",
-    "cloudformation.yaml",
-    "azuredeploy.json",
-    "deployment.yaml",
-];
+const RELEASE_ARTIFACTS: [&str; 3] = ["stack.zip", "cloudformation.yaml", "azuredeploy.json"];
 
 /// The committed manifest is the generator's output; its image rows are the
 /// crate's launcher image mapping; its entrypoints exist.
@@ -3399,7 +3332,7 @@ fn check_release_assembly() {
         let (code, out, err) = run_generator("v9.8.7-rc.1", dir, &[]);
         assert_eq!(code, Some(0), "assembly failed: {err}");
         assert!(
-            out.contains("assembled 5 artifacts for v9.8.7-rc.1"),
+            out.contains("assembled 4 artifacts for v9.8.7-rc.1"),
             "{out}"
         );
     }
@@ -3421,7 +3354,6 @@ fn check_release_assembly() {
     for (name, src) in [
         ("cloudformation.yaml", "aws/cloudformation.yaml"),
         ("azuredeploy.json", "azure/azuredeploy.json"),
-        ("deployment.yaml", "gcp/deployment.yaml"),
     ] {
         assert_eq!(
             std::fs::read(a.path().join(name)).unwrap(),
@@ -3439,7 +3371,7 @@ fn check_release_assembly() {
             (n, d)
         })
         .collect();
-    assert_eq!(listed.len(), 5);
+    assert_eq!(listed.len(), 4);
     for (name, digest) in &listed {
         assert_eq!(
             *digest,
@@ -3646,7 +3578,60 @@ fn check_publish_plans() {
             "{provider}/{arch} plan names a vmdk: {out}"
         );
         if provider == "aws" {
-            assert!(out.contains("Format=raw,"), "{out}");
+            // EBS direct route first, then register-image with the row's
+            // architecture, UEFI, HVM, ENA and IMDSv2, then the SSM step.
+            let lines: Vec<&str> = out.lines().collect();
+            let at = |needle: &str| {
+                lines
+                    .iter()
+                    .position(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("{provider}/{arch}: no `{needle}` in {out}"))
+            };
+            let upload = at("coldsnap upload --wait");
+            let register = at("aws ec2 register-image");
+            let ssm = at("aws ssm put-parameter");
+            assert!(upload < register && register < ssm, "{out}");
+            assert!(
+                lines[upload].contains(&format!("ah-oss-hub-{arch}.raw")),
+                "{out}"
+            );
+            assert!(lines[upload].starts_with("SNAPSHOT_ID=$(coldsnap"), "{out}");
+            let reg = lines[register];
+            for want in [
+                format!("--architecture {arch}"),
+                "--boot-mode uefi".to_string(),
+                "--virtualization-type hvm".to_string(),
+                "--ena-support".to_string(),
+                "--imds-support v2.0".to_string(),
+                // Quoted: unquoted, bash brace-expands `{a,b}` and splits it.
+                "--block-device-mappings \"DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAPSHOT_ID,"
+                    .to_string(),
+            ] {
+                assert!(reg.contains(&want), "{provider}/{arch}: {want}: {reg}");
+            }
+            assert!(
+                lines[ssm].contains(&format!("/agent-harbor/oss-hub/ami/{arch}/latest")),
+                "{out}"
+            );
+            if arch == "x86_64" {
+                // The fallback is labelled, comes after the primary route and
+                // before the SSM step.
+                let fb = at("aws ec2 import-image");
+                assert!(register < fb && fb < ssm, "{out}");
+                assert!(
+                    out.contains("--disk-containers \"Format=raw,UserBucket={S3Bucket="),
+                    "{out}"
+                );
+                assert!(
+                    out.contains("x86_64 FALLBACK, may be refused")
+                        && out.contains("Amazon documents no NixOS and no ARM64 support"),
+                    "{out}"
+                );
+            } else {
+                // import-image is never offered for arm64.
+                assert!(!out.contains("import-image"), "{out}");
+                assert!(!out.contains("aws s3 cp"), "{out}");
+            }
         }
         if let Some(n) = needle {
             let n = if provider == "hetzner" {
@@ -3703,8 +3688,9 @@ fn check_release_workflow() {
         1,
         "read-only token"
     );
+    // The live (non-comment) text: comments name some of the banned words.
+    let live: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
     for banned in [
-        "secrets.",
         "id-token",
         "gh release",
         "gh workflow",
@@ -3714,30 +3700,227 @@ fn check_release_workflow() {
         "az ",
         "hcloud ",
         "packer build",
+        // Nothing may write a GitHub Release: the SHA256SUMS are a workflow
+        // artifact of the tag run (spec question H, reading (a)).
+        "softprops",
+        "create-release",
+        "upload-release-asset",
+        "action-gh-release",
+        "contents: write",
+        "write-all",
     ] {
-        // (comments name some of these; look at the non-comment lines)
-        let live: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
         assert!(
             !live.iter().any(|l| l.contains(banned)),
             "workflow contains {banned:?}"
         );
     }
+    // No `write` permission anywhere (workflow or job level), and no
+    // provider-credential name or marketplace token.
+    assert!(
+        !live
+            .iter()
+            .any(|l| l.trim_start().starts_with("permissions:") && !l.trim_end().ends_with(':')),
+        "inline permissions are not allowed"
+    );
+    assert!(
+        !live.iter().any(|l| {
+            let l = l.trim();
+            l.ends_with(": write") || l.ends_with(": write-all")
+        }),
+        "no write permission anywhere"
+    );
+    for provider_word in [
+        "AWS_",
+        "GCP_",
+        "GOOGLE_",
+        "AZURE_",
+        "ARM_CLIENT",
+        "OCI_",
+        "HCLOUD",
+        "HETZNER_",
+        "DIGITALOCEAN_",
+        "MARKETPLACE",
+    ] {
+        assert!(
+            !live.iter().any(|l| l.contains(provider_word)),
+            "workflow names a provider credential ({provider_word})"
+        );
+    }
+    // SECRETS ALLOW-LIST (spec: Release Pipeline & Documentation, amended
+    // 2026-11-23). The image job may reference exactly these secrets: the two
+    // that mint the read-only (`permission-contents: read`) checkout token of
+    // the CI token provider app, the attic pull token and the attic push token.
+    // They appear in no other job.
+    let allowed_secrets = BTreeSet::from([
+        "ATTIC_PULL_TOKEN".to_string(),
+        "ATTIC_TOKEN".to_string(),
+        "CI_TOKEN_PROVIDER_APP_ID".to_string(),
+        "CI_TOKEN_PROVIDER_PRIVATE_KEY".to_string(),
+    ]);
+    fn secrets_in(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = text;
+        while let Some(i) = rest.find("secrets.") {
+            rest = &rest[i + "secrets.".len()..];
+            let name: String =
+                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            found.insert(name);
+        }
+        found
+    }
+    assert_eq!(
+        secrets_in(&live.join("\n")),
+        allowed_secrets,
+        "the workflow's secrets are exactly the allow-list"
+    );
+    assert!(
+        !live.iter().any(|l| l.contains("secrets[")
+            || l.contains("secrets:")
+            || l.contains("secrets)")
+            || l.contains("toJSON(secrets")),
+        "secrets are named one by one"
+    );
+    assert!(
+        !live.iter().any(|l| l.contains("inherit")),
+        "no secrets: inherit"
+    );
     let jobs = wf["jobs"].as_mapping().unwrap();
     assert_eq!(
         jobs.keys().map(str_of).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["artifacts".to_string(), "image-plan".to_string()])
+        BTreeSet::from([
+            "artifacts".to_string(),
+            "image-plan".to_string(),
+            "oss-hub-images".to_string()
+        ])
     );
     for (name, job) in jobs {
-        let runs_on: Vec<String> =
-            job["runs-on"].as_sequence().unwrap().iter().map(str_of).collect();
-        assert_eq!(
-            runs_on,
-            ["self-hosted", "linux", "x64"],
-            "{} uses the default runner class",
-            str_of(name)
-        );
-        assert!(job["timeout-minutes"].as_u64().unwrap() <= 10);
+        let name = str_of(name);
+        let job_text = serde_yaml::to_string(job).unwrap();
+        if name != "oss-hub-images" {
+            assert!(
+                secrets_in(&job_text).is_empty(),
+                "{name} references a secret"
+            );
+            let runs_on: Vec<String> =
+                job["runs-on"].as_sequence().unwrap().iter().map(str_of).collect();
+            assert_eq!(
+                runs_on,
+                ["self-hosted", "linux", "x64"],
+                "{name} uses the default runner class"
+            );
+            assert!(job["timeout-minutes"].as_u64().unwrap() <= 10);
+            assert!(job.get("permissions").is_none());
+        }
     }
+    // THE IMAGE JOB (spec: Release Pipeline & Documentation, amended
+    // 2026-11-23): release-tag pushes only, never a branch, pull request or an
+    // untagged manual run; a bounded timeout; both architectures, the arm64
+    // leg on `eph-linux-arm64` and off until the repository variable says the
+    // m3 guest is verified.
+    let img = &jobs["oss-hub-images"];
+    assert!(
+        img.get("permissions").is_none(),
+        "the job inherits contents: read"
+    );
+    assert_eq!(
+        secrets_in(&serde_yaml::to_string(img).unwrap()),
+        allowed_secrets,
+        "the allow-listed secrets all live in the image job"
+    );
+    let cond: String = str_of(&img["if"]);
+    assert!(
+        cond.contains("github.event_name == 'push'")
+            && cond.contains("startsWith(github.ref, 'refs/tags/v')"),
+        "image job runs on release-tag pushes only: {cond}"
+    );
+    assert!(
+        !cond.contains("workflow_dispatch") && !cond.contains("||"),
+        "{cond}"
+    );
+    let timeout = img["timeout-minutes"].as_u64().unwrap();
+    assert!((30..=360).contains(&timeout), "timeout {timeout}");
+    assert_eq!(
+        str_of(&wf["concurrency"]["cancel-in-progress"]),
+        "false",
+        "a tag run is never cancelled by another"
+    );
+    assert!(str_of(&wf["concurrency"]["group"]).contains("cloud-launcher-release"));
+    let runs_on = str_of(&img["runs-on"]);
+    assert!(
+        runs_on.contains("matrix.system == 'aarch64-linux'"),
+        "{runs_on}"
+    );
+    assert!(runs_on.contains("'eph-linux-arm64'"), "{runs_on}");
+    assert!(
+        runs_on.contains("[\"self-hosted\",\"linux\",\"x64\"]"),
+        "{runs_on}"
+    );
+    let matrix_systems = str_of(&img["strategy"]["matrix"]["system"]);
+    assert!(matrix_systems.contains("x86_64-linux"));
+    assert!(
+        matrix_systems.contains("vars.OSS_HUB_IMAGE_ARM64 == 'true'")
+            && matrix_systems.contains("aarch64-linux"),
+        "the arm64 leg is gated by OSS_HUB_IMAGE_ARM64 (default off): {matrix_systems}"
+    );
+    let img_steps = img["steps"].as_sequence().unwrap();
+    let step_with = |uses: &str| {
+        img_steps
+            .iter()
+            .find(|s| s.get("uses").map(str_of).is_some_and(|u| u.starts_with(uses)))
+            .unwrap_or_else(|| panic!("image job has no {uses} step"))
+    };
+    // Read-only checkout token, minted from the two app secrets.
+    let mint = step_with("actions/create-github-app-token@");
+    assert_eq!(str_of(&mint["with"]["permission-contents"]), "read");
+    assert_eq!(
+        mint["with"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter(|k| str_of(k).starts_with("permission-"))
+            .count(),
+        1,
+        "the minted token has the contents permission only"
+    );
+    let checkout = step_with("actions/checkout@");
+    assert!(str_of(&checkout["with"]["token"]).contains("steps."));
+    assert_eq!(str_of(&checkout["with"]["persist-credentials"]), "false");
+    // The pull token goes to setup-nix; the push token only to the build step.
+    let setup = step_with("metacraft-labs/devops-modules/.github/setup-nix@");
+    assert_eq!(
+        str_of(&setup["with"]["attic-token"]),
+        "${{ secrets.ATTIC_PULL_TOKEN }}"
+    );
+    let build = img_steps
+        .iter()
+        .find(|s| s.get("run").map(str_of).is_some_and(|r| r.contains("nix-pkg-build.sh build")))
+        .expect("a step builds through scripts/nix-pkg-build.sh");
+    assert_eq!(
+        str_of(&build["env"]["ATTIC_TOKEN"]),
+        "${{ secrets.ATTIC_TOKEN }}",
+        "the cache push uses the push token"
+    );
+    assert_eq!(
+        img_steps
+            .iter()
+            .filter(|s| s.get("env").is_some_and(|e| e.get("ATTIC_TOKEN").is_some()))
+            .count(),
+        1,
+        "only the build step holds the push token"
+    );
+    assert_eq!(str_of(&img["env"]["AH_BUILD_CHANNEL"]), "release");
+    let build_run = str_of(&build["run"]);
+    assert!(
+        build_run.contains("ah-oss-hub-images-channel-release")
+            && build_run.contains("matrix.system"),
+        "the build is the release-channel image collection of the leg's system: {build_run}"
+    );
+    assert!(!build_run.contains("--no-push"));
+    // The checksums (not the images) are uploaded as a workflow artifact.
+    let upload = step_with("actions/upload-artifact@");
+    assert!(str_of(&upload["with"]["path"]).contains("SHA256SUMS"));
+    assert!(str_of(&upload["with"]["name"]).contains("matrix.system"));
+    assert!(!str_of(&upload["with"]["path"]).contains("qcow2"));
     // The plan loop covers each launcher image exactly once: the legs are the
     // `provider:arch` words of the single plan step.
     let steps = jobs["image-plan"]["steps"].as_sequence().unwrap();
@@ -3812,6 +3995,12 @@ fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
     targets
 }
 
+/// The one Google Cloud launch link (2026-11-23: Deployment Manager is
+/// replaced by Terraform opened in Cloud Shell). The repository is not owned
+/// by Google, so Cloud Shell opens it WITHOUT the user's credentials.
+#[cfg(unix)]
+const GCP_CLOUD_SHELL_LINK: &str = "https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp&cloudshell_tutorial=tutorial.md";
+
 /// The browser-button URLs of the docs name only artifacts the release builds,
 /// and each follows the console format the provider documents (retrieved
 /// 2026-11-21; none of them was followed, see the milestone's Verification):
@@ -3849,7 +4038,7 @@ fn check_button_urls(doc_rel: &str) {
     );
     for expected in [
         "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub",
-        "https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp",
+        GCP_CLOUD_SHELL_LINK,
         "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json",
         "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip",
     ] {
@@ -3863,6 +4052,14 @@ fn check_button_urls(doc_rel: &str) {
         "{doc_rel}: the pre-2025 quick-create fragment is not the documented one"
     );
     assert!(repo_root().join("packaging/cloud-launchers/terraform/gcp").is_dir());
+    // The Cloud Shell link's parameters and target are exactly these (the
+    // Google doc names `cloudshell_workspace`; `cloudshell_working_dir` is
+    // documented as deprecated, so it must not appear).
+    assert!(!original.contains("cloudshell_working_dir"), "{doc_rel}");
+    assert!(
+        !original.contains("deployment-manager deployments"),
+        "{doc_rel}"
+    );
     // The links that cannot work before the first release say so.
     assert!(
         text.contains("provisional"),
@@ -3883,7 +4080,7 @@ fn check_docs(manifest: &serde_json::Value) {
                 .unwrap()
                 .iter()
                 .map(|f| f.as_str().unwrap())
-                .filter(|f| !f.starts_with("terraform/"))
+                .filter(|f| *f != format!("terraform/{provider}"))
                 .collect();
             assert!(
                 launchers.iter().any(|l| targets.contains(*l)),
@@ -4437,7 +4634,6 @@ fn check_image_ids_apply() {
     for rel in [
         "aws/cloudformation.yaml",
         "terraform/aws/variables.tf",
-        "gcp/deployment.yaml",
         "terraform/gcp/variables.tf",
         "azure/main.bicep",
         "azure/azuredeploy.json",

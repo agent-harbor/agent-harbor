@@ -129,7 +129,7 @@ PIDS+=("$!")
 
 # Wait for the REST port.
 for _ in $(seq 1 60); do
-  if curl -sf "http://127.0.0.1:$REST_PORT/api/v1/health" >/dev/null 2>&1 ||
+  if curl -sf "http://127.0.0.1:$REST_PORT/api/v1/healthz" >/dev/null 2>&1 ||
     curl -sf "http://127.0.0.1:$REST_PORT/" >/dev/null 2>&1; then
     break
   fi

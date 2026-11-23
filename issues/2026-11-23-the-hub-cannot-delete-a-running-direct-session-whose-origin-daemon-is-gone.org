@@ -6,7 +6,7 @@
   :recorded: 2026-11-23
   :observed_in: the developer's hub (=--server= catalog name of m3's configuration), 2026-11-23 12:57 to 13:10 UTC, from m3 with =ah= 0.6.17 (=~/.nix-profile/bin/ah=); the hub's own version and logs were not read
   :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=delete_session=, =delete_held_session=), =crates/ah-rest-server/src/executor.rs= (=cancel_task=), the session read path that answers =GET /api/v1/sessions/{id}=
-  :related: [[file:2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org]] (the cleanup that found it); [[file:2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org]] (another =500= from the same handler, in tests)
+  :related: =issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org= (the cleanup that found it; resolved and deleted, =git log --diff-filter=D -- <that path>= finds it); [[file:2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org]] (another =500= from the same handler, in tests)
   :END:
 
 * Observed

@@ -2264,6 +2264,12 @@ test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade:
     AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-pacman-ai-tools-post-takeover-rollback-upgrade \
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
 
+# Validate that the native-package upgrade harnesses and the package install
+# checks install agent-harbor with its two components, not the retired
+# CLI-only package, and that their expanded nFPM configs build (BPP-M2p).
+test-native-linux-package-upgrade-harnesses:
+    @python3 "{{root-dir}}/tests/native_linux_package_upgrade_harness_test.py"
+
 # Run the Linux-only Docker package-upgrade matrix over native package proofs.
 test-native-linux-package-upgrade-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh
@@ -3306,6 +3312,12 @@ test-fs-snapshots-unit:
 # never widens an exact destroy into a recursive operation.
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
+
+# Verify that the native-tree cleanup reuses an empty, childless ZFS test tree
+# instead of failing on a destroy another mount namespace keeps busy, and still
+# destroys a tree holding data, a snapshot or an extra dataset.
+test-zfs-cleanup-empty-tree:
+    scripts/tests/test-zfs-cleanup-empty-tree.sh
 
 # Verify that umount-fuse.sh stops only the FUSE host serving the mount point it
 # was given, never every agentharborfs-fuse-host on the machine (Linux only).
@@ -4864,6 +4876,11 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that the MSI's msiProjectCreated hook adds the CLI directory to the
+# user Path and keeps the WinFsp check (IS-M11, WQ8). Needs node (dev shell).
+test-msi-user-path-hook:
+    @python3 "{{root-dir}}/tests/msi_user_path_hook_test.py"
+
 # Validate that collecting the Electron Linux packages takes exactly each
 # architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
 # carries no architecture), and that the release verify job requires them.
@@ -5067,6 +5084,14 @@ test-nfpm-package-relations:
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
+# Install agent-harbor without recommended packages in debian:12 and
+# fedora:41 and check that ah works without the desktop stack and names what
+# browser automation is missing: sway, then a deleted Electron library
+# (BPP-M2p). Opt-in: needs docker, network, a built ah and an Electron runtime;
+# see the test's header (AH_HEADLESS_AH_BIN, AH_HEADLESS_ELECTRON_DIR).
+test-native-linux-package-headless:
+    @AH_NATIVE_LINUX_HEADLESS_TEST=1 python3 "{{root-dir}}/tests/native-linux-package-headless/headless_test.py" -v
+
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
 # before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
@@ -5262,10 +5287,28 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# The macOS app's claude-code-acp runs from the bundle with Electron as
+# Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
+# wiring and the release check script, against fixtures; runs anywhere.
+test-macos-claude-code-acp-contract:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py"
+
+# The same, plus: build this host's ai-coding-agents, stage it and run the real
+# adapter through the launcher, with the host's Node.js standing in for Electron.
+test-macos-claude-code-acp-staging:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py" --stage-host
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
+
+# The fleet-pin signing workflow (specs/Packaging.md PKG-AREQ9, BPP-M4 (a)):
+# its trigger, secrets and step order, the step helpers' decisions and the
+# fleet store script (stub rclone). Runs anywhere; the signing itself needs
+# a dispatched run on a macOS runner.
+test-macos-fleet-signing-contract:
+    @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
 
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix
@@ -8918,7 +8961,11 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
+# claude-code-acp is a launcher that runs the adapter's JS with the app's
+# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
+# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+#
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8949,13 +8996,13 @@ build-ai-agents-darwin:
     TARGET_DIR="target/$TRIPLE/release"; \
     ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp-runtime/claude; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" "$TARGET_DIR/claude-code-acp-runtime/claude" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains

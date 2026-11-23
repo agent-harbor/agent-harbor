@@ -12,7 +12,6 @@
 # The script detects which package is being tested based on the package name
 # and runs appropriate tests:
 #   - agent-harbor-fs:  Tests agentharborfs-fuse --version and --help
-#   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
 #   - agent-harbor-ai-tools: Tests codex, codex-acp, claude-code-acp (M20)
 #   - agent-harbor:     Tests all components (combined package)
 #   - agent-harbor-gui: Tests GUI package (Electron, separate verification script)
@@ -20,7 +19,6 @@
 # Usage:
 #   ./scripts/verify-arch-install.sh <path-to-pkg>
 #   ./scripts/verify-arch-install.sh --test-fs <path-to-agent-harbor-fs.pkg.tar.zst>
-#   ./scripts/verify-arch-install.sh --test-cli <path-to-agent-harbor-cli.pkg.tar.zst>
 #   ./scripts/verify-arch-install.sh --test-ai-tools <path-to-agent-harbor-ai-tools.pkg.tar.zst>
 #   ./scripts/verify-arch-install.sh --test-combined <path-to-agent-harbor.pkg.tar.zst>
 #   ./scripts/verify-arch-install.sh --test-all <directory-with-pkgs>
@@ -38,11 +36,13 @@
 #   - e2e_webui_smoke_test: Verify ah webui serves content (CLI/full only)
 #   - e2e_arch_uninstall_clean: Verify pacman -R leaves no orphaned files
 #   - test_fs_package: Test agent-harbor-fs installation and verification
-#   - test_cli_package: Test agent-harbor-cli installation and verification
 #   - test_ai_tools_package: Test agent-harbor-ai-tools installation (M20)
 #   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
+
+# shellcheck source=lib/verify-install-components.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/verify-install-components.sh"
 
 # Default distro for testing (Arch Linux)
 DEFAULT_DISTRO="archlinux:latest"
@@ -74,7 +74,6 @@ Usage: $0 [OPTIONS] <path-to-pkg-or-directory>
 
 Options:
   --test-fs        Test agent-harbor-fs package specifically
-  --test-cli       Test agent-harbor-cli package specifically
   --test-ai-tools  Test agent-harbor-ai-tools package specifically (M20)
   --test-combined  Test agent-harbor (combined) package specifically
   --test-all       Test all package variants in a directory
@@ -98,8 +97,6 @@ detect_package_type() {
     echo "ai-tools"
   elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
     echo "fs"
-  elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
-    echo "cli"
   else
     echo "full"
   fi
@@ -190,148 +187,6 @@ test_fs_package() {
     '
 
   success "agent-harbor-fs package verification complete."
-}
-
-# Test agent-harbor-cli package
-# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
-# M20: AI tools are now in the separate agent-harbor-ai-tools package
-test_cli_package() {
-  local pkg_path="$1"
-  local pkg_abs
-  pkg_abs="$(cd "$(dirname "${pkg_path}")" && pwd)/$(basename "${pkg_path}")"
-
-  info "Testing agent-harbor-cli package: ${pkg_path}"
-
-  docker run --rm \
-    -v "${pkg_abs}:/pkg/agent-harbor-cli.pkg.tar.zst:ro" \
-    "${DISTRO}" \
-    bash -c '
-      set -euo pipefail
-
-      echo "[1/7] Updating package database and installing fuse3..."
-      pacman -Sy --noconfirm fuse3 curl >/dev/null 2>&1
-      echo "      Dependencies installed."
-      echo ""
-
-      echo "[2/7] Installing agent-harbor-cli.pkg.tar.zst..."
-      pacman -U --noconfirm /pkg/agent-harbor-cli.pkg.tar.zst
-      echo "      Package installed successfully."
-      echo ""
-
-      echo "[3/7] Testing ah --version..."
-      if ! command -v ah >/dev/null 2>&1; then
-        echo "ERROR: ah not found in PATH" >&2
-        exit 1
-      fi
-      VERSION_OUTPUT=$(ah --version)
-      echo "      ${VERSION_OUTPUT}"
-      if [[ -z "${VERSION_OUTPUT}" ]]; then
-        echo "ERROR: ah --version returned empty output" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah --version works."
-      echo ""
-
-      echo "[4/7] Testing ah-fs-snapshots-daemon --help..."
-      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
-        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
-        if [[ -z "${HELP_OUTPUT}" ]]; then
-          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
-        else
-          echo "      PASSED: ah-fs-snapshots-daemon --help works."
-        fi
-      else
-        echo "      SKIPPED: ah-fs-snapshots-daemon not found (may be in separate package)"
-      fi
-      echo ""
-
-      echo "[5/7] Testing ah webui smoke test..."
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-      sleep 3
-
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
-      fi
-
-      # Use timeout to prevent curl from hanging
-      # The WebUI MUST be served from the compile-time embedded CSR bundle. A
-      # binary built without it serves the 'WebUI not available' fallback (HTTP
-      # 404); that is a packaging failure, not an acceptable "responds anyway"
-      # state. Fetch the SPA root and assert the real client shell.
-      ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-      ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
-
-      # Force kill with SIGKILL after SIGTERM to ensure cleanup
-      kill ${WEBUI_PID} 2>/dev/null || true
-      sleep 1
-      kill -9 ${WEBUI_PID} 2>/dev/null || true
-      wait ${WEBUI_PID} 2>/dev/null || true
-
-      if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
-        echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
-        exit 1
-      elif [[ "${ROOT_CODE}" != "200" ]]; then
-        echo "ERROR: ah webui GET / returned HTTP ${ROOT_CODE} (expected 200)" >&2
-        exit 1
-      elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
-        echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
-      else
-        echo "ERROR: ah webui GET / missing SPA markers (#app / module script) - embed incomplete" >&2
-        exit 1
-      fi
-      echo ""
-
-      # M20: Verify CLI package does NOT contain AI tools (they are in agent-harbor-ai-tools)
-      echo "[6/7] Verifying CLI package does NOT contain AI agents..."
-      AI_AGENTS_FOUND=""
-      for tool in codex codex-acp claude-code-acp; do
-        if command -v "${tool}" >/dev/null 2>&1; then
-          AI_AGENTS_FOUND="${AI_AGENTS_FOUND} ${tool}"
-        fi
-      done
-
-      if [[ -n "${AI_AGENTS_FOUND}" ]]; then
-        echo "ERROR: CLI package should NOT contain AI agents (found:${AI_AGENTS_FOUND})" >&2
-        echo "       AI tools should be in the separate agent-harbor-ai-tools package" >&2
-        exit 1
-      fi
-      echo "      PASSED: CLI package does not contain AI agents (codex, codex-acp, claude-code-acp)."
-      echo ""
-
-      echo "[7/7] Testing clean uninstall..."
-      PKG_NAME="agent-harbor-cli"
-      pacman -Ql "${PKG_NAME}" 2>/dev/null | awk "{print \$2}" > /tmp/installed-files.txt || true
-      pacman -R --noconfirm "${PKG_NAME}" >/dev/null 2>&1
-      # Clear bash path cache after uninstall
-      hash -r
-
-      if command -v ah >/dev/null 2>&1; then
-        echo "ERROR: ah command still exists after uninstall" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah binary removed."
-
-      ORPHANS=""
-      while IFS= read -r file; do
-        if [[ -f "${file}" ]]; then
-          ORPHANS="${ORPHANS}${file}\n"
-        fi
-      done < /tmp/installed-files.txt
-
-      if [[ -n "${ORPHANS}" ]]; then
-        echo "ERROR: Orphaned files found after uninstall:" >&2
-        echo -e "${ORPHANS}" >&2
-        exit 1
-      fi
-      echo "      PASSED: No orphaned files after uninstall."
-      echo ""
-
-      echo "=== agent-harbor-cli verification PASSED ==="
-    '
-
-  success "agent-harbor-cli package verification complete."
 }
 
 # Test agent-harbor-ai-tools package (M20)
@@ -453,11 +308,18 @@ test_combined_package() {
   local pkg_path="$1"
   local pkg_abs
   pkg_abs="$(cd "$(dirname "${pkg_path}")" && pwd)/$(basename "${pkg_path}")"
+  # agent-harbor depends on agent-harbor-fs and agent-harbor-ai-tools of
+  # its own version (BPP-M2p): install the three files together.
+  local component_mounts_text
+  component_mounts_text=$(agent_harbor_component_mounts "${pkg_abs}") || return 1
+  local -a component_mounts
+  mapfile -t component_mounts <<<"${component_mounts_text}"
 
   info "Testing agent-harbor (combined) package: ${pkg_path}"
 
   docker run --rm \
     -v "${pkg_abs}:/pkg/agent-harbor.pkg.tar.zst:ro" \
+    "${component_mounts[@]}" \
     "${DISTRO}" \
     bash -c '
       set -euo pipefail
@@ -468,7 +330,8 @@ test_combined_package() {
       echo ""
 
       echo "[2/11] Installing agent-harbor.pkg.tar.zst..."
-      pacman -U --noconfirm /pkg/agent-harbor.pkg.tar.zst
+      components=$(ls /pkg/components/* 2>/dev/null || true)
+      pacman -U --noconfirm $components /pkg/agent-harbor.pkg.tar.zst
       echo "      Package installed successfully."
       echo ""
 
@@ -683,11 +546,10 @@ test_all_packages() {
   info "Testing all package variants in: ${dir}"
 
   # Look for each package type (M20: added ai-tools)
-  for pkg_type in fs cli ai-tools full; do
+  for pkg_type in fs ai-tools full; do
     local pattern
     case "${pkg_type}" in
     fs) pattern="agent-harbor-fs*.pkg.tar.zst" ;;
-    cli) pattern="agent-harbor-cli*.pkg.tar.zst" ;;
     ai-tools) pattern="agent-harbor-ai-tools*.pkg.tar.zst" ;;
     full) pattern="agent-harbor-[0-9]*.pkg.tar.zst" ;;
     esac
@@ -710,7 +572,6 @@ test_all_packages() {
 
       case "${pkg_type}" in
       fs) test_fs_package "${pkg_file}" || failed_packages=$((failed_packages + 1)) ;;
-      cli) test_cli_package "${pkg_file}" || failed_packages=$((failed_packages + 1)) ;;
       ai-tools) test_ai_tools_package "${pkg_file}" || failed_packages=$((failed_packages + 1)) ;;
       full) test_combined_package "${pkg_file}" || failed_packages=$((failed_packages + 1)) ;;
       esac
@@ -745,10 +606,6 @@ main() {
     case "$1" in
     --test-fs)
       test_mode="fs"
-      shift
-      ;;
-    --test-cli)
-      test_mode="cli"
       shift
       ;;
     --test-ai-tools)
@@ -801,12 +658,6 @@ main() {
       exit 1
     fi
     test_fs_package "${target_path}"
-  elif [[ "${test_mode}" == "cli" ]]; then
-    if [[ ! -f "${target_path}" ]]; then
-      error "File not found: ${target_path}"
-      exit 1
-    fi
-    test_cli_package "${target_path}"
   elif [[ "${test_mode}" == "ai-tools" ]]; then
     if [[ ! -f "${target_path}" ]]; then
       error "File not found: ${target_path}"
@@ -834,7 +685,6 @@ main() {
     # Route to specific test functions for clearer output
     case "${package_type}" in
     fs) test_fs_package "${target_path}" ;;
-    cli) test_cli_package "${target_path}" ;;
     ai-tools) test_ai_tools_package "${target_path}" ;;
     gui)
       warn "GUI package testing should use scripts/verify-electron-linux.sh"
