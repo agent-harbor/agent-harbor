@@ -2940,6 +2940,34 @@ const CLI_COMMANDS: &[(&str, bool, &str, &[&str])] = &[
         "hcloud volume delete",
         &[],
     ),
+    // The AWS route (decision 2026-11-23): coldsnap uploads the raw disk through
+    // the EBS direct APIs (coldsnap 0.10.0 `upload --help`), then register-image
+    // makes the AMI (aws-cli 2.34.24 `ec2 register-image help`): UEFI, HVM, ENA
+    // and IMDSv2 are the flags the Nitro appliance needs. `s3 cp` and
+    // `import-image` are the x86_64-only fallback.
+    (
+        "release/publish-images.sh",
+        false,
+        "coldsnap upload",
+        &["wait", "description"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ec2 register-image",
+        &[
+            "name",
+            "architecture",
+            "boot-mode",
+            "virtualization-type",
+            "ena-support",
+            "imds-support",
+            "root-device-name",
+            "block-device-mappings",
+            "query",
+            "output",
+        ],
+    ),
     ("release/publish-images.sh", false, "aws s3 cp", &[]),
     (
         "release/publish-images.sh",
@@ -3083,8 +3111,13 @@ fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
     let publish = read("release/publish-images.sh");
     assert!(publish.contains("gcp_arch=X86_64") && publish.contains("gcp_arch=ARM64"));
     assert!(publish.contains("hc_arch=x86") && publish.contains("hc_arch=arm\n"));
-    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK.
+    // AWS imports the raw disk (nix/image-formats.nix), not a VMDK; the
+    // import-image fallback is guarded to x86_64 in the script itself.
     assert!(publish.contains("Format=raw,UserBucket={S3Bucket="));
+    assert!(
+        publish.contains("if [ \"$arch\" = x86_64 ]"),
+        "import-image sits behind an x86_64 guard"
+    );
     assert!(
         !publish.contains("vmdk"),
         "the AWS plan imports raw, not vmdk"
@@ -3646,7 +3679,60 @@ fn check_publish_plans() {
             "{provider}/{arch} plan names a vmdk: {out}"
         );
         if provider == "aws" {
-            assert!(out.contains("Format=raw,"), "{out}");
+            // EBS direct route first, then register-image with the row's
+            // architecture, UEFI, HVM, ENA and IMDSv2, then the SSM step.
+            let lines: Vec<&str> = out.lines().collect();
+            let at = |needle: &str| {
+                lines
+                    .iter()
+                    .position(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("{provider}/{arch}: no `{needle}` in {out}"))
+            };
+            let upload = at("coldsnap upload --wait");
+            let register = at("aws ec2 register-image");
+            let ssm = at("aws ssm put-parameter");
+            assert!(upload < register && register < ssm, "{out}");
+            assert!(
+                lines[upload].contains(&format!("ah-oss-hub-{arch}.raw")),
+                "{out}"
+            );
+            assert!(lines[upload].starts_with("SNAPSHOT_ID=$(coldsnap"), "{out}");
+            let reg = lines[register];
+            for want in [
+                format!("--architecture {arch}"),
+                "--boot-mode uefi".to_string(),
+                "--virtualization-type hvm".to_string(),
+                "--ena-support".to_string(),
+                "--imds-support v2.0".to_string(),
+                // Quoted: unquoted, bash brace-expands `{a,b}` and splits it.
+                "--block-device-mappings \"DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAPSHOT_ID,"
+                    .to_string(),
+            ] {
+                assert!(reg.contains(&want), "{provider}/{arch}: {want}: {reg}");
+            }
+            assert!(
+                lines[ssm].contains(&format!("/agent-harbor/oss-hub/ami/{arch}/latest")),
+                "{out}"
+            );
+            if arch == "x86_64" {
+                // The fallback is labelled, comes after the primary route and
+                // before the SSM step.
+                let fb = at("aws ec2 import-image");
+                assert!(register < fb && fb < ssm, "{out}");
+                assert!(
+                    out.contains("--disk-containers \"Format=raw,UserBucket={S3Bucket="),
+                    "{out}"
+                );
+                assert!(
+                    out.contains("x86_64 FALLBACK, may be refused")
+                        && out.contains("Amazon documents no NixOS and no ARM64 support"),
+                    "{out}"
+                );
+            } else {
+                // import-image is never offered for arm64.
+                assert!(!out.contains("import-image"), "{out}");
+                assert!(!out.contains("aws s3 cp"), "{out}");
+            }
         }
         if let Some(n) = needle {
             let n = if provider == "hetzner" {
