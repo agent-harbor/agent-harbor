@@ -384,9 +384,12 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
       expect(found).toBeTruthy();
       return found!;
     });
-    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
-    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
-    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+    // The byte counters on the pipes (inlay hints): 1,240 bytes out of cat,
+    // 186 out of grep; the tooltip leads with the exact count.
+    const pipeTitle = (i: number) =>
+      pipeline.querySelector(`[data-pipe-bytes="${i}"]`)?.getAttribute('title') ?? '';
+    expect(pipeTitle(0)).toMatch(/^1,240 bytes\b/);
+    expect(pipeTitle(1)).toMatch(/^186 bytes\b/);
   });
 });
 
