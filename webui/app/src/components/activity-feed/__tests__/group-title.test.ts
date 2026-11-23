@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The Compact group title ladder (feed-styles.md FST-B-48): the candidates
+ * The Compact group title ladder (activity-feed-gui.md FST-B-48): the candidates
  * of a run, most detailed first, the counts last.
  */
 

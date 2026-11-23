@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The chat prototype's Compact GUI style (feed-styles.md FST-B-18,
+ * The chat prototype's Compact GUI style (activity-feed-gui.md FST-B-18,
  * FST-B-39): every run of work calls by one author between two prose rows
  * is one collapsed group row — a run of several kinds, a run of one kind
  * and a run of a single call alike.

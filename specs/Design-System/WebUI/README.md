@@ -23,7 +23,7 @@ changed since the last round. It answers in 200–300 words with a 1–10 rating
 | [left-sidebar.md](left-sidebar.md)           | (b) the tree sidebar: conversations, Active Branches, History, card-grid reflow           |
 | [right-sidebar.md](right-sidebar.md)         | (c) the changes sidebar: five tabs, filters, AREQ cards, diff viewer, range comments      |
 | [activity-feed.md](activity-feed.md)         | (d) the central feed: authors, model marks, row kinds, tool runs, diffs, verbosity        |
-| [feed-styles.md](feed-styles.md)             | the three alternative feed styles (design-first proposals for the operator)               |
+| [activity-feed-gui.md](activity-feed-gui.md) | the activity feed (GUI): its rows, GUI styles, titles, times, avatars, cards              |
 | [instruction-card.md](instruction-card.md)   | (e) the instruction card: view switch, indicator group and popups, composer               |
 | [center-views.md](center-views.md)           | the TUI view and the LLM view (LLM traffic) in the central column                         |
 | [status-bar.md](status-bar.md)               | (f) the single-row status bar and the inbox                                               |
@@ -82,7 +82,7 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `popups`                 | every popup, menu, popover, modal and the lightbox: one elevation, border, radius, padding, type   |
 | `sidebars`               | left and right sidebars: tab/header heights, filter boxes aligned, row rhythm, maximized/card grid |
 | `feed`                   | the central feed on the three reference recordings, every row kind and verbosity                   |
-| `feed-styles`            | the three alternative feed styles on the same recordings                                           |
+| `activity-feed-gui`      | the activity feed in each GUI style on the same recordings                                         |
 | `instruction-card`       | the card in GUI/TUI/LLM, indicator popups, composer states                                         |
 | `center-views`           | TUI and LLM views                                                                                  |
 | `feedback`               | feedback rows, forms, the Questions page, the lightbox                                             |

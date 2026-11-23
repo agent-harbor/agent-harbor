@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The shared OutputInspectionModal (Agent-Activity-TUI-PRD "Output
- * Inspection Modal"; feed-styles.md FST-B-29): it follows its `isOpen` prop
+ * Inspection Modal"; activity-feed-gui.md FST-B-29): it follows its `isOpen` prop
  * (it used to read it once, so RanCard's Inspect never opened it), and its
  * `bytes` mode shows binary as a hex viewer with an ASCII column. The shared
  * package's own vitest renders to strings (SSR), so this DOM test lives here.

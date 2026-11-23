@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The feed style's GUI styles (activity-feed-gui.md §R4.5, FST-B-18/19, FST-B-25)
+ * The activity feed's GUI styles (activity-feed-gui.md §3.4, FST-B-18/19, FST-B-25)
  * over the items `toFeedItems` built at Default:
  *
  *  - `compact`: consecutive work entries of one author between two prose
