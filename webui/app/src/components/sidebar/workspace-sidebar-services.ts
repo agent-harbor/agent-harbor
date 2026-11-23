@@ -91,7 +91,7 @@ export interface WorkspaceSidebarServices {
    * is taken at `normal`.
    */
   inboxPriority?: (sessionId: string) => SessionPriority | undefined;
-  /** The clock that paces the Active branches' re-sorting; default `Date.now`. */
+  /** The clock that paces the Active branches' re-sorting and dates the History rows; default `Date.now`. */
   now?: () => number;
   /** The tree's reads a fixture serves because the server lacks their route. */
   mocked?: () => string[];

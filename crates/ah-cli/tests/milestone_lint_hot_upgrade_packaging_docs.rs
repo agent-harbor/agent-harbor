@@ -191,6 +191,21 @@ fn known_platform_and_interpose_payloads_map_to_documented_components() {
         "electron-app/electron-builder.yml",
         "Bundled AI tools",
     );
+    // ST1 (A): `oq` in every form the packages ship it.
+    for (component, source) in [
+        ("oq", "nix/packages.nix"),
+        ("oq-portable", "scripts/build-lightweight-packages.sh"),
+        ("oq.exe", "electron-app/electron-builder.yml"),
+        ("oq", "packaging/nfpm/agent-harbor.yaml"),
+    ] {
+        assert_known_component(component, source, "`oq`");
+    }
+    // ST3 (A): the polkit action policy of the nFPM packages.
+    assert_known_component(
+        "org.agentharbor.approval.policy",
+        "packaging/nfpm/agent-harbor.yaml",
+        "polkit action policy (`org.agentharbor.approval.policy`)",
+    );
     for (component, source) in [
         ("ah-background", "electron-app/electron-builder.yml"),
         ("ah-background.exe", "electron-app/electron-builder.yml"),
@@ -208,6 +223,8 @@ fn test_only_harness_and_config_builder_payloads_are_explicitly_out_of_scope() {
         "ah-m16-redteam-check",
         "formats.toml",
         "writeShellScript",
+        // ST2 (B): a host maintenance tool, in no end-user package.
+        "ah-cargo-target-prune",
     ] {
         assert!(
             matches!(
@@ -817,6 +834,12 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "writeshellscript" => {
             "Nix shell-script builder helper; the script it writes is a unit's generated start wrapper (service metadata), and the program that wrapper runs is inventoried on its own"
         }
+        // A development and CI host maintenance tool (#692), exported only
+        // by the Nix flake for a host timer and in no end-user package
+        // (operator decision ST2 (B), Zahary Karadjov, 2026-11-23).
+        "ah-cargo-target-prune" | "cargo-target-prune" => {
+            "development and CI host maintenance tool (#692, specs/Cargo-Target-Lifetime.md); exported by the Nix flake for a host timer and never bundled into an nFPM/Homebrew/Electron/Windows/Portable runtime payload"
+        }
         "cacert" => {
             "third-party certificate authority bundle is data-only container support, not an Agent Harbor process or hook"
         }
@@ -851,6 +874,19 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         "ah-mcp-connector" | "ah-mcp-connector-musl" => ComponentRequirement {
             canonical: "`ah-mcp-connector`",
             aliases: &["`ah-mcp-connector`"],
+        },
+        // `oq` is pinned with the `ah` it ships beside (operator decision
+        // ST1 (A), Zahary Karadjov, 2026-11-23). `-portable` and `.exe` are
+        // stripped above, so `oq-portable` and `oq.exe` map through `oq`.
+        "oq" | "oq-musl" => ComponentRequirement {
+            canonical: "`oq`",
+            aliases: &["`oq`"],
+        },
+        // The polkit action policy the nFPM packages install (operator
+        // decision ST3 (A), Zahary Karadjov, 2026-11-23).
+        "org.agentharbor.approval.policy" => ComponentRequirement {
+            canonical: "polkit action policy (`org.agentharbor.approval.policy`)",
+            aliases: &["`org.agentharbor.approval.policy`", "polkit action policy"],
         },
         "ah-lib" | "ah-lib-docker" => ComponentRequirement {
             canonical: "`ah-lib` runtime assets",

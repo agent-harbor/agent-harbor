@@ -643,6 +643,44 @@ pub struct ExternalOpen {
     pub cwd: Option<PathBuf>,
 }
 
+/// What the open status-row popup's content is built from this frame.
+struct StatusPopupSources<'a> {
+    usage: &'a crate::view_model::context_breakdown::SessionUsage,
+    widgets: &'a mut crate::status_widgets::StatusWidgetHost,
+    versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The inbox list's rows while it is open.
+    inbox: Option<&'a [crate::live_keys::InboxListItem]>,
+}
+
+/// Draw the open status-row popup: the inbox list from the inbox source's
+/// items, every other popup from [`render_status_popup`].
+fn draw_status_popup(
+    f: &mut ratatui::Frame<'_>,
+    popup: &mut StatusPopup,
+    anchor: Option<Rect>,
+    sources: StatusPopupSources<'_>,
+    theme: &Theme,
+) {
+    match sources.inbox {
+        Some(items) => {
+            let area = f.area();
+            let content = crate::view::inbox_popup::inbox_popup_content(items, area.width, theme);
+            popup.render(f, area, anchor, &content, theme);
+        }
+        None => {
+            render_status_popup(
+                f,
+                popup,
+                anchor,
+                sources.usage,
+                sources.widgets,
+                sources.versions,
+                theme,
+            );
+        }
+    }
+}
+
 /// Overlay id of the click-to-open disambiguation popup.
 const DISAMBIG_OVERLAY_ID: &str = "__ah_click_to_open_disambig__";
 
@@ -1021,6 +1059,49 @@ impl SwitchableSession {
             PopupAction::RefreshContextBreakdown => self.activity.refresh_context_breakdown(),
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::SwitchAccount => self.open_account_switch(),
+            PopupAction::OpenInboxItem(index) => {
+                self.close_status_popup();
+                self.go_to_inbox_item(index);
+            }
+        }
+    }
+
+    /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
+    pub fn inbox_list_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Inbox)
+    }
+
+    /// Open the inbox list over either view: a click on the bell. Its rows
+    /// are the attached inbox source's items; nothing opens without a
+    /// source (the bell is not drawn then).
+    pub fn open_inbox_list(&mut self) {
+        if self.inbox.is_none() {
+            return;
+        }
+        self.status_popup = Some(StatusPopup::open_list(StatusPopupKind::Inbox));
+    }
+
+    /// Go to the inbox's `index`-th item, as Next goes to the next one: under
+    /// a navigator its own pane first, else here.
+    fn go_to_inbox_item(&mut self, index: usize) {
+        let Some(inbox) = self.inbox.as_mut() else {
+            return;
+        };
+        let target = self.navigator.as_ref().and_then(|_| inbox.item_target(index));
+        if let (Some(navigator), Some(target)) = (self.navigator.as_ref(), target) {
+            match navigator.focus(&target) {
+                crate::external_focus::FocusOutcome::Focused => {
+                    inbox.select(index);
+                    self.set_navigation_notice(None);
+                    return;
+                }
+                crate::external_focus::FocusOutcome::NotFocused { notice } => {
+                    self.set_navigation_notice(notice);
+                }
+            }
+        }
+        if let Some(inbox) = self.inbox.as_mut() {
+            inbox.show(index);
         }
     }
 
@@ -1257,9 +1338,10 @@ impl SwitchableSession {
         // The post-record viewer's and the Activity view's affordances name
         // the bare key.
         let agent = self.agent_display_name.as_deref();
-        // The live recorder's native view shows the switch too (SVSB-AREQ1:
-        // both views show the same row), by its post-leader key: there every
-        // bare key is the agent's.
+        // The live recorder's native view names the switch by its
+        // post-leader key (every bare key is the agent's there), although its
+        // status row leaves the switch out (SVSB-AREQ4; operator,
+        // 2026-11-21): the leader and the palette reach it.
         let native_key = if self.live {
             crate::live_keys::command_key_label(
                 &self.settings.keymap(),
@@ -1268,7 +1350,7 @@ impl SwitchableSession {
         } else {
             key.clone()
         };
-        self.native.switch_after_leader = self.live;
+        self.native.switch_hidden_in_row = self.live;
         self.native.switch_affordance_label = switch_label_to_activity(native_key.as_deref());
         self.native.switch_affordance_short = switch_label_to_activity_short();
         self.activity
@@ -1936,6 +2018,11 @@ impl SwitchableSession {
         // The open status-row popup (SVSB-AREQ11), its content drawn from
         // the Activity model's usage source in either view: the one view
         // model the `F2` sidebar reads too.
+        // The inbox list's rows (operator decision Q1 of 2026-11-21), read
+        // from the inbox source while the list is open.
+        let inbox_items = (self.status_popup.as_ref().map(StatusPopup::kind)
+            == Some(&StatusPopupKind::Inbox))
+        .then(|| self.inbox.as_ref().map(|inbox| inbox.items()).unwrap_or_default());
         let status_popup = &mut self.status_popup;
         // The account picker over the account popup (SVSB-AREQ7), a dialog
         // drawn above it with the zones it reports.
@@ -1980,13 +2067,16 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(
+                        draw_status_popup(
                             f,
                             popup,
                             anchor,
-                            usage,
-                            status_widgets,
-                            versions,
+                            StatusPopupSources {
+                                usage,
+                                widgets: status_widgets,
+                                versions,
+                                inbox: inbox_items.as_deref(),
+                            },
                             theme,
                         );
                         render_account_switch(
@@ -2027,13 +2117,16 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(
+                        draw_status_popup(
                             f,
                             popup,
                             anchor,
-                            usage,
-                            status_widgets,
-                            versions,
+                            StatusPopupSources {
+                                usage,
+                                widgets: status_widgets,
+                                versions,
+                                inbox: inbox_items.as_deref(),
+                            },
                             theme,
                         );
                         render_account_switch(
@@ -2562,6 +2655,10 @@ impl SwitchableSession {
                             self.step_inbox(InboxStep::Next);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        AgentSessionMouseAction::OpenInbox => {
+                            self.open_inbox_list();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         AgentSessionMouseAction::NewConversation => {
                             self.new_conversation(switch)?;
                             return Ok(SwitchMouseOutcome::Composited);
@@ -2607,6 +2704,12 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::InboxNext => {
                             self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The bell opens the inbox list (operator decision Q1
+                        // of 2026-11-21).
+                        SessionViewerMouseAction::OpenInbox => {
+                            self.open_inbox_list();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // `n New conversation` and `? All shortcuts` run
@@ -2724,7 +2827,7 @@ impl SwitchableSession {
         if self.active.is_activity() {
             self.set_active(ActiveUi::Native, switch)?;
         }
-        let _ = self.native.run_operation(KeyboardOperation::DraftNewTask);
+        let _ = self.native.run_operation(KeyboardOperation::NewConversation);
         Ok(())
     }
 
@@ -3023,8 +3126,8 @@ impl SwitchableSession {
         }
         // New conversation's post-leader key acts over either view, as its
         // widget says in both (SVSB-AREQ14).
-        if keymap.matches(KeyboardOperation::DraftNewTask, &key) {
-            return self.run_live_command(KeyboardOperation::DraftNewTask, switch);
+        if keymap.matches(KeyboardOperation::NewConversation, &key) {
+            return self.run_live_command(KeyboardOperation::NewConversation, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

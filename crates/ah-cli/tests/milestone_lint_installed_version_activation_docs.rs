@@ -4097,17 +4097,34 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
     let readme = read_repo("README.md", &log);
     let guide = read_repo("docs/Installing-And-Upgrading.md", &log);
 
+    // The README's upgrade text is the public one: re-run the installer, or
+    // upgrade through the package manager, with the public install docs for
+    // the rest (operator decision RD1 (a), Zahary Karadjov, 2026-11-23). The
+    // Home Manager flow over the product flake and the pointer to
+    // docs/Installing-And-Upgrading.md left the README under IS-M2 D8 and
+    // IS-M8 Q5, and H1 (2026-11-21) keeps the Home Manager pointer removed
+    // (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org).
+    // The installed-version model itself is checked in the guide below.
     assert_all_present(
         "README.md install/upgrade pointers",
         &readme,
         &[
-            "[Installing and Upgrading](./docs/Installing-And-Upgrading.md)",
-            "smooth-upgrade path is the normal Nix flow",
-            "nix flake update",
-            "source checkout input",
-            "home-manager switch",
-            "installed-version activation model",
+            "curl -fsSL https://install.agent-harbor.com | sh",
+            "To upgrade, run the install script again",
+            "or use your package manager",
+            "`apt upgrade`",
+            "`dnf upgrade`",
+            "`pacman -Syu`",
+            "`apk upgrade`",
+            "`brew upgrade`",
+            "[Installation](https://docs.agent-harbor.com/getting-started/installation)",
         ],
+        &log,
+    );
+    assert_all_absent(
+        "README.md after the Home Manager pointer's removal (IS-M8 Q5, H1)",
+        &readme,
+        &["home-manager switch"],
         &log,
     );
 

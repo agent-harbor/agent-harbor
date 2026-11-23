@@ -25,9 +25,11 @@ export interface QuotaEditorProps {
 }
 
 /**
- * Format bytes to human-readable string.
+ * A quota as the editor's input value: exact enough to parse back
+ * (`parseStorageValue`), up to two decimals (`1.5 GB`, `512 MB`). Not a
+ * display format: displays use `formatBytes` (webui-shared lib/pipe-bytes.ts).
  */
-function formatBytes(bytes: number): string {
+function quotaInputValue(bytes: number): string {
   if (bytes === 0) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -118,7 +120,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
     }
 
     if (data.max_storage_bytes !== undefined) {
-      setMaxStorageBytes(formatBytes(data.max_storage_bytes));
+      setMaxStorageBytes(quotaInputValue(data.max_storage_bytes));
       setUnlimitedStorage(false);
     } else {
       setMaxStorageBytes('');

@@ -1,0 +1,323 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * A pipeline in a chat row (StagePanel.tsx; feed-styles.md FST-B-21/29/32).
+ * The line itself is production's CommandLine with its own classes and the
+ * `--cmd-*` tokens (app.css): nothing here restyles it, so the same command
+ * looks the same in production and here. This file places it in the chat
+ * header (first line clear of the header's meta; breaks between segments
+ * only) and styles the stage panel. Tokens only, both themes.
+ */
+
+[data-feed-proto] {
+  --pl-running: var(--cmd-running);
+  --pl-skipped: var(--cmd-skipped);
+  --pl-op: var(--cmd-op);
+  --pl-panel-bg: color-mix(in oklab, var(--text-primary) 4%, transparent);
+  --pl-panel-edge: color-mix(in oklab, var(--text-primary) 13%, transparent);
+  --pl-hover: color-mix(in oklab, var(--text-primary) 8%, transparent);
+}
+
+:root.light [data-feed-proto] {
+  --pl-panel-bg: color-mix(in oklab, var(--text-primary) 3%, transparent);
+  --pl-panel-edge: color-mix(in oklab, var(--text-primary) 15%, transparent);
+  --pl-hover: color-mix(in oklab, var(--text-primary) 6%, transparent);
+}
+
+/* ---- The line ------------------------------------------------------------ */
+
+.pl {
+  min-width: 0;
+  color: inherit;
+}
+
+.pl > [data-testid='command-display'] {
+  align-items: flex-start;
+}
+
+/*
+ * The line breaks between segments only (FST-B-29): a segment is a stage
+ * with the `&&` / `||` / `;` before it and the pipe (and its `~1.2 KB`
+ * inlay counter) after it, so a counter never starts a line; inside a stage
+ * wider than the column, between tokens only (no break after the hyphen of
+ * `-l`), and a token wider than the column still wraps inside.
+ */
+.pl [data-pipe-segment] {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+/* The first stage shares its line with the header's meta: it never leaves `$` alone. */
+.cr-line.pl-head .pl [data-pipe-segment='0'] {
+  max-width: calc(100% - var(--pl-reserve, 0px));
+}
+
+.pl [data-testid='command-display'] [data-token-type]:not([data-token-type='whitespace']) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* A plain command in a row's header: one line, an ellipsis at the end. */
+.pl-oneline > div:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+@keyframes pl-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* The running dot of the stage panel's chip. */
+.pl-note-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pl-running);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--pl-running) 22%, transparent);
+  animation: pl-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pl-note-dot {
+    animation: none;
+  }
+}
+
+/* ---- The panel ----------------------------------------------------------- */
+
+/*
+ * In flow under the line (FST-B-21/22): a flat section of the entry, from
+ * the output's indent to the column's right edge; it takes the place of the
+ * entry's output preview while open (Chat.tsx). No elevation, no notch.
+ */
+.pl-panel {
+  /*
+   * One right edge (FST-B-13/14): the panel ends where bubbles and prose
+   * do, at the time slot's left edge — CHAT's edge variable when present,
+   * else the rail's width plus its gap.
+   */
+  margin: 2px var(--ch-text-right-inset, calc(var(--cr-rail, 76px) + var(--cr-rail-gap, 8px))) 4px
+    20px;
+  padding: 0 0 6px;
+  border-radius: 6px;
+  background: var(--pl-panel-bg);
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: auto;
+}
+
+.pl-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 4px 0 12px;
+}
+
+.pl-panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.pl-panel-kind {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pl-panel-cmd {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.pl-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.pl-close:hover {
+  color: var(--text-primary);
+  background: var(--pl-hover);
+}
+
+.pl-close:focus-visible,
+.pl-link:focus-visible {
+  outline: 2px solid var(--fd-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
+.pl-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 2px 12px 8px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.pl-fact {
+  display: inline-flex;
+  gap: 5px;
+}
+
+.pl-fact-label {
+  color: var(--text-secondary);
+}
+
+.pl-fact-value {
+  font-family: var(--font-jetbrains-mono);
+  color: var(--text-primary);
+}
+
+.pl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+}
+
+.pl-chip[data-stage-status='ok'] {
+  color: var(--status-success);
+  background: color-mix(in oklab, var(--status-success) 12%, transparent);
+}
+.pl-chip[data-stage-status='failed'] {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 12%, transparent);
+}
+.pl-chip[data-stage-status='running'] {
+  color: var(--pl-running);
+  background: color-mix(in oklab, var(--pl-running) 12%, transparent);
+}
+.pl-chip[data-stage-status='skipped'] {
+  color: var(--pl-skipped);
+}
+
+/* The stage's output: text with line numbers (CodeLines). */
+.pl-code {
+  margin: 0 1px;
+  padding: 6px 0 6px 4px;
+  border-top: 1px solid var(--pl-panel-edge);
+}
+
+.pl-more {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pl-link {
+  padding: 4px 0;
+  color: var(--fd-link, var(--brand-primary));
+  font-weight: 500;
+}
+
+.pl-link:hover {
+  text-decoration: underline;
+}
+
+.pl-empty {
+  padding: 6px 12px 0;
+  border-top: 1px solid var(--pl-panel-edge);
+  color: var(--text-secondary);
+}
+
+/* ---- In the chat row's header (Chat.tsx CommandRow) ---------------------- */
+
+/*
+ * The header grows with a wrapped line. The line takes the whole row: its
+ * right margin is pulled under the cells after it (--pl-overlap: detail,
+ * disclosure, time, avatar), and a float at its start (--pl-reserve: only
+ * what those cells show) keeps the FIRST line clear of them; continuation
+ * lines use the full width.
+ */
+.cr-line.pl-head {
+  height: auto;
+  min-height: 24px;
+  align-items: flex-start;
+}
+
+/* The row's `$` as production's prompt: 14 px mono, muted. */
+.cr-line.pl-head > .cr-verb {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 24px;
+  color: var(--text-muted);
+}
+
+/* 20 px lines; the first centred in the 24 px header. */
+.cr-line.pl-head > .pl {
+  padding-top: 2px;
+  flex: 1 1 0;
+  margin-right: calc(-1 * var(--pl-overlap, 0px));
+}
+
+.cr-line.pl-head > .cr-disclosure {
+  order: 1;
+}
+
+.cr-line.pl-head > .cr-rail {
+  order: 2;
+}
+
+.cr-line.pl-head > .cr-fill {
+  flex: 0 0 0;
+  min-width: 0;
+}
+
+.cr-line.pl-head > .pl > [data-testid='command-display'] > div:first-child::before {
+  content: '';
+  float: right;
+  width: var(--pl-reserve, 0px);
+  height: 20px;
+}
+
+/* FEED-1's one cue after the line (CommandRow `trailing`): `exit N`, `running`. */
+.pl-cue {
+  margin-left: 8px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pl-cue[data-tone='fail'] {
+  color: var(--status-error);
+}
+
+.pl-cue[data-tone='running'] {
+  color: var(--pl-running);
+}
+
+/* The overall dot of a recovered chain: amber, not green. */
+.cr-dot[data-state='recovered'] {
+  background: var(--status-warning);
+}

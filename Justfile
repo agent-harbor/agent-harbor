@@ -3313,6 +3313,12 @@ test-fs-snapshots-unit:
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
 
+# Verify that the native-tree cleanup reuses an empty, childless ZFS test tree
+# instead of failing on a destroy another mount namespace keeps busy, and still
+# destroys a tree holding data, a snapshot or an extra dataset.
+test-zfs-cleanup-empty-tree:
+    scripts/tests/test-zfs-cleanup-empty-tree.sh
+
 # Verify that umount-fuse.sh stops only the FUSE host serving the mount point it
 # was given, never every agentharborfs-fuse-host on the machine (Linux only).
 test-umount-fuse-scope:
@@ -4324,7 +4330,14 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
-# Capture Storybook screenshots for visual design review
+# Capture Storybook screenshots for visual design review. Review groups
+# (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
+# into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
+# stories are captured after their play function. Examples:
+#   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
+#   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --dry-run
+#   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
@@ -4856,6 +4869,11 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that the MSI's msiProjectCreated hook adds the CLI directory to the
+# user Path and keeps the WinFsp check (IS-M11, WQ8). Needs node (dev shell).
+test-msi-user-path-hook:
+    @python3 "{{root-dir}}/tests/msi_user_path_hook_test.py"
+
 # Validate that collecting the Electron Linux packages takes exactly each
 # architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
 # carries no architecture), and that the release verify job requires them.
@@ -5266,6 +5284,13 @@ test-windows-rust-target-std-contract:
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
+
+# The fleet-pin signing workflow (specs/Packaging.md PKG-AREQ9, BPP-M4 (a)):
+# its trigger, secrets and step order, the step helpers' decisions and the
+# fleet store script (stub rclone). Runs anywhere; the signing itself needs
+# a dispatched run on a macOS runner.
+test-macos-fleet-signing-contract:
+    @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
 
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix

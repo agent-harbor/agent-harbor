@@ -4,13 +4,15 @@
  *
  * A fake workspace switcher for the page stories (the task page, the home and
  * conversation pages): three workspaces, switching inside the story, and the
- * New Workspace template picker over the template catalog fixture.
+ * New Workspace template picker over the template catalog fixture, and the
+ * rows' issue and AREQ counts (specs/Workspace-Index.md) for `agent-harbor`.
  */
 
 import { createSignal } from 'solid-js';
 import type { Workspace } from '@agent-harbor/rest-client';
 
 import { templateCatalog } from '~/test/fixtures/org-chart';
+import { standInIndexSummary } from './workspace-index';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 export const STORY_WORKSPACES: Workspace[] = [
@@ -54,5 +56,8 @@ export function createFakeWorkspaceSwitcher(): WorkspaceSwitcherServices {
         notice: `Workspace "${request.name}" was created.`,
       }),
     },
+    // This repository's own counts (generated); the others have none, as for a
+    // workspace whose checkout the server does not host.
+    loadIndexSummary: workspace => standInIndexSummary(workspace.id),
   };
 }
