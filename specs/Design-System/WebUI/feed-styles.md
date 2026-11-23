@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -157,8 +157,8 @@ _Check:_ line says.
 ### R4.5 Coalescing across event types; the executive summary's place (operator points 4 and 6)
 
 - **FST-B-18 Cross-type groups (the Compact GUI style).** In the Compact
-  style, consecutive work entries of different kinds between two prose
-  entries coalesce into one row whose title counts each kind, in order of
+  style, consecutive work entries between two prose entries (of different
+  kinds, of one kind, or a single call: FST-B-39) coalesce into one row whose title counts each kind, in order of
   first appearance: "Read 3 files, ran 5 commands, edited 2 files" (plural
   rules, "1 file"; searches "searched 2 patterns", other tools "used 2
   tools"), the failures said in text in error colour (`1 failed`), the
@@ -471,6 +471,53 @@ FST-B-29:
     Each is captured at rest and hovered (1280, 1600, both themes) with a
     composite, its usable text width is measured, and a reviewer rates it;
     the operator chooses.
+
+### R4.13 The operator's corrections of 2026-11-23 (third review)
+
+"What are the principles of collapsing events? In compact mode, some
+stand-alone tool uses are display in a non-collapsed fashion while others
+aren't. I think a sing read file should look the same as the multiple
+collapsed files. The current Chat Codex/Claude Code/etc is close to The
+timestamp in messages from the user can appear below the avatar, not in
+front of it. This will make more room for the message. I don't think the
+message should start with "You" or the name - that's already shown in
+the avatar. I don't need an always-on timestamp on the first agent event
+as this pretty much always matches the timestamp of the user messages.
+The avatar design should be optimized for 2-letter names. Right now the
+cicle and the leters overlap. The font size within the instruction
+composer should be the same as the font size in the activity feed. I
+think the GUI type button should use a smaller box with a different
+backgroun instead of a frame. The contrast with the larger GUI button
+should not be high. When sub-agets are launched, I'd like to see the
+opening prompt and the response in the expandable UI (for agent software
+software where sub-agents work this way). What's the significance of
+lines joining back in the RAW LLM view. Let's shorter RAW LLM to just
+LLM. Is the font size in the changes pane larger? Would it be better to
+use consistent font size in the content area in your opinion?"
+
+These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
+
+- **FST-B-39 Compact collapses every run of work alike.** The principle:
+  in the Compact GUI style, every run of work calls (reads, searches,
+  commands, edits, other tools) by one author between two prose rows
+  (an agent message, a human message, a question, a sub-agent's report)
+  is ONE collapsed one-line group row — a run of several kinds, a run of
+  one kind and a run of a single call alike. Nothing distinguishes a lone
+  call: "a sing read file should look the same as the multiple collapsed
+  files". The title always counts (FST-B-18's grammar, one style for one
+  call and for many): "Read 1 file", "Read 3 files", "Ran 1 command",
+  "Read 2 files, ran 1 command"; a run of ONE kind also names its
+  subjects as production's per-kind groups do ("Read 1 file
+  Chat.tsx", "Read 3 files a.rs, b.rs, +1", "Ran 2 commands cargo test,
+  +1"); a mixed run names none (its title already counts each kind). The
+  row has the same dot, chevron, dimming (FST-B-16) and members' indent
+  as any group; opened, its members (one for a single call) appear in
+  their one-line form, each expandable once (FST-B-11). Detailed and Full
+  are unchanged (one row per call).
+  _Check:_ in Compact no top-level row of the agent or a sub-agent is a
+  lone call or a production per-kind group
+  (`feed-styles/__tests__/chat-coalesce.test.ts`); a lone read renders as
+  "Read 1 file" with the file's name and opens to its one member.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
