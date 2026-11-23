@@ -2425,7 +2425,7 @@
 *** Spec Changes
     - spec: specs/Credentials-Management.md
       sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
-      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). Status: not yet implemented in the local launcher's non-balanced strategies and its account resolution.
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). Status: implemented at every binding path except a local continuation's re-binding (session_affinity::rebind_continuation), which is recorded in the issue as open.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
@@ -2435,7 +2435,7 @@
       approval: pending
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
-      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap.
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
 
@@ -2543,6 +2543,23 @@
       - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_stays_up_with_an_ordinary_stream_client=
       Also open: the local launcher's non-balanced strategies and its account resolution keep no
       bound (the issue above, in progress).
+    - 2026-11-23, S2b (the fail-safe cap at the local launcher's other strategies and its account
+      resolution): verified on nixos-ci-bare-002. The =default=, =round-robin= and =highest-limit=
+      strategies (order, single-account shortcut, every-account-at-its-limit choice), the
+      single-active-account shortcut, the task hint and the configured default account bind no new
+      session above =new_binding_bound= or on an account the gate refused (SEL-T-136, 8 tests, each
+      red on the base for the right reason and green with the fix; MUT-120 at the task hint, the
+      configured default, the strategies' shortcut and the lone-account arm each turned only its
+      own test red). =just test-rust-package ah-credentials= 874/874; clippy of ah-cli clean. The 33
+      tests of the S2 entry, focused twice on S2b, twice on =agents= with S2 (=8625b36304=) and twice
+      on =agents= before S2 (=31cea2bdf5=): none fails in both runs with the change and passes in both
+      without it; the package run's 24 failures outside the base list, rerun focused the same way,
+      likewise (the S2b commit lists both tables). =just test-rust-package ah-cli=: 258 failed and 1
+      timed out of 7160, none attributable to S2 or S2b. Decision taken as an assumption, pending approval:
+      the pick at the interactive "Select account" prompt is the person's explicit choice, outside
+      the bound like =--account=. Still open: a local continuation's re-binding
+      (=session_affinity::rebind_continuation=) binds a resumed =Dormant= session's account with no
+      bound and no admission stage (the issue above, kept open).
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
