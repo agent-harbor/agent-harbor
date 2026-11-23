@@ -522,8 +522,7 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   avatar's tooltip and the bubble's accessible name keep the name). The
   message's time sits BELOW the avatar, in the avatar column,
   right-aligned on the avatar's right edge, 11 px — never in front of it —
-  so the bubble runs up to the avatar column; it hangs into the gap under
-  a one-line bubble and adds no height. A continuation message (no
+  so the bubble runs up to the avatar column (spacing: FST-B-49). A continuation message (no
   avatar) that is the newest shows its time in the avatar's place.
   Supersedes FST-B-1's inline operator name and FST-B-38's `t4` "after
   the author label" (`t4` now leads the bubble's first line with it).
@@ -685,6 +684,20 @@ commands`;
     runs show their file names and command lines, at 900 px names and
     counts, and no title but a last-rung one is cut; resizing the window
     re-picks the titles in place.
+
+- **FST-B-49 Room around the time under a human avatar.** "The time stamp
+  is to close to both the border of the user message and the avatar
+  above it". The time under a human's avatar (FST-B-40) sits 6 px below
+  the mark (a 4 px gap under the 24 px avatar box, more than the mark's 3
+  px padding) and at least 12 px clear of the bubble's border; the time
+  and the avatar keep one right edge with every other avatar
+  (FST-B-36). The avatar column is in the flow (the avatar, the gap, the
+  time), and the row grows to hold it, so the time is never clipped nor
+  drawn over the next entry. This amends FST-B-40's "adds no height".
+  _Check:_ the mark's bottom to the time's top ≥ 6 px; the bubble's
+  right edge to the time's left ≥ 12 px; the time's right edge equals
+  the mark's; the time's box is inside its row
+  (`chat-round-2/avatar-time-zoom-*.png`).
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 

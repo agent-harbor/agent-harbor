@@ -243,28 +243,27 @@
 }
 
 /*
- * FST-B-40: a human bubble's time sits BELOW the avatar, in the avatar
- * column (right-aligned on the avatar's right edge), never in front of it:
- * the rail is only as wide as the avatar, so the bubble gets the width.
- * Absolutely placed, it adds no height (it hangs into the gap under a
- * one-line bubble). Without an avatar (a continuation message that is the
- * newest) it takes the avatar's place.
+ * FST-B-40 / FST-B-49: a human bubble's time sits BELOW the avatar, in the
+ * avatar column (right-aligned on the avatar's right edge, so every avatar
+ * keeps one x), never in front of it. The rail is a column in the flow —
+ * the avatar, a 4 px gap (6 px from the mark's edge), the time — as wide
+ * as the time, 12 px clear of the bubble's border; the row grows to hold
+ * it, so the time is never clipped or drawn over the next entry. Without
+ * an avatar (a continuation message that is the newest) the time takes
+ * the avatar's place.
  */
 .cr-feed:not([data-time-variant='t2']) .cr-grid > .cr-rail[data-at='bubble'][data-flow] {
-  width: var(--cr-rail);
-}
-
-.cr-feed:not([data-time-variant='t2']) .cr-rail[data-at='bubble'][data-flow] > .cr-time {
-  position: absolute;
-  top: 0;
-  right: 0;
-  height: 24px;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 4px;
+  height: auto;
+  margin-left: 12px;
 }
 
 .cr-feed:not([data-time-variant='t2'])
   .cr-rail[data-at='bubble'][data-flow][data-marked]
   > .cr-time {
-  top: 24px;
   height: 16px;
 }
 
