@@ -1,12 +1,15 @@
 # WebUI Task Details Page: Operator Design Requirements
 
+<!-- cspell:words cardless lightbox -->
+
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
 > Parent spec: [WebUI-PRD.md § Operator Design Decisions](WebUI-PRD.md#operator-design-decisions-2026-11-05).
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ16`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ25`; TDP-AREQ17 to TDP-AREQ25 from
+the operator's decisions of 2026-11-18 and 2026-11-19), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -14,33 +17,59 @@ are the operator's, verbatim. The Storybook design the operator made in April
 `SessionTimelineScrubber` stories) is the **reference design**.
 
 Ownership boundaries: the dashboard listing of direct sessions, sign-in and the
-terminal sizing rule belong to the terminal work. The inbox selector and the
-Prev/Next strip belong to the inbox work. This spec states only what it needs
+terminal sizing rule belong to the terminal work. The inbox selector and its
+navigation (the status bar's bell and Next in inbox, and Alt+[ back,
+TDP-AREQ21) belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
+<a id="header-model-shared-by-tdp-areq2-5-6-8-9"></a>
 
-The header has two rows: one row of controls and, under it, a separate wrapping
-row for secondary chips and actions. The row of controls, left to right:
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9, 18)
 
-| Slot | Content                                                          | Source                            |
-| ---- | ---------------------------------------------------------------- | --------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
-| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
-| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
-| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+☐ Amended (operator, 2026-11-18 and 2026-11-19; TDP-AREQ18 to TDP-AREQ21). The
+header is **one row**; the info row under it is gone. The operator: "The header
+of the task details page have gone overcrowded by agent edits since the last
+time I worked on its design." The row, left to right:
 
-The info row (`task-details-header-info`) holds the agent badge, the health
-chips, the pending-feedback badge, the session and branch selectors, Share,
-Open in IDE, export, the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
-painted over the breadcrumb, whatever the width.
+| Slot | Content                                                                                  | Shown on                                              |
+| ---- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| 1    | Left sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                           | every page                                            |
+| 2    | Hamburger menu (`HamburgerMenu`, TDP-AREQ8)                                              | every page                                            |
+| 3    | Workspace selector, the first breadcrumb item (TDP-AREQ2)                                | every page                                            |
+| 4    | Pie: progress and activity; opens the progress popup (TDP-AREQ19)                        | a branch or a session                                 |
+| 5    | Priority chevrons, horizontal (TDP-AREQ5)                                                | a branch or a session                                 |
+| 6    | Title, the only `flex-1 min-w-0` element; plain text, not a dropdown (TDP-AREQ18)        | every page                                            |
+| 7    | Active-agent icons (TDP-AREQ18)                                                          | a branch or a session                                 |
+| 8    | A separator, then the icon buttons: Share (with the downloads), Open in IDE (TDP-AREQ18) | Share: every page; Open in IDE: a branch or a session |
+| 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
+| 10   | Right sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                          | every page                                            |
 
-☐ Amended (operator, 2026-11-18): "The starting point is a timeline event."
-The starting-point, maintenance and image-cleanup chips are gone from the info
-row and the status bar. A session that started from a starting point opens its
-activity timeline (Rich Text) with a STARTED event, before its own events:
+The session timeline is a thin strip along the top edge of the viewport, above
+the row (TDP-AREQ7). Where the rest went: the inbox's bell and Next in inbox
+are in the status bar (TDP-AREQ21; Prev is the Alt+[ key, with no button); the
+model, the cost and spending rate, the context, halts prevented and changes
+recorded are the Instructions Card's central indicator group (TDP-AREQ24); the downloads are in the Share popup; the LLM
+traffic is the LLM view (TDP-AREQ24); the agent is the feed's model-family
+avatar (TDP-AREQ23); the progress bar, the copy button and the pending-feedback
+badge are gone (TDP-AREQ18, TDP-AREQ22). The branch name and the sessions are
+in the progress popup (TDP-AREQ19). The runway chip, the session handle chip
+and the upgrade state have no place in the header or the status bar; by
+default the runway and its account popup are reached from the spend popup and
+the handle is shown beside the branch name in the progress popup (default;
+operator may revise).
+
+The "Shown on" column is the operator's "I also expect parts of the header to
+be similar in the manager conversation pages, although certain elements are
+certainly relevant only when looking at a particular initiative": a Manager
+conversation page and the new-conversation page show only the slots marked
+"every page" (which slots are branch-only is a default; operator may revise).
+
+☐ Amended (operator, 2026-11-18): the starting point is a timeline event. The
+operator: "We don't need to have the "Starting point" chips (technical
+information that's not that relevant and it's already present in the chat
+timeline)." The starting-point, maintenance and image-cleanup chips are gone
+from the header and the status bar. A session that started from a starting
+point opens its activity timeline (the GUI view) with a STARTED event, before its own events:
 "Started from _starting point_ · build _commit_ _state_ · image _artifact_",
 in the timeline's event-card style beside EDITED and RAN. Its expand control
 shows what the chips' tooltips carried (the selection, the artifact, the
@@ -53,9 +82,10 @@ is pending or failed. The page reads `GET
 neither for a session that did not start from a starting point.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except `/tasks/<id>`, which supplies the header above. The row of controls is a
-single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; the other slots keep their natural width and never paint over slot 4.
+except the pages that supply the header above (`/tasks/<id>`, the home page and
+the Manager conversation page). The row is a single flex line: slot 6, the
+title, is the only `flex-1 min-w-0` element and truncates first; the other
+slots keep their natural width and never paint over it.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -116,14 +146,24 @@ only changes which item is visible.
 The task details page shows one header row (see Header model) and exactly one
 breadcrumb trail.
 
+☐ Amended (operator, 2026-11-18): the workspace selector is back, as the first
+breadcrumb item. The operator: "Something that you seem to have erased is a
+workspace selector from the top bar. I think this was a good feature. It's the
+first item on the breadcrumbs when there are breadcrumbs." It is the Workspace
+Switcher of
+[WebUI-PRD.md → Workspace Navigation](WebUI-PRD.md#workspace-navigation) (the
+workspace name, a dropdown of the workspaces), shown once, as slot 3; the trail
+stays one breadcrumb. The design below that removed the workspace segment is
+superseded in that part.
+
 - _Rationale:_ the operator: "The top-bar design doesn't match the spec IMO. It
   has two redundant breadcrumbs."
 - _Design:_ `(app).tsx` skips `Navbar` when the route is `/tasks/:id`
   (a `hideNavbar` route handle, so other routes are unaffected). The task route
   stops writing `workspace / task` crumbs into the `BreadcrumbContext`.
-  `SessionBreadcrumbs` loses its workspace segment on this route
-  (`showWorkspace={false}`); the Dashboard entry of the hamburger menu is the
-  way back.
+  `SessionBreadcrumbs` starts with the workspace selector (amended
+  2026-11-18, above), not with a plain workspace crumb; the Dashboard entry of
+  the hamburger menu is the way back.
 - _Observed:_ a Playwright test on the task route counts `nav[aria-label=Breadcrumb]`
   (exactly one), `header` landmarks with the product label (zero) and
   `[data-testid=task-details-header]` (one), and asserts the workspace name
@@ -145,24 +185,27 @@ removed or recorded as a decision in the PRD.
   the live route against the mock server and asserts the same ordered list of
   header `data-testid` slots on both.
 
-### TDP-AREQ4: No Instructions Card under the terminal
+<a id="tdp-areq4-no-instructions-card-under-the-terminal"></a>
 
-✓ Implemented (see the adoption table below for how each is checked).
+### TDP-AREQ4: Under the terminal the Instructions Card is only its bottom row
 
-In the Terminal view the Instructions Card is not rendered.
+✓ Implemented as decided on 2026-11-05, the whole card hidden (see the adoption
+table below); the bottom row of the 2026-11-18 amendment is ☐ not yet.
 
-☐ Amended (operator, 2026-11-19): the card keeps its bottom row in the
-Terminal view. The operator: "The Rich Text / Terminal / LLM Traffic toggle
+In the TUI view (and the LLM view) the Instructions Card shows only its
+bottom row; its composer is not rendered.
+
+☐ Amended (operator, 2026-11-18): the card keeps its bottom row in the TUI and
+LLM views. The operator: "The Rich Text / Terminal / LLM Traffic toggle
 can be placed at the bottom of the instruction card. When I choose Terminal
 or LLM traffic, the bottom row stays, but the rest of the instruction input
 box disappears (the focus is moved to the terminal where its own input box
-will receive my input)." The bottom row is, left to right: the view switch,
-the spend indicator (its popup holds the choice of agents), flexible space,
-the context indicator, and in Rich Text only the composer's buttons (attach
-files, record a voice message, the launch options) and Go. The spend and
-context indicators and their popups are the status row's chips (WPAR-AREQ1,
-WPAR-AREQ2), moved here from the page status bar. The downloads moved to the
-Share popup's Download section; the view switch has no line of its own.
+will receive my input)." The bottom row, its view switch (labelled GUI, TUI
+and LLM since 2026-11-19) and its central indicator group are
+[TDP-AREQ24](#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).
+The downloads moved to the Share popup's Download section (TDP-AREQ18); the
+view switch has no line of its own. The text below uses the names GUI (formerly
+"Activity") and TUI (formerly "Terminal").
 
 `[status:proposed]` **Voice input and the read-back.** "Record a voice message" offers click-to-talk and hold-to-talk, and, when enabled in settings, always-on while the page is open (the modes of the retired Input Required Modal, [WebUI-PRD.md](WebUI-PRD.md), defined in [Voice Activation](Voice-Activation.md#activation-modes)). What is said goes through the speech pipeline with the page's visible identifiers as the ASR prompt ([Voice Transcription](Voice-Transcription.md)) and is never sent directly: the card shows the read-back ([Voice Read-Back](Voice-Read-Back.md)) in place of the composer's text, corrections marked and editable, with OK (Enter, or a spoken OK) and Cancel.
 
@@ -172,7 +215,7 @@ Share popup's Download section; the view switch has no line of its own.
 _Voice input and the read-back: approved 2026-11-21 by Zahary Karadjov._
 
 Amended again the same day (operator, 2026-11-19): the views are labelled
-"GUI", "TUI" and "RAW LLM". The spend and the context form one group in the
+"GUI", "TUI" and "LLM". The spend and the context form one group in the
 centre of the row, as rounded chips: `[ <model> | $<spent> <context pie> ]
 [ N halts prevented ]`. The model opens the model dialog (the main session's
 model: the models of its agent software, a live switch; another agent
@@ -190,26 +233,28 @@ production the dialog says so.
 - _Rationale:_ the operator: "When the terminal is displayed, the agent
   instructions card at the bottom of the screen doesn't need to be displayed
   because the native TUI of the third party agent has its own input box."
-- _Design:_ the route wraps its bottom `InstructionsCard` in
-  `<Show when={centerView() !== 'terminal'}>`; the terminal panel takes the
-  freed height (`flex-1`). Switching back to Activity restores the card with
-  its draft text intact (the card stays mounted-by-state, not remounted, so a
-  half-typed instruction survives a tab switch).
-- _Observed:_ a component test switches the center view and asserts the card
-  test id is absent in Terminal and present with the same draft in Activity.
-  A Playwright test checks the terminal element's bottom edge reaches the
-  footer edge.
-- _Questions:_ the Terminal is the default view of every coding session, a
+- _Design:_ in TUI and LLM the card collapses to its bottom row (the view
+  switch, the indicator group and the button box of TDP-AREQ24); the terminal
+  panel takes the freed height (`flex-1`). Switching back to GUI restores the
+  whole card with its draft text intact (the card stays mounted-by-state, not
+  remounted, so a half-typed instruction survives a view switch). (As
+  implemented on 2026-11-05 the route hid the whole card with
+  `<Show when={centerView() !== 'terminal'}>`.)
+- _Observed:_ a component test switches the center view and asserts the
+  card's composer is absent and its bottom row present in TUI, and the whole
+  card is present with the same draft in GUI. A Playwright test checks the
+  terminal element's bottom edge reaches the card's bottom row.
+- _Questions:_ the TUI is the default view of every coding session, a
   session that waits on a question included (decided 2026-11-05 by the manager:
   "keep Terminal as the default, questions included"). With the terminal
   displayed the agent's native TUI owns input, its own question menu or input
   box, so a question is answered in the terminal and the page makes no special
-  case that opens on Activity for a waiting session. The structured question
-  card lives in the Activity view and is there when the viewer chooses it. If the
-  operator later wants waiting questions to open on Activity, it is a one-line
+  case that opens on GUI for a waiting session. The structured question
+  card lives in the GUI view and is there when the viewer chooses it. If the
+  operator later wants waiting questions to open on GUI, it is a one-line
   change of the default in `centerViewFor` (`viewmodel/center-view-vm.ts`).
   _Observed:_ a Playwright test against a real daemon and a real session on a
-  PTY: the page opens on the Terminal without a click, a stand-in agent asks its
+  PTY: the page opens on the TUI view without a click, a stand-in agent asks its
   question in its TUI, the answer is typed into the terminal and the agent
   receives it, and the Instructions Card offers no second input.
 
@@ -217,8 +262,19 @@ production the dialog says so.
 
 ✓ Implemented (see the adoption table below for how each is checked).
 
-The priority row is removed; a priority light before the task title shows the
-level and opens a menu to change it.
+The priority row is removed; a priority light between the pie and the task
+title shows the level and opens a menu to change it.
+
+☐ Amended (operator, 2026-11-18). The operator: "The priority button still
+looks too different from the others."; "For the priority chevron icons, let's
+try placing it between the circular progress indicator and the
+campaign/task title in the breadcrumbs. Let's also make it horizontal instead
+of vertical which will allow for the icon to look better IMO (the individual
+chevrons would be a bit bolder." The control sits between the pie (slot 4) and
+the title (slot 6). Its three chevrons are laid side by side in one row, not
+stacked, with a heavier stroke than the stacked ones of 2026-11-18, and the
+button has the size, shape and hover style of the header's other icon buttons.
+The lit count, the tones, the menu and its keyboard contract are unchanged.
 
 - _Rationale:_ the operator: "The row that is used to specify the priority is
   not needed. The priority can be visualized as some kind of light indicator
@@ -254,11 +310,25 @@ Neither link is in the top bar.
 
 ### TDP-AREQ7: The session timeline is a discreet activity strip on the top bar
 
-◐ Implemented except the live-page hover test and the feed anchors for the diff, summary and question links (milestone M4).
+◐ Implemented except the live-page hover test and the feed anchors for the diff, summary and question links (milestone M4); the move to the viewport's top edge and the subtler tones of the 2026-11-18 amendment are ☐ not yet.
 
-The session timeline is a thin strip forming the bottom edge of the top bar. It
-shows, first, when the task was active and when it was idle; hovering it names
-the nearest event and links to the thing it is about.
+The session timeline is a thin strip along the top edge of the viewport, above
+the header row. It shows, first, when the task was active and when it was idle;
+hovering it names the nearest event and links to the thing it is about.
+
+☐ Amended (operator, 2026-11-18): the strip is flush with the top edge of the
+viewport, above the header row ("Let's try the timeline flushed to the top edge
+of the viewport"), not along the header's bottom border. The operator, on the
+strip: "I like the idea behind the thin timeline border-like indicator that
+separate the top bar from the rest of the page, but it needs to be made more
+beautiful with better choices of colors. It can also has better mouse over
+interactions like the earlier versions of the timeline."; "I think the timeline
+can be more subtle both the line itself and the events." The bar and the event
+ticks are drawn in low-contrast tones of the theme (active a muted cyan, idle a
+fainter hatch, ticks dimmer than the bar; default; operator may revise), and
+the hover interactions are the popup, nearest event, links and keyboard below,
+as the earlier timeline (`SessionTimelineScrubber`) offered them. The 6 px
+height and the hit area below are kept.
 
 - _Rationale:_ the operator, first: "an interesting control, but I don't fully
   get it. What does it show exactly?", then, replacing the legend idea: "I
@@ -279,11 +349,12 @@ the nearest event and links to the thing it is about.
   Derived spans are marked "approximate" in the popup. When the server sends
   `idleSpans` they win and the mark goes away.
 - _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
-  the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip along the
-  bottom border of the header row, 16 px tall on hover for hit-testing. The
-  strip is one bar over the session's span (start to end, or to now while
-  running): active time is a solid cyan fill, idle time a hatched dim fill, a
-  span outside any session a gap. Events are small ticks above the bar, only
+  the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip flush
+  with the top edge of the viewport, above the header row, 16 px tall on hover
+  for hit-testing. The strip is one bar over the session's span (start to end,
+  or to now while running), in low-contrast tones of the theme: active time is
+  a muted cyan fill, idle time a fainter hatched fill, a span outside any
+  session a gap. Events are small ticks on the bar, dimmer than the bar, only
   where they fit; the strip never carries text. The strip is hidden for a
   session with no recorded moments and no span, so a new task shows no empty
   bar. The 1-px structure of the old timeline (title row, 56 px tall bar)
@@ -316,6 +387,94 @@ the nearest event and links to the thing it is about.
   Playwright test that hovers the strip on the live page, sees the popup and
   follows a link.
 
+- ☐ Amended (operator, 2026-11-19): **the timeline scrubs the TUI and scrolls
+  the GUI.** "I think we can use the timeline to scrub over the TUI output and
+  to scroll the GUI output. When my mouse is over the timeline, I see the
+  terminal output at the given time. This needs to be fast enough. Probably
+  some virtualization of the agent activity column would have to be
+  necessary. If I recall correctly, AHR had some means for efficient seeking
+  algorithmic-wise."; then "I guess we can also be a bit more conservative and
+  scroll/scrub only on click", "Or provide an option for this".
+  - **Two modes, one setting.** `ui.timeline.scrub` is `click` or `hover`
+    (user layer and environment; default `click`, the conservative reading;
+    operator may revise). The strip's tooltip also offers the switch.
+    - In **click** mode, a click or a drag on the strip seeks.
+    - In **hover** mode, moving the pointer over the strip previews the
+      moment, leaving the strip returns to where the view was, and a click
+      commits the seek.
+  - **What a seek does.**
+    - In the TUI view, the terminal shows the screen as it was at that
+      time.
+    - In the GUI view, the feed scrolls so that the first row at or after
+      that time is at the top, outlined briefly.
+    - In the LLM view, the last exchange started at or before that time
+      is selected (LTV-AREQ7).
+    - A seek clears follow mode (TDP-AREQ25). A **Back to live** pill, or
+      the End key, returns to it.
+    - The seek is kept in the URL (`?at=`).
+  - **Fast enough.**
+    - A hover preview of the terminal renders within 50 ms (p95) on a one-hour
+      recording, and a GUI scroll within one frame (default budgets; operator
+      may revise).
+    - The terminal seeks from **keyframes**: screen snapshots taken every
+      few seconds of output (default every 2 s or 64 KB). The replay to the
+      exact time starts from the nearest keyframe before it, never from the
+      start. The recording's own random-access support provides the start
+      point: AHR is a sequence of independent Brotli blocks
+      ([ah-agent-record.md](ah-agent-record.md) § the AHR layout), and the
+      planned frame-index footer (§ Future Extensions) records each block's
+      first time and offset. Until that footer exists, the server builds the
+      keyframe index once per recording and caches it. The client then needs
+      only the keyframe and the bytes after it.
+    - The GUI feed is **virtualized**: only the rows near the viewport are
+      rendered, with a time-to-row index, so a seek is a lookup and not a
+      layout of the whole session. It is grouped and coalesced as in
+      [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md), which
+      the index follows.
+  - _Observed by:_
+    - a performance test on a one-hour recording (hover previews within
+      budget, with the keyframe index built once);
+    - a component test of both modes, including that leaving the strip
+      restores the view in hover mode;
+    - a test that the virtualized feed renders a bounded number of rows and
+      that seeking lands on the right row.
+
+- ◐ Amended (operator, 2026-11-21): **the TUI view opens on the latest
+  state, never as an animation.** "When I click the TUI viewer, I see it like
+  an animation. … I don't want to see it like an animation, but rather to
+  display the latest state when I switch. I've described how the timeline can
+  be used as scrubber."
+  - Showing the TUI view (switching from Activity, a page load on the TUI
+    view, another session) shows the terminal's latest state at once. The
+    history is never replayed in view; it is reached through the timeline
+    scrub above.
+  - **How.** The panel paints the latest keyframe and the output after it
+    (the keyframes route at the latest moment, the same path as a seek),
+    read-only. Meanwhile it writes the backlog (the `/pty` replay of an ended
+    session, or what the live socket sends first) into its own terminal,
+    hidden, in large batches. It swaps to that terminal (live and
+    interactive) once it has caught up to the painted state by PTY byte
+    offset (the keyframe's offset plus its output), or the stream ended (a
+    recording waits for its end, so the "[end of recording]" line is on both
+    sides of the swap). Both are the same size and show the same screen, so
+    the swap is not seen. Scrollback works after the swap, and the scrub is
+    unchanged.
+  - **Without keyframes** (an older server, a 404), the terminal is still
+    written hidden and shown once the backlog has drained: no new data for
+    one animation frame after a burst, or the stream ended.
+  - **`/pty` needs no change.** It keeps streaming the backlog without pacing and
+    then the live output. The keyframes response gives the painted state's
+    offset (the last output's `byteOff` plus its length), so no backlog-end
+    marker or start offset is needed.
+  - The Storybook stand-in delivers a recording as the server sends a
+    backlog: every frame at once, then the end (an ended session) or an open
+    socket (a running one). Pacing by the recorded timestamps is a named
+    option (`liveTyping`) for a live-typing demo, off by default.
+  - _Observed by:_ component tests that no frame of the backlog is written
+    into a visible terminal before the latest state shows, that the swap
+    happens (by offset on a live terminal, at the end of a recording), and
+    the fallback without keyframes.
+
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
 ✓ Implemented (see the adoption table below for how each is checked).
@@ -342,17 +501,23 @@ lists every navigation destination.
 
 ### TDP-AREQ9: Header controls never overlap
 
-✓ Implemented (see the adoption table below for how each is checked).
+✓ Implemented for the two-row header of 2026-11-05 (see the adoption table
+below); the single row of the 2026-11-18 amendment is ☐ not yet.
 
 No header control paints over the breadcrumb or another control, at any width
 from 360 px up.
 
+☐ Amended (operator, 2026-11-18): there is no info row any more; the header is
+the single row of the Header model, and this requirement holds for it.
+
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header has a row of controls and a separate info row (Header
-  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
-  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
-  positioning in either row.
+- _Design:_ the header is the single row of the Header model. Slot 6, the
+  title, is the only `min-w-0 flex-1` element and truncates first; the other
+  slots keep their natural width, and the chips that once filled the info row
+  are in the status bar (TDP-AREQ21) and the Instructions Card's indicator
+  group (TDP-AREQ24). No absolute positioning in the row. (As implemented on
+  2026-11-05 the header had a control row and a wrapping info row.)
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise
@@ -362,14 +527,14 @@ from 360 px up.
 
 ✓ Implemented (see the adoption table below for how each is checked).
 
-When the left or right sidebar opens or closes while the Terminal view is
+When the left or right sidebar opens or closes while the TUI view is
 shown, the terminal pane is resized to the space that remains. No part of the
 terminal grid is clipped, covered or scrolled out of view.
 
 - _Rationale:_ the operator: "When the sidebar in the task details page is
   activated, this should not hide any area of the terminal. It should resize it
   (the terminal takes the place of the agent activity column)."
-- _Design:_ in the Terminal view the terminal pane takes exactly the place of
+- _Design:_ in the TUI view the terminal pane takes exactly the place of
   the activity column (`task-details-activity-panel`); a sidebar toggle changes
   that column's width and the pane follows it (`min-w-0 flex-1`, no fixed or
   minimum width that could overflow). A `ResizeObserver` on the pane triggers
@@ -401,20 +566,20 @@ terminal grid is clipped, covered or scrolled out of view.
   first and last rows and columns of the screen text are still readable in the
   rendered buffer.
 
-### TDP-AREQ11: Switching Activity and Terminal is a visibility swap
+### TDP-AREQ11: Switching GUI and TUI is a visibility swap
 
 ✓ Implemented (see the adoption table below for how each is checked).
 
-Both views stay mounted while the page is open on a session; switching shows
-one and hides the other.
+The GUI and TUI views stay mounted while the page is open on a session;
+switching shows one and hides the other.
 
 - _Rationale:_ the operator: "Switching between activity and terminal should
   also be instant (hide and show DOM elements instead of recreating them)."
   It is the same pattern as TDP-AREQ1.
-- _Design:_ the Activity timeline and the Terminal panel are both children of
+- _Design:_ the GUI feed and the TUI terminal panel are both children of
   the center column; the inactive one gets `hidden`, `inert` and
   `aria-hidden="true"` and nothing else. The terminal is mounted when the
-  session first shows the Terminal view (or at page load for a session that
+  session first shows the TUI view (or at page load for a session that
   starts there) and then keeps its xterm instance and its WebSocket for the
   life of the session page. The activity feed keeps its event stream and
   scroll position. While hidden the terminal stays attached and keeps writing
@@ -539,7 +704,7 @@ the graph already drawn while the list is read again.
 ☐ Planned (the page's own animations are stopped; the terminal cursor is the
 terminal panel's).
 
-While the Terminal view is shown, nothing on the task page runs an infinite CSS
+While the TUI view is shown, nothing on the task page runs an infinite CSS
 animation, so a typed key is echoed in the DOM without waiting for the next
 60 Hz frame.
 
@@ -558,7 +723,7 @@ animation, so a typed key is echoed in the DOM without waiting for the next
   `.animate-pulse`, `.animate-ping` and `.animate-bounce` under
   `[data-center-view='terminal']`, so every such animation in the page,
   including those of components added later, stops with no per-component code;
-  the Activity view keeps them. The cursor blink belongs to the terminal panel
+  the GUI view keeps them. The cursor blink belongs to the terminal panel
   (`cursorBlink` in `TerminalPanel.tsx`): it must be static, or confined so it
   does not share the terminal's paint, and that change is the terminal work's.
   A new infinite animation anywhere in the task page needs the same scoping.
@@ -580,7 +745,7 @@ The operator: "Switching between 'Activity' and 'Terminal' doesn't preserve the
 state of the changes sidebar. I'm switching just the central column, so the
 sidebar should stay in its current state."
 
-Switching Activity and Terminal changes the center column and nothing else. The
+Switching the center view (GUI, TUI, LLM) changes the center column and nothing else. The
 sidebars (the changes/files panel and the task list) keep their open or closed
 state, their width, the selected file, the open read-only file and the scroll
 position of their lists across the switch. The state lives in the page
@@ -600,12 +765,12 @@ fetched again by a switch.
   not a side effect of the switch.
 - _Observed:_ a page ViewModel test
   (`task-details-sidebar-state.test.tsx`) opens a read-only file in the files
-  sidebar, switches to Terminal, back to Activity and to Terminal again, and
+  sidebar, switches to TUI, back to GUI and to TUI again, and
   asserts that the files panel is still visible and the opened file is the same
   object. A second test counts the API calls the switches make, after checking
   that the recorder saw the page's own loading calls, and expects none except
   the terminal socket URL. A route test (`task-details-terminal-switch.test.tsx`)
-  checks that the files panel is still in the DOM after the switch to Terminal.
+  checks that the files panel is still in the DOM after the switch to TUI.
   A Playwright test through the UI on the hub is planned and not yet written
   (milestone M2 in
   [`2026-11-06-WebUI-Task-Page-Perf.milestones.org`](../milestones/2026-11-06-WebUI-Task-Page-Perf.milestones.org)).
@@ -614,7 +779,7 @@ fetched again by a switch.
 
 Decided (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
 the sidebar being cleverly managed by the system"). The page of a Manager
-conversation is this page in the **Activity** view, as a chat: the
+conversation is this page in the **GUI** view, as a chat: the
 conversation's turns, oldest first, whichever session served each (the
 conversation's own session during a back-and-forth, a fresh fork after it went
 quiet; [Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)),
@@ -623,7 +788,7 @@ with the Instructions Card at the bottom and no model or repository selector
 The left sidebar is the home tree (WHOME-AREQ2) and the right sidebar is the
 changes sidebar in the Manager-conversation scope
 ([Task-Details-Review-Sidebar.md → RS-AREQ10](Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)).
-The **Terminal** view is offered for the fork serving the current turn, and the
+The **TUI** view is offered for the fork serving the current turn, and the
 Manager visualizer ([Manager-Agent.md → The Manager visualizer](Manager-Agent.md#the-manager-visualizer))
 for all live forks. A session working in a branch keeps this page as specified
 above, with the changes sidebar in its branch scope.
@@ -631,6 +796,542 @@ above, with the changes sidebar in its branch scope.
 - _Observed by:_ a story and view-model test of the conversation page (turns
   from two forks shown as one chat; the changes sidebar in conversation scope),
   and FM18's Playwright test.
+
+### TDP-AREQ18: The top bar is one decluttered row shared by every page
+
+☐ Proposed (operator, 2026-11-18). The operator: "The header of the task details
+page have gone overcrowded by agent edits"; "Share and open in IDE can be turned
+into right aligned icons in the top bar perhaps"; "I don't quite like the share
+and open in IDE buttons in their current position. Where else can we put them?
+At the end of the breadcrumbs perhaps (next to the small copy icon)? The
+priority setting button can go there as well."; "let's drop the progress bar
+from the top bar. We can have a pie indicator in front of the task/initiative
+name in the breadcrumbs. [...] The priority button still looks too different
+from the others. The "Open in IDE" button is not very recognizable. Is there a
+better button we can use?"; "The active agent indicators are noticeably larger
+than other elements. I think you can make their graphic a bit simpler and make
+them a bit smaller."; "Let's increase the maximum length of title in the
+breadcrumb significantly. Why is the title a dropdown btw? What's being shown in
+the dropdown? Let's move the active agents icons on the right side of the
+title, before the logical separator with the white buttons. Let's remove the
+copy button as it's a bit unclear what's being copied."; "The download buttons
+are nested under the share popup."
+
+The task-details page, the home page and the Manager conversation page render
+one header View, the row of the [Header model](#header-model-shared-by-tdp-areq2-5-6-8-9):
+
+- **No progress bar.** The top bar has no progress bar and no "N/M" count. The
+  pie of
+  [WebUI-PRD.md → WHOME-AREQ8](WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)
+  stands before the priority chevrons and the title and opens the progress
+  popup (TDP-AREQ19).
+- **The title.** Its maximum width is at least 40 rem (it was 22 rem; default;
+  operator may revise), and it still truncates first when the row is short. It
+  is plain text with the full title in a tooltip, not a dropdown trigger; the
+  sessions the old Session Navigator dropdown listed are the progress popup's
+  Sessions view (default; operator may revise: the operator asked why the title
+  is a dropdown and what it shows, and has not chosen yet).
+- **No copy button** beside the title. The branch name, with its own copy
+  button, is in the progress popup (TDP-AREQ19).
+- **Active-agent icons** come right after the title, before the separator. Each
+  is no larger than the header's other icons (default: 16 px; operator may
+  revise) and is drawn as a plain role-colored glyph, without the ring and
+  pulse decorations of 2026-11-18.
+- **Icon buttons after the separator**: **Share** and **Open in IDE**, with the
+  same size, shape and hover style as each other and as the priority control
+  (TDP-AREQ5). Open in IDE uses an icon that reads as "open in an editor" (a
+  code-editor glyph; default; operator may revise). The Share popup has a
+  **Download** section: Markdown and HTML of the GUI view, and plain text
+  instead of Markdown when the TUI view is shown (operator, 2026-11-18: "When
+  the terminal is selected, the markdown becomes txt").
+- Every popup the row opens (priority menu, Share, Open in IDE, the progress
+  popup, search completion) is anchored to its control and has the shared popup
+  look of [WebUI-PRD.md → WUI-AREQ2](WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page).
+- _Observed by:_ a component test of the header's ordered `data-testid` slots
+  on each page kind (branch-only slots absent on a Manager conversation); the
+  TDP-AREQ9 overlap test on the single row; a component test of the Share
+  popup's Download formats per view.
+
+### TDP-AREQ19: The pie opens an anchored progress popup headed by the branch name
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "I way to
+visualize the progress in a popup window is already defined by clicking the
+progress indicator pie icons."; and on 2026-11-19: "I think the branch name can
+appear in a top row of the dialog being displayed when I click the pie
+indicator in the top bar. Instead of repeating the title there, we can put the
+branch name with a copy button on the row where the [Milestones | Sessions]
+buttons reside. This dialog should not be full screen. It should appear as the
+other popup dialogs triggered from the top bar."
+
+- Clicking a pie (in the top bar or on a sidebar row) opens the progress popup
+  (the Task Progress Viewer) anchored below the pie, like the Share popup, never
+  full screen. `Escape` or a click outside closes it and returns focus to the
+  pie.
+- Its top row holds the branch name (monospace, selectable) with a copy button
+  that copies exactly the branch name, and on the same row the
+  **[Milestones | Sessions]** switch. The title is not repeated in the popup.
+  For a page with no branch (a Manager conversation) the row holds only the
+  switch.
+- **Milestones** shows the branch's milestone progress (the campaigns, their
+  milestones and states). This popup is the only place the sidebar's pages show
+  milestone progress (no sidebar section, WHOME-AREQ2). **Sessions** shows the
+  branch's sessions; choosing one opens it.
+- _Observed by:_ a component test (anchored, not full screen, the branch name
+  and copy, no title, the switch); a Storybook story where the stand-in serves
+  the progress and records the copy.
+
+### TDP-AREQ20: The search box completes in a dropdown below it
+
+☐ Proposed (operator, 2026-11-19): "Clicking the search input box should also
+not trigger the current full screen modal. Instead, a popup with completion
+results should appear below the search box as the user types."
+
+- Clicking or focusing the top bar's search box opens no modal and no overlay.
+- As the operator types, a popup anchored below the box lists completion
+  results from an injected search service (the scopes of
+  [WebUI-PRD.md → Search Bar](WebUI-PRD.md#dashboard-layout); Storybook serves
+  them from a stand-in). `↑`/`↓` move, `Enter` opens the highlighted result,
+  `Escape` closes the popup; with an empty query the popup is closed.
+- The box's background is the shared filter-box background (WebUI-PRD.md
+  WHOME-AREQ9); the popup has the WUI-AREQ2 look.
+- _Observed by:_ a component test of the keyboard contract and that no
+  full-screen element is mounted; a story whose stand-in answers as the
+  operator types.
+
+<a id="tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox"></a>
+
+### TDP-AREQ21: The status bar is one line: global shortcuts and the inbox on the left, contextual shortcuts on the right
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "A lot of the
+other buttons that currently appear in the top bar can be moved to the status
+bar at the bottom (e.g. the number of halts prevented, snapshots recorder (only
+when relevant)"; "We don't need to indicate "Agent Cloud Code" in the status bar
+at the bottom [...]. We don't need to set priority from the status bar because
+we have the control in the top bar. We don't need to have the "Starting point"
+chips [...]. We don't need the launch editor picker in the status bar as well.
+Thus, the status bar gets back to being a single line as before"; on "4 docs":
+"What is this? it should be removed."; "let's try placing the prev <inbox> next
+buttons in the bottom status bar, right aligned"; "I think the inbox control in
+the status bar is a keeper and we can show the keyboard shortcuts for the Prev
+and Next buttons [...]. My intention is that the status bar should be a single
+row. [...] As the screen gets narrower, only the inbox control should remain the
+footer."; "In the status bar "New task" should be renamed to "New
+conversation""; and on 2026-11-19: "It should get back to displaying the
+keyboard shortcuts in three groups (left, middle, right) as it did before. It
+has gained a branch name [...]. There should not be a feedback required
+indicator in the status bar. [...] We need to change the shortcuts for
+prev/next to something that would work from a focused input box (e.g. an event
+using a modifier key, so it can bubble up in the DOM). When we draw the
+shortcuts in the status bar, we should put the shortcut before Prev and after
+Next."
+
+The status bar of the home, Manager conversation and task-details pages is one
+row, never two. Important global shortcuts are on the left and the changing
+contextual shortcuts on the right (the arrangement of the second amendment
+below, which replaced the three groups of the reference design's footer,
+[WebUI-PRD.md → Keyboard Shortcuts Footer](WebUI-PRD.md#keyboard-shortcuts-footer)):
+
+- **Left (global), in this order:** the inbox's bell with the count of waiting
+  items; `⌥] Next in inbox`, disabled when nothing waits;
+  `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
+  shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
+  and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has
+  no number. The bell's badge never overlaps a neighbour.
+- **Right, right-aligned (contextual):** the shortcut hints of the focused
+  element.
+- **Every shortcut shown is also a button.** Clicking a hint, global or
+  contextual, does what its key does; each is focusable, has a visible hover
+  and focus state, and is announced as a button with its shortcut. A hint
+  whose action does not apply right now is disabled, not hidden.
+- **Text size.** Every hint is set at the status bar's base size (default
+  12 px).
+- **Not in it:** a Prev button and a "Your input needed" label, the
+  recorded-changes chip, the cost, context and halts chips (all in TDP-AREQ24),
+  the agent chip, the priority control, starting-point chips, the
+  launch-editor picker, a "N docs" item, the branch name, a feedback-required
+  indicator and the session selectors.
+- **Next and Prev keys.** Alt+] is Next in inbox and Alt+[ goes back to the
+  previous item (⌥] and ⌥[ on macOS); Alt+[ has no button and is listed in the
+  help. Both are matched on `KeyboardEvent.code` (`BracketRight`,
+  `BracketLeft`) so the layout and macOS's Option characters do not matter,
+  handled by a keydown listener that receives events bubbling from focused
+  inputs and text areas, so they work while typing. The bare `[` and `]` keys
+  no longer navigate
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)
+  is amended to match); the shortcut registry, the help and the tests name the
+  new keys.
+- **Narrow.** As the page narrows, the contextual hints go first, then New
+  conversation, then All shortcuts; the bell and Next in inbox always stay.
+  The row never wraps.
+- ☐ Amended (operator, 2026-11-19, later): "The text in the status bar is a bit
+  too small for the non-inbox shortcuts. We can try a different more obvious
+  design for the inbox stating something like "Your input needed: [bell with
+  number] [Prev] [Next]"." The shortcut hints are set at the status bar's base
+  size (default 12 px, the inbox group's size). The inbox group reads
+  `Your input needed: [🔔 N] [⌥[ ‹ Prev] [Next › ⌥]]`, with Prev and Next as
+  visible buttons and the shortcuts still before Prev and after Next. With no
+  waiting item it reads "No input needed", the bell has no number, and Prev
+  and Next are disabled (default; operator may revise). The bell's badge never
+  overlaps a neighbour. The recorded-changes chip leaves the status bar; it is
+  in the instructions card's indicator group (TDP-AREQ24).
+- ☐ Amended again (operator, 2026-11-19), replacing the arrangement above:
+  "I still think the inbox controls are not quite perfect, so let's try one
+  more arrangement. I think we can put the bell on the right edge of the
+  status bar and show only few shortcuts that follow it: _) Switch to next
+  item waiting for input (can we make this shorter?)_ New conversation .
+  We'll make the other shortcuts right aligned. The logical rule is that
+  important global shortcuts go to the left, changing contextual shortcuts
+  go to the right." Following the stated rule, the bell is at the **left**
+  edge (reading "right edge" as a slip; operator may revise).
+  - **Left (global):** the bell with its count, then `⌥] Next in inbox` (disabled when nothing waits;
+    operator on "Next input": "very unclear"), then `⌘N New conversation`
+    (Ctrl on Linux and Windows).
+    After them, `⌘? All shortcuts` (Ctrl on Linux and Windows; the existing
+    shortcut-help key), which opens the list of every shortcut (operator: "I
+    guess show all shortcuts is an important global shortcut").
+  - **Every shortcut shown is also a button.** Clicking a hint (global or
+    contextual) does what its key does; each is focusable, has a visible
+    hover and focus state, and is announced as a button with its shortcut
+    (operator: "All shortcuts displayed in the statusbar should also act as
+    buttons (right now All shortcuts isn't)"). A hint whose action does not
+    apply right now is disabled, not hidden.
+  - **Right-aligned (contextual):** the focused element's shortcut hints.
+  - The "Your input needed" text and the Prev button leave the bar. Alt+[
+    still goes to the previous item and is in the help.
+  - **Narrow:** the contextual hints go first, then New conversation, then
+    All shortcuts. The bell and Next in inbox stay.
+  - _Observed by:_ a component test of the order and the drop order; stories
+    with 0, 1 and 12 waiting items.
+- _Observed by:_ a component test of the order of the global hints, the
+  contextual hints' alignment, the absent items and the drop order; a
+  component test that every hint is a button doing what its key does; stories
+  with 0, 1 and 12 waiting items; a test that Alt+] dispatched from a focused
+  `<textarea>` navigates Next and that a bare `]` there types a bracket; a
+  Playwright test at 360, 768 and 1280 px that the bar is one line and that at
+  360 px only the bell and Next in inbox are visible.
+
+### TDP-AREQ22: Outstanding feedback requests are rows at the top of the central column
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "The feedback
+requests should not appear in the sidebar. They are typically rendered in the
+central column when I switch between the inbox items. If the current session
+has active feedback requests, they should appear as clickable rows [...]
+(clicking the row opens the feedback form)."; and on 2026-11-19, revising the
+place: "I've changed my mind and the collapsed outstanding requests should be
+placed at the very top of the central column. This way, they don't move the
+content in the central column when expanded."; "The feedback forms can use rich
+agent-written HTML as described in the specs, so make such examples. There
+should also be a way to visualize mockups or screenshots in full screen from an
+opened feedback request/question item."
+
+- **Questions, from the user's side.** The UI calls open feedback requests
+  **questions**: a row is labelled "Question" (an `information` request
+  "Notice"), followed by who asks (the session or agent name) and the
+  request's title. "Feedback request" stays the name in the specs, the API and
+  the code.
+- **Rows at the very top.** Each open feedback request of the shown session is
+  one collapsed row at the very top of the central column, above the feed or
+  the terminal, in the inbox's order. Clicking a row opens its feedback form,
+  which expands downward as an overlay over the column: the feed, the terminal
+  and the Instructions Card below do not move. `Escape` or the row again
+  collapses it.
+- **Too many questions.** The rows take at most three row heights (default;
+  operator may revise). With more, the strip's header reads
+  `Questions 1–3 of N` with ‹ and › buttons that page by whole pages of three,
+  and an "All N" button that opens a popup list of every question to jump to.
+  Opening a question shows its page, and the open form gets the rest of the
+  column.
+- **Nowhere else.** Feedback requests are not in either sidebar
+  ([Task-Details-Review-Sidebar.md → RS-AREQ12](Task-Details-Review-Sidebar.md#rs-areq12-feedback-requests-are-not-in-the-sidebar))
+  and the status bar has no feedback indicator (TDP-AREQ21).
+- **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
+  request, the page shows it in the central column with its row opened, the
+  strip paged to it.
+- **Rich agent-written content.** The form renders the request as
+  [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
+  the agent-prepared HTML, images and videos from the request's content
+  directory in a sandboxed iframe under the CSP and the `postMessage` protocol
+  defined there (§ Iframe rendering and the `postMessage` protocol). It is the
+  surface [Design-First-Product-Development.md](Design-First-Product-Development.md)
+  Stage 1 delivers mockups through. ([Manager-Agent.md](Manager-Agent.md)
+  defines who raises requests and how they are routed, not their content.)
+  The Storybook stand-ins include such requests: mockups, tables, images and
+  option choices, an interactive `custom_form` that plots data, a comparison
+  of three rendered designs, a confirmation carrying a diff and a diagram, an
+  `information` request with a video, and a submit that succeeds or fails.
+- **Full screen for everything presented.** From an opened request, every
+  attachment (mockup, screenshot, image, video) and the `custom_form` itself
+  opens full screen in a lightbox, as
+  [Agent-Feedback.md → WebUI presentation](Agent-Feedback.md#webui-presentation)
+  specifies; `←`/`→` move between the request's items and `Escape` closes it.
+- _Observed by:_ a component test that opening a row leaves the feed's and the
+  card's bounding boxes unchanged; a component test of the lightbox keys; a
+  story per rich-content example; a Playwright test that Next onto a feedback
+  request opens its row.
+- ☐ Amended (operator, 2026-11-19, later):
+  - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
+    strange to me. We describe the feature as "feedback requests", but this is
+    from the perspective of the agent. The perspective of the user is that
+    there is a new question from the agent." The UI calls them **questions**:
+    each row is labelled "Question" (an `information` request is a "Notice"),
+    followed by who asks (the session or agent name) and the request's title.
+    "Feedback request" stays the name in the specs, the API and the code.
+  - **Too many questions.** "The UI should somehow handle the degenerate case
+    where there are way too many requests to fit the screen (or to leave room
+    for the actual form when displayed)." The rows take at most three row
+    heights (default; operator may revise). With more questions, the strip's
+    header reads `Questions 1–3 of N` with ‹ and › buttons that page by
+    whole pages of three, carousel-like, plus an "All N" button that opens a
+    popup list of every question to jump to. Opening a question shows its
+    page. The open form gets the rest of the column, and Prev and Next of the
+    inbox page the strip to the question they land on.
+  - **Richer agent-written content.** "The agent working on a particular
+    session can design something very custom when presenting the user with an
+    input request. It can for example, plot some data, ask the user to choose
+    between several visual designs, etc." The stand-ins demonstrate, through
+    the content and protocol of
+    [Agent-Feedback.md](Agent-Feedback.md#webui-presentation):
+    - an interactive `custom_form` that plots data and updates the plot from a
+      control;
+    - a variant comparison of three rendered designs with annotations;
+    - a confirmation carrying a diff and a diagram;
+    - an `information` request with a video.
+  - **Full screen for everything presented.** Every attachment and the
+    `custom_form` itself opens full screen (Agent-Feedback.md § WebUI
+    presentation), not only images.
+  - _Observed by:_ a component test of the paging (12 questions: four pages of three,
+    "All 12" lists them, Next onto the 7th shows page 3); a story with many
+    questions; a story per rich example above.
+
+### TDP-AREQ23: The central column is a cardless chat feed on one background
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "Back when I
+spent some time working on the design on the task details page, I had created
+some designs for the actual activity feed that were "cardless". The content
+looked a bit more like a modern chat app with the operators and agent messages
+appearing with a leading avatar. Some of the way we display shell pipelines,
+etc, were also a bit more refined."; "the chat will feature an avatar-like
+indicators that indicate the model family through its logo (size of model can
+be color coded perhaps or a tooltip on hover can show it)"; and on 2026-11-19:
+"In the original design, we used a consistent background color with very
+subtle borders between the sections. The scrollbars rails were disappearing
+into the background and I think the scrollbars were completely auto-hidden when
+the mouse in not over the relevant section."
+
+- **Cardless feed.** The GUI view renders the feed as a chat: each operator and
+  agent message starts with a leading avatar and has no card border, as in the
+  reference design (the Storybook design of April 2026, intro of this spec,
+  and the Activity Card Types of
+  [WebUI-PRD.md → Task Details Page](WebUI-PRD.md#task-details-page)). Shell
+  commands use that design's unified command display (status-colored command
+  names, inline pipe byte counts, no separate pipeline badges).
+- **Model-family avatar.** An agent message's avatar is the logo of its model's
+  family; the model's full name and size are in a tooltip on hover (default of
+  the operator's two options; operator may revise). The status bar shows no
+  agent chip.
+- **One background.** The central column and the other sections of the shell
+  (the sidebars, the top bar, the status bar) share one background color, and
+  sections are separated by very subtle borders (one low-contrast 1 px border
+  token), not by differing fills.
+- **Quiet scrollbars.** Every scroll area of the shell uses one shared style:
+  the track (rail) has the background's color, and the thumb is hidden while
+  the pointer is not over that scroll area (shown on hover and while
+  scrolling).
+- _Observed by:_ stories of the feed per message kind compared with the
+  reference design; a unit test that every scroll area of the shell carries the
+  shared scrollbar class.
+
+### TDP-AREQ24: The Instructions Card's bottom row: the view switch, the indicator group and the composer buttons
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "The LLM
+Traffic button should also be displayed there as a third option."; "The Rich
+Text / Terminal / LLM Traffic toggle can be placed at the bottom of the
+instruction card. When I choose Terminal or LLM traffic, the bottom row stays,
+but the rest of the instruction input box disappears (the focus is moved to the
+terminal where it's own input box will receive my input). The rest of the
+bottom row has the dollar spend indicator and the context indicator (with
+similar purpose as the currently implemented ones in the TUI session viewer.
+Clicking these indicators brings similar popup menus as in the TUI session
+viewer. The choice of agents is nested inside the popup menu for the money
+spend. [...] When the Rich Text mode is selected, the instructions composer
+should feature the typically used controls for attaching files, recording a
+voice message, etc. These go to the right edge just before the send/go
+button."; and on 2026-11-19, superseding "Rich Text" (2026-11-18) and the left
+and right placement of the two indicators: "In the instructions card, we can
+change the labels to GUI, TUI and RAW LLM. We can create a group for the spend
+indicators and the context usage and position them in the center. The context
+indicator can become a pie as well to make it smaller (it can have text in a
+tooltip only on mouse over). We can add N halts prevented to this central group
+of indicators."; "When the instructions card is squeezed, it drops the
+indicators in the middle" / "No, I meant that they should be dropped".
+
+- **The view switch** at the left of the bottom row has three options,
+  labelled **GUI** (the activity feed, formerly "Activity" and "Rich Text"),
+  **TUI** (the terminal) and **LLM** (the LLM traffic,
+  [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
+  and LLM the card collapses to its bottom row; in TUI the terminal takes
+  the focus. ☐ Amended (operator, 2026-11-23): the GUI choice is drawn
+  `[GUI [E]]`, with the current GUI style's initial in a nested, slightly
+  tinted box that opens the GUI style menu
+  ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control));
+  the box is never dropped when the card is squeezed.
+- **The central indicator group**, centered in the row, is chips with the
+  WebUI's usual rounded chip border (amended, operator, 2026-11-19: "The
+  money spend indicator should name the model outside of the popup as well I
+  think. Chips like [model name | prices context] [N halts prevented] (if there
+  is space) with the typical rounded borders that we use."):
+  `[ <model> | <spend> <rate> <context pie> ]`, `[ N halts prevented ]` and
+  `[ N changes recorded · S ]`. The order, model · spend · context · halts
+  prevented · changes recorded, is also the order of the TUI session viewer's
+  status bar
+  ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)).
+  - **The model name** is the main session's current model. Clicking it opens
+    the **model selection dialog** (below).
+  - **The spend** is the cost and the spending rate of
+    [WebUI-PRD.md → WPAR-AREQ1](WebUI-PRD.md#wpar-areq1), shown separately as
+    the TUI shows them (the aggregate, then the rate). Clicking it opens
+    the spend popup, the TUI session viewer's cost popup
+    ([Session-Viewer-Status-Bar.md → Popups](Session-Viewer-Status-Bar.md#popups)).
+    It breaks the spend down per model, including the sub-agents', since a
+    sub-agent may use a different model than the main session ("When I click
+    on the money spent, the shown dialog will still show me the spend of
+    sub-agents per model since sub-agents may use a different model").
+  - **The context pie** is the context indicator drawn as a small pie whose
+    figure is only in its tooltip ([WPAR-AREQ2](WebUI-PRD.md#wpar-areq2)).
+    Clicking it opens the context breakdown popup.
+  - **N halts prevented**
+    ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)), its count served
+    by an injected service, with no symbol before N, is shown only when the row
+    has room for it.
+  - **N changes recorded · S** (the recorded changes and their disk space),
+    with no symbol before N, is shown in the cases the TUI's Changes segment
+    is (snapshots enabled, SVSB-AREQ1) and when the row has room for it. It is
+    the first thing dropped as the card narrows, then halts prevented.
+  - Every popup and the dialog are anchored to their chip with the WUI-AREQ2
+    look, and are served by injected services with Storybook stand-ins. The
+    stand-ins cover: the model catalog per agent software, a model switch, an
+    agent switch with its confirmation, a refused switch, and per-model spend
+    with sub-agents.
+- **The model selection dialog** changes the model of the **main** session.
+  The operator: "By default the model selection dialog makes it easier to
+  switch the model without switching the agent software, but agent harbor also
+  allow the switching of the agent software by getting a confirmation from the
+  user that the session will be stopped and resumed and some tool history
+  fidelity might be lost."
+  - By default it lists the models the session's current agent software
+    offers. Choosing one switches the model in place
+    ([Agent-Session-Supervision.md → 7.5 In-place agent/model transition](Agent-Session-Supervision.md#75-in-place-agentmodel-transition)),
+    without stopping the session.
+  - A secondary choice switches the agent software, with a model of that
+    agent. Before it acts, the dialog asks for confirmation, stating that the
+    session will be stopped and resumed under the other agent, and that some
+    tool-history fidelity may be lost. This is the restart-backed profile
+    transition of § 7.5, whose fidelity preflight supplies what the
+    confirmation says. A refused or failed switch is shown in the dialog, and
+    the session keeps its model and agent.
+  - The choice of agents is in this dialog, not in the spend popup.
+- **The composer buttons** (GUI only), at the right edge just before **Go**:
+  attach files, record a voice message, and the launch options. Their box
+  keeps its width in every view, so switching between GUI, TUI and LLM
+  never moves the indicator group: in TUI it holds **Watch only**, in LLM
+  it is empty.
+- **Squeezed, the group is dropped.** As the card narrows, changes recorded
+  goes first, then halts prevented; when the card is still too narrow for the
+  row on one line, the whole central indicator group is hidden (a container
+  query on the card), so the view switch and the composer buttons keep their
+  room; the row never wraps or clips.
+- _Observed by:_ a component test of the labels and of the collapse in TUI and
+  LLM; a Playwright test at card widths of about 360, 480 and 640 px and
+  full width that the row is one line, nothing is clipped and the group is
+  hidden exactly when it would not fit, the changes chip first, then the halts
+  chip; a Playwright test that the group's bounding box is the same in the
+  three views at 1280 px; a component test
+  that the model dialog switches the model in place and asks for confirmation
+  before switching the agent software; stories whose stand-ins serve the halts
+  count, the popups, per-model spend with sub-agents, and the model dialog's
+  states.
+- ☐ Amended (operator, 2026-11-19, later):
+  - **Order.** The group reads model · spend · context · halts prevented ·
+    changes recorded, the order of the session viewer's status bar in the TUI,
+    which is reordered to match
+    ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)).
+  - **Halts.** The chip is `N halts prevented`, with no shield-like symbol in
+    front of N, in the GUI and the TUI.
+  - **Spend** shows the aggregate and the rate separately, as the TUI does:
+    "The spend indicator in the TUI has both aggregate value and rate
+    displayed separately. I think this is useful."
+  - **Changes recorded** is a chip in the same group as halts prevented, shown
+    in the same cases as the TUI's Changes segment (snapshots enabled,
+    SVSB-AREQ1): "It's also not always displayed in the first place (the modes
+    are already implemented correctly in the TUI session viewer)". It replaces
+    the status bar's recorded-changes chip (TDP-AREQ21). It reads `N changes
+recorded · S`, with no symbol in front ("N changes recorded also doesn't
+    need the special clock-like symbol"), in the GUI and the TUI.
+  - **Squeezed,** changes recorded goes first ("it should go out first when
+    there is no space"), then halts prevented, then the whole group.
+  - **Stable position.** Switching between GUI, TUI and LLM does not move
+    the indicators: "When I switch between GUI, TUI and RAW LLM, the cost
+    indicators move around which is not ideal. It can be prevented by adding
+    empty placeholder content on the right edge that takes the place of the
+    buttons". The composer buttons' box keeps its width in every view, empty
+    where the view has no buttons. In TUI that box holds **Watch only**
+    (operator: "The "watch only" button can be placed in the place of the
+    instruction card buttons in TUI mode"); in LLM it is empty.
+  - _Observed by:_ a Playwright test that the group's bounding box is the same
+    in the three views at 1280 px, and a component test of the drop order.
+
+> **Feed presentation (2026-11-19).** Which events the GUI feed hides,
+> coalesces and merges, and its verbosity knob, are specified once for the
+> GUI and the TUI in [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
+
+<!-- model names -->
+
+**Model names (operator, 2026-11-19).** "We should be able to translate the
+technical ids of the models to a user friendly name like GPT 5.1 Codex." Every
+place the WebUI or the TUI names a model shows its friendly name, from one
+shared mapping (family rules plus an exceptions table, date suffixes and
+provider prefixes dropped, the full id in the tooltip). The agent rows'
+sender is the model that produced the event, else the session's model, never
+a hard-coded name; a stand-in's session takes its agent and model from the
+recording it replays.
+
+### TDP-AREQ25: The feed follows new content only while it is at the bottom
+
+☐ Proposed (operator, 2026-11-19; reported in Storybook, where scrolling up in
+the central column kept snapping back to the bottom).
+
+The central feed (the GUI view on the task-details page, the home page and the
+Manager conversation page) is in **follow** mode only while it is scrolled to
+the bottom: new content then keeps the newest content in view. Any scroll up by
+the user (wheel, touch, keyboard, dragging the scrollbar) clears follow mode
+immediately, and new content then never moves the view; it also cancels a
+programmatic scroll still under way. Only a scroll by the user that reaches the
+very bottom (within a few pixels; default 4 px, operator may revise) restores
+follow mode. Content growth and the page's own programmatic scrolls, a smooth
+scroll still under way included, never clear it and never restore it. It is
+implemented once, in the shared feed scroll component that every page uses.
+
+- _Observed by:_ a unit test of the follow state (user scroll up clears it,
+  growth and programmatic scrolls do not, reaching the bottom restores it); a
+  Storybook story whose stand-in streams content, in which a scroll up stays
+  put while content arrives.
+- ☐ Amended (operator, 2026-11-19, later): "Sometimes it races with the scroll
+  up events and prevents my scrolling." Follow mode is restored only when a
+  scroll by the user reaches the bottom. The page's own scrolls, including a
+  smooth scroll still under way, never restore it. A user scroll up cancels a
+  programmatic scroll in progress. _Observed by:_ unit tests of a scroll up
+  followed by a scroll event a few pixels above the bottom, of a scroll up
+  during a smooth scroll to the bottom, and of content arriving after a scroll
+  up.
+
+- ☐ Amended (operator, 2026-11-19): "I don't think we need both the
+  "Auto-follow paused" indicator and the "Jump to latest" button. The button
+  is enough to signify that auto-follow is not enabled and jumping to latest
+  should restore the auto-follow behavior. This button is too transparent
+  right now". While follow mode is off, the only sign is the **Jump to latest**
+  button at the bottom centre, with the count of unseen events. A click
+  scrolls to the bottom and restores follow mode. The button is opaque, on the
+  popup surface, so text behind it never shows through.
 
 ## Re-evaluation against the story design (2026-11-05)
 

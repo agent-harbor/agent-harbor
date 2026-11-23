@@ -23,6 +23,7 @@ import {
   onCleanup,
   runWithOwner,
   untrack,
+  useContext,
   type JSX,
 } from 'solid-js';
 import {
@@ -34,6 +35,10 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import {
+  ActivityFeedOverrideContext,
+  GuiChoiceTriggerOverrideContext,
+} from '../../components/task-details/activity-feed-override';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -74,8 +79,9 @@ import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwit
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
+import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
-  VerbosityControl,
+  VerbosityMenuButton,
   isVerbosityKey,
   nextVerbosity,
 } from '../../components/task-details/VerbosityControl';
@@ -101,6 +107,7 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
@@ -338,6 +345,11 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
+  // Prototype-only (FST-34): a Storybook story may render another feed in the
+  // feed's place, with the same props; the app never sets the context.
+  const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
+  // Likewise (FST-B-25), the GUI choice's verbosity trigger.
+  const VerbosityTrigger = useContext(GuiChoiceTriggerOverrideContext) ?? VerbosityMenuButton;
   const {
     api,
     answerQuestion,
@@ -350,6 +362,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     createTerminalEventSource,
@@ -532,7 +545,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   scroll
                   initialPinned={filesListPinned}
                   class="min-h-0 flex-1"
-                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  title={forkDisplayTitle(
+                    promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80),
+                    forkTitleName(),
+                  )}
                   {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
                   files={filteredModifiedFiles()}
                   diffFor={getDiffForFile}
@@ -687,19 +703,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'activity'}
-            data-testid="center-view-tab-activity"
-            title="GUI: the conversation and the agent's activity, rendered"
-            onClick={() => switchCenterView('activity')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+          {/* GUI and its verbosity menu (AFP-AREQ4, the operator 2026-11-21): the
+              glyph beside "GUI" opens the menu; "GUI" itself switches views. */}
+          <span
+            class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
+            role="presentation"
           >
-            GUI
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class={`${CENTER_TAB_CLASS} pr-1 ${
+                centerView() === 'activity' ? '' : CENTER_TAB_IDLE
+              }`}
+            >
+              GUI
+            </button>
+            <VerbosityTrigger
+              level={verbosity()}
+              saved={savedVerbosity()}
+              onChange={setVerbosity}
+              onSave={() => {
+                saveVerbositySetting(verbosity());
+                setSavedVerbosity(verbosity());
+              }}
+              guiShown={centerView() === 'activity'}
+              onShowGui={() => switchCenterView('activity')}
+              class={centerView() === 'activity' ? '' : CENTER_TAB_IDLE}
+            />
+          </span>
           <button
             type="button"
             role="tab"
@@ -730,17 +765,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
-      <Show when={centerView() === 'activity'}>
-        <VerbosityControl
-          level={verbosity()}
-          saved={savedVerbosity()}
-          onChange={setVerbosity}
-          onSave={() => {
-            saveVerbositySetting(verbosity());
-            setSavedVerbosity(verbosity());
-          }}
-        />
-      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
@@ -1214,10 +1238,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     sessionPath={[
                       {
                         id: focusedSessionId() ?? taskId() ?? 'task',
-                        name: promptDisplayTitle(
-                          task()?.prompt,
-                          `Task ${focusedSessionId() ?? taskId()}`,
-                          160,
+                        // A fork's name is part of its title (operator, 2026-11-21).
+                        name: forkDisplayTitle(
+                          promptDisplayTitle(
+                            task()?.prompt,
+                            `Task ${focusedSessionId() ?? taskId()}`,
+                            160,
+                          ),
+                          forkTitleName(),
                         ),
                         isActive: true,
                       },
@@ -1453,7 +1481,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
-                        <ActivityTimeline
+                        <ActivityFeed
                           agentName={agentName()}
                           agentModel={agentModel()}
                           sessionId={ownerSessionId}
@@ -1495,7 +1523,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
-                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
                       time it is shown and then kept, hidden, like the terminal. */}
                   <Show when={rawLlmOpened()}>
                     <div
@@ -1566,6 +1594,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           linkResolver={terminalLinkResolver}
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
+                          // Opens on the latest state, never a visible replay (TDP-AREQ7).
+                          loadLatest={() => {
+                            const client = terminalKeyframes();
+                            return client
+                              ? client.at(LATEST_MOMENT_MS)
+                              : Promise.reject(new Error('no keyframes'));
+                          }}
                         />
                       </Show>
                       {/* TDP-AREQ7: the terminal at the strip's moment (a hover
@@ -1643,7 +1678,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div

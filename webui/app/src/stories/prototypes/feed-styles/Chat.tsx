@@ -1,0 +1,1741 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Feed style `chat` — Chat (style B, feed-styles.md §3, round 3).
+ *
+ * A conversation: humans speak in bubbles (`self` right-aligned, other
+ * operators left-aligned with their name inline, FST-B-1), the agent
+ * answers in open prose on the page (FST-B-2), and its work between two
+ * messages is a quiet strip behind a 2 px guide (agent neutral, sub-agent
+ * violet; FST-B-3). System rows are centred dividers (FST-B-5). The look is
+ * set by Chat.css (type scale, surfaces, rail); this file is structure.
+ *
+ * Round 3 (amended by round 4, FST-B-13/27/28):
+ *  - The rail (FST-B-34/36/37): no column across entries. An avatar is
+ *    drawn only where the author or model changes, floated at the entry's
+ *    top-right (the text wraps around it); continuation entries run to the
+ *    column's edge. Times take no width; `timeVariant` picks how they show
+ *    (t1 hover chip + run header, t2 avatar slot, t3 dividers, t4 inline).
+ *    Open in LLM is in the row's context menu only.
+ *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
+ *    row rest → open → details → raw (a click on a work line's header does
+ *    the same). An open work line becomes one contained surface inside the
+ *    strip; the details panel and the raw event nest inside it.
+ *  - Commands and pipelines (FST-27/28, FST-B-32/33): production's one
+ *    command line (`CommandLine`, webui-shared), names in status colours,
+ *    `| ~1.2 KB` inlay counters; a name opens its stage panel (StagePanel.tsx).
+ *
+ * The renderer contract is in styles.ts.
+ */
+
+import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from 'solid-js';
+
+import { CommandLine } from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
+
+import { Markdown } from '../../../components/markdown/Markdown';
+import './Chat.css';
+import { RowMenu, createToast, type ChatActionsApi, type RowMenuState } from './ChatActions';
+import {
+  exchangeIdOf,
+  exchangeIndex,
+  executiveOf,
+  fromExchange,
+  groupKindsOf,
+  rowsFor,
+  type GuiStyle,
+} from './chat-coalesce';
+import { CodeLines, digitsOf } from './CodeLines';
+import { FeedDisclosure, feedRowProps, hasOpenContent } from './FeedLadder';
+import { FeedTime } from './FeedTime';
+import { AuthorMark, PersonMark, authorColor } from './marks';
+import { newestItemId, walkItems, type FeedItem } from './model';
+import {
+  PipelinePanel,
+  createPipelinePanel,
+  pipelineRecovered,
+  reserveHeaderSpace,
+  toDisplayStages,
+} from './StagePanel';
+import type { FeedRendererProps, TimeVariant } from './styles';
+import { shownLines, type Expansion } from './useExpansion';
+
+interface Ctx {
+  /** FST-9 in a turn: the mark on the turn's first entry and on a model change only. */
+  marked: (item: FeedItem) => boolean;
+  /** The first entry of an agent turn (`data-turn-start`; no weight change, FST-B-31). */
+  turnStart: (item: FeedItem) => boolean;
+  /**
+   * FST-B-41: the agent's first marked entry after a human message — its
+   * time nearly always equals the message's, so it is not pinned (hover only).
+   */
+  quietTime: (item: FeedItem) => boolean;
+  /** Every item by id (the folded answers, FST-B-4). */
+  byId: Map<string, FeedItem>;
+  expansion: Expansion;
+  verbosity: number;
+  /** `newestItemId(items)`: the row whose time is always shown (FST-21). */
+  newestId: string;
+  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
+  /** The GUI style (FST-B-25); undefined = Compact. */
+  guiStyle: GuiStyle | undefined;
+  /** Detailed / Full, or verbosity ≥ 2: diffs inline at rest. */
+  detailed: boolean;
+  /** LLM action, context menu (FST-B-12). */
+  actions: ChatActionsApi;
+  /** Members of an open cross-type group: one line each until opened (FST-B-18). */
+  oneLine?: boolean;
+  /** FST-B-36/37: the time / avatar treatment (`t1` unless a story picks another). */
+  timeVariant: TimeVariant;
+}
+
+// =============================================================================
+// Classification
+// =============================================================================
+
+const WORK_KINDS = new Set([
+  'tool',
+  'command',
+  'edit',
+  'group',
+  'summary',
+  'thought',
+  'subagent',
+  'technical',
+]);
+
+/** A row hidden by production at this level (`marker` false): not rendered. */
+const invisible = (item: FeedItem) => item.kind === 'hidden' && !item.marker;
+
+/** A centred divider (FST-B-5): hidden markers, starting point, orchestration. */
+const isDivider = (item: FeedItem) =>
+  item.kind === 'hidden' || (item.kind === 'other' && item.author.role === 'system');
+
+/** A row of the work strip (FST-B-3): agent work, or any row a sub-agent wrote other than a question. */
+const isStrip = (item: FeedItem) =>
+  !isDivider(item) &&
+  (WORK_KINDS.has(item.kind) || (item.author.role === 'subagent' && item.kind !== 'question'));
+
+/** Who speaks: humans by identity; the agent and its sub-agents are one turn. */
+function lane(item: FeedItem): string {
+  if (isDivider(item)) return 'system';
+  if (item.kind === 'user') return `human:${item.author.id ?? item.author.name}`;
+  return 'agent';
+}
+
+/** FST-B-6 on the 4 px rhythm: 0 between strip lines, 4 inside a turn, 12 between turns. */
+function gapBefore(item: FeedItem, previous: FeedItem | undefined): number {
+  if (!previous) return 0;
+  if (isDivider(item) || isDivider(previous)) return 8;
+  if (lane(item) !== lane(previous)) return 12;
+  if (isStrip(item) && isStrip(previous)) return 0;
+  return 4;
+}
+
+// =============================================================================
+// Formatting helpers
+// =============================================================================
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return '';
+  const s = ms / 1000;
+  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${Math.round(s - m * 60)}s`;
+}
+
+const join = (...parts: (string | false | undefined)[]) =>
+  parts.filter((p): p is string => typeof p === 'string' && p.length > 0).join(' · ');
+
+/** A shell call, whether the model gave it as a `command` or as a Bash / shell / exec tool. */
+const SHELL_TOOL = /^(bash|shell|sh|exec|exec_command|local_shell|run_shell_command)$/i;
+const isShell = (item: FeedItem) =>
+  item.kind === 'command' ||
+  (item.kind === 'tool' && item.command !== undefined && SHELL_TOOL.test(item.verb));
+
+/** The `Exit code N` status line some agents prepend to the output: it goes on the header (FEED-23). */
+const EXIT_LINE = /^\s*Exit code (\d+)\s*$/;
+
+/** The exit code, from the events or else from the status line / detail the output carries. */
+function exitOf(item: FeedItem): number | undefined {
+  if (item.exitCode !== undefined) return item.exitCode;
+  const m = EXIT_LINE.exec(item.allLines[0] ?? '') ?? /\bExit code (\d+)\b/.exec(item.detail);
+  return m ? Number(m[1]) : undefined;
+}
+
+/** `146 B · 8 lines` split; `lines` dropped when the detail already says it (AFP-AREQ3b). */
+function sizeParts(item: FeedItem, said = ''): { lines: string; bytes: string } {
+  let lines = '';
+  let bytes = '';
+  for (const part of item.sizeLabel.split(' · ')) {
+    if (/\blines?$/.test(part)) lines = part;
+    else if (part) bytes = part;
+  }
+  const n = /^(\d+) line/.exec(lines)?.[1];
+  if (n && new RegExp(`\\b${n} lines?\\b`).test(said)) lines = '';
+  return { lines, bytes };
+}
+
+/** The detail repeats the output's first line (or the exit code the line already says). */
+function detailRepeats(item: FeedItem): boolean {
+  const d = item.detail.trim();
+  if (!d) return true;
+  const first = (item.allLines[0] ?? '').trim();
+  return first.length > 0 && (first.startsWith(d) || d.startsWith(first));
+}
+
+/**
+ * §6 (FST-B-10): `new` only for a file the session created — the events say
+ * so (`new file mode`, a "created" result, apply_patch's `Add File`), not
+ * merely a diff with no removed lines.
+ */
+function createdFile(item: FeedItem): boolean {
+  if (item.diff?.change !== 'added') return false;
+  let raw = '';
+  try {
+    raw = JSON.stringify(item.rawEvents);
+  } catch {
+    return false;
+  }
+  return /new file mode|\bcreated\b|\*\*\* Add File/i.test(raw);
+}
+
+/** A read tool's `cat -n` numbering (`   12→text`, `   12\ttext`): a gutter only when open (FEED-24). */
+const NUMBERED = /^\s*(\d+)(?:→|\t)(.*)$/;
+
+// =============================================================================
+// Small parts
+// =============================================================================
+
+/** The mark of a row (FST-6, FST-9, FST-10) in the rail's 20 px column. */
+function Mark(props: { item: FeedItem }) {
+  return (
+    <span class="cr-mark" data-avatar>
+      <Show
+        when={props.item.author.role === 'self' || props.item.author.role === 'operator'}
+        fallback={<AuthorMark author={props.item.author} model={props.item.model} />}
+      >
+        <PersonMark author={props.item.author} />
+      </Show>
+    </span>
+  );
+}
+
+/**
+ * Whether a row's rail is laid out in the flow (FST-B-34/36/37): a float at
+ * the row's top-right (prose, bubbles) or the last cell of its header line
+ * (work lines). Otherwise it takes no width at all (absolutely placed, its
+ * time an overlay chip). In flow: a drawn avatar (the first entry of a run,
+ * every variant but `t2`, whose slot is a column); the newest entry's
+ * always-shown time (`t1`, `t3`); every row's inline time (`t4`).
+ */
+function railInFlow(ctx: Ctx, item: FeedItem, marked: boolean, noTime = false): boolean {
+  if (ctx.timeVariant === 't2') return false;
+  if (marked) return true;
+  if (noTime) return false;
+  return ctx.timeVariant === 't4' || item.id === ctx.newestId;
+}
+
+/** Whether a row's time is always shown (FST-21, FST-B-37): the newest; `t1` run headers; `t4` all. */
+function timePinned(ctx: Ctx, item: FeedItem, marked: boolean): boolean {
+  if (item.id === ctx.newestId) return true;
+  if (ctx.timeVariant === 't4') return true;
+  // FST-B-41: the first agent entry after a human message shows its time on hover only.
+  return ctx.timeVariant === 't1' && marked && !ctx.quietTime(item);
+}
+
+/**
+ * The rail (FST-B-13, FST-B-34/36/37): the avatar and the time, never a
+ * column across entries (but `t2`'s slot). The avatar is drawn only where
+ * the author or model changes (`ctx.marked`), at the column's right edge;
+ * the time sits left of it (`t1` run headers, the newest, `t4`) or, on
+ * hover and keyboard focus, as an opaque chip over the row's top-right
+ * corner (`t1`) or in the slot (`t2`). `t3` has no row times (dividers and
+ * tooltips) but the newest's. Revealing a time is an opacity change only.
+ */
+function Rail(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  noMark?: boolean;
+  /** No time here (`t4` bubbles show it after the author's name). */
+  noTime?: boolean;
+  /** Where the rail sits beside a prose row or a bubble (avatar on the first text line). */
+  at?: 'prose' | 'bubble';
+}) {
+  const marked = () => props.ctx.marked(props.item) && !props.noMark;
+  const pinned = () => timePinned(props.ctx, props.item, marked());
+  const timed = () =>
+    !props.noTime && (props.ctx.timeVariant !== 't3' || props.item.id === props.ctx.newestId);
+  const flow = () => railInFlow(props.ctx, props.item, marked(), props.noTime);
+  return (
+    <div
+      class="cr-rail"
+      data-at={props.at}
+      data-marked={marked() ? '' : undefined}
+      data-flow={flow() ? '' : undefined}
+      // An in-flow rail whose time is not pinned (FST-B-41): the time is a hover chip, no width.
+      data-time-chip={flow() && timed() && !pinned() ? '' : undefined}
+    >
+      <Show when={timed()}>
+        <span class="cr-time">
+          {/* `newest` = always shown (FeedTime's contract): the newest, run headers, inline. */}
+          <FeedTime item={props.item} newest={pinned()} short />
+        </span>
+      </Show>
+      <Show when={marked() || props.ctx.timeVariant === 't2'}>
+        <span class="cr-corner" data-avatar-slot>
+          <Show when={marked()}>
+            <Mark item={props.item} />
+          </Show>
+        </span>
+      </Show>
+    </div>
+  );
+}
+
+/** Whether opening an entry reveals anything in chat (FST-B-11: one level). */
+function openable(item: FeedItem): boolean {
+  if (item.kind === 'user' || item.kind === 'message' || item.kind === 'completed') {
+    return item.moreLines > 0;
+  }
+  if (item.kind === 'question') return item.question?.answered === true;
+  if (item.kind === 'thought') return item.allLines.length > 1 || item.moreLines > 0;
+  if (item.kind === 'technical') return item.text.length > 0;
+  return hasOpenContent(item);
+}
+
+/** Output lines a work row previews at rest (FST-B-24 keeps their gutter). */
+const REST_LINES = 2;
+
+/** `openable`, plus a one-line group member's hidden output / diff (FST-B-18), or a preview cut at REST_LINES. */
+function canOpen(item: FeedItem, ctx: Ctx): boolean {
+  if (openable(item)) return true;
+  if ((item.kind === 'tool' || item.kind === 'command') && item.allLines.length > REST_LINES) {
+    return true;
+  }
+  return ctx.oneLine === true && (item.allLines.length > 0 || (item.diff?.lines?.length ?? 0) > 0);
+}
+
+/** The chat disclosure (FST-B-11, FST-B-24): rest ⇄ open, the chevron turning in place. */
+function Disclosure(props: { item: FeedItem; ctx: Ctx }) {
+  return (
+    <Show when={canOpen(props.item, props.ctx)}>
+      <FeedDisclosure
+        item={props.item}
+        expansion={props.ctx.expansion}
+        maxLevel={1}
+        class="cr-disclosure"
+      />
+    </Show>
+  );
+}
+
+function MoreButton(props: { item: FeedItem; ctx: Ctx; more: number; label?: string }) {
+  const full = () => props.ctx.expansion.isFull(props.item.id);
+  return (
+    <button
+      type="button"
+      class="cr-more"
+      aria-expanded={full()}
+      onClick={event => {
+        event.stopPropagation();
+        props.ctx.expansion.toggleFull(props.item.id);
+      }}
+    >
+      {full() ? 'less' : (props.label ?? `… +${props.more} ${props.more === 1 ? 'line' : 'lines'}`)}
+    </button>
+  );
+}
+
+/** The state dot (FEED-22): colour plus, on failures, the word on the line. */
+function Dot(props: { item: FeedItem; error?: boolean; group?: boolean; ok?: boolean }) {
+  const state = () => {
+    const item = props.item;
+    if (props.ok) return 'ok';
+    if (item.state === 'running') return 'running';
+    if (
+      props.error ||
+      item.state === 'failed' ||
+      (item.exitCode !== undefined && item.exitCode !== 0) ||
+      item.failed > 0
+    )
+      return 'failed';
+    return props.group ? 'group' : 'ok';
+  };
+  return (
+    <span class="cr-lead" aria-hidden="true">
+      <span class="cr-dot" data-state={state()} />
+    </span>
+  );
+}
+
+function Glyph(props: { children: JSX.Element; color?: string | undefined }) {
+  return (
+    <span class="cr-lead" aria-hidden="true" style={{ color: props.color }}>
+      {props.children}
+    </span>
+  );
+}
+
+const Pencil = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+    <path
+      d="M10.5 2.5 13.5 5.5 5.5 13.5H2.5V10.5Z"
+      stroke-width="1.5"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+    />
+  </svg>
+);
+
+const Spark = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+    <path
+      d="M8 1.5v4M8 10.5v4M1.5 8h4M10.5 8h4M3.4 3.4l2.4 2.4M10.2 10.2l2.4 2.4M12.6 3.4l-2.4 2.4M5.8 10.2l-2.4 2.4"
+      stroke-width="1.4"
+      stroke-linecap="round"
+    />
+  </svg>
+);
+
+/** A subject truncated in the middle (FEED-65): the head shrinks, the tail stays. */
+function Subject(props: {
+  text: string;
+  title?: string | undefined;
+  mono?: boolean;
+  /** Truncate in the middle (paths, commands); else at the end (lists, tasks). */
+  middle?: boolean;
+}) {
+  const cut = () =>
+    props.middle && props.text.length > 28 ? props.text.length - 14 : props.text.length;
+  return (
+    <span
+      class="cr-subject"
+      classList={{ 'cr-mono': props.mono === true }}
+      title={props.title ?? props.text}
+    >
+      {/* `white-space: pre` on both halves: a space at the cut is kept ("harbor-api -- -D"). */}
+      <span class="min-w-0 overflow-hidden text-ellipsis whitespace-pre">
+        {props.text.slice(0, cut())}
+      </span>
+      <span class="shrink-0 whitespace-pre">{props.text.slice(cut())}</span>
+    </span>
+  );
+}
+
+interface Part {
+  text: string;
+  cls?: string | undefined;
+  /** The separator before this part (default ` · `). */
+  sep?: string;
+}
+
+/** The right-side detail: parts in priority order; what does not fit drops whole (tooltip keeps all). */
+function Detail(props: { parts: (Part | false | undefined)[]; title?: string }) {
+  const parts = () => props.parts.filter((p): p is Part => !!p && p.text.length > 0);
+  return (
+    <Show when={parts().length > 0}>
+      <span
+        class="cr-detail"
+        title={
+          props.title ??
+          parts()
+            .map(p => p.text)
+            .join(' · ')
+        }
+      >
+        <For each={parts()}>
+          {(part, i) => (
+            <span class="flex min-w-0 whitespace-pre">
+              <Show when={i() > 0}>
+                <span class="shrink-0">{part.sep ?? ' · '}</span>
+              </Show>
+              <span class={`min-w-0 truncate ${part.cls ?? ''}`}>{part.text}</span>
+            </span>
+          )}
+        </For>
+      </span>
+    </Show>
+  );
+}
+
+/**
+ * A work line's header (FST-B-3): `lead verb subject … detail | rail`.
+ * A click anywhere on it steps the ladder like the rail's disclosure.
+ */
+function Line(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  lead: JSX.Element;
+  children: JSX.Element;
+  right?: JSX.Element;
+  class?: string | undefined;
+}) {
+  return (
+    <div
+      class={`cr-line${props.class ? ` ${props.class}` : ''}`}
+      onClick={event => {
+        if ((event.target as HTMLElement).closest('button, a, input')) return;
+        if (window.getSelection()?.toString()) return;
+        const button = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>(
+          '[data-fd-disclosure]',
+        );
+        button?.click();
+      }}
+    >
+      {props.lead}
+      {props.children}
+      <Disclosure item={props.item} ctx={props.ctx} />
+      <span class="cr-fill" />
+      {props.right}
+      <Rail item={props.item} ctx={props.ctx} />
+    </div>
+  );
+}
+
+/** Output under a work line (FEED-22/24): 12.5 mono, the connector on line one, stderr marked `!`. */
+function Output(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  lines?: string[];
+  stderr?: boolean[];
+  more?: number;
+}) {
+  const shown = () => shownLines(props.item, props.ctx.expansion);
+  const open = () => props.ctx.expansion.isFull(props.item.id);
+  const given = () => props.lines ?? shown().lines;
+  /** At rest a work row previews ≤ REST_LINES lines; the rest is one "… +N lines" away. */
+  const cut = () => (open() ? 0 : Math.max(0, given().length - REST_LINES));
+  const lines = () => (cut() > 0 ? given().slice(0, REST_LINES) : given());
+  const stderr = () => (props.stderr ?? shown().stderr).slice(0, lines().length);
+  const more = () => (props.more ?? shown().more) + cut();
+  const canCollapse = () => open() && props.item.allLines.length > REST_LINES;
+  /**
+   * FST-B-24: line numbers at rest AND open, the gutter sized for the full
+   * content's last number — a read's own `cat -n` numbers, else 1..N.
+   */
+  const numbered = () => lines().length > 0 && lines().every(line => NUMBERED.test(line));
+  const texts = () => (numbered() ? lines().map(line => NUMBERED.exec(line)![2]!) : lines());
+  const firstLine = () => (numbered() ? Number(NUMBERED.exec(lines()[0]!)![1]) : 1);
+  const lastNumber = () => {
+    const all = props.item.allLines;
+    const tail = all[all.length - 1] ?? '';
+    const m = numbered() ? NUMBERED.exec(tail) : null;
+    return m ? Number(m[1]) : Math.max(lines().length + more(), all.length);
+  };
+  const errs = () => new Set(stderr().flatMap((bad, i) => (bad ? [i] : [])));
+  return (
+    <Show when={lines().length > 0 && (open() || !props.ctx.oneLine)}>
+      <div class="cr-out">
+        <CodeLines
+          lines={texts()}
+          firstLine={firstLine()}
+          gutterDigits={digitsOf(lastNumber())}
+          stderr={errs()}
+          tone={open() ? 'open' : 'rest'}
+          class="cr-code"
+          tail={
+            more() > 0 ? <MoreButton item={props.item} ctx={props.ctx} more={more()} /> : undefined
+          }
+        />
+        <Show when={canCollapse()}>
+          <div class="cr-out-more">
+            <MoreButton item={props.item} ctx={props.ctx} more={0} />
+          </div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+/** A line that starts a block of its own (markdown structure): never joined to the line before. */
+const BLOCK_START =
+  /^(\s{4,}|\s*([-*+]|\d+[.)])\s|\s*#{1,6}\s|\s*>|\s*\||\s*(```|~~~)|\s*([-*_])\s*\4\s*\4)/;
+
+/**
+ * The agents hard-wrap their prose at ~60–80 columns; the shared renderer
+ * keeps every line break (`breaks: true`), so a narrower measure leaves
+ * ragged half-lines. Chat reflows a paragraph's single line breaks into
+ * spaces (CommonMark's soft breaks) — the words are unchanged; code
+ * fences, lists, quotes, tables and headings keep their lines. The raw
+ * text stays in the details and the raw event.
+ */
+function reflow(text: string): string {
+  const out: string[] = [];
+  let fenced = false;
+  let previousJoinable = false;
+  for (const line of text.split('\n')) {
+    const fence = /^\s*(```|~~~)/.test(line);
+    if (fence) fenced = !fenced;
+    const blank = line.trim() === '';
+    const joinable = !fenced && !fence && !blank && !BLOCK_START.test(line);
+    if (joinable && previousJoinable && out.length > 0 && !/ {2}$|\\$/.test(out[out.length - 1]!)) {
+      out[out.length - 1] = `${out[out.length - 1]!.trimEnd()} ${line.trim()}`;
+    } else {
+      out.push(line);
+    }
+    // A list item's own text can take a wrapped continuation; headings and table rows cannot.
+    previousJoinable =
+      !fenced &&
+      !fence &&
+      !blank &&
+      !/^\s*(#{1,6}\s|\||>)/.test(line) &&
+      (joinable || /^\s*([-*+]|\d+[.)])\s/.test(line));
+  }
+  return out.join('\n');
+}
+
+/** Agent / human prose (FEED-20, FEED-63): markdown at 14 / 1.55, ≤ 32 em (≤ 75 real characters). */
+function Prose(props: { source: string; variant?: 'sub' | 'thought' | 'exec' }) {
+  return (
+    <div
+      class="cr-prose"
+      classList={{
+        'cr-prose--exec': props.variant === 'exec',
+        'cr-prose--sub': props.variant === 'sub',
+        'cr-prose--thought': props.variant === 'thought',
+      }}
+    >
+      <Markdown source={reflow(props.source)} testId="chat-prose" />
+    </div>
+  );
+}
+
+// =============================================================================
+// Rows
+// =============================================================================
+
+interface RowProps {
+  item: FeedItem;
+  ctx: Ctx;
+  gap: number;
+  /** The previous sibling is a strip row too: the gap goes inside the guide. */
+  stripPrev: boolean;
+  /** Inside an open group / hidden run (its container draws the guide). */
+  nested: boolean;
+}
+
+function Row(props: RowProps) {
+  const item = () => props.item;
+  const strip = () => isStrip(item()) && !props.nested;
+  const insideGap = () => (strip() && props.stripPrev ? props.gap : 0);
+  return (
+    <div
+      {...feedRowProps(item(), props.ctx.expansion)}
+      data-author={item().author.role}
+      data-turn-start={props.ctx.turnStart(item()) ? '' : undefined}
+      data-group-kinds={groupKindsOf(item())?.join(',')}
+      data-executive={executiveOf(item()) ? '' : undefined}
+      data-work={strip() ? '' : undefined}
+      title={props.ctx.timeVariant === 't3' ? item().timeTitle : undefined}
+      tabindex={canOpen(item(), props.ctx) ? undefined : 0}
+      class="cr"
+      style={{
+        'margin-top': `${props.gap - insideGap()}px`,
+        '--cr-author': authorColor(item().author),
+      }}
+      onContextMenu={event => {
+        if (!props.ctx.actions.exchangeOf(item())) return;
+        if ((event.target as HTMLElement).closest('[data-feed-row]') !== event.currentTarget)
+          return;
+        event.preventDefault();
+        // A keyboard-raised menu (no pointer position) opens at the row's top right.
+        if (event.clientX === 0 && event.clientY === 0) {
+          const r = event.currentTarget.getBoundingClientRect();
+          props.ctx.actions.openMenu(item(), r.right, r.top + 24);
+        } else props.ctx.actions.openMenu(item(), event.clientX + 220, event.clientY);
+      }}
+      onKeyDown={event => {
+        // FST-B-27 / FEED-47: the context-menu key and Shift+F10 on a focused entry.
+        if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+        if (!props.ctx.actions.exchangeOf(item())) return;
+        if ((event.target as HTMLElement).closest('[data-feed-row]') !== event.currentTarget)
+          return;
+        event.preventDefault();
+        const r = event.currentTarget.getBoundingClientRect();
+        props.ctx.actions.openMenu(item(), r.right, r.top + 24, event.target as HTMLElement);
+      }}
+    >
+      <Show when={strip()} fallback={<RowBody item={item()} ctx={props.ctx} />}>
+        <div
+          class="cr-strip"
+          data-sub={
+            item().author.role === 'subagent' && item().kind !== 'subagent' ? '' : undefined
+          }
+          data-sub-call={item().kind === 'subagent' ? '' : undefined}
+          style={{ 'padding-top': `${insideGap()}px` }}
+        >
+          <RowBody item={item()} ctx={props.ctx} />
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function RowBody(props: { item: FeedItem; ctx: Ctx }) {
+  return (
+    <Switch fallback={<ToolRow item={props.item} ctx={props.ctx} />}>
+      <Match when={executiveOf(props.item)}>
+        {turn => <ExecutiveSummary item={props.item} ctx={props.ctx} turn={turn()} />}
+      </Match>
+      <Match when={props.item.kind === 'user'}>
+        <UserBubble item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'question'}>
+        <QuestionBubble item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'message' || props.item.kind === 'completed'}>
+        <MessageBlock item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'thought'}>
+        <ThoughtRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={isShell(props.item)}>
+        <CommandRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'edit'}>
+        <EditRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'group' || props.item.kind === 'summary'}>
+        <GroupRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'subagent'}>
+        <SubagentRow item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'hidden'}>
+        <HiddenDivider item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'technical'}>
+        <TechnicalLine item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'other' && props.item.author.role === 'system'}>
+        <SystemDivider item={props.item} ctx={props.ctx} />
+      </Match>
+    </Switch>
+  );
+}
+
+/**
+ * FST-B-1 / FST-B-40: bubbles, right-aligned, with no leading name (the
+ * avatar names the author; its tooltip has the full name). The time sits
+ * below the avatar, in the avatar column, so the bubble gets the width.
+ */
+function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
+  const self = () => props.item.author.role === 'self';
+  const shown = () => shownLines(props.item, props.ctx.expansion);
+  const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
+  const inlineTime = () => props.ctx.timeVariant === 't4';
+  /**
+   * FST-B-14/15: every human bubble ends at the avatar column, as wide as
+   * its text needs up to the whole column; FST-B-40: no name leads it.
+   */
+  return (
+    <div class="cr-grid">
+      {/* First, so that as a float (FST-B-34) the bubble sits beside it. */}
+      <Rail item={props.item} ctx={props.ctx} at="bubble" noTime={inlineTime()} />
+      <div class="cr-bubble-row" data-self={self() ? '' : undefined}>
+        <div class="cr-bubble" aria-label={self() ? 'You' : props.item.author.name}>
+          <Show when={inlineTime()}>
+            {/* `t4`: the time leads the first line, part of the text flow. */}
+            <FeedTime item={props.item} newest short class="cr-time-inline" />
+          </Show>
+          <Prose source={source()} />
+          <Show when={props.item.moreLines > 0}>
+            <div class="flex h-6 items-center">
+              <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
+            </div>
+          </Show>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** FST-B-2: the agent's prose on the page, the rail floated; FEED-34: the completion says "Completed". */
+function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
+  const shown = () => shownLines(props.item, props.ctx.expansion);
+  const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
+  const sub = () => props.item.author.role === 'subagent';
+  return (
+    <div class="cr-grid" classList={{ 'cr-card': sub() }}>
+      {/* First: a float the prose wraps around (FST-B-34). */}
+      <Rail item={props.item} ctx={props.ctx} at="prose" />
+      <div class="cr-main">
+        <Show when={props.item.kind === 'completed'}>
+          <span class="cr-completed">
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" fill="none">
+              <path
+                d="M2.5 6.5 5 9l4.5-6"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            Completed
+          </span>
+        </Show>
+        <Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />
+        <Show when={props.item.moreLines > 0}>
+          <div class="flex h-6 items-center">
+            <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+/** FEED-21: a one-line stub; open, the whole thought in muted italic prose. */
+function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
+  const full = () => props.ctx.expansion.isFull(props.item.id);
+  const first = () => props.item.allLines.find(line => line.trim()) ?? '';
+  const multi = () => !full() && props.item.outputLines.length > 1;
+  const rest = () => props.item.allLines.length - 1;
+  return (
+    <div class="cr-card">
+      <Line
+        item={props.item}
+        ctx={props.ctx}
+        lead={
+          <Glyph>
+            <Spark />
+          </Glyph>
+        }
+        right={<Detail parts={[{ text: !full() && rest() > 0 ? `+${rest()} lines` : '' }]} />}
+      >
+        <span class="min-w-0 truncate italic" title={first()}>
+          {full() ? 'Thinking' : first()}
+        </span>
+      </Line>
+      <Show when={full() || multi()}>
+        <div class="pb-1 pl-5">
+          <Prose
+            source={(full() ? props.item.allLines : props.item.outputLines.slice(1)).join('\n')}
+            variant="thought"
+          />
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** FEED-22/27: `● Verb subject   detail`, output under the connector. */
+function ToolRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const said = () => (detailRepeats(item()) ? '' : item().detail);
+  const size = () => sizeParts(item(), said());
+  return (
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} />}
+        right={
+          <Detail
+            parts={[
+              item().state === 'failed' && { text: 'failed', cls: 'cr-fail' },
+              { text: said() },
+              { text: size().lines },
+              { text: formatDuration(item().durationMs) },
+              { text: size().bytes },
+            ]}
+          />
+        }
+      >
+        <span class="cr-verb">{item().subject ? item().verb : item().title}</span>
+        <Show when={item().subject}>
+          <Subject
+            text={item().subject}
+            title={item().fullPath ?? item().subject}
+            middle
+            mono={item().fullPath !== undefined}
+          />
+        </Show>
+      </Line>
+      <Output item={item()} ctx={props.ctx} />
+    </div>
+  );
+}
+
+/** FEED-23: the command once (a pipeline coloured per stage), `exit N` in text, size on the line. */
+function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const command = () => item().command ?? item().subject ?? item().title;
+  const firstLine = () => command().split('\n')[0] ?? '';
+  const multiline = () => command().includes('\n');
+  const open = () => props.ctx.expansion.isFull(item().id);
+  /**
+   * FEED-1/23: the OVERALL result leads, at every level — `exit N` and a red
+   * dot when the command failed; a chain that recovered (`… || echo`) stays
+   * green and notes the failed stage in the warning tone.
+   */
+  const failedStage = () => item().pipeline?.stages.find(stage => stage.status === 'failure');
+  const failedIndex = () => (item().pipeline?.stages.indexOf(failedStage()!) ?? -1) + 1;
+  const overall = () => exitOf(item());
+  const bad = () =>
+    overall() !== undefined
+      ? overall() !== 0
+      : failedStage() !== undefined || item().state === 'failed';
+  const recovered = () => !bad() && failedStage() !== undefined;
+  const status = (): Part[] => {
+    if (bad()) {
+      const stage = failedStage();
+      const text =
+        overall() !== undefined
+          ? `exit ${overall()}`
+          : stage
+            ? `stage ${failedIndex()}: exit ${stage.exitCode ?? '?'}`
+            : 'failed';
+      return [{ text, cls: 'cr-fail' }];
+    }
+    if (recovered()) return [{ text: `ok · stage ${failedIndex()} failed`, cls: 'cr-warn' }];
+    return [];
+  };
+  /** The size, minus the `Exit code N` lines the output no longer shows. */
+  const size = () => {
+    const removed = item().allLines.filter(line => EXIT_LINE.test(line)).length;
+    if (!removed) return sizeParts(item());
+    const n = item().allLines.length - removed;
+    return { lines: n > 0 ? `${n} line${n === 1 ? '' : 's'}` : '', bytes: '' };
+  };
+  /** The output without the `Exit code N` status line (it is on the header). */
+  const output = () => {
+    const shown = shownLines(item(), props.ctx.expansion);
+    const keep = shown.lines.map(line => !EXIT_LINE.test(line));
+    return {
+      lines: shown.lines.filter((_, i) => keep[i]),
+      stderr: shown.stderr.filter((_, i) => keep[i]),
+      more: shown.more,
+    };
+  };
+  const noOutputDetail = () =>
+    output().lines.length === 0 && item().detail && !/exit code/i.test(item().detail)
+      ? item().detail
+      : '';
+  /** FST-B-29 (PIPE): a pipeline is production's line (multi-line as written); a stage panel under it. */
+  const pipeLine = () => item().pipeline !== undefined;
+  const pipePanel = createPipelinePanel();
+  const pipeStages = createMemo(() => (item().pipeline ? toDisplayStages(item().pipeline!) : []));
+  const pipeRunning = () =>
+    item().state === 'running' || pipeStages().some(stage => stage.status === 'running');
+  /** FEED-1's one cue after the line: nothing on success, `exit N` on failure, `running`. */
+  const pipeCue = (): { text: string; tone: 'fail' | 'running' } | null => {
+    if (pipeRunning()) return { text: 'running', tone: 'running' };
+    const exit = item().exitCode;
+    return exit !== undefined && exit !== 0 ? { text: `exit ${exit}`, tone: 'fail' } : null;
+  };
+  return (
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        class={pipeLine() ? 'pl-head' : undefined}
+        lead={
+          // PIPE: a chain that exited 0 after a failed stage is `recovered` (amber), not ok.
+          pipeLine() && pipelineRecovered(item()) ? (
+            <span class="cr-lead" aria-hidden="true">
+              <span class="cr-dot" data-state="recovered" />
+            </span>
+          ) : (
+            <Dot item={item()} error={bad()} ok={!bad() && item().state !== 'running'} />
+          )
+        }
+        right={
+          <Detail
+            parts={
+              // PIPE (FST-B-29): a pipeline says its result on the line, as production; no meta here.
+              pipeLine()
+                ? []
+                : [
+                    ...status(),
+                    { text: size().lines },
+                    { text: size().bytes },
+                    { text: formatDuration(item().durationMs) },
+                  ]
+            }
+          />
+        }
+      >
+        <span class="cr-verb cr-mono">$</span>
+        <Show
+          when={pipeLine()}
+          fallback={
+            // A plain command in the pipeline line's grammar (highlighted, its
+            // name in the status colour), cut with an ellipsis at the end.
+            <span class="cr-subject cr-shell" title={command()}>
+              <CommandLine
+                command={multiline() && !open() ? `${firstLine()} …` : firstLine()}
+                status={item().state === 'running' ? 'running' : bad() ? 'failure' : 'success'}
+                variant="inline"
+                prompt={false}
+                class="pl-oneline"
+              />
+            </span>
+          }
+        >
+          <div class="pl" ref={reserveHeaderSpace} data-pipeline-line="">
+            <CommandLine
+              command={
+                item().command ??
+                pipeStages()
+                  .map(s => s.command)
+                  .join(' | ')
+              }
+              pipelineStages={pipeStages()}
+              {...(item().exitCode !== undefined ? { exitCode: item().exitCode! } : {})}
+              isRunning={pipeRunning()}
+              // The prototype has no process to stop; the button is production's.
+              onStop={() => {}}
+              variant="inline"
+              prompt={false}
+              expandedStage={pipePanel.panel()?.index ?? null}
+              onCommandClick={i => pipePanel.toggle(i)}
+              trailing={
+                <Show when={pipeCue()}>
+                  {c => (
+                    <span class="pl-cue" data-tone={c().tone}>
+                      {c().text}
+                    </span>
+                  )}
+                </Show>
+              }
+            />
+          </div>
+        </Show>
+      </Line>
+      <Show when={pipeLine()}>
+        <PipelinePanel item={item()} panel={pipePanel} />
+      </Show>
+      <Show when={multiline() && open() && !pipeLine()}>
+        <pre
+          class="cr-mono pl-5 whitespace-pre-wrap text-primary"
+          style={{ 'line-height': '18px', 'overflow-wrap': 'anywhere' }}
+        >
+          {command().split('\n').slice(1).join('\n')}
+        </pre>
+      </Show>
+      {/* PIPE: a stage panel replaces the entry's output preview while open. */}
+      <Show when={!(pipeLine() && pipePanel.panel())}>
+        <Show
+          when={output().lines.length > 0}
+          fallback={
+            <Show when={noOutputDetail()}>
+              <Output
+                item={item()}
+                ctx={props.ctx}
+                lines={[noOutputDetail()]}
+                stderr={[false]}
+                more={0}
+              />
+            </Show>
+          }
+        >
+          <Output
+            item={item()}
+            ctx={props.ctx}
+            lines={output().lines}
+            stderr={output().stderr}
+            more={output().more}
+          />
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
+/** FEED-26: `✎ path  +A −D` one line; Detailed adds the diff ≤ 12 lines, open shows it whole. */
+function EditRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const diff = () => item().diff;
+  const open = () => props.ctx.expansion.isFull(item().id);
+  const lines = () => diff()?.lines ?? [];
+  const showDiff = () =>
+    (open() || (props.ctx.detailed && !props.ctx.oneLine)) && lines().length > 0;
+  const shown = () => (open() ? lines() : lines().slice(0, 12));
+  const more = () => lines().length - shown().length;
+  return (
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={
+          <Glyph color={item().state === 'failed' ? 'var(--status-error)' : undefined}>
+            <Pencil />
+          </Glyph>
+        }
+        right={
+          <Detail
+            parts={
+              diff()
+                ? [
+                    createdFile(item()) && { text: 'new' },
+                    { text: `+${diff()!.added}`, cls: 'cr-add' },
+                    diff()!.change !== 'added' && {
+                      text: `−${diff()!.removed}`,
+                      cls: 'cr-del',
+                      sep: ' ',
+                    },
+                  ]
+                : [{ text: item().detail }]
+            }
+          />
+        }
+      >
+        <span class="cr-verb">{item().verb || 'Edit'}</span>
+        <Subject
+          text={diff()?.path ?? item().subject}
+          title={item().fullPath ?? item().subject}
+          middle
+          mono
+        />
+      </Line>
+      <Show when={showDiff()}>
+        <div class="cr-out cr-diff-out">
+          <CodeLines
+            lines={shown().map(line => line.text)}
+            signs={shown().map(line => line.type)}
+            gutterDigits={digitsOf(lines().length)}
+            tone={open() ? 'open' : 'rest'}
+            class="cr-code cr-diff"
+          />
+          <Show when={more() > 0}>
+            <div class="cr-out-more">
+              <MoreButton item={item()} ctx={props.ctx} more={more()} />
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline guide. */
+function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const open = () => props.ctx.expansion.isExpanded(item().id);
+  return (
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} group />}
+        right={
+          <Detail
+            parts={[
+              item().failed > 0 && { text: `${item().failed} failed`, cls: 'cr-fail' },
+              { text: formatDuration(item().durationMs) },
+            ]}
+          />
+        }
+      >
+        <span class="cr-verb" classList={{ 'cr-verb--group': groupKindsOf(item()) !== undefined }}>
+          {item().verb}
+        </span>
+        <Show when={item().subject}>
+          <Subject
+            text={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
+            title={item().subject}
+          />
+        </Show>
+      </Line>
+      <Show when={open()}>
+        <div class="cr-members">
+          <RowList
+            items={item().children}
+            ctx={
+              groupKindsOf(item())
+                ? (Object.create(props.ctx, { oneLine: { value: true } }) as Ctx)
+                : props.ctx
+            }
+            nested
+          />
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** `Done (3 tool uses · 1.8k tokens · 4s)` as parts: state, tool uses, duration, then tokens. */
+function subagentParts(detail: string, cls: string | undefined): Part[] {
+  const m = /^([^(]*?)\s*\((.*)\)\s*$/.exec(detail);
+  if (!m) return [{ text: detail, cls }];
+  const inner = m[2]!.split(' · ').filter(Boolean);
+  const isDuration = (p: string) => /^\d+(\.\d+)?\s*(ms|s|m)$|^\d+m \d+s$/.test(p);
+  const isTokens = (p: string) => /\btokens?$/.test(p);
+  const order = [
+    ...inner.filter(p => !isDuration(p) && !isTokens(p)),
+    ...inner.filter(isDuration),
+    ...inner.filter(isTokens),
+  ];
+  return [{ text: m[1]!, cls }, ...order.map(text => ({ text }))];
+}
+
+/**
+ * FEED-31: the sub-agent's call, its state and its report, in its own violet
+ * strip; open (FST-B-44), its prompt and its whole response, then its steps.
+ */
+function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const name = () => item().author.name;
+  const task = () => item().subagentName ?? item().subject;
+  const failed = () => item().state === 'failed';
+  const open = () => props.ctx.expansion.isExpanded(item().id);
+  return (
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} />}
+        right={
+          <Detail
+            title={item().detail}
+            parts={subagentParts(item().detail, failed() ? 'cr-fail' : undefined)}
+          />
+        }
+      >
+        <span class="cr-verb" style={{ color: 'var(--cr-author)' }}>
+          {name()}
+        </span>
+        <Show when={task() && task() !== name()}>
+          <Subject text={task()} />
+        </Show>
+      </Line>
+      {/*
+        FST-B-44: open, the prompt the sub-agent was started with and its
+        whole response, as markdown, each under its label (then its steps).
+      */}
+      <Show when={open() && item().subagentPrompt}>
+        <div class="cr-sub-io pl-5" data-subagent-io>
+          <div class="cr-sub-label">Prompt</div>
+          <div data-subagent-prompt>
+            <Prose source={item().subagentPrompt!} variant="sub" />
+          </div>
+          <div class="cr-sub-label">Response</div>
+          <div data-subagent-response>
+            <Show
+              when={item().text.trim()}
+              fallback={
+                <span class="text-[13px] text-secondary italic">
+                  {item().state === 'running' ? 'Still working…' : 'No response'}
+                </span>
+              }
+            >
+              <Prose source={item().text} variant="sub" />
+            </Show>
+          </div>
+        </div>
+      </Show>
+      <Show when={item().outputLines.length > 0 && !(open() && item().subagentPrompt)}>
+        <div class="pl-5">
+          <Prose source={shownLines(item(), props.ctx.expansion).lines.join('\n')} variant="sub" />
+          <Show when={item().moreLines > 0 && !open()}>
+            <div class="flex h-6 items-center">
+              <MoreButton
+                item={item()}
+                ctx={props.ctx}
+                more={shownLines(item(), props.ctx.expansion).more}
+              />
+            </div>
+          </Show>
+        </div>
+      </Show>
+      <Show when={item().children.length > 0}>
+        <div class="pl-5">
+          <Show
+            when={open()}
+            fallback={
+              <button
+                type="button"
+                class="cr-more ml-0"
+                aria-expanded="false"
+                onClick={() => props.ctx.expansion.toggle(item().id)}
+              >
+                Show {item().children.length} steps
+              </button>
+            }
+          >
+            <div class="cr-members cr-sub-steps">
+              <RowList items={item().children} ctx={props.ctx} nested />
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/**
+ * The human answer folded into its question (the answer is shown once): a
+ * reply line under the question, the answerer's mark, name and words, and
+ * its time in the rail's time column.
+ */
+function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
+  const q = () => props.question.question!;
+  const answer = () => {
+    const id = q().answerItemId;
+    return id ? props.ctx.byId.get(id) : undefined;
+  };
+  const who = () => answer()?.author ?? q().answeredBy;
+  const text = () => answer()?.text ?? q().answerText ?? q().answer ?? '';
+  return (
+    <Show when={q().answered && (who() || text())}>
+      <div class="cr-reply" style={{ '--cr-author': who() ? authorColor(who()!) : undefined }}>
+        <span class="cr-reply-elbow" aria-hidden="true" />
+        <div class="cr-reply-bubble">
+          {/* FST-B-40: no leading name; the avatar beside the reply names the answerer. */}
+          <span
+            class="cr-reply-text"
+            aria-label={
+              who() ? `${who()!.role === 'self' ? 'You' : who()!.name}: ${text()}` : undefined
+            }
+          >
+            {text() || 'Answered'}
+          </span>
+        </div>
+        <span class="cr-fill" />
+        <span
+          class="cr-rail cr-reply-rail"
+          data-marked={who() ? '' : undefined}
+          data-flow={railInFlow(props.ctx, answer() ?? props.question, !!who()) ? '' : undefined}
+        >
+          <Show when={props.ctx.timeVariant !== 't3' || answer()?.id === props.ctx.newestId}>
+            <span class="cr-time">
+              <Show when={answer()}>
+                {a => <FeedTime item={a()} newest={timePinned(props.ctx, a(), !!who())} short />}
+              </Show>
+            </span>
+          </Show>
+          <span class="cr-corner">
+            <Show when={who()}>
+              {author => (
+                <span class="cr-mark" data-avatar>
+                  <PersonMark author={author()} />
+                </span>
+              )}
+            </Show>
+          </span>
+        </span>
+      </div>
+    </Show>
+  );
+}
+
+/**
+ * FST-B-4 / FEED-33: open, a left bubble with a warning edge, "Question",
+ * real buttons ≥ 32 px (the chosen one marked); answered, one line with the
+ * answer folded in under it (`AnswerReply`).
+ */
+function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
+  const q = () => props.item.question;
+  const answered = () => q()?.answered ?? false;
+  const open = () => !answered() || props.ctx.expansion.isFull(props.item.id);
+  const prompt = () => q()?.prompt || props.item.text || props.item.title;
+  return (
+    <>
+      <Show
+        when={open()}
+        fallback={
+          <div class="cr-card">
+            <Line
+              item={props.item}
+              ctx={props.ctx}
+              lead={<span class="cr-lead cr-qmark" aria-hidden="true" />}
+            >
+              <span class="cr-verb">Asked</span>
+              <span class="min-w-0 truncate" title={prompt()}>
+                {prompt()}
+              </span>
+            </Line>
+            <AnswerReply question={props.item} ctx={props.ctx} />
+          </div>
+        }
+      >
+        <div classList={{ 'cr-card': answered() }}>
+          <div class="cr-grid">
+            <Rail item={props.item} ctx={props.ctx} at="bubble" />
+            <div class="cr-bubble-row cr-bubble-row--question">
+              <div class="cr-bubble cr-question" data-answered={answered() ? '' : undefined}>
+                <span class="cr-question-label">Question</span>
+                <Show when={answered()}>
+                  <span class="cr-question-close">
+                    <Disclosure item={props.item} ctx={props.ctx} />
+                  </span>
+                </Show>
+                <Prose source={prompt()} />
+                <Show when={(q()?.choices.length ?? 0) > 0}>
+                  <div class="cr-choices">
+                    <For each={q()!.choices}>
+                      {(choice, i) => (
+                        <button
+                          type="button"
+                          class="cr-choice"
+                          data-recommended={choice.recommended ? '' : undefined}
+                          data-chosen={q()?.answerChoice === i() ? '' : undefined}
+                          title={choice.description}
+                          disabled={answered()}
+                        >
+                          {choice.label}
+                          <Show when={choice.recommended}>
+                            <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
+                          </Show>
+                          <Show when={q()?.answerChoice === i()}>
+                            <span class="ml-1 text-[12px] font-semibold">· chosen</span>
+                          </Show>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
+                  <input
+                    type="text"
+                    aria-label="Your answer"
+                    placeholder="Type an answer…"
+                    class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
+                    style={{
+                      border: '1px solid var(--cr-edge-strong)',
+                      background: 'var(--surface-input)',
+                    }}
+                  />
+                </Show>
+              </div>
+            </div>
+          </div>
+          <AnswerReply question={props.item} ctx={props.ctx} />
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** FST-B-5 / FEED-29: `N hidden events`, centred; open, its technical rows. */
+function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
+  const open = () => props.ctx.expansion.isExpanded(props.item.id);
+  const count = () => props.item.hiddenCount ?? props.item.children.length;
+  return (
+    <>
+      <div class="flex items-center">
+        <span class="w-[84px] shrink-0" />
+        <div class="cr-divider min-w-0 flex-1">
+          <button
+            type="button"
+            class="cr-divider-label"
+            aria-expanded={open()}
+            title={open() ? 'Hide these events' : `Show ${count()} hidden events`}
+            onClick={() => props.ctx.expansion.toggle(props.item.id)}
+          >
+            {count()} hidden {count() === 1 ? 'event' : 'events'}
+          </button>
+        </div>
+        <Rail item={props.item} ctx={props.ctx} noMark />
+      </div>
+      <Show when={open()}>
+        <div class="cr-members">
+          <RowList items={props.item.children} ctx={props.ctx} nested />
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** FEED-30: one muted mono line, never styled like an authored event. */
+function TechnicalLine(props: { item: FeedItem; ctx: Ctx }) {
+  const full = () => props.ctx.expansion.isFull(props.item.id);
+  const text = () => join(props.item.title, props.item.detail);
+  return (
+    <div class="cr-card">
+      <Line item={props.item} ctx={props.ctx} lead={<Glyph>·</Glyph>} class="cr-tech">
+        <span class="cr-tech-text" title={text()}>
+          {text()}
+        </span>
+      </Line>
+      <Show when={full() && props.item.text}>
+        <pre class="cr-out pl-5 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
+          {props.item.text}
+        </pre>
+      </Show>
+    </div>
+  );
+}
+
+function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
+  const text = () => join(props.item.title, props.item.detail);
+  return (
+    <>
+      <div class="flex items-center">
+        <span class="w-[84px] shrink-0" />
+        <div class="cr-divider min-w-0 flex-1" title={props.item.text || text()}>
+          <span class="cr-divider-label">{text()}</span>
+        </div>
+        <Rail item={props.item} ctx={props.ctx} noMark />
+      </div>
+    </>
+  );
+}
+
+// =============================================================================
+// Lists
+// =============================================================================
+
+/** `t3` (FST-B-37): a time divider where more than this passes between two entries. */
+const DIVIDER_GAP_MS = 5 * 60 * 1000;
+
+/** `t3`: a centred quiet divider, `HH:MM` (the gap and the full date in its tooltip). */
+function TimeDivider(props: { item: FeedItem; previous: FeedItem | undefined }) {
+  const minutes = () =>
+    props.previous ? Math.round((props.item.startMs - props.previous.startMs) / 60000) : 0;
+  return (
+    <div
+      class="cr-time-divider"
+      data-time-divider
+      title={`${props.item.timeTitle}${minutes() > 0 ? ` (${minutes()} min later)` : ''}`}
+    >
+      <time dateTime={new Date(props.item.startMs).toISOString()}>
+        {props.item.timeLabel.replace(/^(\d+:\d\d):\d\d$/, '$1')}
+      </time>
+    </div>
+  );
+}
+
+function RowList(props: {
+  items: FeedItem[];
+  ctx: Ctx;
+  nested?: boolean;
+  /** `t3` time dividers between entries (the top-level list only). */
+  dividers?: boolean;
+}) {
+  /** A user message that answers a question is shown inside that question (once). */
+  const folded = (item: FeedItem) =>
+    item.answerOf !== undefined &&
+    props.ctx.byId.get(item.answerOf)?.question?.answerItemId === item.id;
+  const visible = () => props.items.filter(item => !invisible(item) && !folded(item));
+  return (
+    <For each={visible()}>
+      {(item, i) => {
+        const previous = () => (i() > 0 ? visible()[i() - 1] : undefined);
+        const divided = () => {
+          if (!props.dividers || !item.timeLabel) return false;
+          const before = previous();
+          return !before || item.startMs - before.startMs > DIVIDER_GAP_MS;
+        };
+        return (
+          <>
+            <Show when={divided()}>
+              <TimeDivider item={item} previous={previous()} />
+            </Show>
+            <Row
+              item={item}
+              ctx={props.ctx}
+              gap={gapBefore(item, previous())}
+              stripPrev={previous() !== undefined && isStrip(previous()!) && isStrip(item)}
+              nested={props.nested ?? false}
+            />
+          </>
+        );
+      }}
+    </For>
+  );
+}
+
+/**
+ * FST-B-19: the Executive placeholder that ends a finished agent turn — the
+ * turn summary in the agent's prose styles with its model mark, then one
+ * quiet row that reveals, in place and below it, the turn's entries in the
+ * Compact form.
+ */
+function ExecutiveSummary(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  turn: { entries: FeedItem[]; count: number; markdown: string };
+}) {
+  const open = () => props.ctx.expansion.isExpanded(props.item.id);
+  const n = () => props.turn.count;
+  const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
+  /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
+  const entries = (
+    <div class="cr-exec-entries" aria-label={`This turn's ${events()}`}>
+      {/* The summary carries the turn's mark; its entries do not repeat it. */}
+      <RowList
+        items={props.turn.entries}
+        ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+      />
+    </div>
+  );
+  return (
+    <div class="cr-exec">
+      <div class="cr-grid">
+        <Rail item={props.item} ctx={props.ctx} at="prose" />
+        <div class="cr-main cr-exec-body">
+          <Prose source={props.turn.markdown} variant="exec" />
+        </div>
+      </div>
+      <button
+        type="button"
+        class="cr-exec-expand"
+        data-executive-expand
+        aria-expanded={open()}
+        onClick={() => props.ctx.expansion.toggle(props.item.id)}
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" class="cr-exec-chevron">
+          <path
+            d="M4.5 2.5 8 6l-3.5 3.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        {open() ? `Hide the turn's ${events()}` : `Show everything in this turn (${events()})`}
+      </button>
+      <Show when={open()}>{entries}</Show>
+    </div>
+  );
+}
+
+export function ChatFeed(props: FeedRendererProps) {
+  /** FST-B-25: read defensively (undefined outside the GUI stories: Compact). */
+  const guiStyle = (): GuiStyle | undefined =>
+    (props as { guiStyle?: GuiStyle }).guiStyle ?? undefined;
+  const rows = createMemo(() => rowsFor(props.items, guiStyle()));
+  const newestId = createMemo(() => newestItemId(rows()));
+  const byId = createMemo(() => {
+    const map = new Map<string, FeedItem>();
+    walkItems(props.items, item => map.set(item.id, item));
+    return map;
+  });
+  const exchanges = createMemo(() => exchangeIndex(props.source?.events ?? []));
+  const [menu, setMenu] = createSignal<RowMenuState | undefined>();
+  const toast = createToast();
+  const openExchange = (id: string) => {
+    if (props.onOpenExchange) props.onOpenExchange(id);
+    else toast.show(`Would open exchange ${id} in LLM`);
+  };
+  const actions: ChatActionsApi = {
+    exchangeOf: item => (fromExchange(item) ? exchangeIdOf(item, exchanges()) : undefined),
+    openExchange,
+    openMenu: (item, x, y, returnTo) => {
+      const id = actions.exchangeOf(item);
+      if (!id) return;
+      const level = props.expansion.level(item.id);
+      setMenu({
+        x,
+        y,
+        returnTo: returnTo ?? (document.activeElement as HTMLElement | null),
+        items: [
+          { label: 'Open in LLM', hint: id, rawLlm: true, run: () => openExchange(id) },
+          ...(openable(item)
+            ? [
+                {
+                  label: level > 0 ? 'Collapse' : 'Expand',
+                  run: () => props.expansion.setLevel(item.id, level > 0 ? 0 : 1),
+                },
+              ]
+            : []),
+          {
+            label: 'Copy text',
+            run: () => {
+              const text = item.command ?? (item.text || item.title);
+              void navigator.clipboard?.writeText(text).catch(() => undefined);
+              toast.show('Copied');
+            },
+          },
+        ],
+      });
+    },
+  };
+  /**
+   * FST-9 per turn: the model marks the first entry of every run of the same
+   * author and model, so a turn whose work strips interleave with a
+   * sub-agent's restarts the agent's run each time. Chat keeps the mark on
+   * the turn's first agent entry and on a real model change (the agent's,
+   * or a sub-agent's own), not on every return from a strip.
+   */
+  const turns = createMemo(() => {
+    const marks = new Set<string>();
+    const starts = new Set<string>();
+    const quiet = new Set<string>();
+    /** The agent lane just followed a human message: its first mark's time is quiet (FST-B-41). */
+    let afterHuman = false;
+    let current = '';
+    let agentKey = '';
+    let subKey = '';
+    for (const item of rows()) {
+      if (invisible(item) || item.answerOf !== undefined) continue;
+      const l = lane(item);
+      const laneChanged = l !== current;
+      if (laneChanged) {
+        afterHuman = l === 'agent' && current.startsWith('human:');
+        current = l;
+        agentKey = '';
+        subKey = '';
+        if (l === 'agent') starts.add(item.id);
+      }
+      if (!item.showMark && !executiveOf(item)) continue;
+      if (executiveOf(item)) {
+        marks.add(item.id);
+        agentKey = item.model?.id ?? '';
+      } else if (item.author.role === 'agent') {
+        const key = item.model?.id ?? '';
+        if (key !== agentKey) marks.add(item.id);
+        agentKey = key;
+      } else if (item.author.role === 'subagent') {
+        const key = `${item.author.name}|${item.model?.id ?? ''}`;
+        if (key !== subKey) marks.add(item.id);
+        subKey = key;
+      } else if (laneChanged || item.kind !== 'user') {
+        // FST-B-36: a human's avatar once per run of their consecutive messages.
+        marks.add(item.id);
+      }
+      // FST-B-41: the agent's first mark after a human message (an executive
+      // summary closes its turn, so its time says something: it stays).
+      if (afterHuman && marks.has(item.id)) {
+        if (!executiveOf(item)) quiet.add(item.id);
+        afterHuman = false;
+      }
+    }
+    return { marks, starts, quiet };
+  });
+  const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
+  const ctx: Ctx = {
+    marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
+    turnStart: item => turns().starts.has(item.id),
+    quietTime: item => turns().quiet.has(item.id),
+    expansion: props.expansion,
+    get byId() {
+      return byId();
+    },
+    get verbosity() {
+      return props.verbosity;
+    },
+    get newestId() {
+      return newestId();
+    },
+    get onOpenInRawLlm() {
+      return props.onOpenInRawLlm;
+    },
+    get guiStyle() {
+      return guiStyle();
+    },
+    get detailed() {
+      return props.verbosity >= 2 || guiStyle() === 'detailed' || guiStyle() === 'full';
+    },
+    get timeVariant() {
+      return props.timeVariant ?? 't1';
+    },
+    actions,
+  };
+  return (
+    <div
+      class="cr-feed"
+      data-testid="proto-chat-feed"
+      data-gui-style={guiStyle() ?? 'compact'}
+      data-time-variant={ctx.timeVariant}
+    >
+      <RowList items={rows()} ctx={ctx} dividers={ctx.timeVariant === 't3'} />
+      <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
+      <toast.Toast />
+    </div>
+  );
+}

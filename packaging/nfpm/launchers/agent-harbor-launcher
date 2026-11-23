@@ -8,10 +8,21 @@
 # runners must execute from a versioned payload, never from a package manager
 # path that can be overwritten during upgrade.
 
+#
+# The tool is the launcher's own name. Each one runs bin/<tool> of the
+# payload, except agent-harbor-gui, which runs the Electron app the payload
+# carries (opt/agent-harbor/electron/agent-harbor-gui; BPP-M2p,
+# specs/Packaging.md § Package Hierarchy): /usr/bin/agent-harbor-gui and the
+# desktop entry start the activated app through it.
+
 set -eu
 
 tool="$(basename "$0")"
 store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
+case "$tool" in
+agent-harbor-gui) relative="opt/agent-harbor/electron/agent-harbor-gui" ;;
+*) relative="bin/${tool}" ;;
+esac
 
 json_string_field() {
   field="$1"
@@ -50,31 +61,34 @@ exec_payload() {
 
 if [ -f "${store}/current.json" ]; then
   current_root="$(json_string_field root "${store}/current.json")"
-  if [ -n "${current_root:-}" ] && [ -x "${current_root}/bin/${tool}" ]; then
-    exec_payload "$current_root" "${current_root}/bin/${tool}" "$@"
+  if [ -n "${current_root:-}" ] && [ -x "${current_root}/${relative}" ]; then
+    exec_payload "$current_root" "${current_root}/${relative}" "$@"
   fi
 
   current_version="$(json_string_field version "${store}/current.json")"
-  if [ -n "${current_version:-}" ] && [ -x "${store}/versions/${current_version}/bin/${tool}" ]; then
-    exec_payload "${store}/versions/${current_version}" "${store}/versions/${current_version}/bin/${tool}" "$@"
+  if [ -n "${current_version:-}" ] && [ -x "${store}/versions/${current_version}/${relative}" ]; then
+    exec_payload "${store}/versions/${current_version}" "${store}/versions/${current_version}/${relative}" "$@"
   fi
 fi
 
 current_physical_root="$(physical_dir "${store}/current")"
-if [ -n "${current_physical_root:-}" ] && [ -x "${current_physical_root}/bin/${tool}" ]; then
-  exec_payload "$current_physical_root" "${current_physical_root}/bin/${tool}" "$@"
+if [ -n "${current_physical_root:-}" ] && [ -x "${current_physical_root}/${relative}" ]; then
+  exec_payload "$current_physical_root" "${current_physical_root}/${relative}" "$@"
 fi
 
+# The newest package-source payload that has the tool. The glob expands in
+# sorted order, so the last match is the highest version directory, as the
+# `find | sort | tail -n 1` this replaced chose.
 pkg_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
-latest_payload="$(
-  find "$pkg_root" -mindepth 3 -maxdepth 3 -path "*/bin/${tool}" -type f -perm -111 2>/dev/null |
-    sort |
-    tail -n 1
-)"
+latest_root=""
+for candidate in "$pkg_root"/*; do
+  if [ -f "${candidate}/${relative}" ] && [ -x "${candidate}/${relative}" ]; then
+    latest_root="$candidate"
+  fi
+done
 
-if [ -n "${latest_payload:-}" ]; then
-  runtime_root="$(dirname "$(dirname "$latest_payload")")"
-  exec_payload "$runtime_root" "$latest_payload" "$@"
+if [ -n "$latest_root" ]; then
+  exec_payload "$latest_root" "${latest_root}/${relative}" "$@"
 fi
 
 printf 'agent-harbor launcher: no activated or package payload for %s\n' "$tool" >&2

@@ -586,6 +586,10 @@ Working copy @ HEAD~3             Cached starting point @ HEAD~5
 
 **Multi-agent tasks**: When a task launches multiple agents, the build command executes only once. The resulting state is snapshotted and all agents start from the same starting point, each in their own isolated workspace branch.
 
+A session forked into a new devcontainer gets its workspace by this delta
+application, through the switch-os materialization
+([Devcontainer-Forking.md](Devcontainer-Forking.md)).
+
 ### Build Cache Warming After Delta
 
 After applying the delta, the system runs the user-configured `build-command` (from the `[starting-point]` config section) to warm build caches. We intentionally do **not** attempt to detect build systems or compute minimal rebuilds — there are too many build systems and the user knows best what command to run.
@@ -1215,6 +1219,7 @@ Validation expectations for VM/devcontainer review sessions:
 - [Local-Mode.md](Local-Mode.md): Local mode operation
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md): Long-horizon session management
 - [Configuration.md](Configuration.md): Configuration file format
+- [Devcontainer-Forking.md](Devcontainer-Forking.md)
 
 ## Planned Changes: Full Workspace Baselines and Session Subsets
 

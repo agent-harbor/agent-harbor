@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
- * RAW LLM view", LTV-AREQ1..9): the task page's RAW LLM centre view and the
+ * The LLM view (specs/LLM-Traffic-Visualizer.md § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..9): the task page's LLM centre view and the
  * `/traffic/{id}` page, one component. It lays itself out by its container's
  * width (stacked under about 900 px, side by side above, with a splitter),
  * and composes the toolbar, the list, its totals footer and the selected
@@ -55,7 +55,7 @@ import { ExchangeDetail, DETAIL_TABS, type CopyKind, type DetailTab } from './Ex
 import { trafficKeyAction } from './traffic-keys';
 import { ROW_HEIGHT, TrafficTable } from './TrafficTable';
 import { TrafficFooter } from './TrafficFooter';
-import { TrafficToolbar } from './TrafficToolbar';
+import { MenuItem, PopupMenu, TrafficToolbar } from './TrafficToolbar';
 
 /** Under this container width the list and the detail stack. */
 export const STACK_BELOW_PX = 900;
@@ -167,6 +167,11 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
   const [tab, setTab] = createSignal<DetailTab>(props.initialTab ?? 'turn');
   const [maximized, setMaximized] = createSignal(false);
   const [copyOpen, setCopyOpen] = createSignal(false);
+  /** The row context menu: GUI and TUI at the exchange's moment. */
+  const [rowMenu, setRowMenu] = createSignal<{ id: string; at: { x: number; y: number } }>();
+  const hasMoments = () => !!props.onGui || !!props.onTui;
+  const momentOf = (id: string) =>
+    allRows().find(row => row.summary.id === id)?.summary.startedAtMs;
 
   onMount(() => {
     if (!root || typeof ResizeObserver === 'undefined') return;
@@ -334,6 +339,17 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
         case 'copy':
           if (props.detail) setCopyOpen(true);
           return true;
+        case 'row-menu': {
+          // The selected row's context menu, under the row.
+          const id = props.selectedId;
+          const element = id
+            ? listScroller?.querySelector<HTMLElement>(`[data-exchange-id="${CSS.escape(id)}"]`)
+            : undefined;
+          if (!id || !element || !hasMoments()) return false;
+          const box = element.getBoundingClientRect();
+          setRowMenu({ id, at: { x: box.left + 24, y: box.bottom } });
+          return true;
+        }
         case 'maximize':
           setMaximized(value => !value);
           return true;
@@ -538,6 +554,7 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
                 onToggleTime={() => updatePrefs({ absoluteTime: !prefs().absoluteTime })}
                 utc={utc()}
                 onSelect={id => props.onSelect(id)}
+                onContextMenu={hasMoments() ? (id, at) => setRowMenu({ id, at }) : undefined}
                 ref={el => {
                   listScroller = el;
                   el.tabIndex = 0;
@@ -574,6 +591,44 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               onKeyDown={splitterKeys}
             />
           </Show>
+          <Show when={rowMenu() && listScroller ? rowMenu() : undefined}>
+            {menu => (
+              <PopupMenu
+                anchor={listScroller!}
+                at={menu().at}
+                onClose={() => setRowMenu(undefined)}
+                label={`Exchange #${allRows().find(row => row.summary.id === menu().id)?.summary.seq ?? ''}`}
+                testId="llm-traffic-row-menu"
+              >
+                <Show when={props.onGui}>
+                  <MenuItem
+                    testId="llm-traffic-row-menu-gui"
+                    hint="g"
+                    onSelect={() => {
+                      const at = momentOf(menu().id);
+                      setRowMenu(undefined);
+                      if (at !== undefined) props.onGui?.(at);
+                    }}
+                  >
+                    Show in GUI feed
+                  </MenuItem>
+                </Show>
+                <Show when={props.onTui}>
+                  <MenuItem
+                    testId="llm-traffic-row-menu-tui"
+                    hint="T"
+                    onSelect={() => {
+                      const at = momentOf(menu().id);
+                      setRowMenu(undefined);
+                      if (at !== undefined) props.onTui?.(at);
+                    }}
+                  >
+                    Show in TUI at this moment
+                  </MenuItem>
+                </Show>
+              </PopupMenu>
+            )}
+          </Show>
           <div ref={detailPane} class="min-h-0 min-w-0 flex-1">
             <ExchangeDetail
               detail={props.detail}
@@ -591,16 +646,6 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               onTab={setTab}
               utc={utc()}
               onOpenExchange={id => props.onSelect(id)}
-              onGui={
-                props.onGui && selectedRow()?.summary.startedAtMs !== undefined
-                  ? () => props.onGui!(selectedRow()!.summary.startedAtMs!)
-                  : undefined
-              }
-              onTui={
-                props.onTui && selectedRow()?.summary.startedAtMs !== undefined
-                  ? () => props.onTui!(selectedRow()!.summary.startedAtMs!)
-                  : undefined
-              }
               onCopy={kind => props.detail && props.onCopy(kind, props.detail)}
               copyOpen={copyOpen()}
               onCopyOpen={setCopyOpen}

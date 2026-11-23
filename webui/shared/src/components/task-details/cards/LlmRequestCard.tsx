@@ -49,24 +49,24 @@ export interface LlmRequestCardProps {
   rawTimestamp?: number;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
-  /** "Open in RAW LLM": the task page's RAW LLM view at this call (LTV-AREQ7). */
+  /** "Open in LLM": the task page's LLM view at this call (LTV-AREQ7). */
   onOpenInRawLlm?: () => void;
 }
 
-/** The card's link to the RAW LLM view at this call; it does not open the card's dialog. */
+/** The card's link to the LLM view at this call; it does not open the card's dialog. */
 function OpenInRawLlm(props: { onOpen: () => void }): JSX.Element {
   return (
     <button
       type="button"
       class="rounded px-1.5 py-0.5 text-[10px] text-brand hover:bg-brand/10"
       data-testid="llm-request-open-raw-llm"
-      title="This call in the RAW LLM view"
+      title="This call in the LLM view"
       onClick={event => {
         event.stopPropagation();
         props.onOpen();
       }}
     >
-      Open in RAW LLM
+      Open in LLM
     </button>
   );
 }

@@ -15,6 +15,7 @@ import { createStore, reconcile } from 'solid-js/store';
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
+import { treeSearchCompletions } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
@@ -254,33 +255,8 @@ export function createHomePageVM(
    * Manager conversations and the sessions whose titles hold every word of
    * the query, read through the page's API, conversations first.
    */
-  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (words.length === 0) return [];
-    const matches = (text: string) => words.every(word => text.toLowerCase().includes(word));
-    const [conversations, sessions] = await Promise.all([
-      services.api.listConversations(),
-      services.api.listSessions(),
-    ]);
-    return [
-      ...conversations
-        .filter(conversation => matches(conversation.title))
-        .map(conversation => ({
-          id: conversationPath(conversation.id),
-          title: conversation.title,
-          detail: 'Manager conversation',
-          kind: 'conversation',
-        })),
-      ...sessions
-        .filter(session => matches(`${session.title} ${session.id}`))
-        .map(session => ({
-          id: `/tasks/${encodeURIComponent(session.id)}`,
-          title: session.title,
-          detail: `${session.id} · ${session.status}`,
-          kind: 'session',
-        })),
-    ].slice(0, 8);
-  };
+  const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
+    treeSearchCompletions(services.api, query);
 
   return {
     /** The top bar search: its completions, and opening one (its page). */

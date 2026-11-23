@@ -10,39 +10,29 @@
 # is signed with GPG for integrity verification.
 #
 # =============================================================================
-# PACKAGE MODEL (Nix Bundler Approach)
+# PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
 # =============================================================================
 #
-# Agent Harbor uses NixOS bundlers to create self-contained .rpm packages.
-# Each package bundles ALL dependencies from the Nix store, making them
-# fully portable across Linux distributions without requiring system packages.
+# The repository serves the release's nFPM packages, each declaring its
+# RPM dependencies (Requires):
 #
-# This differs from traditional RPM packaging where packages declare
-# dependencies (e.g., "Requires: fuse3") that must be installed separately.
-# With Nix bundlers, fuse3 and all other dependencies are bundled INTO
-# the package itself.
+#   Package                | Contents
+#   -----------------------|---------------------------------------------------
+#   agent-harbor           | The one Agent Harbor package: ah, oq, the snapshot
+#                          | daemon, llm-api-proxy, ah-lib and the Electron app.
+#                          | Depends on the two below at its own version.
+#   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
+#   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
 #
-# Available Packages:
+#   The desktop-automation stack (sway, wtype, grim, wf-recorder, ffmpeg-free,
+#   tesseract), nodejs and chromium are weak dependencies (Recommends): dnf
+#   installs them unless install_weak_deps=False.
 #
-#   Package                | Description                              | Contents
-#   -----------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs        | FUSE filesystem host only                | agentharborfs-fuse binary (self-contained)
-#   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
-#   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
-#   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools
-#   agent-harbor-gui       | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
-#
-# Installation Recommendations:
-#
-#   - Just filesystem operations: Install agent-harbor-fs
-#   - CLI tools for development: Install agent-harbor-cli
-#   - AI coding assistants only: Install agent-harbor-ai-tools
-#   - Complete CLI suite: Install agent-harbor (includes ai-tools)
-#   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
-#
-# Note: Unlike traditional meta packages (empty packages with just Requires),
-# the agent-harbor package is a COMBINED package that physically includes
-# all binaries. This is because Nix bundlers create self-contained archives.
+# The CLI-only agent-harbor-cli (up to v0.6.17) is retired, and electron-builder
+# builds no Linux package besides the AppImage (BPP-M2p, PKG-AREQ10): the
+# release's scripts/check-repo-package-names.py refuses an input that holds a
+# package no packaging/nfpm/*.yaml declares, or two files of one name, version
+# and architecture, before this script runs.
 #
 # =============================================================================
 #
@@ -72,8 +62,7 @@
 # Repository Structure (output):
 #   dist/yum-repo/
 #     packages/                   RPM package files (all packages)
-#       agent-harbor-*.rpm        CLI packages (x86_64, aarch64)
-#       agent-harbor-gui-*.rpm    GUI packages (x86_64, aarch64)
+#       agent-harbor*.rpm         agent-harbor, agent-harbor-fs, agent-harbor-ai-tools
 #     repodata/                   Repository metadata
 #       repomd.xml                Master index (signed)
 #       repomd.xml.asc            Detached GPG signature
@@ -313,45 +302,26 @@ sudo dnf install agent-harbor
 
 ## Available Packages
 
-Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
-bundles ALL dependencies internally (including fuse3, glibc, etc.), making them
-portable across Linux distributions without requiring system packages.
+| Package | Contents | Use Case |
+|---------|----------|----------|
+| `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
+| `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
 
-### CLI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | Development and automation |
-| `agent-harbor-ai-tools` | AI coding agents (codex, codex-acp, claude-code-acp) | AI-assisted development |
-| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
-
-### GUI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
-
-> **Note:** The `agent-harbor` package depends on `agent-harbor-ai-tools`.
-> Other packages can be installed independently.
+`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
+v0.6.17 and earlier is retired.
 
 ### Install Options
 
 ```bash
-# Complete CLI suite with AI tools (recommended for most users)
+# Agent Harbor (recommended)
 sudo dnf install agent-harbor
 
-# Just CLI tools (without AI agents)
-sudo dnf install agent-harbor-cli
+# On a host without a display, without the recommended desktop stack
+sudo dnf install --setopt=install_weak_deps=False agent-harbor
 
-# Just AI coding agents
-sudo dnf install agent-harbor-ai-tools
-
-# Just FUSE filesystem host
+# AgentHarborFS alone
 sudo dnf install agent-harbor-fs
-
-# Desktop GUI application
-sudo dnf install agent-harbor-gui
 ```
 
 ## Manual Setup
@@ -393,11 +363,7 @@ sudo dnf install agent-harbor
 All packages are GPG-signed. To verify manually:
 
 ```bash
-# Check CLI package signature
 rpm -K agent-harbor-*.rpm
-
-# Check GUI package signature
-rpm -K agent-harbor-gui-*.rpm
 ```
 
 ## Support

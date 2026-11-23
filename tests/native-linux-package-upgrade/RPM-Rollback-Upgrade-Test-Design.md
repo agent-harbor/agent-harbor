@@ -10,7 +10,7 @@ cspell:words replacepkgs
 ## Scope
 
 This proof is the RPM/dnf package-manager rollback slice for installed-version
-activation. It builds real `agent-harbor-fs` and `agent-harbor-cli` RPM
+activation. It builds real `agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` RPM
 packages for versions N and N+1 with the production nFPM manifests, production
 post-install and pre-remove package lifecycle hooks, the production stable
 launcher, and real portable Nix binaries.
@@ -49,9 +49,10 @@ must include both the post-takeover failure and daemon rollback success.
 
 RPM/dnf scriptlet failures are not treated like DEB half-configured packages.
 There is no `dpkg --audit` equivalent state for this proof to expect. In the
-Fedora 40 proof run, `dnf` printed `Complete!`, exited 0, reported a `%post`
-scriptlet error for the `agent-harbor-cli` RPM package, and the RPM database recorded
-both `agent-harbor-fs` and `agent-harbor-cli` at N+1. That is the behavior the
+Fedora 40 proof run, which predates BPP-M2p and installed the then CLI-only
+package beside `agent-harbor-fs`, `dnf` printed `Complete!`, exited 0, reported a
+`%post` scriptlet error for the package carrying `ah`, and the RPM database
+recorded both packages at N+1. That is the behavior the
 driver preserves instead of hiding: it records the actual `dnf` exit status,
 the `dnf`/`rpm` logs, and `rpm -q` evidence after the fault. If a future
 Fedora/dnf/rpm combination exits nonzero for the same scriptlet failure, the
@@ -125,3 +126,19 @@ Incus or VM restore behavior, macOS, Windows, real-adapter package-manager
 sessions, RPM/dnf AI-tools post-takeover publication failure injection, APK or
 Pacman post-takeover publication failure injection, or full release-gate
 coverage.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

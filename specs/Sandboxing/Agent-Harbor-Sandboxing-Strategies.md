@@ -14,7 +14,8 @@
 ## Strategies in scope
 
 - **Local Sandbox** (namespaces/OS primitives; no Docker): detailed separately.
-- **Docker Devcontainer** (containerized dev env; VS Code/`devcontainer.json` compatible).
+- **Docker Devcontainer** (containerized dev env; VS Code/`devcontainer.json` compatible). (a session can be forked into a container of its own:
+  [Devcontainer-Forking.md](../Devcontainer-Forking.md))
 - **Virtual Machine** (lightweight VM or desktop VM image for dev).
 - **No Sandbox** (operate in a pre‑sandboxed environment such as a corporate VDI, managed VM, or hosted Codespaces‑style setup).
 

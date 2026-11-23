@@ -76,6 +76,11 @@ import type {
   CreateWorkspaceRequest,
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
+  WorkspaceIndexSummary,
+  WorkspaceIssueList,
+  WorkspaceIssueDetail,
+  WorkspaceAreqList,
+  WorkspaceAreqDetail,
   WorkspaceTemplateCatalogResponse,
   ConnectorCatalogResponse,
   ExtensionCredentialStatusResponse,
@@ -3665,6 +3670,39 @@ export class ApiClient {
    */
   async getWorkspaceOrgChart(id: string): Promise<WorkspaceOrgChartResponse> {
     return this.request(`/workspaces/${encodeURIComponent(id)}/org-chart`);
+  }
+
+  /**
+   * The workspace index's counts (`GET /api/v1/workspaces/{id}/index`,
+   * `specs/Workspace-Index.md`): live issues by status and outstanding AREQs.
+   * `409` when the server does not host the workspace's checkout.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   */
+  async getWorkspaceIndex(id: string): Promise<WorkspaceIndexSummary> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/index`);
+  }
+
+  /** Every issue file of the workspace's checkout (`GET .../issues`). */
+  async listWorkspaceIssues(id: string): Promise<WorkspaceIssueList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues`);
+  }
+
+  /** One issue with its org source (`GET .../issues/{name}`). */
+  async getWorkspaceIssue(id: string, name: string): Promise<WorkspaceIssueDetail> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues/${encodeURIComponent(name)}`);
+  }
+
+  /** Every AREQ card of the workspace's checkout (`GET .../areqs`). */
+  async listWorkspaceAreqs(id: string): Promise<WorkspaceAreqList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/areqs`);
+  }
+
+  /** One AREQ with its card text and spec section (`GET .../areqs/{areqId}`). */
+  async getWorkspaceAreq(id: string, areqId: string): Promise<WorkspaceAreqDetail> {
+    return this.request(
+      `/workspaces/${encodeURIComponent(id)}/areqs/${encodeURIComponent(areqId)}`,
+    );
   }
 
   /**

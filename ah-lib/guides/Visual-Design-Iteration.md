@@ -100,6 +100,29 @@ Visual drift across screens is a common agent failure mode. Periodically:
   selector behavior drift, and different input affordances.
 - Fix at the token/component level when possible.
 
+### Review groups
+
+Consistency is often judged between specific stories rather than across
+everything at once, so the unit of review is a **review group**: a named set of
+stories, viewport sizes and themes sent to one reviewer in one request, side
+by side. A design brief defines its groups, and some groups span surfaces.
+Typical groups:
+
+- all popups and overlays of a product (one elevation, border, radius, padding
+  and type scale);
+- pages that share a shell (the same top bar, status bar and sidebars);
+- sibling panels that must align (header and tab heights, filter boxes, row
+  rhythm);
+- one component in all its contexts (an indicator, avatar, button or input
+  wherever it appears);
+- every state of one surface (empty, loading, error, long content, narrow,
+  wide);
+- the same story in each theme.
+
+A finding about a group is fixed at the shared token or component level, and
+the whole group is captured and reviewed again, not only the story that showed
+it.
+
 For Slint, always review the coding task and web chat entry modes together.
 They should feel like sibling modes of one launcher, with shared input behavior
 and clearly different selectors.

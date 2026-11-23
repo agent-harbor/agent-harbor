@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The feed's LLM-request card links to the RAW LLM view at its call
+ * The feed's LLM-request card links to the LLM view at its call
  * (specs/LLM-Traffic-Visualizer.md LTV-AREQ7).
  */
 
@@ -24,7 +24,7 @@ const props = {
 afterEach(() => cleanup());
 
 describe('the LLM-request card (LTV-AREQ7)', () => {
-  it('opens RAW LLM at its call without opening its dialog', () => {
+  it('opens LLM at its call without opening its dialog', () => {
     const open = vi.fn();
     render(() => <LlmRequestCard {...props} isSessionTied onOpenInRawLlm={open} />);
     fireEvent.click(screen.getByTestId('llm-request-open-raw-llm'));

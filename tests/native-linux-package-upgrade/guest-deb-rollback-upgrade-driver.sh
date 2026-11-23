@@ -272,7 +272,8 @@ apt_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     apt-get install -y --no-install-recommends \
     "$PACKAGES_DIR/$version"/agent-harbor-fs_*.deb \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli_*.deb
+    "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.deb \
+    "$PACKAGES_DIR/$version"/agent-harbor_*.deb
 }
 
 apt_upgrade_with_fault_expect_failure() {
@@ -285,7 +286,8 @@ apt_upgrade_with_fault_expect_failure() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       apt-get install -y --no-install-recommends \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.deb \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.deb \
       >"$EVIDENCE_DIR/apt-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apt-upgrade-fault.stderr.log"
     ;;
@@ -296,7 +298,8 @@ apt_upgrade_with_fault_expect_failure() {
       AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
       apt-get install -y --no-install-recommends \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.deb \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.deb \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.deb \
       >"$EVIDENCE_DIR/apt-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apt-upgrade-fault.stderr.log"
     ;;
@@ -476,7 +479,7 @@ assert_live_reference_for_runner "$VERSION_N" post-failure-deb-rollback-session
 
 retry_configuration_without_fault
 assert_dpkg_configured_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_dpkg_configured_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_dpkg_configured_version agent-harbor "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_after_fault")
 [ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after dpkg configure retry"

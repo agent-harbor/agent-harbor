@@ -333,7 +333,8 @@ dnf_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     dnf install -y \
     "$PACKAGES_DIR/$version"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.rpm
+    "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.rpm \
+    "$PACKAGES_DIR/$version"/agent-harbor-[0-9]*.rpm
 }
 
 dnf_upgrade_with_fault() {
@@ -346,7 +347,8 @@ dnf_upgrade_with_fault() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       dnf install -y \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm \
       >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
     ;;
@@ -357,7 +359,8 @@ dnf_upgrade_with_fault() {
       AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
       dnf install -y \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm \
       >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
     ;;
@@ -372,16 +375,16 @@ dnf_upgrade_with_fault() {
   rpm_query_all >"$EVIDENCE_DIR/rpm-query-after-fault-command.txt" 2>&1 || true
   assert_scriptlet_failure_evidence
 
-  local fs_version cli_version
+  local fs_version core_version
   fs_version=$(rpm_installed_version agent-harbor-fs)
-  cli_version=$(rpm_installed_version agent-harbor-cli)
+  core_version=$(rpm_installed_version agent-harbor)
   {
     printf 'dnf_status=%s\n' "$faulted_dnf_status"
     printf 'agent_harbor_fs_version=%s\n' "$fs_version"
-    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+    printf 'agent_harbor_version=%s\n' "$core_version"
   } >"$EVIDENCE_DIR/rpm-fault-transaction-result.txt"
 
-  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] && [ "$cli_version" = "$VERSION_N_PLUS_ONE" ]; then
+  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] && [ "$core_version" = "$VERSION_N_PLUS_ONE" ]; then
     rpm_recorded_n_plus_one_after_fault=true
     printf 'true\n' >"$EVIDENCE_DIR/rpm-recorded-n-plus-one-after-fault.txt"
   else
@@ -405,11 +408,12 @@ rpm_repair_after_fault() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     rpm -Uvh --replacepkgs \
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.rpm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-[0-9]*.rpm
   copy_package_logs after-repair-command
   # rpm-verify analog of dpkg --audit: filter to lines indicating missing
   # files (`missing`) so that successful repair leaves an empty report.
-  rpm -V agent-harbor-fs agent-harbor-cli 2>/dev/null |
+  rpm -V agent-harbor-fs agent-harbor-ai-tools agent-harbor 2>/dev/null |
     grep -E '^missing ' >"$EVIDENCE_DIR/rpm-verify-after-repair.txt" || true
   [ ! -s "$EVIDENCE_DIR/rpm-verify-after-repair.txt" ] ||
     fail "rpm-verify still reports missing files after repair"
@@ -497,7 +501,7 @@ copy_evidence_snapshot before-install
 dnf_install_version "$VERSION_N"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
 assert_rpm_installed_version agent-harbor-fs "$VERSION_N"
-assert_rpm_installed_version agent-harbor-cli "$VERSION_N"
+assert_rpm_installed_version agent-harbor "$VERSION_N"
 assert_file /usr/bin/ah
 assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
@@ -544,7 +548,7 @@ assert_live_reference_for_runner "$VERSION_N" post-failure-rpm-rollback-session
 
 rpm_repair_after_fault
 assert_rpm_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_rpm_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_rpm_installed_version agent-harbor "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_after_fault")
 [ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after rpm repair"
