@@ -2037,8 +2037,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     let mut client = harness.connect().map_err(|e| {
                         provider_error("connect to the AgentHarborFS daemon control socket", e)
                     })?;
+                    // Snapshot the session's branch by id, as the FUSE arm
+                    // below does: with no id the daemon snapshots the
+                    // caller's own branch, and this launcher is not
+                    // necessarily bound to the session's.
                     let snapshot = client
-                        .snapshot_create(label.map(|s| s.to_string()), None)
+                        .snapshot_create(label.map(|s| s.to_string()), Some(branch_id.clone()))
                         .map_err(|e| provider_error("AgentHarborFS snapshot_create", e))?;
 
                     // Update session's latest snapshot.

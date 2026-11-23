@@ -15,6 +15,7 @@
 
 import { createSignal, type JSX } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
 import {
@@ -125,7 +126,7 @@ const LIVE_AGENTS: ActiveAgent[] = [
 function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   return (
     <StorybookProviders>
-      <div class="flex h-[22rem] flex-col bg-surface-page">
+      <div class="flex h-[max(40rem,100vh)] flex-col bg-surface-page">
         {props.children}
         <p class="flex-1 p-4 text-xs text-muted">{props.note}</p>
       </div>
@@ -430,4 +431,70 @@ export const StatusBarOneItem: Story = {
 export const StatusBarTwelveItems: Story = {
   name: 'Status bar, twelve items',
   render: () => <StatusBar items={12} />,
+};
+
+// Popups open (the design review's `popups` group, specs/Design-System/WebUI/top-bar.md):
+// each story opens one popup by clicking (or hovering) its real trigger in a
+// play function and waits until it shows. The frame is at least 40rem tall so they fit.
+
+/** A play function: activate the element with test id `trigger`, then wait for `popup` to show. */
+function openPopup(
+  trigger: string,
+  popup: (screen: ReturnType<typeof within>) => Promise<HTMLElement>,
+  how: 'click' | 'hover' | 'focus' = 'click',
+) {
+  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const target = await within(canvasElement).findByTestId(trigger);
+    // A tick of the strip opens its popup on focus (keyboard) or under the real pointer.
+    if (how === 'focus') target.focus();
+    else if (how === 'hover') await userEvent.hover(target);
+    else await userEvent.click(target);
+    await expect(await popup(within(canvasElement.ownerDocument.body))).toBeVisible();
+  };
+}
+
+/** The hamburger menu open: every destination. */
+export const HamburgerOpen: Story = {
+  render: () => <TaskPageBar />,
+  play: openPopup('nav-hamburger-menu', s => s.findByTestId('nav-hamburger-menu-panel')),
+};
+
+/** The priority light's menu open. */
+export const PriorityMenuOpen: Story = {
+  render: () => <TaskPageBar />,
+  play: openPopup('priority-light', s => s.findByTestId('priority-light-menu')),
+};
+
+/** The workspace switcher open, in the bar. */
+export const WorkspaceSwitcherOpen: Story = {
+  render: () => <TaskPageBar />,
+  play: openPopup('workspace-switcher-trigger', s =>
+    s.findByRole('listbox', { name: 'Select workspace' }),
+  ),
+};
+
+/** The strip's popup over a commit tick (focused): its diff link. */
+export const StripPopupCommit: Story = {
+  render: () => <TaskPageBar />,
+  play: openPopup('activity-strip-marker-c1', s => s.findByTestId('activity-strip-popup'), 'focus'),
+};
+
+/** The strip's popup over a moment tick (focused): seek and Create Branch. */
+export const StripPopupMoment: Story = {
+  render: () => <TaskPageBar />,
+  play: openPopup('activity-strip-marker-m1', s => s.findByTestId('activity-strip-popup'), 'focus'),
+};
+
+/** The status bar's bell pressed: the inbox list opens upward. */
+export const StatusBarInboxOpen: Story = {
+  name: 'Status bar, inbox open',
+  render: () => <StatusBar />,
+  play: openPopup('input-required-trigger', s => s.findByTestId('inbox-list')),
+};
+
+/** All shortcuts pressed: the shortcut help dialog. */
+export const StatusBarAllShortcutsOpen: Story = {
+  name: 'Status bar, all shortcuts open',
+  render: () => <StatusBar />,
+  play: openPopup('shortcut-all-shortcuts', s => s.findByTestId('shortcut-help')),
 };

@@ -22,12 +22,12 @@
 #
 # Arguments:
 #   format      Package format: deb, rpm, archlinux, or apk
-#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
 #   output-dir  Output directory (default: dist/)
 #
 # Examples:
 #   ./scripts/build-lightweight-packages.sh deb
-#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
+#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
 #   ./scripts/build-lightweight-packages.sh archlinux all dist/packages/
 #   ./scripts/build-lightweight-packages.sh apk
 #
@@ -82,7 +82,7 @@ Usage: $0 <format> [package] [output-dir]
 
 Arguments:
   format      Package format: deb, rpm, archlinux, or apk
-  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-cli, or all
+  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
               (default: agent-harbor)
   output-dir  Output directory (default: dist/)
 
@@ -92,7 +92,7 @@ Environment Variables:
 
 Examples:
   $0 deb                           # Build agent-harbor .deb
-  $0 rpm agent-harbor-cli          # Build agent-harbor-cli .rpm
+  $0 rpm agent-harbor-fs           # Build agent-harbor-fs .rpm
   $0 archlinux all dist/packages/  # Build all packages to custom directory
   $0 apk                           # Build agent-harbor .apk
 EOF
@@ -325,7 +325,7 @@ build_package() {
   arm64 | aarch64) _electron_unpacked="linux-arm64-unpacked" ;;
   *) _electron_unpacked="linux-unpacked" ;;
   esac
-  # Only the unified agent-harbor package references ${ELECTRON_DIR}; the fs/cli/
+  # Only the agent-harbor package references ${ELECTRON_DIR}; the fs and
   # ai-tools packages build *before* the Electron app exists. Guard the find with a
   # dir-existence check (and `|| true`): under this script's `set -euo pipefail`, a
   # find over a missing electron-app/release/ exits non-zero and would abort the
@@ -427,7 +427,7 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
@@ -457,13 +457,10 @@ main() {
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
-    # Build in dependency order:
-    # 1. agent-harbor-fs (base)
-    # 2. agent-harbor-cli (depends on fs)
-    # 3. agent-harbor-ai-tools (standalone, M20)
-    # 4. agent-harbor (depends on ai-tools)
+    # Build in dependency order: the two components, then agent-harbor,
+    # which depends on both at its own version. The CLI-only agent-harbor-cli
+    # is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
-    build_package "${format}" "agent-harbor-cli" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"
     echo ""

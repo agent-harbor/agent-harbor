@@ -105,8 +105,7 @@ A PowerShell installer for Windows is coming; it is not published yet.
 <summary><strong>Alternative Installation Channels (Homebrew, NixOS, APT, DNF/YUM, Arch, Alpine, Docker)</strong></summary>
 
 ```bash
-# macOS on Apple Silicon (Homebrew): the CLI formula, or the desktop app cask
-brew install agent-harbor/tap/agent-harbor
+# macOS on Apple Silicon (Homebrew): the cask, the same app as the DMG, with `ah`
 brew install --cask agent-harbor/tap/agent-harbor
 
 # NixOS: the services.agent-harbor module of github:agent-harbor/nixpkgs

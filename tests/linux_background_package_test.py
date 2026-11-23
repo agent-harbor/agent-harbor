@@ -445,7 +445,9 @@ hook.default({electronPlatformName: 'linux', arch: Number(process.argv[4]),
                 words = shlex.split(lines[package])
                 planned = self.planned_electron_targets(words[words.index("electron-builder") + 1:])
                 self.assertEqual(set(planned), {arch}, "an arch-specific recipe must not expand the other YAML arch")
-                self.assertEqual({name.lower() for name in planned[arch]}, {"appimage", "deb", "rpm"})
+                # BPP-M2p (PKG-AREQ10): the AppImage is electron-builder's only
+                # Linux output; the nFPM agent-harbor package carries the app.
+                self.assertEqual({name.lower() for name in planned[arch]}, {"appimage"})
 
     def planned_electron_targets(self, arguments: list[str]) -> dict[str, list[str]]:
         # Run the installed builder's actual CLI parser, normalizer and target
@@ -470,7 +472,7 @@ console.log(JSON.stringify(Object.fromEntries([...planned].map(([arch, formats])
 
     def desktop_entry(self, target: str) -> dict[str, str]:
         # The installed builder's own .desktop rendering (AppImageTarget's
-        # entry, and LinuxTargetHelper's for the .deb/.rpm), fed the
+        # entry), fed the
         # repository's YAML through a data-only packager: the fields below are
         # the ones computeDesktopEntry reads. Nothing of the rendering is copied.
         script = '''const fs = require('fs');
@@ -518,8 +520,9 @@ entry.then(text => console.log('DESKTOP-ENTRY ' + JSON.stringify(text)));'''
             "Categories": "Development;",
             "Keywords": "agent;harbor;ai;workspace;sandbox;",
         }
-        for target, exec_line in (("appImage", "AppRun --no-sandbox %U"),
-                                  ("deb", '"/opt/Agent Harbor/agent-harbor-gui" %U')):
+        # electron-builder builds no .deb since BPP-M2p; the nFPM package's
+        # entry is packaging/nfpm/desktop/agent-harbor.desktop.
+        for target, exec_line in (("appImage", "AppRun --no-sandbox %U"),):
             with self.subTest(target=target):
                 entry = self.desktop_entry(target)
                 for key, value in common.items():
@@ -536,7 +539,7 @@ entry.then(text => console.log('DESKTOP-ENTRY ' + JSON.stringify(text)));'''
         planned = self.planned_electron_targets(words[words.index("electron-builder") + 1:])
         self.assertEqual(set(planned), {"x64", "arm64"})
         for formats in planned.values():
-            self.assertEqual({name.lower() for name in formats}, {"appimage", "deb", "rpm"})
+            self.assertEqual({name.lower() for name in formats}, {"appimage"})
 
 
 if __name__ == "__main__":

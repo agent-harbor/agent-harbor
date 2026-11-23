@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./install-native.sh
-#   PACKAGE_VARIANT=agent-harbor-fs DRY_RUN=true ./install-native.sh
+#   DRY_RUN=true ./install-native.sh
 
 set -euo pipefail
 
@@ -75,7 +75,7 @@ plan_apt() {
   fi
   write_root_file /etc/apt/sources.list.d/agent-harbor.list "deb ${options} ${APT_REPO_URL} stable main"
   as_root apt-get update
-  as_root apt-get install -y "$PACKAGE_VARIANT" tmux
+  as_root apt-get install -y "$PACKAGE" tmux
 }
 
 # DNF, or YUM where there is no DNF (the Fedora and RHEL families).
@@ -97,11 +97,10 @@ repo_gpgcheck=${gpg_check}
 gpgkey=${YUM_REPO_URL}/gpg-key.asc
 metadata_expire=1h
 type=rpm-md"
-  plan_replace_conflicting_variants "$pm"
   # `install` installs what is missing and leaves an installed package as it
-  # is; `upgrade` then brings the variant to the repository's release.
-  as_root "$pm" install -y "$PACKAGE_VARIANT" tmux
-  as_root "$pm" upgrade -y "$PACKAGE_VARIANT"
+  # is; `upgrade` then brings it to the repository's release.
+  as_root "$pm" install -y "$PACKAGE" tmux
+  as_root "$pm" upgrade -y "$PACKAGE"
 }
 
 # Pacman (the Arch family). The repository is laid out as
@@ -119,12 +118,11 @@ plan_pacman() {
 SigLevel = ${sig_level}
 Server = ${ARCH_REPO_URL}/"'$arch'
   fi
-  # One full upgrade that also installs the variant: Arch does not support
+  # One full upgrade that also installs the package: Arch does not support
   # partial upgrades
   # (https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
-  # and this upgrades an installed variant with the rest of the system.
-  plan_replace_conflicting_variants pacman
-  as_root pacman -Syu --needed --noconfirm "$PACKAGE_VARIANT" tmux
+  # and this upgrades an installed agent-harbor with the rest of the system.
+  as_root pacman -Syu --needed --noconfirm "$PACKAGE" tmux
 }
 
 # APK (Alpine). The repository is ${APK_REPO_URL}/<branch>/main and its index
@@ -143,9 +141,8 @@ plan_apk() {
     write_root_file --append /etc/apk/repositories "$repo_line"
   fi
   as_root apk update ${untrusted:+"$untrusted"}
-  plan_replace_conflicting_variants apk
-  # --upgrade: an installed variant is upgraded, not left as it is.
-  as_root apk add --upgrade ${untrusted:+"$untrusted"} "$PACKAGE_VARIANT" tmux
+  # --upgrade: an installed agent-harbor is upgraded, not left as it is.
+  as_root apk add --upgrade ${untrusted:+"$untrusted"} "$PACKAGE" tmux
 }
 
 # Build the public macOS DMG URL for the selected architecture.
@@ -362,18 +359,13 @@ run_native_install_internal() {
 
   info "Platform: $(detect_platform)"
   info "Distribution: $(describe_os) (${family})"
-  info "Package variant: $PACKAGE_VARIANT"
-  local conflicting
-  conflicting="$(conflicting_variants "$(detect_package_manager "$family")")"
-  if [[ -n "$conflicting" ]]; then
-    info "${PACKAGE_VARIANT} replaces the installed ${conflicting}: the packages conflict, so only one is installed."
-  fi
+  info "Package: $PACKAGE"
 
   if ! install_native; then
     error "Native installation failed"
     return 1
   fi
-  verify_variant "$family"
+  verify_installation "$family"
 }
 
 # >>> install-dev-only: the standalone entry point; the bundle's is install.sh's main.

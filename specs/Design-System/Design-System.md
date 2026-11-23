@@ -92,9 +92,9 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 ### Size Scale
 
-- **Micro**: `text-[9px]` — footer shortcuts, timestamps
+- **Micro**: `text-[9px]` — timestamps (and the dashboard's footer shortcuts)
 - **Card Text**: `text-[11px] font-mono` — session card content
-- **Small UI**: `text-xs` (12px) — labels, badges, secondary info
+- **Small UI**: `text-xs` (12px) — labels, badges, secondary info, and every status-bar shortcut hint of the home, Manager conversation and task-details pages ([TDP-AREQ21](../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 - **Body**: `text-sm` (14px) — default body text, form inputs
 - **Subheading**: `text-lg` (18px) — section titles
 - **Heading**: `text-xl` / `text-2xl` — page titles

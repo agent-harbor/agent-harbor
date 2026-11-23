@@ -88,6 +88,9 @@ item 5). It needs no device and no added capability. In a devcontainer,
 interpose is the provider that `auto` selects for those commands. It is not
 the experimental, named-only transport it is on a host.
 
+A fork of a session into a **new** devcontainer, rather than a branch in this one,
+is specified in [Devcontainer-Forking.md](Devcontainer-Forking.md).
+
 Agent Harbor runs agents in a devcontainer when `--sandbox` selects a container
 (`--sandbox-type devcontainer`). It starts that container itself and decides
 what the container holds.

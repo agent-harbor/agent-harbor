@@ -1,0 +1,8 @@
+{
+  "method": "sessions/query",
+  "params": {
+    "requestId": "promotion-monitor:t1:1",
+    "plugin": "promotion-monitor",
+    "status": "running"
+  }
+}

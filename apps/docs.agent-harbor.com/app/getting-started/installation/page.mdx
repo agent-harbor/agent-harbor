@@ -101,12 +101,12 @@ curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
 ### macOS (Homebrew)
 
-The [agent-harbor/homebrew-tap](https://github.com/agent-harbor/homebrew-tap) tap carries the CLI
-formula and the desktop app cask, both for Apple Silicon:
+The [agent-harbor/homebrew-tap](https://github.com/agent-harbor/homebrew-tap) tap carries the
+Agent Harbor cask for Apple Silicon: the same app as the DMG, which puts `ah` on your PATH. The
+CLI and the desktop app are one package, because the CLI's browser automation runs in the app.
 
 ```bash
-brew install agent-harbor/tap/agent-harbor          # the CLI
-brew install --cask agent-harbor/tap/agent-harbor   # the desktop app
+brew install --cask agent-harbor/tap/agent-harbor
 ```
 
 ### GPG Signing Key

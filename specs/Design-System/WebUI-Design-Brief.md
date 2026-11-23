@@ -1,69 +1,477 @@
-# WebUI — Visual Review Brief
+<!-- cspell:words cardless maximizable lightbox keycaps autohide -->
+<!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
-**Inherits**: Read [Design-System.md](Design-System.md) first. Evaluate against that palette and spacing system exclusively.
+# WebUI — Design Brief
 
-## What You're Reviewing
+**Inherits**: [Design-System.md](Design-System.md) and the two themes,
+[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) (default) and
+[Theme-Light-Figma.md](Theme-Light-Figma.md). Every per-surface brief in
+[WebUI/](WebUI/README.md) inherits this one: it adds requirements, it never
+relaxes them.
 
-The Agent Harbor WebUI — a task-centric interface for creating and monitoring AI coding sessions. Dark theme, terminal-inspired aesthetic. Used by developers who expect a polished, IDE-like experience comparable to VS Code, Cursor, or Figma.
+This brief is the yardstick of the WebUI visual design iteration campaign
+([WebUI-PRD.md → Visual design iteration campaign](../WebUI-PRD.md#visual-design-iteration-campaign-planned)).
+It describes the **current** shell (November 2026), the style it is judged
+against, the human-factors rules every screen must meet, the evaluation
+criteria, the review groups and the report format. The goal is to improve the
+current design by fixing its imperfections, not to redesign it (operator,
+2026-11-19).
 
-## Pages
+## Style target
 
-### Home (conversation page)
+The operator's words (2026-11-19): "a modern mainstream design aimed for
+professional developers with a slight bias towards power users". In practice:
 
-- **Left**: the tree sidebar: New Conversation and the Manager conversations on top, then the Active Branches with their live sessions, then a collapsed History; a double click on its top-bar toggle maximizes it into a card grid (not the Dashboard)
-- **Center**: the Manager conversation as a chat; the input names no model or repository, with a settings icon
-- **Right**: the changes sidebar (tabs Requirements, Specs, Implementation Details, Tests, Code); feedback requests are Questions rows at the top of the centre
-- Specified in [WebUI-PRD.md → Home: the Conversation Page](../WebUI-PRD.md#home-the-conversation-page)
+- **Mainstream, not themed.** The WebUI should sit comfortably next to Linear,
+  GitHub, Vercel, Zed, Raycast, Cursor and Claude Code web: calm surfaces,
+  one sans family for UI, one mono family for code, restrained colour, crisp
+  1 px lines, 6–8 px radii. No neon glow on UI text, no decorative gradients,
+  no grid-dot backgrounds inside the app (the dark theme's `.neon-text` and
+  `.bg-grid-pattern` are for marketing surfaces only).
+- **Slight power-user bias.** Dense but legible: compact rows, keyboard
+  shortcuts visible as `kbd` hints and as buttons, monospace for identifiers,
+  every popup driven from the keyboard. Density never goes below the minimum
+  sizes of [Human-factors rules](#human-factors-rules).
+- **Recognizable affordances.** The operator likes the calmer screen but
+  "some elements now are a bit hard to distinguish and some affordances are
+  hard to recognize". A reviewer must be able to tell, from a still
+  screenshot, which things are buttons, inputs, chips, tabs, toggles, popup
+  edges and the active/selected item. Restoring that is a first-class
+  criterion ([Evaluation criteria](#evaluation-criteria), item 7).
+- **One calm background is a direction, not a rule.** The shell's sections
+  share one background with very subtle 1 px section borders
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)).
+  Tonal separation (a slightly different fill for an input, a selected row, a
+  popup, the instruction card) is allowed wherever it makes an element or an
+  affordance recognizable. Borders still never dominate the content.
+- **Content first.** Text, code, diffs and status dominate; chrome recedes.
+  Colour carries meaning (status, author, selection), never decoration.
 
-### Dashboard
+The competitor screenshots that calibrate this target are indexed in
+[WebUI/benchmarks.md](WebUI/benchmarks.md) ([Benchmarks](#benchmarks)).
 
-- A page of its own at `/dashboard`, reached from the hamburger menu
-- **InstructionsCard**: Draft task input with agent selector, compact action bar
-- **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature catalogs, milestone timelines)
-- **Filter bar**: Repo and status dropdowns + "Auto-show Inbox" toggle docked right
-- **Footer**: Context-sensitive keyboard shortcuts, micro text (9px)
+## Shell
 
-### Task Details (3-column layout)
+The home page, the Manager conversation page and the task details page are
+**one shell** with one definition
+([WebUI-PRD.md → WHOME-AREQ7](../WebUI-PRD.md#whome-areq7-the-home-page-is-the-task-details-pages-shell-views-and-viewmodels-with-one-definition)):
+the same top bar, status bar, sidebars, resize handles and toggles. The
+dashboard (`/dashboard`) and the secondary pages (Settings, Portal, Auth,
+Arena, Leaderboard, Admin) use the app layout's `Navbar` and the same status
+bar. Each part below has its own brief in [WebUI/](WebUI/README.md); the
+`WUI-SH-n` items are the shell-level requirements those briefs share.
 
-- **Left sidebar**: Task list with progress bars, collapsible
-- **Center**: Agent activity timeline (chat-style cards: thinking, read, edited, ran, user input). Follow-up InstructionsCard pinned at bottom.
-- **Right panel**: File diff viewer with syntax highlighting, file navigation tabs
+```
+┌─ activity strip (10 px edge, flush with the viewport top) ───────────────┐
+│ ◧ ≡  Workspace ›  ◔ ⌃⌃⌃  Title…………………  ●● │ ⇪ ⟨⟩   [🔍 Search ⌘K]  │ ◨ │  44 px row
+├──────────────┬─────────────────────────────────────────┬─────────────────┤
+│ left sidebar │ Questions rows (≤ 3)                    │ right sidebar   │
+│ filter box   │ cardless feed / TUI / RAW LLM           │ 5 tabs + filter │
+│ tree         │                                         │ cards / diff    │
+│              │ instruction card (bottom row: GUI TUI   │                 │
+│              │   RAW LLM · indicators · composer · Go) │                 │
+├──────────────┴─────────────────────────────────────────┴─────────────────┤
+│ 🔔 3  ⌥] Next in inbox  ⌘N New conversation  ⌘? All shortcuts   ↑↓ Nav… │  32 px
+└──────────────────────────────────────────────────────────────────────────┘
+```
 
-## Design Principles
+### Top bar — brief: [WebUI/top-bar.md](WebUI/top-bar.md)
 
-1. **Content-first**: Borders, chrome, and separators should be nearly invisible. They exist to provide structure, not to draw attention. The content (code, text, status indicators) should dominate.
-2. **Consistent indentation**: All activity cards (agent and user) share the same left edge. No card type should be indented differently.
-3. **Typographic hierarchy**: Clear distinction between titles (semibold, larger), metadata (smaller, muted), and content (readable, primary color).
-4. **Color semantics**: Emerald=running, amber=blocked/paused, cyan=feedback, red=failed, blue=progress bars, violet=research, green=file edits, purple=thinking.
+One row shared by every page of the shell
+([TDP-AREQ18](../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page),
+[Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9-18)),
+left to right: left sidebar toggle, hamburger menu, workspace switcher (the
+first breadcrumb), pie (progress + activity; opens the progress popup),
+priority chevrons, the title (the only element that shrinks), active-agent
+icons, a separator, Share and Open in IDE, the search box with its completion
+dropdown, the right sidebar toggle. The session timeline is a thin activity
+strip on the viewport's top edge
+([TDP-AREQ7](../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)).
+A Manager conversation and the new-conversation page show only the
+"every page" slots.
 
-## Evaluation Criteria (in order)
+- **WUI-SH-1** The top bar is 54 px tall on every page of the shell (10 px
+  edge + 44 px row), with or without a strip, and never wraps to a second row
+  at any width ≥ 360 px.
+- **WUI-SH-2** Every control in the row is one of two sizes: 28 px (bar icon
+  buttons, toggles, search box height) or 24 px (crumb actions: pie,
+  priority, Share, Open in IDE); all centred on one horizontal axis (± 0.5 px).
+- **WUI-SH-3** The dashboard and secondary pages' `Navbar` matches the shell
+  top bar's height, padding, hamburger position and icon-button style (today
+  it is a taller, blurred, wrapping header).
 
-1. **Border subtlety** — Borders must be near-invisible (white/6-8% or the design system's --border-default). No border should be the first thing your eye sees. Column separators, card borders, file separators, diff gutters, sticky headers — all should recede behind content.
-2. **Typography consistency** — Font sizes and weights should be consistent across the same hierarchy level. All card headers at one size, all metadata at another, all body text at another. No two cards in the same timeline should use different text sizes for the same type of content.
-3. **Spacing rhythm** — Consistent padding within cards, between cards, and between sections. The gap between the sidebar and center panel should match the visual weight of the gap between center and right panel.
-4. **Color harmony** — All accent colors should feel part of the same palette. No jarring or overly saturated elements. Status indicators should be immediately distinguishable without being loud.
-5. **Information density** — Compact without being cramped. Every pixel should earn its place. No excessive whitespace, but adequate breathing room between content blocks.
-6. **Professional polish** — This should look like a shipping product from a well-funded company, not a prototype or side project.
+### Three-column layout, resizable and maximizable
 
-## Design Token Usage
+([WHOME-AREQ3](../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it))
 
-Components must use semantic design tokens defined in `app.css` rather than hardcoded Tailwind color classes. This ensures visual consistency and enables sweeping palette changes via token updates.
+- **WUI-SH-4** Left sidebar, centre, right sidebar, separated by 4 px resize
+  handles that are invisible at rest (the section border only), show the
+  brand tint on hover and a visible focus state; each handle is a focusable
+  `separator` (←/→ move it 24 px).
+- **WUI-SH-5** Minimum widths: sidebar 220 px, centre 360 px. At 900 px with
+  both sidebars open nothing is clipped or overlapped; at 1280 px the centre's
+  prose keeps a 45–75 ch measure.
+- **WUI-SH-6** Each toggle: hidden → click → normal; normal → click → hidden,
+  double click → maximized; maximized → click → normal, double click →
+  hidden. Maximizing animates the width in ≤ 150 ms (none under reduced
+  motion), never changes the URL. The pressed state of the toggle (sidebar
+  shown) and the maximized state are visually distinct from rest.
+- **WUI-SH-7** A maximized left sidebar reflows into the **card grid**
+  (auto-fill columns, 320 px minimum, 480 px breakpoint) — it is not the
+  dashboard. A maximized right sidebar reflows its prose cards by
+  `--card-split`/`--card-min` (no empty band beside or inside the cards).
+
+### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
+
+The tree
+([WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
+New Conversation and the Manager conversations, then **Active Branches** (one
+row per branch: pie, title, sub-session count;
+[WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)),
+their live sessions as an indented tree, then a collapsed History. A filter
+box at the top speaks the filter language and ends its placeholder with
+"Type ? for help"
+([WHOME-AREQ9](../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
+
+### Central column — briefs: [WebUI/activity-feed.md](WebUI/activity-feed.md), [WebUI/feedback.md](WebUI/feedback.md), [WebUI/instruction-card.md](WebUI/instruction-card.md), [WebUI/center-views.md](WebUI/center-views.md)
+
+- **Questions rows** at the very top: one collapsed row per open feedback
+  request ("Question" / "Notice", who asks, title), at most three rows with
+  `Questions 1–3 of N` paging; opening one expands its form (rich, agent-
+  written HTML) downward as an overlay, the feed and card not moving; every
+  attachment opens in a lightbox
+  ([TDP-AREQ22](../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+- **The cardless feed** (GUI view): a chat on the shell background, no card
+  borders, unified command display for shell runs, hidden/coalesced events
+  and a verbosity knob
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background),
+  [Activity-Feed-Presentation.md](../Activity-Feed-Presentation.md)). The
+  operator's 2026-11-21 direction applies: the model is **not a row of its
+  own** but an avatar-like provider/model mark at the event's top-right (name
+  in its tooltip); colour coding by author — this operator, other operators
+  (each a stable colour), the agent, sub-agents, system events — always paired
+  with a shape, rail or label; vertical economy. Three alternative feed styles
+  are proposed in [WebUI/feed-styles.md](WebUI/feed-styles.md); the operator
+  chooses.
+- **TUI** and **RAW LLM** views replace the feed in the same column
+  ([LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md)).
+- **The instruction card** pinned at the bottom; its bottom row holds the
+  GUI / TUI / RAW LLM switch at the left, the centred indicator chips
+  (`[model | spend rate ◔]`, `[N halts prevented]`, `[N changes recorded · S]`)
+  and the composer buttons before Go
+  ([TDP-AREQ24](../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
+  In TUI and RAW LLM the card is only that row.
+
+### Right sidebar — brief: [WebUI/right-sidebar.md](WebUI/right-sidebar.md)
+
+The changes sidebar, managed by the system: five tabs — **Requirements,
+Specs, Implementation Details, Tests, Code** — in one row, a filter box below
+the tab bar whose top edge is level with the left sidebar's filter box,
+prose cards at a reading measure, the diff viewer in Code, range comments
+([Task-Details-Review-Sidebar.md → RS-AREQ19](../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
+
+### Status bar — brief: [WebUI/status-bar.md](WebUI/status-bar.md)
+
+- **WUI-SH-8** One 32 px row, never two
+  ([TDP-AREQ21](../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)):
+  left the bell with its count, `⌥] Next in inbox`, `⌘N New conversation`,
+  `⌘? All shortcuts`; right-aligned the focused element's hints. Every hint is
+  a button; every text in the bar is ≥ 12 px.
+
+### Pages
+
+- **Home** — brief: [WebUI/home.md](WebUI/home.md). The app opens on the
+  new-conversation page: tree on the left, an empty chat column with the
+  input focused (no model or repository named; a settings icon opens the
+  Advanced Launch dialog), the changes sidebar on the right
+  ([WHOME-AREQ1](../WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own),
+  [WHOME-AREQ4](../WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
+  The first message turns it into the conversation's page.
+- **Task details** — brief: [WebUI/task-details.md](WebUI/task-details.md).
+- **Dashboard** — brief: [WebUI/dashboard.md](WebUI/dashboard.md). A page of
+  its own at `/dashboard`, reached from the hamburger menu: the session card
+  grid with filters ([Dashboard Layout](../WebUI-PRD.md#dashboard-layout)).
+  The maximized left sidebar's card grid must look like a sibling of it.
+- **Popups and modals** — brief:
+  [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md). Every popup has
+  the one shared look
+  ([WUI-AREQ2](../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
+- **Secondary pages** — [WebUI/settings.md](WebUI/settings.md),
+  [WebUI/auth.md](WebUI/auth.md),
+  [WebUI/arena-leaderboard.md](WebUI/arena-leaderboard.md),
+  [WebUI/portal-and-admin.md](WebUI/portal-and-admin.md).
+
+## Human-factors rules
+
+Numbered `WUI-HF-n`; every per-surface brief inherits them and reviews cite
+them. Contrast is measured with the WCAG 2.x relative-luminance formula on
+the actual surface the element sits on (the chrome surface
+`--surface-section`, the page, a popup, a hover fill), in both themes.
+
+### Reading and type
+
+- **WUI-HF-1 Measure.** Prose (feed messages, requirement and spec cards,
+  question forms, dialog body text, empty-state copy) is set at 45–75
+  characters per line, ~66 preferred. Prose cards follow the two settings of
+  the 2026-11-19 amendment (`--card-split` ≈ 66 ch: one card below it;
+  `--card-min` ≈ 40 ch: a further column opens when one fits), so no empty
+  band appears beside or inside a card. Code, diffs, tables and terminals are
+  exempt.
+- **WUI-HF-2 Minimum text sizes per role.** No role is set below its minimum;
+  one role has one size across the app. Nothing anywhere is below 10 px (the
+  9 px of the old footer, `text-[9px]` tags and compaction labels are gone).
+
+  | Role                                                           | Size (min → target)                                   | Weight / line height       |
+  | -------------------------------------------------------------- | ----------------------------------------------------- | -------------------------- |
+  | Prose body (feed messages, cards, forms, dialogs)              | 13 → **14 px**                                        | 400 / 1.5                  |
+  | Dense UI text (row titles, menu items, breadcrumb, tabs)       | 12 → **13 px**                                        | 400–500 / 1.35             |
+  | Popup and menu items (one value for every popup)               | 12 → **13 px**                                        | 400 / 1.35                 |
+  | Section and group labels inside popups (may be uppercase)      | **11 px**, +0.04 em track                             | 600 / 1.3                  |
+  | Metadata (timestamps, counts, secondary lines, file paths)     | **11 px**                                             | 400 / 1.35                 |
+  | Status-bar shortcut keys **and** labels (was 9 px, too small)  | **12 px**                                             | key 600, label 400 / 1     |
+  | Code and mono identifiers (feed, diff, branch names, commands) | 12 → **13 px**                                        | 400 / 1.5 (diff 1.45)      |
+  | Chips, badges, tags                                            | **11 px** (10 px uppercase tags only with 600 weight) | 500 / 1                    |
+  | Tooltips                                                       | **12 px**                                             | 400 / 1.4, max 320 px wide |
+  | `kbd` keycaps                                                  | **11 px** mono                                        | 500 / 16 px box            |
+  | Page titles / dialog titles                                    | 16–20 px                                              | 600 / 1.3                  |
+
+- **WUI-HF-3 Fonts.** UI text in the sans family (Manrope), code and
+  identifiers in JetBrains Mono. Mono is not used for ordinary menu labels or
+  navigation (the hamburger menu's mono links are an anti-pattern).
+  Tabular numerals for counts, costs, times and percentages that update.
+
+### Contrast
+
+- **WUI-HF-4 Text contrast.** Text meets WCAG AA: ≥ 4.5:1, or ≥ 3:1 for
+  ≥ 24 px regular / ≥ 18.66 px bold, on the surface it sits on, in both
+  themes. This includes muted metadata, placeholders, disabled-but-readable
+  labels and status-bar hints. Measured today and failing:
+
+  | Token on surface                                   | Now        | Fix                                                             |
+  | -------------------------------------------------- | ---------- | --------------------------------------------------------------- |
+  | dark `--text-muted` #475c85 on `--surface-section` | **2.59:1** | e.g. #8190b6 (≥ 4.76:1 on section, popup and hover fills)       |
+  | dark `--text-muted` on `--surface-popup` #16213a   | **2.39:1** | same token fix                                                  |
+  | dark `--text-ghost` (white 30 %) on section        | **2.70:1** | decorative/disabled only, or raise to the new muted value       |
+  | light `--text-muted` #7c7c7c on `--surface-card`   | **3.76:1** | e.g. #6b6b6b (≥ 4.79:1 on white, card and hover fills)          |
+  | light `--text-ghost` (black 30 %) on white         | **2.12:1** | decorative/disabled only                                        |
+  | light `--status-warning` #ca8a04 as text on white  | **2.94:1** | darker text tone (e.g. yellow-700) for text; keep 600 for fills |
+
+  Text that is truly disabled (a control that cannot be used) is exempt but
+  must still be legible (≥ 3:1 preferred) and paired with a non-colour cue
+  (no hover, `cursor-not-allowed`).
+
+- **WUI-HF-5 Non-text contrast.** The boundary that identifies a control
+  (input outline, an unfilled button's border, a toggle/segmented control's
+  edge, a checkbox, a popup's edge against what it overlaps) and every focus
+  indicator reach ≥ 3:1 against the adjacent colour. Section dividers between
+  regions are decorative and exempt — they stay subtle (TDP-AREQ23). Measured
+  today: dark `--border-popup` #34476d on the chrome surface 1.87:1 (popup
+  fill vs chrome 1.08:1), dark `--border-interactive` 1.20:1, light
+  `--border-popup` #b8c2d0 on white 1.80:1, light `--border-interactive`
+  1.47:1. A popup may meet the rule by border **or** by a fill+shadow
+  combination that a reviewer can see at a glance; a control boundary token
+  around #5a6f9c (dark, ≥ 3.0:1 on every chrome surface) and #7f8a9c (light,
+  ≥ 3.1:1) is the reference.
+- **WUI-HF-6 Colour is never the only signal.** Status, author, priority,
+  active/idle, selection and error each pair colour with a shape, icon, text,
+  weight or position. Colour-blind check: the dark and light status pairs
+  (running/waiting, success/error) remain distinguishable in a deuteranopia
+  simulation by their glyph or label.
+
+### Targets and states
+
+- **WUI-HF-7 Target sizes.** Every pointer target is ≥ 24×24 px (WCAG 2.2
+  2.5.8), or undersized with no other target inside a 24 px circle around
+  it. Primary controls (Go/Send, dialog buttons, the bar's icon buttons,
+  sidebar toggles) are ≥ 28 px, 32 px preferred in dialogs. Row targets in
+  lists and menus are ≥ 28 px tall. Known failures: the Manager chevron
+  (16 px, adjacent to an avatar), 12 px timeline ticks without a larger hit
+  area, 20 px status-bar hints (pass only by spacing — keep ≥ 8 px gaps).
+- **WUI-HF-8 Consistent icon-button states.** Icon buttons that sit together
+  share one state set, defined once (`barIconButtonClass`):
+  rest `--text-secondary` on transparent; hover `--surface-hover` fill and
+  `--text-heading`; pressed/on (a shown panel, an open popup) `--brand-primary`
+  glyph; focus-visible a 2 px `--brand` ring at ≥ 3:1; disabled
+  `--text-muted`, no hover fill, `cursor-not-allowed`. No icon button of the
+  same group differs at rest (the operator's "share icon using a different
+  color"), no ad-hoc `ring-cyan-400`, no `opacity-40` disabled variant beside
+  a `text-muted` one.
+- **WUI-HF-9 Focus visibility.** Every interactive element shows a visible
+  focus indicator on keyboard focus (`:focus-visible`), never only a
+  background tint that fails 3:1; focus is never clipped by an
+  `overflow-hidden` parent; a closed popup returns focus to its trigger.
+- **WUI-HF-10 Hover, active, selected, disabled** are distinct from each
+  other and from rest in both themes: hover ≠ selected (selected adds a
+  brand tint or a 2 px indicator, not only the hover fill).
+
+### Motion
+
+- **WUI-HF-11 Motion.** UI transitions are short: 100–150 ms for popups
+  (fade + ≤ 4 px translate or 0.98→1 scale), ≤ 150 ms for sidebar maximize,
+  ≤ 200 ms for colour/height changes. Nothing bounces. No infinite animation
+  runs while the terminal is shown
+  ([TDP-AREQ15](../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown));
+  running pies rotate slowly (twice the 2026-11-18 period).
+- **WUI-HF-12 Reduced motion.** Under `prefers-reduced-motion: reduce` every
+  transition is instant or a plain ≤ 100 ms fade, pies and the strip's live
+  marker are static (state still shown by colour + glyph), `animate-ping`/
+  `animate-pulse` are off, and smooth scrolling is off.
+
+## Evaluation criteria
+
+In order. Criteria 1–6 are the original ones (kept); 7–13 were added for the
+campaign. A review answers each that applies to the group.
+
+1. **Border subtlety.** Section borders are near-invisible (one low-contrast
+   1 px token). No border is the first thing the eye sees: column separators,
+   file separators, diff gutters, sticky headers recede behind content. (This
+   applies to **section** borders; control and popup boundaries follow
+   WUI-HF-5 and criterion 7.)
+2. **Typography consistency.** One size and weight per hierarchy level
+   (WUI-HF-2): all row titles alike, all metadata alike, all body text alike,
+   all popup items alike, across surfaces.
+3. **Spacing rhythm.** A 4 px grid; consistent padding inside rows, cards and
+   popups; the gaps between left sidebar and centre and between centre and
+   right sidebar weigh the same; the two sidebars' headers and filter boxes
+   align.
+4. **Colour harmony.** Accents belong to one palette; no jarring or
+   over-saturated element; status colours distinguishable without being loud;
+   no hard-coded Tailwind palette colours (`text-cyan-300`, `bg-gray-700`,
+   `border-purple-400/30`) where a token exists.
+5. **Information density.** Compact without being cramped; every pixel earns
+   its place; vertical economy in the feed and the sidebars (per-surface
+   budgets); chrome (top bar + status bar) ≤ 86 px of the viewport height.
+6. **Professional polish.** Looks like a shipping product from a well-funded
+   company: no stray pixels, no clipped text, no misaligned baselines, no
+   placeholder copy, no dev-only labels.
+7. **Affordance recognizability.** From a still screenshot a reviewer can
+   name every button, input, chip, tab, toggle, link, popup edge and the
+   current selection. Inputs read as inputs (fill or ≥ 3:1 outline, a
+   placeholder that names the action), buttons as buttons, tabs show the
+   active one, clickable text is distinguishable from static text.
+8. **Popups and overlays.** One elevated surface (`.popup-surface`: one fill,
+   one border, one radius, one shadow), one padding and type scale; a visible
+   boundary against whatever they overlap (WUI-HF-5); anchored to their
+   trigger (edge-aligned, 4 px gap, flipping at the viewport edge, never
+   clipped by a scrolling parent); arrow keys move, Enter chooses, Escape
+   closes and returns focus; max sizes (≤ 70 vh tall, ≤ viewport − 16 px wide,
+   content scrolls inside); modals centred with one backdrop. Details:
+   [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md).
+9. **Scroll areas.** Rails blend into the background (transparent track);
+   thumbs auto-hide while the pointer is not over the area and show on hover,
+   focus-within and while dragging (`.scrollbars-autohide`); one width
+   (10 px, 8 px in code); no double scrollbars; no horizontal page scroll.
+10. **Alignment across columns.** The left and right filter boxes share a top
+    edge (± 1 px); tab bars and sidebar headers share a height; row baselines
+    in adjacent columns line up where the rows are peers; the top bar's
+    slots line up with the columns below where they belong to them (sidebar
+    toggles over their sidebars).
+11. **Density at four widths.** Judge at 900, 1280, 1600 and 1920 px (height
+    1000): at 900 nothing overlaps or clips and the right drop order holds; at
+    1280 the default layout is comfortable; at 1600/1920 extra width goes to
+    content (more card columns, wider centre up to the measure), not to empty
+    bands.
+12. **Both themes.** Every criterion holds in dark (NeonCyan) and light
+    (Figma); a fix in one theme is checked in the other; no element vanishes
+    or glows in one theme only.
+13. **Accessibility basics.** WUI-HF-4 to WUI-HF-12: contrast, targets,
+    focus, motion.
+
+## Review groups
+
+The unit of review is a **group**: a named set of stories × sizes × themes
+seen side by side by one reviewer, so consistency between them can be judged.
+The group catalogue (`shell`, `popups`, `sidebars`, `feed`, `feed-styles`,
+`instruction-card`, `center-views`, `feedback`, `components`,
+`states-<surface>`, `themes`, `secondary-pages`, `cross-screen`) and the
+capture conventions (sizes `900`/`1280`/`1600`/`1920`, themes
+`dark`/`light`) are in
+[WebUI/README.md → Review group catalogue](WebUI/README.md#review-group-catalogue).
+Each per-surface brief's section 9 names its groups and exact Storybook ids.
+
+A finding about a group is fixed at the shared token or component level, and
+the whole group is re-captured and re-reviewed, not only the story that
+showed it.
+
+The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
+`pages-home--conversation`, `pages-taskdetails--default`,
+`pages-dashboard--default`, `pages-home--left-sidebar-maximized`,
+`pages-home--changes-sidebar-maximized`, at 900, 1280, 1600 and 1920, dark
+and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
+product.
+
+Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
+state intentional, both themes; at most 4 rounds before escalating to the
+operator with screenshots.
+
+## Benchmarks
+
+Public screenshots of comparable products (Cursor, Windsurf, Copilot agents,
+Devin, Codex web, Claude Code web, Linear, Vercel, GitHub, Raycast, Zed,
+Warp, and chat UIs — Slack/Discord threads, ChatGPT, Claude.ai — for the
+feed) are indexed with their source URL, what each shows and what to learn in
+[WebUI/benchmarks.md](WebUI/benchmarks.md); the images live outside git under
+`~/.cache/ah/design-captures/benchmarks/`. A reviewer may receive the
+matching benchmark set with a group, to calibrate the target, not to copy it.
+
+## How to report
+
+200–300 words, in this order:
+
+1. **One-sentence impression** of the group as a whole.
+2. **Issues with exact locations**, most severe first: the story id, size and
+   theme, the element, and what is wrong (e.g. "`pages-taskdetails--default`
+   1280 dark, status bar: `New conversation` label 2.6:1 on the bar").
+   Cite requirement ids (`TOP-4`, `WUI-HF-2`) where one applies.
+3. **Pass/fail per critical requirement**: one line each for WUI-HF-2,
+   WUI-HF-4, WUI-HF-5, WUI-HF-7, WUI-HF-8, WUI-HF-9, criteria 7 and 8, and
+   the critical ids the surface brief marks (its section 9).
+4. **Top 3 fixes**, each with a token- or CSS-level suggestion (the token to
+   change and its proposed value, the shared class to use, the Tailwind
+   utility to replace).
+5. **Rating 1–10** against this brief and the surface brief (10 = indistinct
+   from the best benchmark; 8 = ship it with minor notes; 5 = clearly
+   unfinished).
+
+## Design token usage
+
+Components use the semantic tokens of `webui/app/src/app.css`, never
+hard-coded Tailwind palette colours. This keeps the two themes consistent and
+lets a token change sweep the app.
 
 **Token families:**
 
-- `--surface-*` — background colors: `surface-page`, `surface-card`, `surface-overlay`, `surface-hover`, `surface-elevated` (raised elements), `surface-inset` (recessed areas, code blocks)
-- `--text-*` — text colors: `text-primary`, `text-secondary`, `text-muted`, `text-ghost` (very muted labels, timestamps), `text-heading`, `text-inverse`
-- `--border-*` — border colors: `border-default`, `border-subtle`, `border-active`, `border-interactive` (buttons, inputs)
-- `--brand-*` — accent colors: `brand-primary`, `brand-hover`, `brand-light`, `brand-glow`
-- `--status-*` — semantic status: `status-success`, `status-active`, `status-warning`, `status-error`, `status-neutral`
+- `--surface-*` — backgrounds: `surface-page`, `surface-section` (the
+  shell's one chrome/column background), `surface-card`, `surface-overlay`,
+  `surface-hover`, `surface-elevated` (raised elements), `surface-inset`
+  (recessed areas, code blocks), `surface-input` (filter boxes and the
+  search box, WHOME-AREQ9), `surface-popup` (every popup, with
+  `--border-popup` and `--shadow-popup` through `.popup-surface`)
+- `--text-*` — text: `text-primary`, `text-secondary`, `text-muted`,
+  `text-ghost` (decorative only after WUI-HF-4), `text-heading`,
+  `text-inverse`
+- `--border-*` — borders: `border-default`, `border-subtle` (section
+  dividers), `border-active`, `border-interactive` (buttons, inputs; must
+  meet WUI-HF-5), `border-popup`
+- `--brand-*` — accent: `brand-primary`, `brand-hover`, `brand-light`,
+  `brand-glow` (transparent in light; not for UI text)
+- `--status-*` — semantic status: `status-success`, `status-active`,
+  `status-warning`, `status-error`, `status-neutral`
+- `--scrollbar-*` — thumb and track; the track is transparent in the shell
+- `--card-min`, `--card-split` — the prose-card layout of WUI-HF-1
 
-**What to avoid:** Hardcoded Tailwind colors like `bg-gray-900`, `text-gray-400`, `border-white/10`, `bg-white/[0.05]`. These bypass the design system and break when tokens change. Replace them with their semantic equivalents (e.g., `bg-surface-elevated`, `text-text-ghost`, `border-border-interactive`).
+**What to avoid:** hard-coded Tailwind colours such as `bg-gray-700`,
+`text-cyan-300`, `text-gray-400`, `border-white/[0.08]`, `bg-black/50` in
+components; overriding `.popup-surface`'s border or radius at a call site
+(`rounded-xl`, `border-bdr-subtle`, `border-purple-400/30`); per-component
+focus rings. Replace them with their semantic equivalents or a shared class.
 
-## How to Report
+## See also
 
-Under 250 words. Lead with 1-sentence overall impression. List specific issues with exact locations (e.g., "center panel sticky header: border too visible"). End with top 3 priority fixes with specific CSS-level suggestions. Rate 1-10.
-
-## See Also
-
-- [WebUI-PRD.md](../WebUI-PRD.md) — full product requirements
-- [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — visual review methodology
+- [WebUI/README.md](WebUI/README.md) — the per-surface briefs and their format
+- [WebUI-PRD.md](../WebUI-PRD.md),
+  [WebUI-Task-Details-Page.md](../WebUI-Task-Details-Page.md) — requirements
+- [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md)
+  and
+  [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md)
+  — the review loop

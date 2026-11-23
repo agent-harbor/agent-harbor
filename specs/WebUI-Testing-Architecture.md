@@ -1,5 +1,7 @@
 # WebUI Testing Architecture
 
+<!-- cspell:words lightbox -->
+
 ## Overview
 
 The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architecture, Effect.ts for side effects, a programmable mock server for E2E tests, and Storybook for component-level visual snapshot testing. This document describes the testing architecture, best practices, and how to write effective tests.
@@ -366,6 +368,24 @@ reads return), so a click or an edit behaves as it would in the product.
   `stories/pages/task-details-mock-services.ts` raises for an unanswered call
   ("is not provided by this fixture") stays as the detector that makes such a
   defect loud.
+  ☐ Amended (operator, 2026-11-19): "More of the stand-in services should be
+  developed, so StoryBook can simulate every single interaction the user can
+  perform with the interface without ever injecting hard-coded content into the
+  production views or viewmodels." Production Views and ViewModels contain no
+  demo or sample content (no fixture text, no sample AREQs, no placeholder
+  branch names); everything a story shows comes from its stand-ins. The
+  interactions this covers on the home and task-details pages include, at
+  least: search completion, sub-tree collapse in the sidebar, the progress
+  popup's copy, answering a question (a feedback request; success and
+  failure), paging many questions, the full-screen view, the model dialog,
+  the halts and changes counts, the filters of each section, the inbox's Next
+  in inbox and Alt+[, every status-bar hint as a button,
+  a comment on a selection and an inline AREQ edit
+  ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page),
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-AREQ18 to
+  TDP-AREQ25, [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+  RS-AREQ18 to RS-AREQ20).
+
 - _Observed:_ today only on load:
   `webui/app/src/pages/__tests__/task-details-mock-services.test.tsx`
   (`wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made`)
@@ -452,6 +472,69 @@ ViewModel and measured before the server side exists.
   `just webui-measure-readiness`.
 - _Observed:_ unit tests of the wrapper and of the marks. No page records
   marks yet, so the harness reports none.
+
+#### WTA-AREQ13: The stand-ins of the GUI, TUI and RAW LLM views replay real recordings
+
+☐ Proposed (operator, 2026-11-19).
+
+The stand-in services behind the task-details page's three center views (GUI,
+TUI and RAW LLM,
+[WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+serve real recorded data, not hand-written fixtures: an AHR recording of a
+session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
+TUI terminal, and the LLM proxy's traffic capture of the same run
+([LLM-Request-Capture.md](LLM-Request-Capture.md)) for RAW LLM. The data is
+produced by running the repository's scenario files (`tests/scenarios/`)
+through the real recorder and proxy, and is not committed: it is generated
+from the scenario files and cached locally (the later amendment below), and
+regenerating it is one recipe (`just record-webui-fixtures <name>`), so a
+change to the recorder or the capture format is followed by regenerating, not
+by editing fixtures by hand. Every story of a page with the three views serves
+a recording in all three. The stand-ins stay parametric (WTA-AREQ10): a story chooses
+which recording to replay, and the network profile of WTA-AREQ12 applies to
+the replay.
+
+- _Rationale:_ hand-written feed, terminal and traffic fixtures drift from
+  what the product receives; replaying recordings shows the views exactly as
+  real sessions make them.
+- _Observed:_ a test that every recording names the scenario file that
+  produced it and that the stories of the three views load only such
+  recordings.
+- ☐ Amended (operator, 2026-11-19, later), after the default task-details
+  story showed nothing in TUI and RAW LLM: every story of a page with the
+  three views serves a recording in all three, the default story included,
+  so switching views in any story shows real content. The recording is
+  converted to JSON by the existing CLI (`ah session-file inspect-ahr`,
+  `ah agent replay --print-llm-traffic`, `ah session traffic`) when the
+  fixtures are regenerated, never when a story renders, so moving between
+  stories runs nothing expensive. _Observed:_ a test that renders each such
+  story and finds content in GUI, TUI and RAW LLM.
+- ☐ Amended (operator, 2026-11-19, later): "sometimes a story might want to
+  demonstrate a specific thing happening in a session, but then the right
+  design is to create a scenario file that demonstrates the thing and to wire
+  the story to use the json export. Ideally, the conversions to json won't
+  have to be committed as they just duplicate what's in the scenario file. A
+  local caching mechanism can ensure they are created once."
+  - A story that shows a particular thing happening in a session gets its own
+    scenario file under `tests/scenarios/webui-state/`. The story names the
+    scenario, never hand-written events.
+  - The JSON exports are not committed. A Vite plugin, shared by Storybook and
+    Vitest, resolves an import of a scenario's recording. On a cache miss it
+    runs the recorder pipeline once (`just record-webui-fixtures <name>`). The
+    result is cached under `target/webui-recordings/`, keyed by a hash of the
+    scenario file, the exporter and the versions of `ah` and the agent CLI.
+    Later renders and story switches only read the cache.
+  - Where the recorder's tools (`ah`, the agent CLI) are missing, the import
+    fails with a message naming the recipe and the missing tool. It never
+    falls back to stale or hand-written data.
+  - Page stories that show a whole session have a **scenario picker**, a
+    Storybook control listing the recordable scenarios (operator: "Having a
+    scenario picker in some stories is also a possibility"). Choosing one
+    re-renders the page from its recording. Picking one not yet recorded
+    shows a loading state while it records. Stories that demonstrate one
+    specific thing keep a fixed scenario.
+  - _Observed:_ a test that a second resolution of the same scenario runs
+    nothing, and that editing the scenario changes the cache key.
 
 ## Storybook Testing Layer
 
@@ -783,8 +866,8 @@ stories use them; the story-local task details layouts are deleted.
 - _Design:_ the target is the `Pages.stories.tsx` `TaskDetailsPage`
   composition, moved into `TaskDetailsPageView` (header row, left sidebar,
   center, right files panel, footer). Sub-ViewModels: `TaskDetailsHeaderVM`
-  (breadcrumbs, live agents, priority, health chips, inbox indicator, search,
-  menu), `TaskDetailsSidebarVM` (session list store, focus from the route,
+  (breadcrumbs, live agents, priority, search, menu; the health chips and the
+  inbox moved to the Instructions Card and the status bar on 2026-11-18/19), `TaskDetailsSidebarVM` (session list store, focus from the route,
   history query), `TaskDetailsCenterVM` (activity and terminal views, the
   instructions card, the strip, warm items), `TaskDetailsFilesVM` (diff,
   files, context files). Services: `sessions`, `timeline`, `files`, `terminal`

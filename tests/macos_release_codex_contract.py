@@ -44,7 +44,7 @@ beside its real executable:
    mutated copy that must be rejected.
 4. Against a fixture output shaped like the real one (a wrapper `bin/codex`
    naming a store path, the real `bin/.codex-wrapped`, `codex-code-mode-host`,
-   `codex-acp` and a script `claude-code-acp`), that the staging script ships
+   `codex-acp` and the smallest valid `claude-code-acp`), that the staging script ships
    the real executable as `codex`, ships `codex-code-mode-host`, and refuses
    each broken shape: the wrapper copied as `codex`, no code-mode host, a
    wrapped `codex-acp`.
@@ -266,7 +266,19 @@ def make_fixture(root: Path, store: Path) -> Path:
     for name in ("codex", ".codex-wrapped", "codex-code-mode-host"):
         (out / "bin" / name).symlink_to(pkg / "bin" / name)
     (out / "bin" / "codex-acp").write_bytes(b"\x7fELF codex-acp")
-    (out / "bin" / "claude-code-acp").write_text(f"#! {store}/bash/bin/bash -e\nexec node index.js\n")
+    # The smallest claude-code-acp the staging script accepts: the adapter's
+    # npm tree and a wrapper naming the pinned Claude Code
+    # (tests/macos_claude_code_acp_contract.py tests these shapes).
+    adapter = out / "lib/node_modules/@agentclientprotocol/claude-agent-acp"
+    (adapter / "dist").mkdir(parents=True)
+    (adapter / "package.json").write_text('{"name": "@agentclientprotocol/claude-agent-acp", "version": "0.52.0"}')
+    (adapter / "dist/index.js").write_text("export {};\n")
+    claude = store / "11111111111111111111111111111111-claude-code-2.1.322/bin"
+    claude.mkdir(parents=True)
+    (claude / ".claude-wrapped").write_bytes(b"\xcf\xfa\xed\xfe upstream claude")
+    (out / "bin" / "claude-code-acp").write_text(
+        f"#! {store}/bash/bin/bash -e\nexport CLAUDE_CODE_EXECUTABLE='{claude}/claude'\nexec node index.js\n"
+    )
     return out
 
 

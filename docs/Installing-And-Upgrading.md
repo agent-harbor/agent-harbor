@@ -87,6 +87,15 @@ choice, and the module leaves it to you.
 
 ## Native Linux Packages
 
+Agent Harbor is one package, `agent-harbor`, in every Linux format. It carries
+the CLI core and the desktop app, and installs its two components,
+`agent-harbor-fs` and `agent-harbor-ai-tools`, at its own version. The CLI-only
+`agent-harbor-cli` of v0.6.17 and earlier is retired, and an `agent-harbor`
+from before the change upgrades in place
+([Migration Guide](./Migration-Guide-Lightweight-Packages.md)). A host without
+a display can leave out the recommended desktop stack
+(`apt install --no-install-recommends agent-harbor`).
+
 Native Linux packages use the ordinary package-manager upgrade path, such as
 `apt upgrade`, `dnf upgrade`, `apk upgrade`, or `pacman -Syu`.
 

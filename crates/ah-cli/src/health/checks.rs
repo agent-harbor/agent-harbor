@@ -28,7 +28,13 @@ use super::proxy_trust::CaCheck;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The registry's check ids, in the order the registry runs them.
-pub const CHECK_IDS: [&str; 4] = ["desktop", "daemon", "proxy-trust", "inbox"];
+pub const CHECK_IDS: [&str; 5] = [
+    "desktop",
+    "daemon",
+    "proxy-trust",
+    "inbox",
+    "automation-host",
+];
 
 /// The outcome of one check as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -161,6 +167,7 @@ pub fn registry() -> Vec<Box<dyn HealthCheck>> {
         Box::new(super::daemon_check::DaemonCheck),
         Box::new(super::proxy_check::ProxyTrustCheck),
         Box::new(super::inbox_check::InboxCheck),
+        Box::new(super::automation_host_check::AutomationHostCheck),
     ]
 }
 
@@ -260,7 +267,11 @@ pub fn format_issues_human(issues: &[Finding]) -> String {
         };
         out.push_str(&format!("  [{severity}] {}: {}\n", issue.id, issue.summary));
         if let Some(detail) = &issue.detail {
-            out.push_str(&format!("      {detail}\n"));
+            // Every line of a multi-line detail under the issue, not only
+            // its first (the automation-host remedy lists the places checked).
+            for line in detail.lines() {
+                out.push_str(&format!("      {line}\n"));
+            }
         }
         if let Some(fix) = &issue.fix {
             out.push_str(&format!("      fix: {}\n", fix.argv.join(" ")));

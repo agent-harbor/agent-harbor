@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Agent Harbor
 Comment=AI coding agent orchestration platform
-Exec=/var/lib/agent-harbor/current/opt/agent-harbor/electron/agent-harbor-gui %u
+Exec=/usr/bin/agent-harbor-gui %U
 Icon=agent-harbor
 Type=Application
 Categories=Development;IDE;Utility;
