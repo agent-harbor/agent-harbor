@@ -4,7 +4,7 @@ status: Draft, Needs-Implementation
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:words uncarded preseve accordeon visibile breadcrumps -->
+<!-- cspell:words uncarded preseve accordeon visibile breadcrumps taskdetails -->
 
 # Workspace Index
 
@@ -45,7 +45,7 @@ stay the source of truth; nothing here is a record store.
 | Counters in the workspace selector (WSIX-AREQ1, 2)      | ☐ implemented in the WebUI                                                                                                                         |
 | Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ☐ implemented in the WebUI                                                                                                                         |
 | Status rules (WSIX-AREQ5, 6)                            | ☐ drafted for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`); not committed: no Rust build below the disk floor on 2026-11-23 |
-| Counters in the breadcrumb, a layout variant (8)        | ☐ proposed variant, behind the `workspace-counts` top-bar layout (2026-11-24)                                                                      |
+| Counters in the breadcrumb (8)                          | ☐ implemented in the WebUI (2026-11-24)                                                                                                            |
 | Endpoints (WSIX-AREQ7)                                  | ☐ drafted with `crates/ah-rest-server/tests/workspace_index.rs`; not committed, not compiled or run (the disk floor, 2026-11-23)                   |
 
 ## Requirements
@@ -249,40 +249,45 @@ checks the counts and listings over a real checkout, that an unchanged checkout
 keeps its revision, that an added and a deleted issue file show at the next
 read, and the `409` and `404` answers.
 
-### WSIX-AREQ8: A top-bar layout shows the selected workspace's counters in its breadcrumb `[status:proposed]`
+### WSIX-AREQ8: The breadcrumb's workspace item shows the selected workspace's counters `[status:proposed]`
 
-Origin: operator, 2026-11-24 (verbatim, typos kept):
+Origin: operator, 2026-11-24 (verbatim, typos kept), first as a variant:
 
 > I'd like to see a version where the issue counts and the areqs count are
 > visibile right in the breadcrumps for the selected workspace. We can also
 > move the title before the progress bar circle and the priority setter.
 
-A **proposed design variant**, offered for comparison with the current bar, not
-yet chosen: the top bar's `workspace-counts` layout
-([Design-System/WebUI/top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-proposed-variant-the-workspace-counts-layout-top-60top-63)).
-In it, the breadcrumb's workspace item (the first crumb of every shell page,
-TDP-AREQ2) shows the **current workspace's** two counters of WSIX-AREQ1 between
-its name and its ▾: the same counters (component, look, accessible names and
-tooltips with the breakdown by status), each a link to its browse page
-(WSIX-AREQ3; it does not open the popup). The workspace's name and its ▾ still
-open the selector popup, whose rows keep their own counters.
+then as the design:
 
-- The crumb asks for the current workspace's counts **when the page shows it**
+> OK, I see the stories that you are mentioning, but the task details pages
+> are still using the old designs. You really need to reduce the proliferation
+> of duplicated code and alternative implementations. Let's try to drop the
+> black background on the issues and areqs counters in the top bar.
+
+The breadcrumb's workspace item (the first crumb of every shell page,
+TDP-AREQ2, and the secondary pages' `Navbar`) shows the **current workspace's**
+two counters of WSIX-AREQ1 between its name and its ▾: the same component,
+look, accessible names and tooltips with the breakdown by status, each a link
+to its browse page (WSIX-AREQ3; it does not open the popup). The counters are
+glyph and digits on the bar's background, with no chip fill
+([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
+The workspace's name and its ▾ still open the selector popup, whose rows keep
+their own counters.
+
+- The item asks for the current workspace's counts **when the page shows it**
   (not only when the popup opens: the one exception to WSIX-AREQ2's last
   paragraph), again when the current workspace changes, and again when the popup
   opens; the shown counts stay while a refresh loads.
-- WSIX-AREQ2's states hold in the crumb: a skeleton of the counters' size while
-  loading, **nothing** when the counts cannot be had (the crumb is then the
-  current one), and `0` for a known zero.
-- The `classic` layout (the default) is unchanged: no counters in the crumb, no
-  request until the popup opens.
+- WSIX-AREQ2's states hold in the item: a skeleton of the counters' size while
+  loading, **nothing** when the counts cannot be had, and `0` for a known zero.
 
 Observed: `WorkspaceSwitcher-counters.test.tsx` ("the crumb's own counters")
 checks the counts asked for at mount without the popup, the links, the name and
 ▾ opening the popup while a counter does not, the three states, and a new
-request after a switch; `task-details-top-bar.test.tsx` checks the crumb's
-counters on the task page; the Storybook stories `Pages/Top bar layouts`
-compare both layouts.
+request after a switch; `task-details-top-bar.test.tsx` checks the counters
+and the title-first order on the task page; the Storybook stories
+`pages-taskdetails--workspace-counters-*` and `--long-names*` cover the
+states.
 
 ## Cross-references
 

@@ -38,7 +38,6 @@ import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
 import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
-import { TopBarLayoutProvider, type TopBarLayout } from '../../contexts/TopBarLayoutContext';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -58,7 +57,6 @@ afterEach(() => {
 function renderPage(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
   tweak: (services: TaskDetailsServices) => void = () => undefined,
-  layout: TopBarLayout = 'classic',
 ) {
   const navigated: string[] = [];
   const services = createMockTaskDetailsServices(fixture, navigated);
@@ -68,21 +66,19 @@ function renderPage(
   let vm: TaskDetailsPageVM | undefined;
   render(() => (
     <StorybookProviders>
-      <TopBarLayoutProvider layout={layout}>
-        <MemoryRouter history={history}>
-          <Route
-            path="/tasks/:id"
-            component={() => {
-              vm = createTaskDetailsPageVM(services);
-              return (
-                <Suspense fallback={<p data-testid="loading">loading</p>}>
-                  <TaskDetailsPageView vm={vm} />
-                </Suspense>
-              );
-            }}
-          />
-        </MemoryRouter>
-      </TopBarLayoutProvider>
+      <MemoryRouter history={history}>
+        <Route
+          path="/tasks/:id"
+          component={() => {
+            vm = createTaskDetailsPageVM(services);
+            return (
+              <Suspense fallback={<p data-testid="loading">loading</p>}>
+                <TaskDetailsPageView vm={vm} />
+              </Suspense>
+            );
+          }}
+        />
+      </MemoryRouter>
     </StorybookProviders>
   ));
   return { navigated, history, vm: () => vm! };
@@ -93,7 +89,7 @@ function renderPage(
 vi.setConfig({ testTimeout: 30_000 });
 
 describe('the task details top bar', () => {
-  it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
+  it('leads the crumbs with the workspace switcher, then the title, the milestone ring and the priority', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
@@ -135,12 +131,12 @@ describe('the task details top bar', () => {
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
       .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
-    // Ring › priority › title.
+    // Title › ring › priority (operator, 2026-11-24; TOP-63).
     const light = within(header).getByTestId('priority-light');
-    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      light.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+      crumbName.compareDocumentPosition(progress) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // The title's ▾ lists the task's sessions.
     expect(crumbName.getAttribute('title')).toBe('Sessions of this task');
     expect(crumbName.getAttribute('aria-label')).toMatch(/: sessions of this task$/);
@@ -150,8 +146,8 @@ describe('the task details top bar', () => {
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
   });
 
-  it('in the workspace-counts layout, shows the workspace counts in its crumb and the title before the ring and the priority (TOP-60, TOP-63)', async () => {
-    renderPage(defaultTaskDetailsFixture(), undefined, 'workspace-counts');
+  it("shows the workspace's counts in its crumb, and the title before the ring and the priority (TOP-60, TOP-63)", async () => {
+    renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
     const switcher = within(crumbs).getByTestId('workspace-switcher');
@@ -176,13 +172,6 @@ describe('the task details top bar', () => {
     expect(after(progress, light)).toBe(true);
     // The live agents and the icons still follow.
     expect(after(light, within(header).getByTestId('breadcrumb-actions-divider'))).toBe(true);
-  });
-
-  it('in the classic layout, the crumb shows no counters', async () => {
-    renderPage();
-    const header = await screen.findByTestId('task-details-header');
-    await within(header).findByTestId('breadcrumb-progress');
-    expect(within(header).queryByTestId('workspace-crumb-counters')).toBeNull();
   });
 
   it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
@@ -278,7 +267,7 @@ describe('the task details top bar', () => {
     ).toBeTruthy();
   });
 
-  it('ends the crumbs with share and IDE; the priority leads the title; the search stays on the right', async () => {
+  it('ends the crumbs with share and IDE; the priority follows the title and the ring; the search stays on the right', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
