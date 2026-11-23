@@ -257,6 +257,15 @@ interface Stage {
   exit_code: number | null;
   output_bytes: number;
   skipped: boolean;
+  /**
+   * Round 4 (FST-B-21/22): the captured streams, as `harbor/pipeline_step_updated`
+   * reports them per step (stdout and stderr; binary stdout as base64) and
+   * how long the stage ran.
+   */
+  stdout?: string;
+  stdout_base64?: string;
+  stderr?: string;
+  duration_ms?: number;
 }
 
 const bytes = (text: string) => new TextEncoder().encode(text).length;
@@ -292,23 +301,368 @@ const TODO_COUNTED = TODO_RG.split('\n')
   .join('\n');
 const TODO_HEAD = TODO_COUNTED.split('\n').slice(0, 5).join('\n');
 
-const SOURCES_CAT_BYTES = 2911;
+/** The crate's sources after the retry change (what `cat src/*.rs` and `tar` read). */
+const SOURCES: [string, string][] = [
+  [
+    'src/batch.rs',
+    `use crate::client::Client;
+
+pub struct Job {
+    pub path: String,
+}
+
+pub async fn run_batch(client: &Client, jobs: &[Job]) {
+    // TODO: run jobs concurrently once the budget is shared
+    for job in jobs {
+        let _ = client.send_request(&job.path).await;
+    }
+}
+`,
+  ],
+  [
+    'src/client.rs',
+    `use std::time::Duration;
+
+use tokio::time::sleep;
+
+use crate::error::ApiError;
+
+/// The HTTP client of the Harbor API.
+pub struct Client {
+    base_url: String,
+    http: reqwest::Client,
+    timeout: Duration,
+    budget: RetryBudget,
+}
+
+/// How many times a request is retried, per tenant.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryBudget {
+    pub attempts: u32,
+    pub backoff: Duration,
+}
+
+impl Client {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            http: reqwest::Client::new(),
+            timeout: Duration::from_secs(30),
+            budget: RetryBudget { attempts: 3, backoff: Duration::from_millis(200) },
+        }
+    }
+
+    pub async fn send_request(&self, path: &str) -> Result<String, ApiError> {
+        // TODO: honour Retry-After on 503
+        let url = format!("{}/{}", self.base_url, path);
+        let budget = self.budget;
+        let mut retry = 0;
+        loop {
+            match self.send_once(&url).await {
+                Ok(body) => return Ok(body),
+                Err(err) if err.is_transient() => {
+                    if retry >= budget.attempts {
+                        return Err(err);
+                    }
+                    retry += 1;
+                    // Each retry waits twice as long as the one before.
+                    sleep(budget.backoff * 2u32.pow(retry)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn send_once(&self, url: &str) -> Result<String, ApiError> {
+        let response = self.http.get(url).timeout(self.timeout).send().await?;
+        if response.status().is_server_error() {
+            return Err(ApiError::Server(response.status().as_u16()));
+        }
+        Ok(response.text().await?)
+    }
+}
+`,
+  ],
+  [
+    'src/error.rs',
+    `#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("server error {0}")]
+    Server(u16),
+    // TODO: map 429 to ApiError::RateLimited
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+impl ApiError {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, ApiError::Server(_))
+    }
+}
+`,
+  ],
+  [
+    'src/lib.rs',
+    `pub mod batch;
+pub mod client;
+pub mod error;
+pub mod sync;
+
+pub use client::{Client, RetryBudget};
+
+/// What a retried request reports: the attempt it succeeded on.
+pub struct Attempt {
+    pub path: String,
+    pub retry: u32,
+}
+`,
+  ],
+  [
+    'src/sync.rs',
+    `use crate::client::Client;
+
+pub async fn sync_status(client: &Client) -> anyhow::Result<()> {
+    let body = client.send_request("v1/sync").await?;
+    tracing::debug!(%body, "synced");
+    Ok(())
+}
+
+pub async fn sync_tenants(client: &Client, ids: &[u64]) -> anyhow::Result<()> {
+    for id in ids {
+        // TODO: page through tenants
+        client.send_request(&format!("v1/tenants/{id}")).await?;
+    }
+    Ok(())
+}
+`,
+  ],
+];
+const SOURCES_CAT = SOURCES.map(([, text]) => text).join('');
 /** grep reads the sources from stdin (`-`) and a file that does not exist: exit 2, its matches still flow on. */
 const GREP_ERROR = 'grep: NOTES.md: No such file or directory';
-const GREP_HITS = [
-  '(standard input):24:    // TODO: honour Retry-After on 503',
-  '(standard input):88:    let mut retry = 0;',
-  '(standard input):93:        if retry >= budget.attempts {',
-  '(standard input):97:        retry += 1;',
-  '(standard input):98:        sleep(budget.backoff(retry)).await;',
-  '(standard input):131:    retry: u32,',
-  '(standard input):93:        if retry >= budget.attempts {',
-].join('\n');
+const GREP_HITS = SOURCES_CAT.split('\n')
+  .map((line, i) => (line.includes('retry') ? `(standard input):${i + 1}:${line}` : ''))
+  .filter(Boolean)
+  .join('\n');
 const GREP_SORTED = [...new Set(GREP_HITS.split('\n'))].sort().join('\n');
 const WC_OUT = String(GREP_SORTED.split('\n').length);
 
+/**
+ * A ustar archive of `files` as `tar -cf -` writes it: a 512-byte header per
+ * entry (the `src/` directory first), the data padded to 512, two zero
+ * blocks, the whole padded to tar's 10240-byte record. Real binary bytes for
+ * a pipe (FST-B-22): NULs, octal fields, the `ustar` magic.
+ */
+function tarOf(dir: string, files: [string, string][], mtime: number): Uint8Array {
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const oct = (n: number, width: number) => `${n.toString(8).padStart(width - 1, '0')}\0`;
+  const header = (name: string, size: number, type: '0' | '5') => {
+    const h = new Uint8Array(512);
+    const put = (at: number, text: string) => h.set(enc.encode(text), at);
+    put(0, name);
+    put(100, oct(type === '5' ? 0o755 : 0o644, 8));
+    put(108, oct(1000, 8));
+    put(116, oct(1000, 8));
+    put(124, oct(size, 12));
+    put(136, oct(mtime, 12));
+    put(148, '        ');
+    put(156, type);
+    put(257, 'ustar\x0000');
+    put(265, 'agent');
+    put(297, 'agent');
+    const sum = h.reduce((a, b) => a + b, 0);
+    put(148, `${sum.toString(8).padStart(6, '0')}\0 `);
+    return h;
+  };
+  parts.push(header(`${dir}/`, 0, '5'));
+  for (const [name, text] of files) {
+    const data = enc.encode(text);
+    parts.push(header(name, data.length, '0'));
+    const padded = new Uint8Array(Math.ceil(data.length / 512) * 512);
+    padded.set(data);
+    parts.push(padded);
+  }
+  const used = parts.reduce((n, part) => n + part.length, 0) + 1024;
+  const out = new Uint8Array(Math.ceil(used / 10240) * 10240);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+const base64Of = (data: Uint8Array) => btoa(String.fromCharCode(...data));
+
+/** `tar -cf - src`: the archive on the pipe into `wc -c`. */
+const SOURCES_TAR = tarOf('src', SOURCES, Math.floor(T0 / 1000) - 600);
+
+/**
+ * `gzip -c CHANGELOG.md` (before the docs pass), real gzip bytes (name and
+ * mtime in the header; 161 bytes of text barely compress), and `base64`'s
+ * 76-column lines of them.
+ */
+const CHANGELOG_GZ_BASE64 =
+  'H4sICBxVAGsC/0NIQU5HRUxPRy5tZAA1jUEKgzAURPc5xYAbXTSEegIpvUEPYNSJBlJjfxLB29eC3Q3MvHkVHotdZ4Y4K1VVMLrVRqkbXsfGCRSJklD33eafv9w3cFHAnXJA+ClMWZ/zDmNcnZ+L2CHw3yD7N2PJqFuDhOHARGdLyI2+bPfLthDOy0lsZQh+PA8CbaJWX/JPSuqhAAAA';
+const CHANGELOG_GZ_LINES = `${CHANGELOG_GZ_BASE64.match(/.{1,76}/g)!.join('\n')}\n`;
+
+/** The release build, still running at the end of the session (FST-B-23). */
+const RELEASE_BUILD_SO_FAR = [
+  '   Compiling proc-macro2 v1.0.92',
+  '   Compiling unicode-ident v1.0.14',
+  '   Compiling libc v0.2.169',
+  '   Compiling serde v1.0.217',
+  '   Compiling tokio v1.43.0',
+  '   Compiling reqwest v0.12.12',
+  '   Compiling thiserror v2.0.11',
+].join('\n');
+
 const FEATURE_ERROR =
   'error: Package `harbor-api v0.3.0` does not have the feature `metrics`\n\nhelp: available features: default, rustls, native-tls';
+
+const SYNC_RS = [
+  'use std::time::Duration;',
+  '',
+  'use crate::client::{Client, RetryBudget};',
+  '',
+  'pub async fn sync_status(client: &Client) -> anyhow::Result<()> {',
+  '    let body = client.send_request("v1/sync").await?;',
+  '    tracing::debug!(%body, "synced");',
+  '    Ok(())',
+  '}',
+  '',
+  'pub fn tenant_client(base: &str, attempts: u32) -> Client {',
+  '    Client::new(base)',
+  '}',
+]
+  .map((line, i) => `${i + 1}\t${line}`)
+  .join('\n');
+
+const SYNC_DIFF = `diff --git a/src/sync.rs b/src/sync.rs
+index 4c2d9e1..a81f3b0 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -11,3 +11,6 @@ pub async fn sync_status(client: &Client) -> anyhow::Result<()> {
+ pub fn tenant_client(base: &str, attempts: u32) -> Client {
+-    Client::new(base)
++    Client::new(base).with_budget(RetryBudget {
++        attempts,
++        backoff: Duration::from_millis(200),
++    })
+ }
+`;
+
+const WITH_BUDGET_DIFF = `diff --git a/src/client.rs b/src/client.rs
+index c2a5b38..e4f81d2 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -27,6 +27,12 @@ impl Client {
+         }
+     }
+
++    /// The client with a tenant's retry budget.
++    pub fn with_budget(mut self, budget: RetryBudget) -> Self {
++        self.budget = budget;
++        self
++    }
++
+     pub async fn send_request(&self, path: &str) -> Result<String, ApiError> {
+`;
+
+const CLIPPY_ERROR = `Exit code 101
+    Checking harbor-api v0.3.0 (/workspace/harbor-api)
+error[E0599]: no method named \`with_budget\` found for struct \`Client\` in the current scope
+  --> src/sync.rs:12:23
+   |
+12 |     Client::new(base).with_budget(RetryBudget {
+   |                       ^^^^^^^^^^^ method not found in \`Client\`
+   |
+  ::: src/client.rs:6:1
+   |
+6  | pub struct Client {
+   | ----------------- method \`with_budget\` not found for this struct
+error: could not compile \`harbor-api\` (lib) due to 1 previous error`;
+
+const TEST_TAIL =
+  'test client::tests::no_retry_on_404 ... ok\n\ntest result: ok. 13 passed; 0 failed; 0 ignored';
+
+/**
+ * FST-B-18: one run of work of several kinds between two prose entries — a
+ * read, a search, two edits, a failing command (clippy) and a pipeline
+ * (`cargo test | tail`) — what the Compact style coalesces into one row.
+ */
+const CROSS_TYPE_RUN: Event[] = [
+  thought(
+    28.5,
+    "sync.rs builds tenant clients of its own; I'll give them the tenant's budget too.\n",
+  ),
+  ...call(28.6, 'fx-x-read-sync', 'Read', { file_path: `${ROOT}/src/sync.rs` }, SYNC_RS),
+  ...call(
+    28.75,
+    'fx-x-grep-new',
+    'Grep',
+    { pattern: 'Client::new', path: 'src/', output_mode: 'content' },
+    'src/sync.rs:12:    Client::new(base)\nsrc/client.rs:13:    pub fn new(base_url: impl Into<String>) -> Self {',
+  ),
+  ...call(
+    28.9,
+    'fx-x-edit-sync',
+    'Edit',
+    {
+      replace_all: false,
+      file_path: `${ROOT}/src/sync.rs`,
+      old_string: '    Client::new(base)',
+      new_string:
+        '    Client::new(base).with_budget(RetryBudget {\n        attempts,\n        backoff: Duration::from_millis(200),\n    })',
+    },
+    `The file ${ROOT}/src/sync.rs has been updated successfully.`,
+  ),
+  fileEdit(28.95, 'src/sync.rs', 4, 1, SYNC_DIFF),
+  ...call(
+    29.0,
+    'fx-x-clippy',
+    'Bash',
+    { command: 'cargo clippy -p harbor-api -- -D warnings', description: 'Lint the crate' },
+    CLIPPY_ERROR,
+    { status: 'failed', duration: 0.42 },
+  ),
+  ...call(
+    29.5,
+    'fx-x-edit-with-budget',
+    'Edit',
+    {
+      replace_all: false,
+      file_path: `${ROOT}/src/client.rs`,
+      old_string: '    pub async fn send_request',
+      new_string:
+        "    /// The client with a tenant's retry budget.\n    pub fn with_budget(mut self, budget: RetryBudget) -> Self {\n        self.budget = budget;\n        self\n    }\n\n    pub async fn send_request",
+    },
+    `The file ${ROOT}/src/client.rs has been updated successfully.`,
+  ),
+  fileEdit(29.55, 'src/client.rs', 6, 0, WITH_BUDGET_DIFF),
+  ...pipelineCall(
+    29.6,
+    'fx-x-test-tail',
+    'cargo test -p harbor-api 2>&1 | tail -3',
+    `${TEST_TAIL}\n`,
+    [
+      {
+        command: 'cargo test -p harbor-api 2>&1',
+        exit_code: 0,
+        output_bytes: 1184,
+        skipped: false,
+      },
+      { command: 'tail -3', exit_code: 0, output_bytes: bytes(`${TEST_TAIL}\n`), skipped: false },
+    ],
+    0,
+    0.2,
+  ),
+  thought(
+    29.9,
+    'Clippy caught that `Client` had no `with_budget` yet; with the builder added, the 13 tests pass.\n',
+  ),
+];
 
 /** The session's events, in time order (wire events with the feed's file edits). */
 export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
@@ -478,15 +832,33 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
         exit_code: 0,
         output_bytes: bytes(`${TODO_RG}\n`),
         skipped: false,
+        stdout: `${TODO_RG}\n`,
+        duration_ms: 31,
       },
-      { command: 'sort', exit_code: 0, output_bytes: bytes(`${TODO_SORTED}\n`), skipped: false },
+      {
+        command: 'sort',
+        exit_code: 0,
+        output_bytes: bytes(`${TODO_SORTED}\n`),
+        skipped: false,
+        stdout: `${TODO_SORTED}\n`,
+        duration_ms: 33,
+      },
       {
         command: 'uniq -c',
         exit_code: 0,
         output_bytes: bytes(`${TODO_COUNTED}\n`),
         skipped: false,
+        stdout: `${TODO_COUNTED}\n`,
+        duration_ms: 34,
       },
-      { command: 'head -5', exit_code: 0, output_bytes: bytes(`${TODO_HEAD}\n`), skipped: false },
+      {
+        command: 'head -5',
+        exit_code: 0,
+        output_bytes: bytes(`${TODO_HEAD}\n`),
+        skipped: false,
+        stdout: `${TODO_HEAD}\n`,
+        duration_ms: 35,
+      },
     ],
     0,
     0.18,
@@ -498,15 +870,39 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     "cat src/*.rs | grep -n 'retry' - NOTES.md | sort -u | wc -l",
     `${GREP_ERROR}\n${WC_OUT}\n`,
     [
-      { command: 'cat src/*.rs', exit_code: 0, output_bytes: SOURCES_CAT_BYTES, skipped: false },
+      {
+        command: 'cat src/*.rs',
+        exit_code: 0,
+        output_bytes: bytes(SOURCES_CAT),
+        skipped: false,
+        stdout: SOURCES_CAT,
+        duration_ms: 4,
+      },
       {
         command: "grep -n 'retry' - NOTES.md",
         exit_code: 2,
         output_bytes: bytes(`${GREP_HITS}\n`),
         skipped: false,
+        stdout: `${GREP_HITS}\n`,
+        stderr: `${GREP_ERROR}\n`,
+        duration_ms: 6,
       },
-      { command: 'sort -u', exit_code: 0, output_bytes: bytes(`${GREP_SORTED}\n`), skipped: false },
-      { command: 'wc -l', exit_code: 0, output_bytes: bytes(`${WC_OUT}\n`), skipped: false },
+      {
+        command: 'sort -u',
+        exit_code: 0,
+        output_bytes: bytes(`${GREP_SORTED}\n`),
+        skipped: false,
+        stdout: `${GREP_SORTED}\n`,
+        duration_ms: 7,
+      },
+      {
+        command: 'wc -l',
+        exit_code: 0,
+        output_bytes: bytes(`${WC_OUT}\n`),
+        skipped: false,
+        stdout: `${WC_OUT}\n`,
+        duration_ms: 7,
+      },
     ],
     0,
     0.06,
@@ -526,14 +922,83 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
         exit_code: 101,
         output_bytes: bytes(`${FEATURE_ERROR}\n`),
         skipped: false,
+        stdout: '',
+        stderr: `${FEATURE_ERROR}\n`,
+        duration_ms: 1290,
       },
       { command: 'cargo test --features metrics', exit_code: null, output_bytes: 0, skipped: true },
-      { command: 'echo failed', exit_code: 0, output_bytes: bytes('failed\n'), skipped: false },
+      {
+        command: 'echo failed',
+        exit_code: 0,
+        output_bytes: bytes('failed\n'),
+        skipped: false,
+        stdout: 'failed\n',
+        duration_ms: 1,
+      },
     ],
     0,
     1.3,
   ),
   thought(27, 'There is no metrics feature yet; nothing to build there.\n'),
+  // Binary pipes (FST-B-22/23): a tar archive and gzip bytes flow through them.
+  thought(
+    27.4,
+    'Checking the size of the source archive and the encoded changelog for the release.\n',
+  ),
+  ...pipelineCall(
+    27.6,
+    'fx-bash-tar',
+    'tar -cf - src | wc -c',
+    `${SOURCES_TAR.length}\n`,
+    [
+      {
+        command: 'tar -cf - src',
+        exit_code: 0,
+        output_bytes: SOURCES_TAR.length,
+        skipped: false,
+        stdout_base64: base64Of(SOURCES_TAR),
+        duration_ms: 9,
+      },
+      {
+        command: 'wc -c',
+        exit_code: 0,
+        output_bytes: bytes(`${SOURCES_TAR.length}\n`),
+        skipped: false,
+        stdout: `${SOURCES_TAR.length}\n`,
+        duration_ms: 10,
+      },
+    ],
+    0,
+    0.02,
+  ),
+  ...pipelineCall(
+    28.2,
+    'fx-bash-gzip',
+    'gzip -c CHANGELOG.md | base64',
+    CHANGELOG_GZ_LINES,
+    [
+      {
+        command: 'gzip -c CHANGELOG.md',
+        exit_code: 0,
+        output_bytes: atob(CHANGELOG_GZ_BASE64).length,
+        skipped: false,
+        stdout_base64: CHANGELOG_GZ_BASE64,
+        duration_ms: 3,
+      },
+      {
+        command: 'base64',
+        exit_code: 0,
+        output_bytes: bytes(CHANGELOG_GZ_LINES),
+        skipped: false,
+        stdout: CHANGELOG_GZ_LINES,
+        duration_ms: 4,
+      },
+    ],
+    0,
+    0.01,
+  ),
+  // A cross-type run (FST-B-18): read, search, edits, a failing command and a pipeline.
+  ...CROSS_TYPE_RUN,
   // The operator switches the model (the model mark changes with it, FST-9).
   modelSelected(30, CODEX, 'Operator switched the model'),
   userInput(
@@ -619,6 +1084,35 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     timestamp: at(53),
   },
   { type: 'session_awaiting_input', request: 'fx-q-release', timestamp: at(53.01) },
+  // A pipeline still running when the session ends (FST-B-23): the call has
+  // no result yet; its stages come from `harbor/pipeline_step_updated`.
+  thought(54, "While you decide, I'm running the release build.\n"),
+  {
+    type: 'tool_use',
+    tool_name: 'Bash',
+    tool_args: { command: 'cargo fmt --check && cargo build --release 2>&1 | tail -n 3' },
+    tool_execution_id: 'fx-bash-release',
+    status: 'started',
+    pipeline_stages: [
+      {
+        command: 'cargo fmt --check',
+        exit_code: 0,
+        output_bytes: 0,
+        skipped: false,
+        stdout: '',
+        duration_ms: 410,
+      },
+      {
+        command: 'cargo build --release 2>&1',
+        exit_code: null,
+        output_bytes: bytes(`${RELEASE_BUILD_SO_FAR}\n`),
+        skipped: false,
+        stdout: `${RELEASE_BUILD_SO_FAR}\n`,
+      },
+      { command: 'tail -n 3', exit_code: null, output_bytes: 0, skipped: false },
+    ] satisfies Stage[],
+    timestamp: at(54.3),
+  },
 ];
 
 /** The synthetic session as the stories load a recording. */

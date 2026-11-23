@@ -50,7 +50,8 @@ export const RECORDINGS: Record<RecordingId, () => Recording> = {
     sessionId: AUTHORS_AND_MODELS.sessionId,
     events: AUTHORS_AND_MODELS.events,
     agentModel: AUTHORS_AND_MODELS.model,
-    options: { self: AUTHORS_AND_MODELS.self },
+    // Live: the release build at the end is still running (FST-B-23).
+    options: { self: AUTHORS_AND_MODELS.self, live: true },
   }),
 };
 

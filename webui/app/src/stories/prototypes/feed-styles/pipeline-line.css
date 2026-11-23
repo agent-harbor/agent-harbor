@@ -1,0 +1,535 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The pipeline line and its panels (feed-styles.md FST-B-20..22, round 4).
+ * Tokens only, both themes. The line: 12.5 px mono on 22 px lines (the first
+ * centred in the 24 px header), stages kept together while they fit, the
+ * line wrapping between them. Stage and counter buttons reach 24 px through
+ * vertical padding without changing the line box. Panels: one hairline
+ * surface under the line, a notch under the control that opened it.
+ */
+
+[data-feed-proto] {
+  /* Shell syntax: hues kept away from the status hues on the command names. */
+  --pl-arg: color-mix(in oklab, var(--text-primary) 88%, var(--text-secondary));
+  --pl-flag: oklch(0.8 0.08 235);
+  --pl-string: oklch(0.83 0.1 80);
+  --pl-path: oklch(0.82 0.06 275);
+  --pl-var: oklch(0.78 0.11 345);
+  --pl-op: var(--fd-pipe, oklch(0.72 0.12 300));
+  --pl-comment: var(--text-secondary);
+  /* Not executed: muted, still ≥ 3:1 on the page. */
+  --pl-skipped: color-mix(in oklab, var(--text-muted) 45%, var(--text-secondary));
+  --pl-running: var(--brand-primary);
+  --pl-counter: oklch(0.8 0.08 300);
+  --pl-counter-bg: color-mix(in oklab, var(--pl-op) 12%, transparent);
+  --pl-panel-bg: color-mix(
+    in oklab,
+    var(--text-primary) 4%,
+    var(--surface-section, var(--surface-page))
+  );
+  --pl-panel-edge: color-mix(in oklab, var(--text-primary) 13%, transparent);
+  --pl-hover: color-mix(in oklab, var(--text-primary) 8%, transparent);
+  --pl-open: color-mix(in oklab, var(--text-primary) 11%, transparent);
+}
+
+:root.light [data-feed-proto] {
+  --pl-flag: oklch(0.47 0.12 240);
+  --pl-string: oklch(0.5 0.12 65);
+  --pl-path: oklch(0.45 0.1 275);
+  --pl-var: oklch(0.5 0.16 345);
+  --pl-counter: oklch(0.46 0.15 300);
+  --pl-skipped: color-mix(in oklab, var(--text-muted) 70%, var(--text-secondary));
+  --pl-panel-bg: color-mix(
+    in oklab,
+    var(--text-primary) 2.5%,
+    var(--surface-section, var(--surface-page))
+  );
+  --pl-panel-edge: color-mix(in oklab, var(--text-primary) 15%, transparent);
+  --pl-hover: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --pl-open: color-mix(in oklab, var(--text-primary) 9%, transparent);
+}
+
+/* ---- The line ------------------------------------------------------------ */
+
+.pl {
+  min-width: 0;
+  padding: 1px 0;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 22px;
+  /* Arguments follow the header's tone (FST-B-16 dims work rows at rest). */
+  color: inherit;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.pl-prompt {
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+/*
+ * A short stage with the operator before it keeps together (the line wraps
+ * between stages); a long one flows and wraps at its spaces.
+ */
+.pl-seg[data-keep] {
+  white-space: nowrap;
+}
+
+.pl-stage,
+.pl-bytes {
+  display: inline;
+  margin: 0;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  line-height: inherit;
+  text-align: start;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: background-color var(--fd-fade, 120ms) ease-out;
+}
+
+.pl-stage {
+  margin-inline: -2px;
+}
+
+.pl-stage:hover,
+.pl-bytes:hover {
+  background: var(--pl-hover);
+}
+
+.pl-stage[aria-expanded='true'],
+.pl-bytes[aria-expanded='true'] {
+  background: var(--pl-open);
+}
+
+.pl-stage:focus-visible,
+.pl-bytes:focus-visible {
+  outline: 2px solid var(--fd-focus, var(--brand-primary));
+  outline-offset: 0;
+}
+
+.pl-stage:focus:not(:focus-visible),
+.pl-bytes:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* The command name: the stage's status (production's getStatusColor). */
+.pl-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+[data-stage-status='ok'] .pl-name {
+  color: var(--status-success);
+}
+
+[data-stage-status='failed'] .pl-name {
+  color: var(--status-error);
+}
+
+[data-stage-status='running'] .pl-name {
+  color: var(--pl-running);
+  animation: pl-pulse 1.6s ease-in-out infinite;
+}
+
+/* Not executed: the whole stage recedes, its name struck through as a second cue. */
+.pl-stage[data-stage-status='skipped'] {
+  color: var(--pl-skipped);
+}
+
+[data-stage-status='skipped'] .pl-name {
+  color: var(--pl-skipped);
+  font-weight: 500;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.pl-stage[data-stage-status='skipped'] span {
+  color: var(--pl-skipped);
+}
+
+@keyframes pl-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* Syntax. */
+.pl-t-arg {
+  color: inherit;
+}
+.pl-t-flag {
+  color: var(--pl-flag);
+}
+.pl-t-string {
+  color: var(--pl-string);
+}
+.pl-t-path {
+  color: var(--pl-path);
+}
+.pl-t-op,
+.pl-op {
+  color: var(--pl-op);
+  font-weight: 600;
+}
+.pl-t-var,
+.pl-t-redir {
+  color: var(--pl-var);
+}
+.pl-t-sub {
+  color: var(--text-secondary);
+}
+.pl-t-comment {
+  color: var(--pl-comment);
+  font-style: italic;
+}
+
+/* `|1.2K|`: the pipe doubled around its bytes (the TUI PRD's grammar). */
+.pl-bytes {
+  padding-inline: 1px;
+  color: var(--pl-op);
+  white-space: nowrap;
+}
+
+.pl-bytes-bar {
+  font-weight: 600;
+}
+
+.pl-bytes-n {
+  margin: 0 1px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--pl-counter);
+  background: var(--pl-counter-bg);
+}
+
+.pl-bytes:hover .pl-bytes-n,
+.pl-bytes[aria-expanded='true'] .pl-bytes-n {
+  color: var(--text-primary);
+  background: color-mix(in oklab, var(--pl-op) 24%, transparent);
+}
+
+.pl-bytes[data-pipe-binary] .pl-bytes-n {
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--pl-op) 40%, transparent);
+}
+
+/* The result in words (FEED-1): UI font, status colour. */
+.pl-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
+.pl-note[data-tone='fail'] {
+  color: var(--status-error);
+}
+.pl-note[data-tone='warn'] {
+  color: var(--status-warning);
+}
+.pl-note[data-tone='running'] {
+  color: var(--pl-running);
+}
+
+.pl-note-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pl-running);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--pl-running) 22%, transparent);
+  animation: pl-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-stage-status='running'] .pl-name,
+  .pl-note-dot {
+    animation: none;
+  }
+  .pl-stage,
+  .pl-bytes {
+    transition: none;
+  }
+}
+
+/* ---- The panel ----------------------------------------------------------- */
+
+.pl-panel {
+  position: relative;
+  margin: 6px 0 6px 20px;
+  padding: 0 0 8px;
+  border-radius: 8px;
+  background: var(--pl-panel-bg);
+  box-shadow: inset 0 0 0 1px var(--pl-panel-edge);
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: auto;
+}
+
+/* The notch under the control that opened the panel. */
+.pl-panel::before {
+  content: '';
+  position: absolute;
+  top: -5px;
+  left: clamp(12px, calc(var(--pl-notch, 24px) - 5px), calc(100% - 22px));
+  width: 9px;
+  height: 9px;
+  background: var(--pl-panel-bg);
+  border-left: 1px solid var(--pl-panel-edge);
+  border-top: 1px solid var(--pl-panel-edge);
+  transform: rotate(45deg);
+}
+
+.pl-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 4px 0 12px;
+}
+
+.pl-panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.pl-panel-kind {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pl-panel-cmd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12px;
+  color: var(--pl-arg);
+}
+
+.pl-panel-arrow {
+  flex-shrink: 0;
+  color: var(--pl-op);
+}
+
+.pl-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.pl-close:hover {
+  color: var(--text-primary);
+  background: var(--pl-hover);
+}
+
+.pl-close:focus-visible,
+.pl-link:focus-visible,
+.pl-hex-scroll:focus-visible {
+  outline: 2px solid var(--fd-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
+.pl-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 2px 12px 8px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.pl-fact {
+  display: inline-flex;
+  gap: 5px;
+}
+
+.pl-fact-label {
+  color: var(--text-secondary);
+}
+
+.pl-fact-value {
+  font-family: var(--font-jetbrains-mono);
+  color: var(--text-primary);
+}
+
+.pl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+}
+
+.pl-chip[data-stage-status='ok'] {
+  color: var(--status-success);
+  background: color-mix(in oklab, var(--status-success) 12%, transparent);
+}
+.pl-chip[data-stage-status='failed'] {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 12%, transparent);
+}
+.pl-chip[data-stage-status='running'] {
+  color: var(--pl-running);
+  background: color-mix(in oklab, var(--pl-running) 12%, transparent);
+}
+.pl-chip[data-stage-status='skipped'] {
+  color: var(--pl-skipped);
+}
+.pl-chip[data-kind] {
+  color: var(--pl-counter);
+  background: var(--pl-counter-bg);
+}
+
+/* The bytes: text with line numbers (CodeLines) or the hex dump. */
+.pl-code,
+.pl-hex {
+  margin: 0 1px;
+  padding: 6px 0;
+  border-top: 1px solid var(--pl-panel-edge);
+}
+
+.pl-code {
+  padding-left: 4px;
+}
+
+.pl-hex {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.pl-hex-scroll {
+  max-height: 360px;
+  overflow: auto;
+  padding: 0 12px;
+  scrollbar-width: thin;
+}
+
+.pl-hex-line {
+  display: flex;
+  gap: 2ch;
+  width: max-content;
+  white-space: pre;
+}
+
+.pl-hex-off {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.pl-hex-ascii {
+  color: var(--text-secondary);
+}
+
+.pl-hex-edge {
+  color: var(--pl-skipped);
+}
+
+/* Byte classes, in the hex and the ASCII column alike. */
+.pl-hx-0 {
+  color: var(--pl-skipped);
+}
+.pl-hx-p {
+  color: var(--text-primary);
+}
+.pl-hx-c {
+  color: var(--pl-flag);
+}
+.pl-hx-h {
+  color: var(--pl-string);
+}
+
+.pl-more {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pl-link {
+  padding: 4px 0;
+  color: var(--fd-link, var(--brand-primary));
+  font-weight: 500;
+}
+
+.pl-link:hover {
+  text-decoration: underline;
+}
+
+.pl-empty {
+  padding: 6px 12px 0;
+  border-top: 1px solid var(--pl-panel-edge);
+  color: var(--text-secondary);
+}
+
+/* ---- In the chat row's header (Chat.tsx CommandRow) ---------------------- */
+
+/*
+ * The header grows with a wrapped line. The line takes the whole row: its
+ * right margin is pulled under the cells after it (detail, disclosure, time,
+ * avatar), and a float at its start (--pl-reserve, measured) keeps the FIRST
+ * line clear of them; continuation lines use the full width.
+ */
+.cr-line.pl-head {
+  height: auto;
+  min-height: 24px;
+  align-items: flex-start;
+}
+
+.cr-line.pl-head > .cr-verb {
+  line-height: 24px;
+}
+
+.cr-line.pl-head > .pl {
+  flex: 1 1 0;
+  margin-right: calc(-1 * var(--pl-reserve, 0px));
+}
+
+.cr-line.pl-head > .cr-fill {
+  flex: 0 0 0;
+  min-width: 0;
+}
+
+.cr-line.pl-head > .pl::before {
+  content: '';
+  float: right;
+  width: var(--pl-reserve, 0px);
+  height: 22px;
+}

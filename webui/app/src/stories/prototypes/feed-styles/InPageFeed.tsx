@@ -28,6 +28,7 @@ import {
   ActivityTimeline,
   type ReadOnlyActivityTimelineProps,
 } from '../../../components/task-details/ActivityTimeline';
+import { ITEMS_VERBOSITY_FOR_STYLE, VERBOSITY_FOR_STYLE, type GuiStyle } from './gui-style';
 import { MarkVariantContext, type MarkVariant } from './marks';
 import { toFeedItems } from './model';
 import { RECORDINGS, type RecordingId } from './recordings';
@@ -42,6 +43,11 @@ export interface InPageFeedProps {
   recording: RecordingId;
   verbosity: Verbosity;
   markVariant: MarkVariant;
+  /**
+   * The chat stories' GUI style (FST-B-25, the `[GUI [E]]` control): when
+   * set, it decides the verbosity (gui-style.ts) instead of `verbosity`.
+   */
+  guiStyle?: GuiStyle | undefined;
 }
 
 /** How close to the bottom still counts as "at the newest entry". */
@@ -52,9 +58,26 @@ function PrototypeFeed(props: InPageFeedProps) {
   let content!: HTMLDivElement;
   let following = true;
   const recording = createMemo(() => RECORDINGS[props.recording]());
-  const verbosity = () => Number(props.verbosity) as Verbosity;
-  const items = createMemo(() => toFeedItems(recording().events, verbosity(), recording().options));
-  const key = () => `${props.feedStyle}|${props.recording}|${verbosity()}|${props.markVariant}`;
+  const verbosity = () =>
+    props.guiStyle ? VERBOSITY_FOR_STYLE[props.guiStyle] : (Number(props.verbosity) as Verbosity);
+  const itemsVerbosity = () =>
+    props.guiStyle ? ITEMS_VERBOSITY_FOR_STYLE[props.guiStyle] : verbosity();
+  const items = createMemo(() =>
+    toFeedItems(recording().events, itemsVerbosity(), recording().options),
+  );
+  const key = () =>
+    `${props.feedStyle}|${props.recording}|${verbosity()}|${props.markVariant}|${props.guiStyle ?? ''}`;
+  // Open in RAW LLM (FST-B-12): the page's own jump (its view switch and
+  // exchange selection). A synthetic exchange id may not be among the page
+  // fixture's exchanges, so the call is also recorded on the scroller
+  // (`data-opened-exchange`) for the captures' checks.
+  const openExchange = (exchangeId: string, atMs?: number) => {
+    scroller.dataset['openedExchange'] = exchangeId;
+    const open = props.timeline.onOpenInRawLlm as
+      | ((ms: number, exchangeId?: string) => void)
+      | undefined;
+    open?.(atMs ?? Date.now(), exchangeId);
+  };
   const toBottom = () => {
     if (following) scroller.scrollTop = scroller.scrollHeight;
   };
@@ -87,7 +110,17 @@ function PrototypeFeed(props: InPageFeedProps) {
         if (event.deltaY < 0) following = false;
       }}
     >
-      <div ref={content} class="flex flex-col">
+      <div
+        ref={content}
+        class="flex flex-col"
+        // Expanding an entry is the reader's own action: it leaves follow
+        // mode, so the entry grows downward and nothing moves (FST-B-24)
+        // instead of the view staying pinned to the bottom.
+        onPointerDown={() => (following = false)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' || event.key === ' ') following = false;
+        }}
+      >
         {props.timeline.leading}
         <MarkVariantContext.Provider value={props.markVariant}>
           <Show when={key()} keyed>
@@ -101,6 +134,8 @@ function PrototypeFeed(props: InPageFeedProps) {
                   expansion={expansion}
                   source={recording()}
                   onOpenInRawLlm={props.timeline.onOpenInRawLlm}
+                  onOpenExchange={openExchange}
+                  guiStyle={props.guiStyle}
                 />
               );
             }}

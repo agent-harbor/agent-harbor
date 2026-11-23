@@ -126,6 +126,11 @@ export interface FeedDisclosureProps {
   class?: string;
   /** Replace the chevron (the button keeps its behaviour and attributes). */
   children?: JSX.Element;
+  /**
+   * Opt-in (chat, FST-B-11): the highest level the button reaches. `1`
+   * toggles rest ⇄ open only (no details / raw steps); default 3 (the ladder).
+   */
+  maxLevel?: 1 | 3;
 }
 
 /**
@@ -137,7 +142,17 @@ export interface FeedDisclosureProps {
  */
 export function FeedDisclosure(props: FeedDisclosureProps) {
   const level = () => props.expansion.level(props.item.id);
-  const text = () => disclosureText(props.item, level());
+  const oneLevel = () => props.maxLevel === 1;
+  const next = (): ExpansionLevel =>
+    oneLevel() ? (level() === 0 ? 1 : 0) : nextLevel(props.item, level());
+  const text = () => {
+    if (!oneLevel()) return disclosureText(props.item, level());
+    const label = level() === 0 ? 'Expand' : 'Collapse';
+    const mark = props.item.showMark && props.item.model ? modelTooltip(props.item) : '';
+    return mark
+      ? { label: `${label} · ${mark.split('\n')[0]!}`, title: `${label}\n${mark}` }
+      : { label, title: label };
+  };
   return (
     <button
       type="button"
@@ -149,7 +164,7 @@ export function FeedDisclosure(props: FeedDisclosureProps) {
       title={text().title}
       onClick={event => {
         event.stopPropagation();
-        props.expansion.setLevel(props.item.id, nextLevel(props.item, level()));
+        props.expansion.setLevel(props.item.id, next());
       }}
     >
       {props.children ?? (

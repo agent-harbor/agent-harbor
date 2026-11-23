@@ -1,0 +1,81 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  countLines,
+  formatHexLine,
+  formatPipeBytes,
+  hexDump,
+  hexLines,
+  isTextBytes,
+  pipeView,
+} from './pipe-bytes';
+
+const enc = (text: string) => new TextEncoder().encode(text);
+
+describe('isTextBytes', () => {
+  it('accepts UTF-8 text with tabs, newlines, CR and SGR colour', () => {
+    expect(isTextBytes(enc('a\tb\r\nc — ü\n'))).toBe(true);
+    expect(isTextBytes(enc('\x1b[1;31merror\x1b[0m: x\n'))).toBe(true);
+  });
+
+  it('rejects NUL, other control characters, non-SGR escapes and invalid UTF-8', () => {
+    expect(isTextBytes(new Uint8Array([0x61, 0x00, 0x62]))).toBe(false);
+    expect(isTextBytes(enc('a\x07b'))).toBe(false);
+    expect(isTextBytes(enc('\x1b[2Jclear'))).toBe(false);
+    expect(isTextBytes(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]))).toBe(false);
+    expect(isTextBytes(new Uint8Array([0xc3, 0x28]))).toBe(false);
+  });
+
+  it('accepts a multi-byte character cut at the end of a capture', () => {
+    const bytes = enc('naïve ü');
+    expect(isTextBytes(bytes.subarray(0, bytes.length - 1))).toBe(true);
+  });
+});
+
+describe('hex dump', () => {
+  it('formats hexdump -C lines: offset, two groups of 8, ASCII column', () => {
+    const bytes = new Uint8Array([
+      0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0x0a,
+    ]);
+    expect(hexDump(bytes).split('\n')).toEqual([
+      '00000000  7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|',
+      '00000010  41 0a                                             |A.|',
+    ]);
+  });
+
+  it('shows the first 4 KiB and counts the rest', () => {
+    const bytes = new Uint8Array(5000);
+    const view = pipeView(bytes);
+    expect(view.kind).toBe('binary');
+    if (view.kind !== 'binary') return;
+    expect(view.lines).toHaveLength(256);
+    expect(view.lines[255]!.offset).toBe('00000ff0');
+    expect(view.moreBytes).toBe(5000 - 4096);
+    expect(formatHexLine(hexLines(bytes, 16)[0]!)).toHaveLength(78);
+  });
+});
+
+describe('text view and counters', () => {
+  it('shows whole lines up to the limit, SGR removed', () => {
+    const text = Array.from({ length: 10 }, (_, i) => `\x1b[32mline ${i}\x1b[0m`).join('\n');
+    const view = pipeView(enc(`${text}\n`), 40);
+    expect(view.kind).toBe('text');
+    if (view.kind !== 'text') return;
+    expect(view.lines).toEqual(['line 0', 'line 1']);
+    expect(view.totalLines).toBe(10);
+    expect(view.moreBytes).toBeGreaterThan(0);
+  });
+
+  it('labels bytes as the PRD does and counts lines', () => {
+    expect(formatPipeBytes(213)).toBe('213B');
+    expect(formatPipeBytes(1229)).toBe('1.2K');
+    expect(formatPipeBytes(3.4 * 1024 * 1024)).toBe('3.4M');
+    expect(countLines(enc('a\nb\n'))).toBe(2);
+    expect(countLines(enc('a\nb'))).toBe(2);
+  });
+});

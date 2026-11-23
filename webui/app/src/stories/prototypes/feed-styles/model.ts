@@ -154,6 +154,15 @@ export interface FeedPipelineStage {
   outputBytes: number | null;
   skipped: boolean;
   status: FeedStageStatus;
+  /**
+   * Round 4 (FST-B-21/22), when the agent captured them: what the stage
+   * wrote to stdout (the bytes on the pipe after it, binary or text), its
+   * stderr text and size, and how long it ran.
+   */
+  stdout?: Uint8Array;
+  stderr?: string;
+  stderrBytes?: number;
+  durationMs?: number;
 }
 
 /** A shell pipeline or command chain (FST-27/28). */
@@ -677,6 +686,27 @@ function wireStagesOf(events: AnyEvent[]): AnyEvent[] | undefined {
   return undefined;
 }
 
+/**
+ * A wire stage's captured streams (round 4, FST-B-21/22): `stdout` (text) or
+ * `stdout_base64` (bytes), `stderr`, `stderr_bytes`, `duration_ms`. Absent
+ * from the recordings: nothing is invented for them (FST-28).
+ */
+function capturedStageOf(
+  stage: AnyEvent,
+): Pick<FeedPipelineStage, 'stdout' | 'stderr' | 'stderrBytes' | 'durationMs'> {
+  const out: Pick<FeedPipelineStage, 'stdout' | 'stderr' | 'stderrBytes' | 'durationMs'> = {};
+  if (typeof stage['stdout'] === 'string') out.stdout = new TextEncoder().encode(stage['stdout']);
+  else if (typeof stage['stdout_base64'] === 'string') {
+    const raw = atob(stage['stdout_base64']);
+    out.stdout = Uint8Array.from(raw, c => c.charCodeAt(0));
+  }
+  if (typeof stage['stderr'] === 'string' && stage['stderr']) out.stderr = stage['stderr'];
+  if (typeof stage['stderr_bytes'] === 'number') out.stderrBytes = stage['stderr_bytes'];
+  else if (out.stderr) out.stderrBytes = new TextEncoder().encode(out.stderr).length;
+  if (typeof stage['duration_ms'] === 'number') out.durationMs = stage['duration_ms'];
+  return out;
+}
+
 function pipelineOf(
   command: string,
   events: AnyEvent[],
@@ -691,7 +721,9 @@ function pipelineOf(
       const code = typeof stage['exit_code'] === 'number' ? stage['exit_code'] : null;
       const skipped = stage['skipped'] === true;
       const bytes = typeof stage['output_bytes'] === 'number' ? stage['output_bytes'] : null;
+      const captured = capturedStageOf(stage);
       return {
+        ...captured,
         command: aligned ? parsed[i]!.command : str(stage['command']),
         op: aligned ? parsed[i]!.op : i === 0 ? null : '|',
         exitCode: code,

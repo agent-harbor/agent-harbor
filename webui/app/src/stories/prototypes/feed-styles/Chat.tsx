@@ -29,16 +29,33 @@
  * The renderer contract is in styles.ts.
  */
 
-import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from 'solid-js';
 
 import { Markdown } from '../../../components/markdown/Markdown';
 import './Chat.css';
-import { FeedDisclosure, FeedLadder, feedRowProps } from './FeedLadder';
+import {
+  RowActions,
+  RowMenu,
+  createToast,
+  type ChatActionsApi,
+  type RowMenuState,
+} from './ChatActions';
+import {
+  exchangeIdOf,
+  exchangeIndex,
+  executiveOf,
+  fromExchange,
+  groupKindsOf,
+  rowsFor,
+  type GuiStyle,
+} from './chat-coalesce';
+import { CodeLines, digitsOf } from './CodeLines';
+import { FeedDisclosure, feedRowProps, hasOpenContent } from './FeedLadder';
 import { FeedTime } from './FeedTime';
 import { AuthorMark, PersonMark, authorColor } from './marks';
 import { newestItemId, walkItems, type FeedItem } from './model';
+import { PipelineLine, PipelinePanel, createPipelinePanel } from './PipelineLine';
 import { PipelineView } from './PipelineView';
-import { RawEvent } from './RawEvent';
 import type { FeedRendererProps } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
 
@@ -54,6 +71,14 @@ interface Ctx {
   /** `newestItemId(items)`: the row whose time is always shown (FST-21). */
   newestId: string;
   onOpenInRawLlm?: ((atMs: number) => void) | undefined;
+  /** The GUI style (FST-B-25); undefined = Compact. */
+  guiStyle: GuiStyle | undefined;
+  /** Detailed / Full, or verbosity ≥ 2: diffs inline at rest. */
+  detailed: boolean;
+  /** RAW LLM action, context menu (FST-B-12). */
+  actions: ChatActionsApi;
+  /** Members of an open cross-type group: one line each until opened (FST-B-18). */
+  oneLine?: boolean;
 }
 
 // =============================================================================
@@ -177,7 +202,7 @@ const NUMBERED = /^\s*(\d+)(?:→|\t)(.*)$/;
 /** The mark of a row (FST-6, FST-9, FST-10) in the rail's 20 px column. */
 function Mark(props: { item: FeedItem }) {
   return (
-    <span class="cr-mark">
+    <span class="cr-mark" data-avatar>
       <Show
         when={props.item.author.role === 'self' || props.item.author.role === 'operator'}
         fallback={<AuthorMark author={props.item.author} model={props.item.model} />}
@@ -195,33 +220,19 @@ function Mark(props: { item: FeedItem }) {
 function Rail(props: {
   item: FeedItem;
   ctx: Ctx;
-  float?: boolean;
   noMark?: boolean;
-  /** The time is inside the bubble (FST-B-8): the rail is the corner only. */
-  noTime?: boolean;
+  /** Where the rail sits beside a prose row or a bubble (avatar on the first text line). */
+  at?: 'prose' | 'bubble';
 }) {
   const marked = () => props.ctx.marked(props.item) && !props.noMark;
   return (
-    <div
-      class="cr-rail"
-      classList={{
-        'cr-rail--float': props.float === true,
-        'cr-rail--corner': props.noTime === true,
-      }}
-    >
-      <Show when={marked()}>
-        <FeedDisclosure item={props.item} expansion={props.ctx.expansion} />
-      </Show>
-      <Show when={!props.noTime}>
-        <span class="cr-time">
-          <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
-        </span>
-      </Show>
-      <span class="cr-corner">
-        <Show
-          when={marked()}
-          fallback={<FeedDisclosure item={props.item} expansion={props.ctx.expansion} />}
-        >
+    <div class="cr-rail" data-at={props.at}>
+      <RowActions item={props.item} api={props.ctx.actions} />
+      <span class="cr-time">
+        <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
+      </span>
+      <span class="cr-corner" data-avatar-slot>
+        <Show when={marked()}>
           <Mark item={props.item} />
         </Show>
       </span>
@@ -229,35 +240,52 @@ function Rail(props: {
   );
 }
 
-/** A bubble's time, inside it on its top line (FST-B-8, FST-21/22). */
-function BubbleTime(props: { item: FeedItem; ctx: Ctx }) {
+/** Whether opening an entry reveals anything in chat (FST-B-11: one level). */
+function openable(item: FeedItem): boolean {
+  if (item.kind === 'user' || item.kind === 'message' || item.kind === 'completed') {
+    return item.moreLines > 0;
+  }
+  if (item.kind === 'question') return item.question?.answered === true;
+  if (item.kind === 'thought') return item.allLines.length > 1 || item.moreLines > 0;
+  if (item.kind === 'technical') return item.text.length > 0;
+  return hasOpenContent(item);
+}
+
+/** `openable`, plus a one-line group member's hidden output / diff (FST-B-18). */
+function canOpen(item: FeedItem, ctx: Ctx): boolean {
+  if (openable(item)) return true;
+  return ctx.oneLine === true && (item.allLines.length > 0 || (item.diff?.lines?.length ?? 0) > 0);
+}
+
+/** The chat disclosure (FST-B-11, FST-B-24): rest ⇄ open, the chevron turning in place. */
+function Disclosure(props: { item: FeedItem; ctx: Ctx }) {
   return (
-    <span class="cr-bubble-time">
-      <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
-    </span>
+    <Show when={canOpen(props.item, props.ctx)}>
+      <FeedDisclosure
+        item={props.item}
+        expansion={props.ctx.expansion}
+        maxLevel={1}
+        class="cr-disclosure"
+      />
+    </Show>
   );
 }
 
-/** The ladder's levels 2–3 (and the stages at 1 unless the row draws them). */
+/**
+ * FST-B-11: chat has one expansion level — no details, no raw event (they
+ * are read in RAW LLM, FST-B-12). What level 1 shows, each row draws itself;
+ * the pipeline's stages are drawn under the line when the row does not.
+ */
 function Ladder(props: { item: FeedItem; ctx: Ctx; pipeline?: boolean }) {
   return (
-    <FeedLadder
-      item={props.item}
-      expansion={props.ctx.expansion}
-      pipeline={props.pipeline ?? true}
-      onOpenInRawLlm={props.ctx.onOpenInRawLlm}
-      class="cr-ladder"
-    />
-  );
-}
-
-/** The ladder of a prose row or bubble, in one surface of its own (FST-26). */
-function BoxLadder(props: { item: FeedItem; ctx: Ctx }) {
-  return (
-    <Show when={props.ctx.expansion.level(props.item.id) >= 2}>
-      <div class="cr-box">
-        <Ladder item={props.item} ctx={props.ctx} />
-      </div>
+    <Show
+      when={
+        props.pipeline !== false &&
+        props.item.pipeline &&
+        props.ctx.expansion.level(props.item.id) >= 1
+      }
+    >
+      <PipelineView item={props.item} layout="stages" showOutput={false} class="cr-stages" />
     </Show>
   );
 }
@@ -309,7 +337,7 @@ function Glyph(props: { children: JSX.Element; color?: string | undefined }) {
   );
 }
 
-const PENCIL = (
+const Pencil = () => (
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
     <path
       d="M10.5 2.5 13.5 5.5 5.5 13.5H2.5V10.5Z"
@@ -320,7 +348,7 @@ const PENCIL = (
   </svg>
 );
 
-const SPARK = (
+const Spark = () => (
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
     <path
       d="M8 1.5v4M8 10.5v4M1.5 8h4M10.5 8h4M3.4 3.4l2.4 2.4M10.2 10.2l2.4 2.4M12.6 3.4l-2.4 2.4M5.8 10.2l-2.4 2.4"
@@ -398,7 +426,7 @@ function Line(props: {
   lead: JSX.Element;
   children: JSX.Element;
   right?: JSX.Element;
-  class?: string;
+  class?: string | undefined;
 }) {
   return (
     <div
@@ -414,6 +442,7 @@ function Line(props: {
     >
       {props.lead}
       {props.children}
+      <Disclosure item={props.item} ctx={props.ctx} />
       <span class="cr-fill" />
       {props.right}
       <Rail item={props.item} ctx={props.ctx} />
@@ -435,35 +464,36 @@ function Output(props: {
   const more = () => props.more ?? shown().more;
   const open = () => props.ctx.expansion.isFull(props.item.id);
   const canCollapse = () => open() && props.item.moreLines > 0;
-  /** Numbered output: numbers stripped at rest, a gutter once open past the clamp (FEED-24). */
+  /**
+   * FST-B-24: line numbers at rest AND open, the gutter sized for the full
+   * content's last number — a read's own `cat -n` numbers, else 1..N.
+   */
   const numbered = () => lines().length > 0 && lines().every(line => NUMBERED.test(line));
-  const parse = (line: string) => {
-    const m = numbered() ? NUMBERED.exec(line) : null;
-    return m ? { n: m[1]!, text: m[2]! } : { n: '', text: line };
+  const texts = () => (numbered() ? lines().map(line => NUMBERED.exec(line)![2]!) : lines());
+  const firstLine = () => (numbered() ? Number(NUMBERED.exec(lines()[0]!)![1]) : 1);
+  const lastNumber = () => {
+    const all = props.item.allLines;
+    const tail = all[all.length - 1] ?? '';
+    const m = numbered() ? NUMBERED.exec(tail) : null;
+    return m ? Number(m[1]) : Math.max(lines().length + more(), all.length);
   };
+  const errs = () => new Set(stderr().flatMap((bad, i) => (bad ? [i] : [])));
   return (
-    <Show when={lines().length > 0}>
+    <Show when={lines().length > 0 && (open() || !props.ctx.oneLine)}>
       <div class="cr-out">
-        <For each={lines()}>
-          {(line, i) => (
-            <div class="cr-out-line" data-stderr={stderr()[i()] ? '' : undefined}>
-              <Show when={stderr()[i()]}>
-                <span class="cr-out-gutter" title="stderr / error line">
-                  !
-                </span>
-              </Show>
-              <Show when={numbered() && canCollapse()}>
-                <span class="cr-ln">{parse(line).n}</span>
-              </Show>
-              <span class="cr-out-text">
-                {parse(line).text || ' '}
-                <Show when={i() === lines().length - 1 && (more() > 0 || canCollapse())}>
-                  <MoreButton item={props.item} ctx={props.ctx} more={more()} />
-                </Show>
-              </span>
-            </div>
-          )}
-        </For>
+        <CodeLines
+          lines={texts()}
+          firstLine={firstLine()}
+          gutterDigits={digitsOf(lastNumber())}
+          stderr={errs()}
+          tone={open() ? 'open' : 'rest'}
+          class="cr-code"
+        />
+        <Show when={more() > 0 || canCollapse()}>
+          <div class="cr-out-more">
+            <MoreButton item={props.item} ctx={props.ctx} more={more()} />
+          </div>
+        </Show>
       </div>
     </Show>
   );
@@ -507,11 +537,12 @@ function reflow(text: string): string {
 }
 
 /** Agent / human prose (FEED-20, FEED-63): markdown at 14 / 1.55, ≤ 32 em (≤ 75 real characters). */
-function Prose(props: { source: string; variant?: 'sub' | 'thought' }) {
+function Prose(props: { source: string; variant?: 'sub' | 'thought' | 'exec' }) {
   return (
     <div
       class="cr-prose"
       classList={{
+        'cr-prose--exec': props.variant === 'exec',
         'cr-prose--sub': props.variant === 'sub',
         'cr-prose--thought': props.variant === 'thought',
       }}
@@ -544,11 +575,21 @@ function Row(props: RowProps) {
       {...feedRowProps(item(), props.ctx.expansion)}
       data-author={item().author.role}
       data-turn-start={props.ctx.turnStart(item()) ? '' : undefined}
-      data-measure={!strip() && !isDivider(item()) ? '' : undefined}
+      data-group-kinds={groupKindsOf(item())?.join(',')}
+      data-executive={executiveOf(item()) ? '' : undefined}
+      data-work={strip() ? '' : undefined}
+      tabindex={canOpen(item(), props.ctx) || props.ctx.actions.exchangeOf(item()) ? undefined : 0}
       class="cr"
       style={{
         'margin-top': `${props.gap - insideGap()}px`,
         '--cr-author': authorColor(item().author),
+      }}
+      onContextMenu={event => {
+        if (!props.ctx.actions.exchangeOf(item())) return;
+        if ((event.target as HTMLElement).closest('[data-feed-row]') !== event.currentTarget)
+          return;
+        event.preventDefault();
+        props.ctx.actions.openMenu(item(), event.clientX + 220, event.clientY);
       }}
     >
       <Show when={strip()} fallback={<RowBody item={item()} ctx={props.ctx} />}>
@@ -570,6 +611,9 @@ function Row(props: RowProps) {
 function RowBody(props: { item: FeedItem; ctx: Ctx }) {
   return (
     <Switch fallback={<ToolRow item={props.item} ctx={props.ctx} />}>
+      <Match when={executiveOf(props.item)}>
+        {turn => <ExecutiveSummary item={props.item} ctx={props.ctx} turn={turn()} />}
+      </Match>
       <Match when={props.item.kind === 'user'}>
         <UserBubble item={props.item} ctx={props.ctx} />
       </Match>
@@ -610,30 +654,28 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
 /** FST-B-1: bubbles, `self` right-aligned without a name, operators left with the name inline. */
 function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   const self = () => props.item.author.role === 'self';
+  const shown = () => shownLines(props.item, props.ctx.expansion);
+  const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
   /**
-   * A floated name does not count toward the bubble's shrink-to-fit width,
-   * so a short one-line message would wrap early: size the bubble for the
-   * name plus the text (≈ 0.56 em a character, capped by the 80 % max).
+   * FST-B-14/15: every human bubble ends at the time slot (its right edge on
+   * the avatar column), as wide as its text needs up to the whole column;
+   * the name ("You" for the viewer) leads its first line.
    */
-  const minWidth = () => {
-    const text = props.item.text.trim();
-    if (self() || text.includes('\n') || text.length > 80) return undefined;
-    return `min(80%, calc(${((props.item.author.name.length * 12) / 14 + text.length + 2) * 0.56}em + 80px))`;
-  };
   return (
-    <>
-      <Rail item={props.item} ctx={props.ctx} float noTime />
+    <div class="cr-grid">
       <div class="cr-bubble-row" data-self={self() ? '' : undefined}>
-        <div class="cr-bubble" style={{ 'min-width': minWidth() }}>
-          <BubbleTime item={props.item} ctx={props.ctx} />
-          <Show when={!self()}>
-            <span class="cr-name">{props.item.author.name}</span>
+        <div class="cr-bubble">
+          <span class="cr-name">{self() ? 'You' : props.item.author.name}</span>
+          <Prose source={source()} />
+          <Show when={props.item.moreLines > 0}>
+            <div class="flex h-6 items-center">
+              <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
+            </div>
           </Show>
-          <Prose source={props.item.text} />
         </div>
       </div>
-      <BoxLadder item={props.item} ctx={props.ctx} />
-    </>
+      <Rail item={props.item} ctx={props.ctx} at="bubble" />
+    </div>
   );
 }
 
@@ -643,31 +685,30 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
   const sub = () => props.item.author.role === 'subagent';
   return (
-    <div classList={{ 'cr-card': sub() }}>
-      <Rail item={props.item} ctx={props.ctx} float />
-      <Show when={props.item.kind === 'completed'}>
-        <span class="cr-completed">
-          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" fill="none">
-            <path
-              d="M2.5 6.5 5 9l4.5-6"
-              stroke="currentColor"
-              stroke-width="1.7"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          Completed
-        </span>
-      </Show>
-      <Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />
-      <Show when={props.item.moreLines > 0}>
-        <div class="flex h-6 items-center">
-          <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
-        </div>
-      </Show>
-      <Show when={sub()} fallback={<BoxLadder item={props.item} ctx={props.ctx} />}>
-        <Ladder item={props.item} ctx={props.ctx} />
-      </Show>
+    <div class="cr-grid" classList={{ 'cr-card': sub() }}>
+      <div class="cr-main">
+        <Show when={props.item.kind === 'completed'}>
+          <span class="cr-completed">
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" fill="none">
+              <path
+                d="M2.5 6.5 5 9l4.5-6"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            Completed
+          </span>
+        </Show>
+        <Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />
+        <Show when={props.item.moreLines > 0}>
+          <div class="flex h-6 items-center">
+            <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
+          </div>
+        </Show>
+      </div>
+      <Rail item={props.item} ctx={props.ctx} at="prose" />
     </div>
   );
 }
@@ -683,7 +724,11 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
       <Line
         item={props.item}
         ctx={props.ctx}
-        lead={<Glyph>{SPARK}</Glyph>}
+        lead={
+          <Glyph>
+            <Spark />
+          </Glyph>
+        }
         right={<Detail parts={[{ text: !full() && rest() > 0 ? `+${rest()} lines` : '' }]} />}
       >
         <span class="min-w-0 truncate italic" title={first()}>
@@ -698,7 +743,6 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
           />
         </div>
       </Show>
-      <Ladder item={props.item} ctx={props.ctx} />
     </div>
   );
 }
@@ -737,7 +781,6 @@ function ToolRow(props: { item: FeedItem; ctx: Ctx }) {
         </Show>
       </Line>
       <Output item={item()} ctx={props.ctx} />
-      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
@@ -797,16 +840,21 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
     output().lines.length === 0 && item().detail && !/exit code/i.test(item().detail)
       ? item().detail
       : '';
+  /** FST-B-20..22 (PIPE): a pipeline is production's one line; stage / pipe panels under it. */
+  const pipeLine = () => item().pipeline !== undefined && !multiline();
+  const pipePanel = createPipelinePanel();
   return (
     <div class="cr-card">
       <Line
         item={item()}
         ctx={props.ctx}
+        class={pipeLine() ? 'pl-head' : undefined}
         lead={<Dot item={item()} error={bad()} ok={!bad() && item().state !== 'running'} />}
         right={
           <Detail
             parts={[
-              ...status(),
+              // The pipeline line says its result in words itself (FST-B-20).
+              ...(pipeLine() ? [] : status()),
               { text: size().lines },
               { text: size().bytes },
               { text: formatDuration(item().durationMs) },
@@ -826,11 +874,12 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
             />
           }
         >
-          <span class="cr-pipe" title={command()}>
-            <PipelineView item={item()} layout="inline" showOutput={false} />
-          </span>
+          <PipelineLine item={item()} panel={pipePanel} />
         </Show>
       </Line>
+      <Show when={pipeLine()}>
+        <PipelinePanel item={item()} panel={pipePanel} />
+      </Show>
       <Show when={multiline() && open()}>
         <pre
           class="cr-mono pl-5 whitespace-pre-wrap text-primary"
@@ -838,14 +887,6 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
         >
           {command().split('\n').slice(1).join('\n')}
         </pre>
-      </Show>
-      <Show when={open() && item().pipeline}>
-        <PipelineView
-          item={item()}
-          layout="stages"
-          showOutput={false}
-          class="cr-stages mt-1 mb-2"
-        />
       </Show>
       <Show
         when={output().lines.length > 0}
@@ -880,7 +921,8 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
   const diff = () => item().diff;
   const open = () => props.ctx.expansion.isFull(item().id);
   const lines = () => diff()?.lines ?? [];
-  const showDiff = () => (open() || props.ctx.verbosity >= 2) && lines().length > 0;
+  const showDiff = () =>
+    (open() || (props.ctx.detailed && !props.ctx.oneLine)) && lines().length > 0;
   const shown = () => (open() ? lines() : lines().slice(0, 12));
   const more = () => lines().length - shown().length;
   return (
@@ -890,7 +932,7 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
         ctx={props.ctx}
         lead={
           <Glyph color={item().state === 'failed' ? 'var(--status-error)' : undefined}>
-            {PENCIL}
+            <Pencil />
           </Glyph>
         }
         right={
@@ -920,25 +962,21 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
         />
       </Line>
       <Show when={showDiff()}>
-        <div class="cr-diff">
-          <For each={shown()}>
-            {(line, i) => (
-              <div class="cr-diff-line" data-type={line.type}>
-                <span class="cr-diff-sign" aria-hidden="true">
-                  {line.type === ' ' ? '' : line.type === '-' ? '−' : '+'}
-                </span>
-                <span class="min-w-0 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
-                  {line.text || ' '}
-                  <Show when={i() === shown().length - 1 && more() > 0}>
-                    <MoreButton item={item()} ctx={props.ctx} more={more()} />
-                  </Show>
-                </span>
-              </div>
-            )}
-          </For>
+        <div class="cr-out cr-diff-out">
+          <CodeLines
+            lines={shown().map(line => line.text)}
+            signs={shown().map(line => line.type)}
+            gutterDigits={digitsOf(lines().length)}
+            tone={open() ? 'open' : 'rest'}
+            class="cr-code cr-diff"
+          />
+          <Show when={more() > 0}>
+            <div class="cr-out-more">
+              <MoreButton item={item()} ctx={props.ctx} more={more()} />
+            </div>
+          </Show>
         </div>
       </Show>
-      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
@@ -962,7 +1000,9 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
           />
         }
       >
-        <span class="cr-verb">{item().verb}</span>
+        <span class="cr-verb" classList={{ 'cr-verb--group': groupKindsOf(item()) !== undefined }}>
+          {item().verb}
+        </span>
         <Show when={item().subject}>
           <Subject
             text={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
@@ -972,10 +1012,17 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
       </Line>
       <Show when={open()}>
         <div class="cr-members">
-          <RowList items={item().children} ctx={props.ctx} nested />
+          <RowList
+            items={item().children}
+            ctx={
+              groupKindsOf(item())
+                ? (Object.create(props.ctx, { oneLine: { value: true } }) as Ctx)
+                : props.ctx
+            }
+            nested
+          />
         </div>
       </Show>
-      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
@@ -1057,7 +1104,6 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
           </Show>
         </div>
       </Show>
-      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
@@ -1080,13 +1126,6 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
       <div class="cr-reply" style={{ '--cr-author': who() ? authorColor(who()!) : undefined }}>
         <span class="cr-reply-elbow" aria-hidden="true" />
         <div class="cr-reply-bubble">
-          <Show when={who()}>
-            {author => (
-              <span class="cr-mark cr-reply-mark">
-                <PersonMark author={author()} />
-              </span>
-            )}
-          </Show>
           <span class="cr-reply-text">
             <Show when={who()}>
               <span class="cr-name cr-name--inline">
@@ -1097,10 +1136,21 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
           </span>
         </div>
         <span class="cr-fill" />
-        <span class="cr-time">
-          <Show when={answer()}>
-            {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} />}
-          </Show>
+        <span class="cr-rail cr-reply-rail">
+          <span class="cr-time">
+            <Show when={answer()}>
+              {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} />}
+            </Show>
+          </span>
+          <span class="cr-corner">
+            <Show when={who()}>
+              {author => (
+                <span class="cr-mark" data-avatar>
+                  <PersonMark author={author()} />
+                </span>
+              )}
+            </Show>
+          </span>
         </span>
       </div>
     </Show>
@@ -1117,11 +1167,6 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
   const answered = () => q()?.answered ?? false;
   const open = () => !answered() || props.ctx.expansion.isFull(props.item.id);
   const prompt = () => q()?.prompt || props.item.text || props.item.title;
-  const answerItem = () => {
-    const id = q()?.answerItemId;
-    return id ? props.ctx.byId.get(id) : undefined;
-  };
-  const level = () => props.ctx.expansion.level(props.item.id);
   return (
     <>
       <Show
@@ -1143,59 +1188,57 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
         }
       >
         <div classList={{ 'cr-card': answered() }}>
-          <Rail item={props.item} ctx={props.ctx} float noTime />
-          <div class="cr-bubble-row">
-            <div class="cr-bubble cr-question" data-answered={answered() ? '' : undefined}>
-              <BubbleTime item={props.item} ctx={props.ctx} />
-              <span class="cr-question-label">Question</span>
-              <Prose source={prompt()} />
-              <Show when={(q()?.choices.length ?? 0) > 0}>
-                <div class="cr-choices">
-                  <For each={q()!.choices}>
-                    {(choice, i) => (
-                      <button
-                        type="button"
-                        class="cr-choice"
-                        data-recommended={choice.recommended ? '' : undefined}
-                        data-chosen={q()?.answerChoice === i() ? '' : undefined}
-                        title={choice.description}
-                        disabled={answered()}
-                      >
-                        {choice.label}
-                        <Show when={choice.recommended}>
-                          <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
-                        </Show>
-                        <Show when={q()?.answerChoice === i()}>
-                          <span class="ml-1 text-[12px] font-semibold">· chosen</span>
-                        </Show>
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
-                <input
-                  type="text"
-                  aria-label="Your answer"
-                  placeholder="Type an answer…"
-                  class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
-                  style={{
-                    border: '1px solid var(--cr-edge-strong)',
-                    background: 'var(--surface-input)',
-                  }}
-                />
-              </Show>
+          <div class="cr-grid">
+            <div class="cr-bubble-row cr-bubble-row--question">
+              <div class="cr-bubble cr-question" data-answered={answered() ? '' : undefined}>
+                <span class="cr-question-label">Question</span>
+                <Show when={answered()}>
+                  <span class="cr-question-close">
+                    <Disclosure item={props.item} ctx={props.ctx} />
+                  </span>
+                </Show>
+                <Prose source={prompt()} />
+                <Show when={(q()?.choices.length ?? 0) > 0}>
+                  <div class="cr-choices">
+                    <For each={q()!.choices}>
+                      {(choice, i) => (
+                        <button
+                          type="button"
+                          class="cr-choice"
+                          data-recommended={choice.recommended ? '' : undefined}
+                          data-chosen={q()?.answerChoice === i() ? '' : undefined}
+                          title={choice.description}
+                          disabled={answered()}
+                        >
+                          {choice.label}
+                          <Show when={choice.recommended}>
+                            <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
+                          </Show>
+                          <Show when={q()?.answerChoice === i()}>
+                            <span class="ml-1 text-[12px] font-semibold">· chosen</span>
+                          </Show>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
+                  <input
+                    type="text"
+                    aria-label="Your answer"
+                    placeholder="Type an answer…"
+                    class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
+                    style={{
+                      border: '1px solid var(--cr-edge-strong)',
+                      background: 'var(--surface-input)',
+                    }}
+                  />
+                </Show>
+              </div>
             </div>
+            <Rail item={props.item} ctx={props.ctx} at="bubble" />
           </div>
           <AnswerReply question={props.item} ctx={props.ctx} />
-        </div>
-      </Show>
-      <Show when={level() >= 2}>
-        <div class="cr-box">
-          <Ladder item={props.item} ctx={props.ctx} />
-          <Show when={level() >= 3 && answerItem()}>
-            {a => <RawEvent events={a().rawEvents} />}
-          </Show>
         </div>
       </Show>
     </>
@@ -1228,7 +1271,6 @@ function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
           <RowList items={props.item.children} ctx={props.ctx} nested />
         </div>
       </Show>
-      <Ladder item={props.item} ctx={props.ctx} />
     </>
   );
 }
@@ -1249,7 +1291,6 @@ function TechnicalLine(props: { item: FeedItem; ctx: Ctx }) {
           {props.item.text}
         </pre>
       </Show>
-      <Ladder item={props.item} ctx={props.ctx} />
     </div>
   );
 }
@@ -1265,7 +1306,6 @@ function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
         </div>
         <Rail item={props.item} ctx={props.ctx} noMark />
       </div>
-      <Ladder item={props.item} ctx={props.ctx} />
     </>
   );
 }
@@ -1298,13 +1338,121 @@ function RowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
   );
 }
 
+/**
+ * FST-B-19: the Executive placeholder that ends a finished agent turn — the
+ * turn summary in the agent's prose styles with its model mark, then one
+ * quiet row that reveals, in place and below it, the turn's entries in the
+ * Compact form.
+ */
+function ExecutiveSummary(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  turn: { entries: FeedItem[]; count: number; markdown: string };
+}) {
+  const open = () => props.ctx.expansion.isExpanded(props.item.id);
+  const n = () => props.turn.count;
+  return (
+    <div class="cr-exec">
+      <div class="cr-grid">
+        <div
+          class="cr-main cr-exec-body"
+          onClick={event => {
+            const link = (event.target as HTMLElement).closest('a');
+            if (!link) return;
+            event.preventDefault();
+            const id = props.ctx.actions.exchangeOf(props.item);
+            if (link.getAttribute('href') === '#raw-llm' && id) props.ctx.actions.openExchange(id);
+          }}
+        >
+          <Prose source={props.turn.markdown} variant="exec" />
+        </div>
+        <Rail item={props.item} ctx={props.ctx} at="prose" />
+      </div>
+      <button
+        type="button"
+        class="cr-exec-expand"
+        data-executive-expand
+        aria-expanded={open()}
+        onClick={() => props.ctx.expansion.toggle(props.item.id)}
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" class="cr-exec-chevron">
+          <path
+            d="M4.5 2.5 8 6l-3.5 3.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        {open()
+          ? `Hide this turn's ${n()} ${n() === 1 ? 'event' : 'events'}`
+          : `Show everything in this turn (${n()} ${n() === 1 ? 'event' : 'events'})`}
+      </button>
+      <Show when={open()}>
+        <div class="cr-exec-entries">
+          {/* The summary carries the turn's mark; its entries do not repeat it. */}
+          <RowList
+            items={props.turn.entries}
+            ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+          />
+        </div>
+      </Show>
+    </div>
+  );
+}
+
 export function ChatFeed(props: FeedRendererProps) {
-  const newestId = createMemo(() => newestItemId(props.items));
+  /** FST-B-25: read defensively (undefined outside the GUI stories: Compact). */
+  const guiStyle = (): GuiStyle | undefined =>
+    (props as { guiStyle?: GuiStyle }).guiStyle ?? undefined;
+  const rows = createMemo(() => rowsFor(props.items, guiStyle()));
+  const newestId = createMemo(() => newestItemId(rows()));
   const byId = createMemo(() => {
     const map = new Map<string, FeedItem>();
     walkItems(props.items, item => map.set(item.id, item));
     return map;
   });
+  const exchanges = createMemo(() => exchangeIndex(props.source?.events ?? []));
+  const [menu, setMenu] = createSignal<RowMenuState | undefined>();
+  const toast = createToast();
+  const openExchange = (id: string) => {
+    if (props.onOpenExchange) props.onOpenExchange(id);
+    else toast.show(`Would open exchange ${id} in RAW LLM`);
+  };
+  const actions: ChatActionsApi = {
+    exchangeOf: item => (fromExchange(item) ? exchangeIdOf(item, exchanges()) : undefined),
+    openExchange,
+    openMenu: (item, x, y, returnTo) => {
+      const id = actions.exchangeOf(item);
+      if (!id) return;
+      const level = props.expansion.level(item.id);
+      setMenu({
+        x,
+        y,
+        returnTo: returnTo ?? (document.activeElement as HTMLElement | null),
+        items: [
+          { label: 'Open in RAW LLM', hint: id, rawLlm: true, run: () => openExchange(id) },
+          ...(openable(item)
+            ? [
+                {
+                  label: level > 0 ? 'Collapse' : 'Expand',
+                  run: () => props.expansion.setLevel(item.id, level > 0 ? 0 : 1),
+                },
+              ]
+            : []),
+          {
+            label: 'Copy text',
+            run: () => {
+              const text = item.command ?? (item.text || item.title);
+              void navigator.clipboard?.writeText(text).catch(() => undefined);
+              toast.show('Copied');
+            },
+          },
+        ],
+      });
+    },
+  };
   /**
    * FST-9 per turn: the model marks the first entry of every run of the same
    * author and model, so a turn whose work strips interleave with a
@@ -1318,7 +1466,7 @@ export function ChatFeed(props: FeedRendererProps) {
     let current = '';
     let agentKey = '';
     let subKey = '';
-    for (const item of props.items) {
+    for (const item of rows()) {
       if (invisible(item) || item.answerOf !== undefined) continue;
       const l = lane(item);
       if (l !== current) {
@@ -1327,8 +1475,11 @@ export function ChatFeed(props: FeedRendererProps) {
         subKey = '';
         if (l === 'agent') starts.add(item.id);
       }
-      if (!item.showMark) continue;
-      if (item.author.role === 'agent') {
+      if (!item.showMark && !executiveOf(item)) continue;
+      if (executiveOf(item)) {
+        marks.add(item.id);
+        agentKey = item.model?.id ?? '';
+      } else if (item.author.role === 'agent') {
         const key = item.model?.id ?? '';
         if (key !== agentKey) marks.add(item.id);
         agentKey = key;
@@ -1340,7 +1491,7 @@ export function ChatFeed(props: FeedRendererProps) {
     }
     return { marks, starts };
   });
-  const topLevel = createMemo(() => new Set(props.items.map(item => item.id)));
+  const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
   const ctx: Ctx = {
     marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
     turnStart: item => turns().starts.has(item.id),
@@ -1357,10 +1508,19 @@ export function ChatFeed(props: FeedRendererProps) {
     get onOpenInRawLlm() {
       return props.onOpenInRawLlm;
     },
+    get guiStyle() {
+      return guiStyle();
+    },
+    get detailed() {
+      return props.verbosity >= 2 || guiStyle() === 'detailed' || guiStyle() === 'full';
+    },
+    actions,
   };
   return (
-    <div class="cr-feed" data-testid="proto-chat-feed">
-      <RowList items={props.items} ctx={ctx} />
+    <div class="cr-feed" data-testid="proto-chat-feed" data-gui-style={guiStyle() ?? 'compact'}>
+      <RowList items={rows()} ctx={ctx} />
+      <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
+      <toast.Toast />
     </div>
   );
 }

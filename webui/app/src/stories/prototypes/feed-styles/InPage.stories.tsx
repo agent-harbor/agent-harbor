@@ -11,20 +11,30 @@
  * (FST-34) by `InPageFeed`: `current` is the production feed, `chat` and
  * `document` the styles over the same recording.
  *
+ * In the chat stories the view switch's GUI choice is the `[GUI [E]]`
+ * control (FST-B-25, GuiStyleControl.tsx, through the prototype-only
+ * `GuiChoiceTriggerOverrideContext`); its style (arg `guiStyle`, then the
+ * popup) drives the chat feed.
+ *
  * `authors-and-models` is synthetic and has no page fixture: its page is the
  * feed-coverage recording's (top bar, instruction card, changes sidebar),
  * its feed the synthetic events.
  */
 
-import { Show } from 'solid-js';
+import { Show, createEffect, createSignal, on } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
 import type { ReadOnlyActivityTimelineProps } from '../../../components/task-details/ActivityTimeline';
-import { ActivityFeedOverrideContext } from '../../../components/task-details/activity-feed-override';
+import {
+  ActivityFeedOverrideContext,
+  GuiChoiceTriggerOverrideContext,
+} from '../../../components/task-details/activity-feed-override';
 import { recordedTaskDetailsFixture } from '../../pages/recorded-task-details';
 import { page } from '../../pages/task-details-page';
+import { GUI_STYLE_IDS, GUI_STYLES, type GuiStyle } from './gui-style';
+import { guiStyleTrigger } from './GuiStyleControl';
 import { InPageFeed } from './InPageFeed';
 import type { MarkVariant } from './marks';
 import { PAGE_FIXTURES, RECORDING_IDS, type RecordingId } from './recordings';
@@ -35,9 +45,15 @@ interface InPageArgs {
   verbosity: Verbosity;
   recording: RecordingId;
   markVariant: MarkVariant;
+  /** The chat stories' initial GUI style (FST-B-25); the popup changes it. */
+  guiStyle: GuiStyle;
 }
 
 function InPageStory(props: InPageArgs) {
+  const [guiStyle, setGuiStyle] = createSignal<GuiStyle>(props.guiStyle);
+  createEffect(on(() => props.guiStyle, setGuiStyle, { defer: true }));
+  const trigger = guiStyleTrigger({ style: guiStyle, setStyle: setGuiStyle });
+  const chat = () => props.feedStyle === 'chat';
   const Feed = (timeline: ReadOnlyActivityTimelineProps) => (
     <InPageFeed
       timeline={timeline}
@@ -45,13 +61,19 @@ function InPageStory(props: InPageArgs) {
       recording={props.recording}
       verbosity={props.verbosity}
       markVariant={props.markVariant}
+      guiStyle={chat() ? guiStyle() : undefined}
     />
   );
   return (
     <ActivityFeedOverrideContext.Provider value={Feed}>
-      {/* A fresh page per recording (its fixture is read once). */}
-      <Show when={props.recording} keyed>
-        {recording => page(recordedTaskDetailsFixture(PAGE_FIXTURES[recording], 'activity'))}
+      {/* A fresh page per recording and per chat / not chat (its fixture
+          and the GUI choice's trigger are read once). */}
+      <Show when={`${props.recording}|${chat()}`} keyed>
+        {_ => (
+          <GuiChoiceTriggerOverrideContext.Provider value={chat() ? trigger : undefined}>
+            {page(recordedTaskDetailsFixture(PAGE_FIXTURES[props.recording], 'activity'))}
+          </GuiChoiceTriggerOverrideContext.Provider>
+        )}
       </Show>
     </ActivityFeedOverrideContext.Provider>
   );
@@ -74,6 +96,14 @@ const meta = {
       },
       options: [0, 1, 2, 3],
     },
+    guiStyle: {
+      name: 'GUI style (chat; FST-B-25)',
+      control: {
+        type: 'inline-radio',
+        labels: Object.fromEntries(GUI_STYLE_IDS.map(id => [id, GUI_STYLES[id].label])),
+      },
+      options: [...GUI_STYLE_IDS],
+    },
     markVariant: {
       name: 'Model mark (FST-7)',
       control: { type: 'inline-radio' },
@@ -85,15 +115,25 @@ const meta = {
       options: [...RECORDING_IDS],
     },
   },
-  args: { feedStyle: 'current', verbosity: 1, recording: 'claude-code', markVariant: 'glyph' },
+  args: {
+    feedStyle: 'current',
+    verbosity: 1,
+    recording: 'claude-code',
+    markVariant: 'glyph',
+    guiStyle: 'compact',
+  },
   render: (args: InPageArgs) => <InPageStory {...args} />,
 } satisfies Meta<InPageArgs>;
 
 export default meta;
 type Story = StoryObj<InPageArgs>;
 
-const story = (feedStyle: FeedStyleId, recording: RecordingId): Story => ({
-  args: { feedStyle, recording, verbosity: 1, markVariant: 'glyph' },
+const story = (
+  feedStyle: FeedStyleId,
+  recording: RecordingId,
+  guiStyle: GuiStyle = 'compact',
+): Story => ({
+  args: { feedStyle, recording, verbosity: 1, markVariant: 'glyph', guiStyle },
 });
 
 export const CurrentClaudeCode: Story = story('current', 'claude-code');
@@ -105,6 +145,14 @@ export const ChatClaudeCode: Story = story('chat', 'claude-code');
 export const ChatCodex: Story = story('chat', 'codex');
 export const ChatFeedCoverage: Story = story('chat', 'feed-coverage');
 export const ChatAuthorsAndModels: Story = story('chat', 'authors-and-models');
+/** The multi-author session in the other GUI styles (FST-B-25; captures). */
+export const ChatAuthorsAndModelsExecutive: Story = story(
+  'chat',
+  'authors-and-models',
+  'executive',
+);
+export const ChatAuthorsAndModelsDetailed: Story = story('chat', 'authors-and-models', 'detailed');
+export const ChatAuthorsAndModelsFull: Story = story('chat', 'authors-and-models', 'full');
 
 export const DocumentClaudeCode: Story = story('document', 'claude-code');
 export const DocumentCodex: Story = story('document', 'codex');

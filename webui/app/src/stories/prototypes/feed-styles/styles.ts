@@ -126,6 +126,19 @@ export interface FeedRendererProps {
   source: FeedSource;
   /** Open the RAW LLM view at a moment (the details panel's action; the page passes its own). */
   onOpenInRawLlm?: ((atMs: number) => void) | undefined;
+  /**
+   * Round 4 (FST-B-12, chat): open the RAW LLM view at the exchange that
+   * produced an entry. Optional; the chat style stubs it with a toast.
+   */
+  onOpenExchange?: ((exchangeId: string) => void) | undefined;
+  /**
+   * Round 4 (FST-B-25, chat): the GUI style the `[GUI [E]]` control chose
+   * (gui-style.ts). `verbosity` is its mapping (executive 0, compact 1,
+   * detailed 2, full 3) for renderers that ignore it, but Executive's
+   * `items` are built at Default (1) so a turn can expand in the Compact
+   * form (FST-B-19). Undefined outside the In Page chat stories.
+   */
+  guiStyle?: 'executive' | 'compact' | 'detailed' | 'full' | undefined;
 }
 
 export const FEED_STYLES: Record<

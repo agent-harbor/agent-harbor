@@ -1,0 +1,83 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * CodeLines (FST-B-24): a fixed gutter (stderr mark + line number, width
+ * from --cl-digits in ch) at rest and open; horizontal scroll inside.
+ */
+
+.cl {
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.cl-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.cl-scroll:focus-visible {
+  outline: 2px solid var(--border-focus, var(--accent-primary));
+  outline-offset: 1px;
+}
+
+.cl-line {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+}
+
+.cl-mark {
+  width: 1.5ch;
+  flex-shrink: 0;
+  color: var(--status-error);
+  font-weight: 700;
+  text-align: center;
+  user-select: none;
+}
+
+.cl-ln {
+  box-sizing: content-box;
+  width: calc(var(--cl-digits, 3) * 1ch);
+  padding-right: 1.5ch;
+  flex-shrink: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.cl-text {
+  white-space: pre;
+  tab-size: 4;
+}
+
+.cl-line[data-stderr] {
+  background: color-mix(in oklch, var(--status-error) 7%, transparent);
+}
+
+.cl-line[data-stderr] .cl-text {
+  color: var(--status-error);
+}
+
+.cl-sign {
+  width: 2ch;
+  flex-shrink: 0;
+  text-align: center;
+  user-select: none;
+}
+
+.cl-line[data-type='+'] {
+  background: var(--proto-diff-add-bg, color-mix(in oklch, var(--status-success) 10%, transparent));
+  color: var(--proto-diff-add-fg, var(--status-success));
+}
+
+.cl-line[data-type='-'] {
+  background: var(--proto-diff-del-bg, color-mix(in oklch, var(--status-error) 10%, transparent));
+  color: var(--proto-diff-del-fg, var(--status-error));
+}
