@@ -449,6 +449,8 @@ struct UsageCounts {
     exchanges: BTreeMap<(UsageSeries, UsageCoverage), u64>,
     dollars: BTreeMap<(UsageSeries, CostSource), f64>,
     unpriced: BTreeMap<UsageSeries, u64>,
+    /// The latest rate-limit reading of each (agent, account, resource).
+    ratelimits: BTreeMap<(String, String, RateLimitResource), RateLimitReading>,
     /// The (agent, provider, account) whose rare series exist at 0 for every
     /// allow-listed model; a seeded key is never taken back.
     seeded: std::collections::BTreeSet<(String, UsageProvider, String)>,
@@ -513,6 +515,32 @@ impl UsageCounters {
         }
     }
 
+    /// Keep the rate-limit readings of one response of `agent`'s `account`
+    /// (RUM-AREQ4); a response without the API-key headers changes nothing.
+    pub fn observe_rate_limits(
+        &self,
+        agent: &str,
+        account: &str,
+        headers: &[(String, String)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let readings = rate_limit_readings(headers, now);
+        if readings.is_empty() {
+            return;
+        }
+        let mut counts = self.counts();
+        for (resource, reading) in readings {
+            let kept = counts
+                .ratelimits
+                .entry((agent.to_string(), account.to_string(), resource))
+                .or_default();
+            kept.limit = reading.limit.or(kept.limit);
+            kept.remaining = reading.remaining.or(kept.remaining);
+            kept.reset_timestamp_seconds =
+                reading.reset_timestamp_seconds.or(kept.reset_timestamp_seconds);
+        }
+    }
+
     /// Add one read exchange to the counters.
     pub fn add(&self, observation: UsageObservation) {
         let mut counts = self.counts();
@@ -566,6 +594,13 @@ impl UsageCounters {
                 .map(|((series, source), usd)| (series.clone(), *source, *usd))
                 .collect(),
             unpriced: counts.unpriced.iter().map(|(series, n)| (series.clone(), *n)).collect(),
+            ratelimits: counts
+                .ratelimits
+                .iter()
+                .map(|((agent, account, resource), reading)| {
+                    (agent.clone(), account.clone(), *resource, *reading)
+                })
+                .collect(),
         }
     }
 }
@@ -578,6 +613,8 @@ pub struct UsageSnapshot {
     pub exchanges: Vec<(UsageSeries, UsageCoverage, u64)>,
     pub dollars: Vec<(UsageSeries, CostSource, f64)>,
     pub unpriced: Vec<(UsageSeries, u64)>,
+    /// (agent, account, resource) and its latest reading (RUM-AREQ4).
+    pub ratelimits: Vec<(String, String, RateLimitResource, RateLimitReading)>,
 }
 
 /// Render the usage families (RUM-AREQ1, RUM-AREQ2), each described even with
@@ -632,11 +669,184 @@ pub fn render_usage(text: &mut PrometheusText, snapshot: &UsageSnapshot) {
          have); they add nothing to usage_list_price_cost_usd_total.",
         snapshot.unpriced.iter().map(|(series, count)| (series.labels(), *count as f64)),
     );
+    // RUM-AREQ4: the headroom an API-key account's provider reports. Labels
+    // agent, account, resource; empty on a fleet of subscription accounts.
+    let gauge = |field: fn(&RateLimitReading) -> Option<f64>| {
+        snapshot
+            .ratelimits
+            .iter()
+            .filter_map(move |(agent, account, resource, reading)| {
+                let value = field(reading)?;
+                Some((
+                    vec![
+                        ("agent", agent.clone()),
+                        ("account", account.clone()),
+                        ("resource", resource.as_str().to_string()),
+                    ],
+                    value,
+                ))
+            })
+    };
+    text.family(
+        "account_ratelimit_limit",
+        MetricKind::Gauge,
+        "The rate limit an API-key account's provider reports per resource (requests, tokens, \
+         input_tokens, output_tokens), from its latest response.",
+        gauge(|reading| reading.limit),
+    );
+    text.family(
+        "account_ratelimit_remaining",
+        MetricKind::Gauge,
+        "What remains of that rate limit, from the account's latest response.",
+        gauge(|reading| reading.remaining),
+    );
+    text.family(
+        "account_ratelimit_reset_timestamp_seconds",
+        MetricKind::Gauge,
+        "When that rate limit resets, Unix seconds (an RFC 3339 reset as given, a duration from the \
+         response's arrival).",
+        gauge(|reading| reading.reset_timestamp_seconds),
+    );
+}
+
+// --- Rate-limit headroom (RUM-AREQ4) ---
+
+/// A resource an API-key account's rate limit counts, the `resource` label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RateLimitResource {
+    Requests,
+    Tokens,
+    InputTokens,
+    OutputTokens,
+}
+
+impl RateLimitResource {
+    /// Every resource, the closed `resource` label set.
+    pub const ALL: [Self; 4] = [
+        Self::Requests,
+        Self::Tokens,
+        Self::InputTokens,
+        Self::OutputTokens,
+    ];
+
+    /// The `resource` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::InputTokens => "input_tokens",
+            Self::OutputTokens => "output_tokens",
+        }
+    }
+
+    /// The resource's word in a header name (`input-tokens`).
+    fn header_word(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::InputTokens => "input-tokens",
+            Self::OutputTokens => "output-tokens",
+        }
+    }
+}
+
+/// One resource's latest reading; a field its response did not carry keeps
+/// the previous reading's value.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RateLimitReading {
+    pub limit: Option<f64>,
+    pub remaining: Option<f64>,
+    /// When the limit resets, Unix seconds.
+    pub reset_timestamp_seconds: Option<f64>,
+}
+
+/// The rate-limit readings of one response's headers, per resource:
+/// Anthropic's API-key `anthropic-ratelimit-<resource>-{limit,remaining,reset}`
+/// (<https://docs.anthropic.com/en/api/rate-limits#response-headers>, reset in
+/// RFC 3339) and OpenAI's `x-ratelimit-{limit,remaining,reset}-<resource>`
+/// (<https://platform.openai.com/docs/guides/rate-limits#rate-limits-in-headers>,
+/// reset as a duration such as `6m0s`, read from `now`). A subscription's
+/// `anthropic-ratelimit-unified-*` windows are not these headers and set
+/// nothing. A value that does not parse is ignored.
+pub fn rate_limit_readings(
+    headers: &[(String, String)],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<(RateLimitResource, RateLimitReading)> {
+    let value = |name: &str| {
+        headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    let number = |name: &str| {
+        value(name).and_then(|text| text.parse::<f64>().ok()).filter(|n| n.is_finite())
+    };
+    RateLimitResource::ALL
+        .into_iter()
+        .filter_map(|resource| {
+            let word = resource.header_word();
+            let anthropic = |field: &str| format!("anthropic-ratelimit-{word}-{field}");
+            let openai = |field: &str| format!("x-ratelimit-{field}-{word}");
+            let reading = RateLimitReading {
+                limit: number(&anthropic("limit")).or_else(|| number(&openai("limit"))),
+                remaining: number(&anthropic("remaining")).or_else(|| number(&openai("remaining"))),
+                reset_timestamp_seconds: value(&anthropic("reset"))
+                    .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                    .map(|reset| reset.timestamp() as f64)
+                    .or_else(|| {
+                        value(&openai("reset"))
+                            .and_then(parse_duration_secs)
+                            .map(|secs| now.timestamp_millis() as f64 / 1000.0 + secs)
+                    }),
+            };
+            (reading != RateLimitReading::default()).then_some((resource, reading))
+        })
+        .collect()
+}
+
+/// A Go-style duration (`1s`, `6m0s`, `1h2m3.5s`, `120ms`), in seconds;
+/// `None` for anything else.
+fn parse_duration_secs(text: &str) -> Option<f64> {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let amount: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (scale, unit_len) = [
+            ("ms", 1e-3),
+            ("us", 1e-6),
+            ("µs", 1e-6),
+            ("ns", 1e-9),
+            ("h", 3600.0),
+            ("m", 60.0),
+            ("s", 1.0),
+        ]
+        .into_iter()
+        .find(|(unit, _)| rest.starts_with(unit))
+        .map(|(unit, scale)| (scale, unit.len()))?;
+        total += amount * scale;
+        rest = &rest[unit_len..];
+    }
+    total.is_finite().then_some(total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_parse_as_go_writes_them() {
+        assert_eq!(parse_duration_secs("1s"), Some(1.0));
+        assert_eq!(parse_duration_secs("6m0s"), Some(360.0));
+        assert_eq!(parse_duration_secs("1h2m3.5s"), Some(3723.5));
+        assert_eq!(parse_duration_secs("120ms"), Some(0.12));
+        assert_eq!(parse_duration_secs("soon"), None);
+        assert_eq!(parse_duration_secs("5"), None);
+    }
 
     #[test]
     fn provider_of_host_matches_the_domain_not_a_substring() {

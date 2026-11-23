@@ -783,6 +783,13 @@ specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.
   viewer's `request_cost` uses;
 - `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
   exchanges with usage that cannot be priced, which add no dollar.
+- `account_ratelimit_limit`, `account_ratelimit_remaining` and
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  EWS12 S3): gauges of the headroom an API-key account's provider reports
+  (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
+  `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
+  subscription account's unified windows set none (they are
+  `account_window_*`), so the family is empty on a fleet of subscription accounts.
 
 The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
 dollars) are exported at `0` for every account served and every allow-listed model

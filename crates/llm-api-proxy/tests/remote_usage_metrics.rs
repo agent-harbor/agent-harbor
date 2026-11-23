@@ -742,6 +742,125 @@ fn test_usage_list_price_dollars_match_request_cost() {
 }
 
 // ---------------------------------------------------------------------------
+// Rate-limit headroom (RUM-T-4)
+// ---------------------------------------------------------------------------
+
+fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+/// RUM-T-4: Anthropic's and OpenAI's API-key rate-limit headers set the
+/// three gauges per resource, an RFC 3339 reset and a duration reset both as
+/// Unix seconds; a subscription response sets none of them.
+#[test]
+fn test_usage_ratelimit_headroom_gauges() {
+    let mut log = TestLog::new("test_usage_ratelimit_headroom_gauges");
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-23T12:00:00Z")
+        .expect("now")
+        .with_timezone(&chrono::Utc);
+    let counters = UsageCounters::default();
+    counters.observe_rate_limits(
+        "claude",
+        "account-A",
+        &headers(&[
+            ("anthropic-ratelimit-requests-limit", "4000"),
+            ("anthropic-ratelimit-requests-remaining", "3999"),
+            ("anthropic-ratelimit-requests-reset", "2026-11-23T12:00:07Z"),
+            ("anthropic-ratelimit-input-tokens-limit", "2000000"),
+            ("anthropic-ratelimit-input-tokens-remaining", "1990000"),
+            (
+                "anthropic-ratelimit-input-tokens-reset",
+                "2026-11-23T12:00:01Z",
+            ),
+            ("anthropic-ratelimit-output-tokens-limit", "400000"),
+            ("anthropic-ratelimit-output-tokens-remaining", "399000"),
+            (
+                "anthropic-ratelimit-output-tokens-reset",
+                "2026-11-23T12:00:02Z",
+            ),
+            ("anthropic-ratelimit-tokens-limit", "2400000"),
+            ("anthropic-ratelimit-tokens-remaining", "2389000"),
+            ("anthropic-ratelimit-tokens-reset", "2026-11-23T12:00:01Z"),
+        ]),
+        now,
+    );
+    counters.observe_rate_limits(
+        "codex",
+        "account-B",
+        &headers(&[
+            ("x-ratelimit-limit-requests", "10000"),
+            ("x-ratelimit-remaining-requests", "9998"),
+            ("x-ratelimit-reset-requests", "6m0s"),
+            ("x-ratelimit-limit-tokens", "30000000"),
+            ("x-ratelimit-remaining-tokens", "29990000"),
+            ("x-ratelimit-reset-tokens", "120ms"),
+        ]),
+        now,
+    );
+    // A subscription answer: the unified windows the account_window_* families
+    // read (vacuity guard: these headers are present), and no API-key header.
+    counters.observe_rate_limits(
+        "claude",
+        "account-C",
+        &headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.10"),
+            ("anthropic-ratelimit-unified-5h-reset", "1795410000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1795900000"),
+        ]),
+        now,
+    );
+    let text = render(&counters);
+    log.line(&text);
+    let gauge = |family: &str, account: &str, resource: &str| {
+        total(
+            &text,
+            &format!("ah_llm_proxy_account_ratelimit_{family}"),
+            &[("account", account), ("resource", resource)],
+        )
+    };
+    let now_secs = now.timestamp() as f64;
+    for (resource, limit, remaining, reset) in [
+        ("requests", 4000.0, 3999.0, 7.0),
+        ("input_tokens", 2_000_000.0, 1_990_000.0, 1.0),
+        ("output_tokens", 400_000.0, 399_000.0, 2.0),
+        ("tokens", 2_400_000.0, 2_389_000.0, 1.0),
+    ] {
+        log.check(
+            gauge("limit", "account-A", resource) == limit
+                && gauge("remaining", "account-A", resource) == remaining
+                && gauge("reset_timestamp_seconds", "account-A", resource) == now_secs + reset,
+            format!("Anthropic {resource}"),
+        );
+    }
+    log.check(
+        gauge("limit", "account-B", "requests") == 10_000.0
+            && gauge("remaining", "account-B", "requests") == 9_998.0
+            && gauge("reset_timestamp_seconds", "account-B", "requests") == now_secs + 360.0,
+        "OpenAI requests, a 6m0s reset",
+    );
+    log.check(
+        (gauge("reset_timestamp_seconds", "account-B", "tokens") - (now_secs + 0.12)).abs() < 1e-6,
+        "OpenAI tokens, a 120ms reset",
+    );
+    log.check(
+        !text.lines().any(|line| line.contains("account=\"account-C\"")),
+        "the subscription response sets no rate-limit gauge",
+    );
+    for family in ["limit", "remaining", "reset_timestamp_seconds"] {
+        log.check(
+            text.contains(&format!(
+                "# TYPE ah_llm_proxy_account_ratelimit_{family} gauge"
+            )),
+            format!("{family} is a gauge"),
+        );
+    }
+}
+// ---------------------------------------------------------------------------
 // End to end (RUM-T-6, and RUM-T-5's account join)
 // ---------------------------------------------------------------------------
 
@@ -755,6 +874,14 @@ fn key_of(account: &str) -> String {
 /// The provider's answer to each key: `401` while the key's count lasts,
 /// else the body the test set for it.
 type Script = Arc<Mutex<HashMap<String, (u32, Vec<u8>)>>>;
+
+/// The API-key rate-limit headers every scripted `200` carries (Anthropic's
+/// shape, <https://docs.anthropic.com/en/api/rate-limits#response-headers>).
+const API_KEY_LIMITS: [(&str, &str); 3] = [
+    ("anthropic-ratelimit-requests-limit", "50"),
+    ("anthropic-ratelimit-requests-remaining", "49"),
+    ("anthropic-ratelimit-requests-reset", "2026-11-23T12:00:30Z"),
+];
 
 fn scripted_provider_responder(script: Script) -> Responder {
     Arc::new(move |request: &ObservedRequest| {
@@ -771,7 +898,16 @@ fn scripted_provider_responder(script: Script) -> Responder {
             }
             Some((_, body)) => SimResponse {
                 status: 200,
-                headers: vec![("content-type".into(), "application/json".into())],
+                headers: std::iter::once((
+                    "content-type".to_string(),
+                    "application/json".to_string(),
+                ))
+                .chain(
+                    API_KEY_LIMITS
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string())),
+                )
+                .collect(),
                 body: body.clone(),
             },
             None => SimResponse::ok(),
@@ -1081,6 +1217,30 @@ async fn test_usage_counting_never_changes_the_relayed_response() {
                 &[("account", "account-B"), ("type", "output")],
             ) == 7.0,
         "the reported tokens are counted on each account",
+    );
+    // RUM-AREQ4, through the replay loop's response hook: the API-key
+    // headers of account-A's answers set its gauges; the 401 carried none.
+    let requests_a = [
+        ("account", "account-A"),
+        ("agent", "claude"),
+        ("resource", "requests"),
+    ];
+    log.check(
+        total(&text, "ah_llm_proxy_account_ratelimit_limit", &requests_a) == 50.0
+            && total(
+                &text,
+                "ah_llm_proxy_account_ratelimit_remaining",
+                &requests_a,
+            ) == 49.0
+            && total(
+                &text,
+                "ah_llm_proxy_account_ratelimit_reset_timestamp_seconds",
+                &requests_a,
+            ) == 1_795_435_230.0,
+        format!(
+            "account-A's rate-limit gauges: {:?}",
+            samples(&text, "ah_llm_proxy_account_ratelimit_limit")
+        ),
     );
     // RUM-T-5: every account value on the usage series is one the account_*
     // series carry, byte-equal (the cap gauge has one series per account).

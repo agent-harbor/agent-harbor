@@ -4780,6 +4780,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
+        // RUM-AREQ4: the API-key rate-limit headroom the response reports.
+        self.accounts.usage_metrics.observe_rate_limits(
+            credential.agent().cli_arg(),
+            &account,
+            headers,
+            chrono::Utc::now(),
+        );
         let now_ms = chrono::Utc::now().timestamp_millis();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),

@@ -3000,10 +3000,10 @@
     - test_name: test_usage_ratelimit_headroom_gauges
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-4 (S3): a recorded API-key response with the anthropic-ratelimit-* headers, and one with the x-ratelimit-* headers, set limit, remaining and reset_timestamp_seconds per resource (an RFC 3339 reset and a duration reset both as Unix timestamps); a subscription response sets none of them.
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M4a, drop the reset conversion (export the raw duration or 0): red; M4b, set the gauges from a subscription response: red
-      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read
+      vacuity_guard: both header families and both reset formats are present in the fixtures, and the subscription response carries the usage-window headers the account_window_* families read; the end-to-end test_usage_counting_never_changes_the_relayed_response sees the gauges set through the replay loop's response hook
 
 *** Notes
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, assigned

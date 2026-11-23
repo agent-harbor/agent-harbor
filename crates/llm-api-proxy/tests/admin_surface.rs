@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 46] = [
+const SERVE_REMOTE_FAMILIES: [&str; 49] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -292,6 +292,10 @@ const SERVE_REMOTE_FAMILIES: [&str; 46] = [
     // RUM-AREQ3 (EWS12 S2): the list-price dollars and the unpriced exchanges.
     "usage_list_price_cost_usd_total",
     "usage_unpriced_exchanges_total",
+    // RUM-AREQ4 (EWS12 S3): the API-key rate-limit headroom.
+    "account_ratelimit_limit",
+    "account_ratelimit_remaining",
+    "account_ratelimit_reset_timestamp_seconds",
     // MAS-AREQ7 (EWS5): new bindings by decision reason and days to the weekly reset.
     "account_bindings_total",
     // RLP-AREQ7: an account its organization refuses and the re-checks of it.
