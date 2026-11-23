@@ -171,10 +171,12 @@ bundle:
    SIGTERM, and the daemon shuts down gracefully. Do not run other `ah`
    commands after this step, because a command that needs the daemon starts
    a new one.
-4. If you let the app install its privileged sandbox LaunchDaemon, unload it
-   with `sudo launchctl bootout system/com.agentharbor.daemon`, because it
-   also runs from the bundle. Load it again after the copy with
-   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`.
+4. If you let the app install its privileged sandbox LaunchDaemon, it runs
+   from a copy under
+   `/Library/Application Support/Agent Harbor/privileged/`, not from the
+   bundle, so the copy below does not disturb it. After the copy, run
+   `sudo "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon" install`
+   to restart it on the new version.
 5. Wait until
    `pgrep -fl "/Applications/Agent Harbor.app/Contents/"` prints nothing.
    Only then run the `rm -rf` and `ditto` commands above.
