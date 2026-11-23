@@ -174,6 +174,11 @@ async fn stored_bindings(server: &RestHarness) -> Vec<ah_local_db::LatestBinding
         .expect("read the bindings")
 }
 
+/// A sender the bindings test expects to be refused: its label, the request
+/// headers that authenticate it, and whether its windows-only batch (no
+/// bindings) is accepted.
+type RefusedSender<'a> = (&'a str, Vec<(&'a str, &'a str)>, bool);
+
 /// A batch carrying bindings is accepted from a proxy service token with
 /// `account-limits:write`, also with no observations, and refused with
 /// nothing stored from a device's named key, a session's token, a service
@@ -207,7 +212,7 @@ async fn test_bindings_are_accepted_only_from_a_proxy_credential() {
     // Refused senders: (label, headers, whether its windows-only batch is
     // accepted; it is refused before any batch for a service token without
     // the scope and for a UI session).
-    let refused: [(&str, Vec<(&str, &str)>, bool); 4] = [
+    let refused: [RefusedSender<'_>; 4] = [
         (
             "device named key",
             vec![

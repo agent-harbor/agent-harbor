@@ -71,14 +71,36 @@ const SPEND_LEDGER_DEPENDENTS: [i64; 1] = [
 ];
 
 /// The migrations of a build that predates the spend ledger's landing, as
-/// a database applied them: every embedded migration but the spend ledger
-/// and the migrations that build on it.
+/// a database applied them: every embedded migration but the spend ledger,
+/// the migrations that build on it, and every migration numbered after the
+/// newest of those.
+///
+/// The last group matters as soon as a migration is added after the
+/// dependents: a build that lacked the spend ledger was cut before the
+/// dependents were written, so it lacked every later migration too. Leaving
+/// one in would apply it to the "older" database, and the upgrade would then
+/// see the dependent as back-dated, which no real database can be (the
+/// runner allows only the spend ledger out of order).
 fn older_build(migrator: &Migrator) -> Migrator {
-    SPEND_LEDGER_DEPENDENTS
+    let newest_dependent = SPEND_LEDGER_DEPENDENTS
+        .iter()
+        .copied()
+        .max()
+        .expect("the spend ledger has a dependent");
+    let without_ledger = SPEND_LEDGER_DEPENDENTS
         .iter()
         .fold(without(migrator, SPEND_LEDGER), |older, version| {
             without(&older, *version)
-        })
+        });
+    let migrations: Vec<_> = without_ledger
+        .iter()
+        .filter(|migration| migration.version < newest_dependent)
+        .cloned()
+        .collect();
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
 }
 
 fn assert_allowance_is_the_spend_ledger_only() {
