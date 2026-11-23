@@ -117,7 +117,7 @@ const FEEDBACK_POPUPS: GroupEntry[] = [
 export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   shell: {
     description:
-      'home vs task page vs conversation page vs dashboard: one top bar, status bar, sidebars',
+      'home vs task page vs conversation page vs dashboard vs workspace index: one top bar, status bar, sidebars',
     sizes: ALL,
     entries: [
       'pages-home--new-conversation',
@@ -126,6 +126,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-dashboard--default',
       'pages-home--left-sidebar-maximized',
       'pages-taskdetails--center-only',
+      'pages-workspace-index--issues',
       'shell-top-bar--task-page',
       'shell-top-bar--conversation',
       'components-layout-navbar--default',
@@ -153,6 +154,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'components-workspacetemplatepicker--default', sizes: COMPONENT },
       'pages-home--advanced-launch-open',
       { id: 'components-workspaceswitcher--dropdown-open', sizes: COMPONENT },
+      { id: 'components-workspaceswitcher--with-index-counters', sizes: COMPONENT },
       { id: 'components-layout-accountmenu--local-mode-open', sizes: COMPONENT },
       { id: 'components-layout-accountmenu--platform-mode-open', sizes: COMPONENT },
       { id: 'components-layout-notificationpanel--default', sizes: COMPONENT },
@@ -311,6 +313,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-taskdetails--share-menu-open',
       'pages-taskdetails--feedback-custom-form',
       'pages-dashboard--default',
+      'pages-workspace-index--issues',
       'pages-settings--default',
       'pages-auth-deviceverification--default',
     ],
@@ -350,6 +353,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'shell-top-bar--status-bar-row', // status bar
       'pages-taskdetails--feedback-custom-form', // feedback
       'pages-dashboard--default', // dashboard
+      'pages-workspace-index--areqs-grid-accordion', // workspace index
       'pages-taskdetails--share-menu-open', // popups
       'pages-home--advanced-launch-open', // modals
       'pages-settings--default', // settings
@@ -467,6 +471,23 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     description: 'the home page: new, open, loading, empty, error, not found, notices, sidebars',
     sizes: ALL,
     entries: [{ title: 'Pages/Home' }, { title: 'Home/Conversation turn', sizes: COMPONENT }],
+  },
+
+  // specs/Design-System/WebUI/workspace-index.md section 9.
+  'states-workspace-index': {
+    description:
+      'the workspace issues/AREQs browse page: tabs, sidebars, grid, accordion, loading, not hosted; the switcher counters',
+    sizes: PAGE_SIZES,
+    entries: [
+      { id: 'pages-workspace-index--issues', sizes: ALL },
+      { id: 'pages-workspace-index--areqs-grid-accordion', sizes: ALL },
+      { title: 'Pages/Workspace Index' },
+      { id: 'components-workspaceswitcher--with-index-counters', sizes: COMPONENT },
+      { id: 'components-workspaceswitcher--index-counters-loading', sizes: COMPONENT },
+      // The counters in the in-page popups.
+      { id: 'pages-taskdetails--workspace-switcher-open', sizes: COMPONENT },
+      { id: 'shell-top-bar--workspace-switcher-open', sizes: COMPONENT },
+    ],
   },
 
   'states-task-details': {
