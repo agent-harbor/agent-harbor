@@ -25,8 +25,9 @@
 //! log. The approval on a trusted device (`ah credentials device approve <FP>`)
 //! stays a human act. The pass after the approval joins, moving aside any
 //! vault the host held that is not this device's own (a deployed copy of
-//! `umk.json`, possibly a symlink), and pulls. A host that is already a device
-//! of the vault does nothing at all.
+//! `umk.json`, possibly a symlink, or a vault whose `umk.json` is a dangling
+//! symlink: its key is gone, and its roster pins the join when it can), and
+//! pulls. A host that is already a device of the vault does nothing at all.
 //!
 //! The join itself is [`crate::credentials::device_enrollment`]'s: this module
 //! is the schedule, the declaration and the status record around
@@ -290,6 +291,20 @@ pub struct VaultJoinStatus {
     /// retried by the next pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pulled: Option<bool>,
+    /// While the vault this host holds has lost its key: the path of its
+    /// `umk.json`, a symlink whose target is missing (the join moves the link
+    /// aside and never follows it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_key_dangling: Option<PathBuf>,
+    /// The number of invited devices of that vault's roster the grant's vault
+    /// must have signed: how a held vault whose key is gone pins the join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_to_held_roster: Option<usize>,
+    /// Whether the waiting request, or the completed join, is pinned to no
+    /// vault at all: whichever vault the relay answers with is accepted, so
+    /// the operator compares the vault fingerprint with a trusted device's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpinned: bool,
     /// Why the last pass failed (no secret, names files and keys only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -338,10 +353,36 @@ impl VaultJoinStatus {
                 request.fingerprint
             ));
         }
-        if let Some(pin) = &self.pinned_vault_fingerprint {
-            if self.state != VaultJoinState::Joined {
+        if let Some(link) = &self.held_key_dangling {
+            line.push_str(&format!(
+                "; the key file {} of the vault this host holds is a dangling symlink (its target \
+                 is missing): the join moves the link aside and never follows it",
+                link.display()
+            ));
+        }
+        if self.state != VaultJoinState::Joined {
+            if let Some(pin) = &self.pinned_vault_fingerprint {
                 line.push_str(&format!("; pinned to the vault {}", short_pin(pin)));
             }
+            if let Some(devices) = self.pinned_to_held_roster {
+                line.push_str(&format!(
+                    "; pinned to the vault that signed the {devices} invited device(s) of the \
+                     roster this host holds"
+                ));
+            }
+            if self.unpinned {
+                line.push_str(
+                    "; NOT pinned to a vault: after the join compare its vault fingerprint with \
+                     `ah credentials device list` on a trusted device, or declare \
+                     `vault_fingerprint`",
+                );
+            }
+        } else if self.unpinned {
+            line.push_str(&format!(
+                "; joined without a vault pin: compare the vault fingerprint {} with `ah \
+                 credentials device list` on a trusted device",
+                self.vault_fingerprint.as_deref().unwrap_or("?")
+            ));
         }
         if let Some(moved) = &self.moved_aside {
             line.push_str(&format!(
@@ -436,6 +477,12 @@ pub enum VaultJoinOutcome {
         posted: bool,
         /// Whether it replaces one the relay dropped.
         replaced_expired: bool,
+        /// Whether a grant is checked against a vault pin (declared, saved,
+        /// the held vault, or a keyless held vault's roster).
+        pinned: bool,
+        /// Whether the vault this host holds has lost its key (`umk.json` is
+        /// a dangling symlink).
+        held_key_missing: bool,
     },
     /// The pass failed; the reason is recorded and logged.
     Failed(String),
@@ -593,6 +640,8 @@ impl Runner {
                 fingerprint,
                 phrase,
                 replaced_expired,
+                pinned,
+                held_key_missing,
                 ..
             } => {
                 schedule.settled = None;
@@ -612,6 +661,27 @@ impl Runner {
                          `ah credentials device approve {fingerprint}` (it checks again every {}s)",
                         PENDING_POLL.as_secs()
                     );
+                    if *held_key_missing {
+                        warn!(
+                            component = "ah-fleet-vault-join",
+                            key_file = %ah_vault::VaultPaths::new(credentials_dir)
+                                .umk_file()
+                                .display(),
+                            "the key file of the vault this host holds is a dangling symlink \
+                             (its target is missing); the join will move the link and the \
+                             vault's membership files aside, never following the link"
+                        );
+                    }
+                    if !*pinned {
+                        warn!(
+                            component = "ah-fleet-vault-join",
+                            fingerprint = %fingerprint,
+                            "the vault enrollment request is NOT pinned to a vault: whichever \
+                             vault approves it is joined; compare the vault fingerprint after the \
+                             join with `ah credentials device list` on a trusted device, or \
+                             declare `vault_fingerprint`"
+                        );
+                    }
                 } else {
                     debug!(
                         component = "ah-fleet-vault-join",
@@ -647,18 +717,17 @@ fn record_failure(
     pin: Option<String>,
 ) {
     let vault = Vault::open(credentials_dir);
-    let request = vault
-        .pending_enrollment()
-        .ok()
-        .flatten()
-        .map(|saved| request_status(&saved.request, saved.posted_at_ms));
-    let pin = pin.or_else(|| {
-        vault
-            .pending_enrollment()
-            .ok()
-            .flatten()
-            .and_then(|saved| saved.expect_vault_fingerprint)
-    });
+    let saved = vault.pending_enrollment().ok().flatten();
+    let request = saved.as_ref().map(|saved| request_status(&saved.request, saved.posted_at_ms));
+    let pin =
+        pin.or_else(|| saved.as_ref().and_then(|saved| saved.expect_vault_fingerprint.clone()));
+    let roster_pin = saved
+        .as_ref()
+        .map(|saved| saved.expect_vault_signed_devices.len())
+        .filter(|devices| *devices > 0);
+    // Only a waiting request is said to be unpinned: without one there is
+    // nothing a pin would apply to yet.
+    let unpinned = request.is_some() && pin.is_none() && roster_pin.is_none();
     save_status(
         credentials_dir,
         VaultJoinStatus {
@@ -673,8 +742,16 @@ fn record_failure(
             moved_aside: None,
             pulled: None,
             last_error: Some(message.to_string()),
+            held_key_dangling: dangling_key(&vault),
+            pinned_to_held_roster: roster_pin,
+            unpinned,
         },
     );
+}
+
+/// The path of the held vault's `umk.json` when it is a dangling symlink.
+fn dangling_key(vault: &Vault) -> Option<PathBuf> {
+    vault.umk_is_dangling_symlink().then(|| vault.paths().umk_file())
 }
 
 fn save_status(credentials_dir: &Path, status: VaultJoinStatus) {
@@ -745,6 +822,7 @@ async fn pass(
     passphrase: Result<String, String>,
 ) -> VaultJoinOutcome {
     let failed = |message: String, pin: Option<String>| {
+        let pin = pin.or_else(|| join.vault_fingerprint.clone());
         warn!(
             component = "ah-fleet-vault-join",
             server = %join.url,
@@ -816,7 +894,7 @@ async fn pass(
         match poll_grant(&transport, &prepared.request).await {
             Ok(GrantPoll::Granted(grant)) => break *grant,
             Ok(GrantPoll::Pending) => {
-                return pending(join, credentials_dir, &prepared, replaced_expired);
+                return pending(join, credentials_dir, &prepared, replaced_expired, &options);
             }
             Ok(GrantPoll::Gone)
                 if prepared.origin == RequestOrigin::Resumed && !replaced_expired =>
@@ -907,6 +985,9 @@ async fn already_joined(
                     moved_aside: None,
                     pulled: None,
                     last_error: None,
+                    held_key_dangling: None,
+                    pinned_to_held_roster: None,
+                    unpinned: false,
                 },
             );
         }
@@ -1005,13 +1086,17 @@ fn pending(
     credentials_dir: &Path,
     prepared: &crate::credentials::device_enrollment::PreparedJoin,
     replaced_expired: bool,
+    options: &JoinOptions,
 ) -> VaultJoinOutcome {
     let request = request_status(&prepared.request, prepared.posted_at_ms);
-    let pin = Vault::open(credentials_dir)
+    let vault = Vault::open(credentials_dir);
+    let pin = vault
         .pending_enrollment()
         .ok()
         .flatten()
-        .and_then(|saved| saved.expect_vault_fingerprint);
+        .and_then(|saved| saved.expect_vault_fingerprint)
+        .or_else(|| options.expect_vault_fingerprint.clone());
+    let pinned = prepared.is_pinned(options);
     let status = VaultJoinStatus {
         server: join.url.clone(),
         catalog_name: join.catalog_name.clone(),
@@ -1024,6 +1109,9 @@ fn pending(
         moved_aside: None,
         pulled: None,
         last_error: None,
+        held_key_dangling: prepared.held_key_missing.then(|| vault.paths().umk_file()),
+        pinned_to_held_roster: Some(prepared.pinned_signed_devices()).filter(|n| *n > 0),
+        unpinned: !pinned,
     };
     save_status(credentials_dir, status);
     VaultJoinOutcome::Pending {
@@ -1031,6 +1119,8 @@ fn pending(
         phrase: request.fingerprint_phrase,
         posted: prepared.origin == RequestOrigin::Posted,
         replaced_expired,
+        pinned,
+        held_key_missing: prepared.held_key_missing,
     }
 }
 
@@ -1055,6 +1145,9 @@ fn joined(
             moved_aside: report.moved_aside.clone(),
             pulled: Some(pull_error.is_none()),
             last_error: pull_error.clone(),
+            held_key_dangling: None,
+            pinned_to_held_roster: None,
+            unpinned: !report.pinned,
         },
     );
     VaultJoinOutcome::Joined {
@@ -1275,6 +1368,8 @@ mod tests {
                 phrase: "alpha bravo".to_string(),
                 posted: true,
                 replaced_expired: false,
+                pinned: true,
+                held_key_missing: false,
             },
             dir.path(),
         );
@@ -1315,6 +1410,9 @@ mod tests {
             moved_aside: None,
             pulled: None,
             last_error: None,
+            held_key_dangling: None,
+            pinned_to_held_roster: None,
+            unpinned: false,
         };
         let line = status.status_line();
         assert!(line.contains(PIN), "{line}");
