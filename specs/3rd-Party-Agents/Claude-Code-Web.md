@@ -34,8 +34,8 @@ Headers: `Authorization: Bearer <access token>`, `anthropic-version: 2023-06-01`
 | `GET /v1/code/sessions/{id}`                                     | the same, plus `session_url`, `requires_action_details[_list]` (the pending approval), `post_turn_summary`, `connection_status`                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GET /v1/code/sessions/{id}/events?sort_order=asc\|desc&cursor=` | `{data:[{sequence_num, event_type, payload, created_at, source, sent_by_account_id, event_id}], next_cursor}`. Payload types seen: `user`, `assistant`, `system` (`task_started`, `task_updated`, `task_notification`, `background_tasks_changed`), `control_request` (`can_use_tool`: a pending tool approval), `rate_limit_event`, `env_manager_log`                                                                                                                                                              |
 | `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (**answering an approval this way is unverified**, CLD-M2)                                                                                                                                                                                                                                                                                                  |
-| `GET /v1/code/sessions/watch` | a `text/event-stream` resumed with `Last-Event-ID` (read from the binary on 2026-11-23); not called live |
-| `POST /v1/code/sessions/{id}/archive` `{}` | archives the session (read from the binary on 2026-11-23); not called live |
+| `GET /v1/code/sessions/watch`                                    | a `text/event-stream` resumed with `Last-Event-ID` (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `POST /v1/code/sessions/{id}/archive` `{}`                       | archives the session (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 The `rate_limit_event` payload carries `rate_limit_info.unifiedWindows.{five_hour,seven_day,seven_day_overage_included}` with `utilization` (0 to 1), `resetsAt` (epoch seconds) and `status`: **per-account usage headroom, read from any live session of the account, with no hub involved**.
 
@@ -92,43 +92,43 @@ These shapes were read from the 2.1.322 bundle on 2026-11-23. They are **binary-
 
 ### Fields the state mapping reads
 
-| Field | Values seen in the binary |
-| --- | --- |
-| `status` | `active`, `archived`, `paused`, `failed` |
-| `worker_status` | `running`, `idle`, `requires_action`, absent or `WORKER_STATUS_UNSPECIFIED` |
-| `status_bucket` | `working`, `blocked`, `completed`, `failed` |
-| `connection_status` | `disconnected` |
-| `external_metadata.pending_action` | `{tool_name, request_id}` |
-| `external_metadata.rate_limit_info.status` | `allowed`, `allowed_warning`, `rejected` |
-| `external_metadata.current_branches` | the branches the session has pushed |
+| Field                                      | Values seen in the binary                                                   |
+| ------------------------------------------ | --------------------------------------------------------------------------- |
+| `status`                                   | `active`, `archived`, `paused`, `failed`                                    |
+| `worker_status`                            | `running`, `idle`, `requires_action`, absent or `WORKER_STATUS_UNSPECIFIED` |
+| `status_bucket`                            | `working`, `blocked`, `completed`, `failed`                                 |
+| `connection_status`                        | `disconnected`                                                              |
+| `external_metadata.pending_action`         | `{tool_name, request_id}`                                                   |
+| `external_metadata.rate_limit_info.status` | `allowed`, `allowed_warning`, `rejected`                                    |
+| `external_metadata.current_branches`       | the branches the session has pushed                                         |
 
 ### Access token
 
 The client takes an access token from a `TokenSource`:
 
-- the `CLAUDE_CODE_OAUTH_TOKEN` environment variable;
+- the `CLAUDE_CODE_OAUTH_TOKEN` environment variable, used only when `--claude-config-dir` is not given (an explicit directory names the account, so an ambient token for another account is never used with that directory's label);
 - or `<config dir>/.credentials.json` → `claudeAiOauth.accessToken`, where the config dir is `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
 
 A token past its `expiresAt` is refused with `login_expired` before any request. A 401 maps to `login_expired` too. **The client never refreshes a login.** Refreshing rotates the refresh token, which belongs to the holder (CLD-AREQ6 and CLD-AREQ13; the vault route is CLD-M1). The token never appears in `Debug` output, logs, errors or the registry.
 
 ### States (CLD-AREQ2)
 
-`ah_claude_cloud::state::derive_state(session, latest_rate_limit)` is a pure function. Its input is the session object plus the newest `rate_limit_event` read from the events, when the caller has one; otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one) and, for `unknown`, the field and value that caused it. The rules are checked in this order:
+`ah_claude_cloud::state::derive_state(session, event_facts)` is a pure function. Its input is the session object plus the facts read from the events when the caller has them (`EventFacts`: the newest `rate_limit_event` and the pending `can_use_tool` `control_request`); otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one) and, for `unknown`, the field and value that caused it. The rules are checked in this order:
 
-| # | Condition | State |
-| --- | --- | --- |
-| 1 | `status = archived` | `archived` |
-| 2 | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running` | `failed` |
-| 3 | `worker_status = requires_action` and the pending action is the repository-attach approval | `waiting-github` |
-| 4 | `worker_status = requires_action` (any `status`, `paused` included) | `waiting-approval` |
-| 5 | `worker_status = running` | `running`; `connection_status = disconnected` is kept on the record, and CLD-M4 turns it into a silent-session event |
-| 6 | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active` | `running` (a session that is still starting, as the CLI treats it) |
-| 7 | `worker_status = idle` and the rate-limit `status` is neither `allowed` nor `allowed_warning` | `waiting-limit` |
-| 8 | `worker_status = idle` and `current_branches` is not empty | `finished` |
-| 9 | `worker_status = idle` (`status` `active` or `paused`) | `idle` |
-| 10 | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value, or `status_bucket = blocked` with no pending action | `unknown` |
+| #   | Condition                                                                                                                                                                                                                                                                           | State                                                                                                                |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| 1   | `status = archived`                                                                                                                                                                                                                                                                 | `archived`                                                                                                           |
+| 2   | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running`                                                                                                                                                                                               | `failed`                                                                                                             |
+| 3   | `worker_status = requires_action` and the pending action is the repository-attach approval                                                                                                                                                                                          | `waiting-github`                                                                                                     |
+| 4   | `worker_status = requires_action` (any `status`, `paused` included)                                                                                                                                                                                                                 | `waiting-approval`                                                                                                   |
+| 5   | `worker_status = running`                                                                                                                                                                                                                                                           | `running`; `connection_status = disconnected` is kept on the record, and CLD-M4 turns it into a silent-session event |
+| 6   | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active`                                                                                                                                                                                                       | `running` (a session that is still starting, as the CLI treats it)                                                   |
+| 7   | `worker_status = idle` and the rate-limit `status` is `rejected`                                                                                                                                                                                                                    | `waiting-limit`                                                                                                      |
+| 8   | `worker_status = idle` and `current_branches` is not empty                                                                                                                                                                                                                          | `finished`                                                                                                           |
+| 9   | `worker_status = idle` (`status` `active` or `paused`) and `status_bucket` is not `blocked`                                                                                                                                                                                         | `idle`                                                                                                               |
+| 10  | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value (the cause names the first of `status`, `worker_status`, `status_bucket`, `rate_limit_info.status` that explains it), or an idle worker with `status_bucket = blocked` and no pending action | `unknown`                                                                                                            |
 
-`allowed_warning` counts as allowed in rule 7: it warns, and it does not stop the turn. Rule 7 needs an idle worker because a rejected window while the worker runs is not yet a stopped session.
+`allowed` and `allowed_warning` count as allowed: a warning does not stop the turn. Any other rate-limit value on an idle worker is `unknown` (rule 10), not `waiting-limit`. Rule 7 needs an idle worker because a rejected window while the worker runs is not yet a stopped session.
 
 **Open (provisional until live captures):**
 
@@ -141,14 +141,14 @@ An `unknown` state is recorded with its cause. Raising the fleet-attention item 
 
 - **One record per session.** A record is keyed by the session id and holds:
 
-  | Group | Fields |
-  | --- | --- |
-  | Identity | `session_id`, `url`, `account` |
-  | Repository | `repo`, `revision`, `branches` |
-  | Batch | `batch_id`, `task_key`, `launch_host` |
-  | State | `state`, `state_detail` (the pending action or the cause of `unknown`), `worker_status`, `status_line`, `title` |
-  | Times | `created_at_ms`, `last_event_at_ms`, `observed_at_ms` (when this record's facts were read from the API) |
-  | Events | `last_event_seq` |
+  | Group      | Fields                                                                                                          |
+  | ---------- | --------------------------------------------------------------------------------------------------------------- |
+  | Identity   | `session_id`, `url`, `account`                                                                                  |
+  | Repository | `repo`, `revision`, `branches`                                                                                  |
+  | Batch      | `batch_id`, `task_key`, `launch_host`                                                                           |
+  | State      | `state`, `state_detail` (the pending action or the cause of `unknown`), `worker_status`, `status_line`, `title` |
+  | Times      | `created_at_ms`, `last_event_at_ms`, `observed_at_ms` (when this record's facts were read from the API)         |
+  | Events     | `last_event_seq`                                                                                                |
 
 - **Types.** The type and its merge rule live in `ah-domain-types::cloud_session`, beside the account standings, and both stores use them.
 - **Local store.** The local fallback is a table, `cloud_sessions`, in the CLI's own `ah-local-db` database (`Database::default_path()`). Every command that reads a session writes its record there first.
@@ -158,6 +158,7 @@ An `unknown` state is recorded with its cause. Raising the fleet-attention item 
   - `POST /api/v1/cloud-sessions` takes a batch of records, at most 500. It merges them and returns the merged records.
 
   The routes use the server's normal authentication.
+
 - **Merge.**
   - Launch facts (`account`, `batch_id`, `task_key`, `launch_host`, `repo`, `revision`) are set once: a non-empty value is never replaced by an empty one, and never replaced by a different one.
   - Observed facts come from the record with the higher `(last_event_seq, observed_at_ms)`.
@@ -171,27 +172,30 @@ An `unknown` state is recorded with its cause. Raising the fleet-attention item 
 
 Every command takes `--json`, `--account <label>` (recorded on the record; default: the `oauthAccount.emailAddress` of the config dir's `.claude.json`, else `default`) and `--claude-config-dir <dir>`.
 
-| Command | Reads | Prints |
-| --- | --- | --- |
-| `ah cloud list [--all] [--state S] [--registry]` | the list (or, with `--registry`, only the registry) | one row per session: id, state, title, repository, branch, last event; `--all` includes archived sessions |
-| `ah cloud status <id>` | get, plus the newest events page | the state, the pending tool and command, the `status_line`, the branches, the URL and the rate-limit windows |
-| `ah cloud log <id> [--since SEQ] [--follow] [--raw]` | the events in ascending order | the user and assistant text, the tool calls with their command, the tool results (capped at 2000 characters unless `--raw`) and the system and rate-limit lines. `--follow` polls every 5 seconds (`--interval`) until the session is `archived` or `failed`. `--json` prints one event per line (NDJSON). The highest sequence seen is stored as `last_event_seq` |
-| `ah cloud send <id> (<text> \| -)` | posts one user message | the `sequence_num` and `duplicate`. An archived session is refused before the request is sent |
+| Command                                              | Reads                                               | Prints                                                                                                                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah cloud list [--all] [--state S] [--registry]`     | the list (or, with `--registry`, only the registry) | one row per session: id, state, title, repository, branch, last event; `--all` includes archived sessions                                                                                                                                                                                                                                                          |
+| `ah cloud status <id>`                               | get, plus the newest events page                    | the state, the pending tool and command, the `status_line`, the branches, the URL and the rate-limit windows                                                                                                                                                                                                                                                       |
+| `ah cloud log <id> [--since SEQ] [--follow] [--raw]` | the events in ascending order                       | the user and assistant text, the tool calls with their command, the tool results (capped at 2000 characters unless `--raw`) and the system and rate-limit lines. `--follow` polls every 5 seconds (`--interval`) until the session is `archived` or `failed`. `--json` prints one event per line (NDJSON). The highest sequence seen is stored as `last_event_seq` |
+| `ah cloud send <id> (<text> \| -)`                   | posts one user message                              | the `sequence_num` and `duplicate`. An archived session is refused before the request is sent                                                                                                                                                                                                                                                                      |
 
 Exit codes:
 
-| Code | Meaning |
-| --- | --- |
-| 0 | success |
-| 2 | usage error |
-| 3 | `login_missing` or `login_expired` |
-| 4 | `not_found` |
-| 5 | another API or transport error |
-| 6 | `device_bound_session` |
+| Code | Meaning                                                               |
+| ---- | --------------------------------------------------------------------- |
+| 0    | success                                                               |
+| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)   |
+| 3    | `login_missing` or `login_expired`                                    |
+| 4    | `not_found`                                                           |
+| 5    | another API or transport error                                        |
+| 6    | `device_bound_session`                                                |
+| 7    | `session_archived` (`send` to an archived session; nothing is posted) |
 
 The JSON error form is `{"error": {"code", "message"}}`.
 
 ### Test fixtures
+
+The base URL is `https://api.anthropic.com`. `AH_CLAUDE_CLOUD_BASE_URL` overrides it, and only an `http://127.0.0.1` or `http://localhost` value is accepted without TLS, so the override cannot send a token in the clear to another host.
 
 The client's tests serve fixtures from a real HTTP server bound to localhost, so the reqwest, TLS-off and JSON paths that production uses all run. The fixtures live in `crates/ah-claude-cloud/tests/fixtures/`.
 
