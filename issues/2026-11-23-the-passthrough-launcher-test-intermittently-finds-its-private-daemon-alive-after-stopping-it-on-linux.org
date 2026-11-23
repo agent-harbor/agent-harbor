@@ -1,0 +1,48 @@
+#+TITLE: The passthrough launcher test intermittently finds its private daemon alive after stopping it, on Linux
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor =19264fa0023= (=agents=), with and without the namespaced test-daemon fix of 2026-11-23; nixos-ci-bare-001 (NixOS, x86_64), =cargo nextest run -p launcher-commands-e2e=
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_basic.rs= (=launcher_forwards_passthrough_args_verbatim=); =crates/ah-test-private-daemon/src/lib.rs= (=PrivateDaemonStop::stop_and_verify=, =stop_private_daemon=, =process_is_alive=)
+  :related: =milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org= (the test's milestone, HL2); =d69dc0f6157= (added the leak check)
+  :END:
+
+* Observed
+
+  =launcher_forwards_passthrough_args_verbatim= failed on the Linux host in 3
+  of 3 runs with the fix and 2 of 3 on the unchanged base, each time at
+  =launcher_basic.rs:550=, after the argv and environment checks passed:
+
+  #+begin_example
+  ah claude (recorded) left its local daemon behind:
+  daemon <pid> recorded in <test tmp>/ah-home/server.pid is still alive after the test stopped it
+  #+end_example
+
+  One run reported the same for =ah gemini (recorded)=. The agent varies
+  between runs; only recorded launches were seen to fail. On m3 (macOS) the
+  launcher suites passed in the same review. The run was part of the review
+  of the namespaced test-daemon fix, which did not touch this test or
+  =ah-test-private-daemon=.
+
+* Expected
+
+  =PrivateDaemonStop::stop_and_verify= stops the daemon the recorded launch
+  started inside the test's =AH_HOME= and finds it gone: the test owns that
+  daemon completely (the function's own contract), and a daemon that outlives
+  its test is a leak (=specs/Auto-Daemonization.md=, the suite guard
+  =check_test_daemons=). The check exists to catch a real leak, so a daemon
+  the test itself stopped should not survive it.
+
+* Suggested direction
+
+  =stop_private_daemon= returns without signalling when =is_daemon_of=
+  cannot match the published pid to the test's =AH_HOME= (it logs "not
+  stopping the published daemon"), and sends =SIGKILL= only after a 10 s
+  =SIGTERM= grace and waits 5 s more. Find out from the test's log which
+  path was taken: an ownership mismatch (the recorded launch's daemon may be
+  started with an environment or command line that does not name its
+  =AH_HOME=, or the pid file may name a successor daemon), or a daemon that
+  outlives both grace periods, or a zombie =is_zombie= does not recognise.
+  Then fix whichever it is; do not loosen the leak check.
