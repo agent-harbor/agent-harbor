@@ -26,7 +26,14 @@
 #   5. a device makes the module declare the `ext4` mount with `nosuid,nodev`;
 #   6. without `dataVolume.enable` nothing of the above appears: the classic
 #      layout and units are unchanged;
-#   7. the evaluation-time refusals.
+#   7. the evaluation-time refusals;
+#   8. runtime selection (`runtimeSelection.enable`, the hub-side half of
+#      specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and
+#      Database, stage 2): off by default, so every configuration above is
+#      untouched; on, the selection oneshot exists, is ordered after the
+#      volume mount and cloud-init's config stage, and every unit that depends
+#      on the choice requires it, is ordered after it and is gated on its
+#      tmpfs marker, so a refused selection stops them.
 #
 # Stub justification: `package` is a shell script named `ah`; nothing is built
 # or run. What is under test is the module's rendering. The binary's own
@@ -99,6 +106,17 @@ let
     database.backend = "postgresql";
   });
   classicConfig = evaluate { };
+  # The build-time TLS configuration of an operator (nothing to do with runtime
+  # selection) and the same configuration with runtime selection on.
+  tlsBuildConfig = evaluate (set {
+    dataVolume.enable = true;
+    tls.enable = true;
+  });
+  selectionConfig = evaluate (set {
+    dataVolume.enable = true;
+    tls.enable = true;
+    runtimeSelection.enable = true;
+  });
 
   hub = config: config.systemd.services.ah-fleet-hub;
   mountsFor = unit: unit.unitConfig.RequiresMountsFor or [ ];
@@ -345,6 +363,171 @@ let
       stateDir = "var/lib/ah";
     }) "absolute path";
 
+  # -- 8: runtime selection ------------------------------------------------------
+
+  selectionDir = "/run/ah-hub/selection";
+  selectionUnit = "ah-hub-selection.service";
+  services = config: config.systemd.services;
+  conditions = unit: lib.toList (unit.unitConfig.ConditionPathExists or [ ]);
+  # Requires= and After= the selection unit: a failed selection stops the unit,
+  # and the unit never runs before it.
+  followsSelection =
+    unit: lib.elem selectionUnit (unit.requires or [ ]) && lib.elem selectionUnit (unit.after or [ ]);
+  gatedOn =
+    markers: unit:
+    followsSelection unit && lib.all (m: lib.elem "${selectionDir}/${m}" (conditions unit)) markers;
+  withSelection =
+    name: unit: markers:
+    check "selection: ${name} is not gated on ${toString markers}" (gatedOn markers unit);
+  selection = (services selectionConfig).ah-hub-selection or { };
+  selectionExec = selection.serviceConfig.ExecStart or "";
+
+  selectionProblems =
+    check "selection: runtimeSelection.enable does not default to false" (
+      !sqliteConfig.services.agent-harbor.fleet-hub.runtimeSelection.enable
+      && !tlsBuildConfig.services.agent-harbor.fleet-hub.runtimeSelection.enable
+    )
+    # Off: the build-time configurations are untouched.
+    ++ check "selection (off): the selection unit exists" (
+      !((services tlsBuildConfig) ? ah-hub-selection)
+    )
+    ++ check "selection (off): a unit became conditional on a marker or requires the selector" (
+      lib.all
+        (
+          name:
+          let
+            unit = (services tlsBuildConfig).${name};
+          in
+          !(lib.any (lib.hasPrefix selectionDir) (conditions unit)) && !(followsSelection unit)
+        )
+        [
+          "ah-fleet-hub"
+          "ah-hub-first-boot"
+          "ah-hub-tls-internal"
+          "ah-hub-sqlite-backup"
+          "nginx"
+        ]
+    )
+    ++ check "selection (off): the hub reads the selection's environment file" (
+      !(lib.elem "-${selectionDir}/hub.env" (
+        (services tlsBuildConfig).ah-fleet-hub.serviceConfig.EnvironmentFile or [ ]
+      ))
+    )
+    # On: the unit.
+    ++ check "selection: the selection unit does not exist" (
+      (services selectionConfig) ? ah-hub-selection
+    )
+    ++ check "selection: not a root oneshot that stays active" (
+      selection.serviceConfig.Type == "oneshot"
+      && selection.serviceConfig.RemainAfterExit
+      && !(selection.serviceConfig ? User)
+    )
+    ++ check "selection: does not run `ah server hub-select` for the hub's account" (
+      lib.hasInfix "/bin/ah server hub-select" selectionExec
+      && lib.hasInfix "--owner ah" selectionExec
+      && lib.hasInfix "--state-dir /var/lib/ah" selectionExec
+      && lib.hasInfix "--postgres-url" selectionExec
+    )
+    ++ check "selection: does not require the /var/lib/ah mount" (
+      lib.elem "/var/lib/ah" (mountsFor selection)
+    )
+    ++ check "selection: is not ordered after the volume mount and cloud-init's config stage" (
+      lib.all (u: lib.elem u selection.after) [
+        "ah-hub-volume-mount.service"
+        "cloud-init.service"
+        "cloud-config.service"
+      ]
+    )
+    ++ check "selection: is not started by multi-user.target" (
+      lib.elem "multi-user.target" selection.wantedBy
+    )
+    ++ check "selection: its message does not reach the journal and the console" (
+      selection.serviceConfig.StandardOutput == "journal+console"
+      && selection.serviceConfig.StandardError == "journal+console"
+    )
+    ++ check "selection: may write outside config/ and /run/ah-hub" (
+      lib.sort lib.lessThan selection.serviceConfig.ReadWritePaths == [
+        "-/var/lib/ah/config"
+        "/run/ah-hub"
+      ]
+      && selection.serviceConfig.ProtectSystem == "strict"
+    )
+    ++ check "selection: /run/ah-hub does not outlive the oneshot" (
+      selection.serviceConfig.RuntimeDirectory == "ah-hub"
+      && selection.serviceConfig.RuntimeDirectoryPreserve == "yes"
+      && selection.serviceConfig.RuntimeDirectoryMode == "0755"
+    )
+    ++ check "selection: does not create config/ as root (after refusing an unmounted volume)" (
+      lib.length selection.serviceConfig.ExecStartPre == 1
+      && lib.hasPrefix "+" (lib.head selection.serviceConfig.ExecStartPre)
+    )
+    # On: the gated units.
+    ++ withSelection "the internal CA" (services selectionConfig).ah-hub-tls-internal [
+      "tls-internal-ca"
+    ]
+    ++
+      withSelection "the internal CA renewal service" (services selectionConfig).ah-hub-tls-internal-renew
+        [
+          "tls-internal-ca"
+        ]
+    ++
+      withSelection "the internal CA renewal timer"
+        selectionConfig.systemd.timers.ah-hub-tls-internal-renew
+        [
+          "tls-internal-ca"
+        ]
+    ++ withSelection "the SQLite snapshot service" (services selectionConfig).ah-hub-sqlite-backup [
+      "db-sqlite"
+    ]
+    ++ withSelection "the SQLite snapshot timer" selectionConfig.systemd.timers.ah-hub-sqlite-backup [
+      "db-sqlite"
+    ]
+    ++ withSelection "nginx" (services selectionConfig).nginx [ "tls-internal-ca" ]
+    ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [
+      "tls-internal-ca"
+    ]
+    ++ withSelection "the hub" (hub selectionConfig) [
+      "tls-internal-ca"
+      "db-sqlite"
+    ]
+    ++ check "selection: the SQLite snapshot no longer waits for the database file" (
+      lib.elem "/var/lib/ah/db/daemon.sqlite" (conditions (services selectionConfig).ah-hub-sqlite-backup)
+    )
+    ++ check "selection: the first-boot token lost its claimed-hub condition" (
+      lib.elem "!/var/lib/ah/bootstrap/redeemed.marker" (
+        conditions (services selectionConfig).ah-hub-first-boot
+      )
+    )
+    ++ check "selection: the token no longer waits for the internal CA" (
+      lib.elem "ah-hub-tls-internal.service" (services selectionConfig).ah-hub-first-boot.after
+      && lib.elem "ah-hub-tls-internal.service" (services selectionConfig).ah-hub-first-boot.requires
+    )
+    ++ check "selection: the hub does not read the selection's environment file" (
+      lib.elem "-${selectionDir}/hub.env" (hub selectionConfig).serviceConfig.EnvironmentFile
+    )
+    # The stage-2 image realises only what the module builds: the other
+    # choices are refused at evaluation until later stages lift these.
+    ++ expectFailure "runtime selection without the data volume" (set {
+      runtimeSelection.enable = true;
+    }) "runtimeSelection"
+    ++ expectFailure "runtime selection without the TLS front end" (set {
+      dataVolume.enable = true;
+      runtimeSelection.enable = true;
+    }) "runtimeSelection"
+    ++ expectFailure "runtime selection with a build-time PostgreSQL profile" (set {
+      dataVolume.enable = true;
+      tls.enable = true;
+      database.backend = "postgresql";
+      runtimeSelection.enable = true;
+    }) "runtimeSelection"
+    ++ expectFailure "runtime selection with a build-time public domain" (set {
+      dataVolume.enable = true;
+      tls.enable = true;
+      tls.publicDomain = "hub.example.com";
+      tls.acmeEmail = "ops@example.com";
+      runtimeSelection.enable = true;
+    }) "runtimeSelection";
+
   evalProblems =
     hierarchyProblems
     ++ mountProblems
@@ -352,7 +535,8 @@ let
     ++ firstBootProblems
     ++ deviceProblems
     ++ classicProblems
-    ++ refusalProblems;
+    ++ refusalProblems
+    ++ selectionProblems;
 in
 pkgs.runCommand "ah-fleet-hub-volume-eval-test"
   {

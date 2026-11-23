@@ -429,9 +429,12 @@ describe('promotion-monitor GitHub GraphQL reader', () => {
   it('declares its egress and token in the plugin manifest', () => {
     const manifest = readJson(join(referencePluginsDir(), 'promotion-monitor', 'ah-plugin.json'));
     expect(manifest.experimental).toBe(true);
+    // PMON-M3 (operator decision of 2026-11-22): owning sessions come from the
+    // dedicated `sessions.read` capability, declared explicitly.
     expect(manifest.capabilities).toEqual({
       network: ['api.github.com'],
       secrets: ['github_token'],
+      sessions: ['read'],
     });
     expect(manifest.consumes).toBeUndefined();
   });

@@ -89,6 +89,58 @@ export type SubscribeHandler = (repo: RepoRef, sink: EventSink) => Unsubscribe;
  */
 export type WebhookHandler = (event: string, payload: unknown) => void | Promise<void>;
 
+/**
+ * One session as the `sessions.read` capability shows it (protocol 1.3,
+ * specs/Plugin-Framework.md § Host Capabilities, "Sessions read"): what
+ * identifies it and whether it needs someone, never its prompt, events or logs.
+ */
+export interface PluginSession {
+  /** The full session id. */
+  id: string;
+  /** The one-line label the operator gave the launch (`--description`), when set. */
+  description?: string;
+  /** The session's status word (`running`, `completed`, ...). */
+  status: string;
+  /** Whether the session waits for input. */
+  awaitingInput: boolean;
+  /** When the session record last changed (RFC 3339, UTC). */
+  updatedAt: string;
+  /** The host its workspace runs on, when known. */
+  host?: string;
+}
+
+/** What a plugin asks `ctx.sessions.list` for. */
+export interface SessionsQuery {
+  /** Only the sessions in this status (a status word such as `running`); absent: every status. */
+  status?: string;
+}
+
+/**
+ * Why a sessions read was refused or failed: the `code` of the core's (or the
+ * host's) `sessions/result` error. `not-granted`, `shared-tier`, `invalid`,
+ * `unavailable` (no session source, or no answer in time) or `failed`; a later
+ * minor may add codes.
+ */
+export type SessionsErrorCode =
+  | 'not-granted'
+  | 'shared-tier'
+  | 'invalid'
+  | 'unavailable'
+  | 'failed'
+  | (string & {});
+
+/** The `sessions.read` capability's API (protocol 1.3). */
+export interface SessionsApi {
+  /**
+   * The sessions of the tenant this worker runs for, most recently updated
+   * first (at most 1000). Rejects with an `Error` whose `code` is a
+   * {@link SessionsErrorCode} when the plugin was not granted `sessions.read`
+   * (its manifest must declare `"capabilities": { "sessions": ["read"] }`), runs
+   * in the shared tier, or the read fails. Read-only: there is no write.
+   */
+  list(query?: SessionsQuery): Promise<PluginSession[]>;
+}
+
 /** The context handed to a plugin's `activate` function. */
 export interface PluginContext {
   readonly pluginId: string;
@@ -186,6 +238,13 @@ export interface PluginContext {
    * verified inbound payload; the provider normalizes + emits to its sinks.
    */
   onWebhook(handler: WebhookHandler): void;
+  /**
+   * Read-only visibility of the tenant's sessions (protocol 1.3, the
+   * `sessions.read` capability). Every call round-trips to the core through the
+   * host; a plugin not granted the capability, or a shared-tier worker, is
+   * refused.
+   */
+  readonly sessions: SessionsApi;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
   /** (Consumer) Retract a previously-upserted inbox item by id. */
@@ -276,7 +335,9 @@ export type WorkerToHost =
   // (consumer) cancel a subscription (by host-minted subId):
   | { type: 'unsubscribe'; subId: string }
   // (provider) emit a normalized event for a live subscription:
-  | { type: 'providerEvent'; subId: string; event: unknown };
+  | { type: 'providerEvent'; subId: string; event: unknown }
+  // Protocol 1.3 — ask for the tenant's sessions (`sessions.read`):
+  | { type: 'sessionsQuery'; reqId: string; query: SessionsQuery };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
@@ -300,4 +361,13 @@ export type HostToWorker =
   // (provider) cancel a subscription:
   | { type: 'providerUnsubscribe'; subId: string }
   // (provider) a verified inbound webhook to normalize + emit:
-  | { type: 'webhookDeliver'; deliveryId: string; event: string; payload: unknown };
+  | { type: 'webhookDeliver'; deliveryId: string; event: string; payload: unknown }
+  // Protocol 1.3 — the answer to a `sessionsQuery`:
+  | {
+      type: 'sessionsResult';
+      reqId: string;
+      ok: boolean;
+      sessions?: PluginSession[];
+      error?: string;
+      code?: SessionsErrorCode;
+    };

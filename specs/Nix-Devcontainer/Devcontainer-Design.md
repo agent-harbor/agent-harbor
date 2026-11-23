@@ -85,6 +85,10 @@ This document describes requirements, rationale, and implementation details. Nix
 > (Ubuntu with Nix installed; **not** NixOS). It is kept as a
 > deprecation alias for one release window so existing consumers
 > continue to work; new consumers should pick Family A or Family B.
+> It carries neither `ah` nor `agentharborfs-daemon`; both arrive in the
+> project's Layer 3, so the bare image refuses to start (§ Requirements on
+> a devcontainer definition, item 5; W2 (a), approved by Zahary Karadjov,
+> 2026-11-23).
 > See `packaging/devcontainers/nix-on-ubuntu-base/README.md`.
 >
 > **Live build / publish.** → See
@@ -201,7 +205,10 @@ Harbor and in VS Code, is in § Requirements on a devcontainer definition.
 <!-- provenance: developer -->
 
 Approved by Zahary Karadjov, 2026-11-21 (D11′ and P1 (no) of the G6 v5 draft;
-item 5 amended by P6: the daemon runs as `agent`, not root).
+item 5 amended by P6: the daemon runs as `agent`, not root). Item 5 amended
+by W1 (the store is `0700`), W2 (a) (the bare nix-on-ubuntu hybrid refuses to
+start) and W3 (a) (no-new-privileges on the daemon), approved by Zahary
+Karadjov, 2026-11-23.
 
 A **devcontainer definition** is an image together with the start-up options
 that whoever starts it applies. Agent Harbor starts it when `--sandbox` selects
@@ -270,7 +277,14 @@ them inherits that. A project that brings its own image meets them itself.
 5. **The branch provider.** Every container runs `agentharborfs-daemon`,
    whether or not fs-snapshots were requested, so that `ah branch` works in it.
    - The daemon runs as the `agent` user (item 6), never as root, and holds no
-     capability. The entrypoint starts it before dispatching. When the
+     capability.
+     <!-- Amended by W3 (a); approved by Zahary Karadjov, 2026-11-23. -->
+     It runs with no-new-privileges (`PR_SET_NO_NEW_PRIVS`), so that neither
+     it nor anything it starts gains privileges through a setuid program such
+     as `sudo`, whatever sudo rule the image gives `agent`. The one exception
+     is a container whose sessions named `agentharborfs-fuse`
+     (`AH_FS_SNAPSHOTS`, item 3): FUSE mounting needs the setuid
+     `fusermount3`. The entrypoint starts it before dispatching. When the
      entrypoint runs as root, as the Agent Harbor launcher starts it, it drops
      to `agent` for the daemon alone and keeps root for the rest of its work.
      When the entrypoint runs as `agent`, it starts the daemon directly. An
@@ -290,7 +304,10 @@ them inherits that. A project that brings its own image meets them itself.
      <!-- Amended in WA3f (implementation detail the approved text left open;
      D11′ with P6, approved by Zahary Karadjov, 2026-11-21): the store's mode,
      the daemon's account membership and the recorded-reason file. -->
-     The store is mode `2750` too. `agent` is a member of `ah-enroll-client`,
+     <!-- Amended by W1; approved by Zahary Karadjov, 2026-11-23. -->
+     The store is mode `0700`: only `agent` reads the raw store, and every
+     other account reaches branches through the socket, which applies the
+     branch rules. `agent` is a member of `ah-enroll-client`,
      so that an entrypoint running as `agent` can give the directory and the
      socket to that group. The entrypoint records the reason the daemon is not
      running in `<state directory>/agentharborfs-daemon.unavailable`, and the
@@ -301,6 +318,11 @@ them inherits that. A project that brings its own image meets them itself.
      `AGENTHARBORFS_READY_TIMEOUT_SECONDS` (default 10), the entrypoint reports
      why and exits non-zero. A container that cannot branch does not meet this
      definition.
+     <!-- Amended by W2 (a); approved by Zahary Karadjov, 2026-11-23. -->
+     This includes the deprecated nix-on-ubuntu hybrid base used on its own:
+     it carries no daemon by design, so the bare image refuses to start and
+     names the missing daemon. An image built on it adds the daemon in its
+     own layer (the project's Layer 3).
    - **During the workload**, if the daemon exits, the entrypoint records why
      and starts it again, as `agent`, on the same store. The store reopens at
      its last committed transaction, so committed branches and snapshots
