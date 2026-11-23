@@ -285,7 +285,8 @@ in Notification Center.
 
 ### PKG-AREQ8: A fleet Mac's deploy installs the full end-user app, activates every part of it, and checks it `[status:approved]`
 
-Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades). ☐ Not
+Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades); items 5
+to 12 added 2026-11-23 by Zahary Karadjov (relayed by voice-mgr). ☐ Not
 implemented; planned as BPP-M4 in
 [the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
 
@@ -336,6 +337,114 @@ and requires:
    `spctl` accept it, the FSKit extension is listed and enabled, and the
    privileged daemon and the Background Process login item are running. A
    failed check is reported loudly, not passed over.
+
+Additions approved by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr,
+`bpp-answers-2026-11-23.md`): A1 to A5 and A7 as proposed, and A6 and A8 as
+he changed them. They settle what the four points above left open.
+
+5. **The product owns activation and the check (A1).** Agent Harbor, not
+   the dotfiles, implements the activation steps of item 2 and the check of
+   item 4, and the bundle ships them: as commands of the bundled `ah`
+   (proposed names `ah system activate-macos-app` and
+   `ah system check-macos-install`, fixed with the implementation) or as one
+   script under `Contents/Resources/cli/`. The dotfiles'
+   `installAgentHarborApp`, and later the nix-darwin module, call them and
+   do not restate them, so the end user's first launch and the fleet deploy
+   share one implementation.
+6. **What "loud" means (A2).** A failed check exits non-zero and prints the
+   failing component on one line that starts with
+   `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
+   the activation first, so one broken app does not block the rest of the
+   user's environment, and then exits non-zero. The failure is written to
+   `~/.local/state/agent-harbor/deploy-check.json`, where fleet monitoring
+   can read it.
+7. **A missing consent is reported, not failed (A3).** A step that waits for
+   a one-time consent in System Settings (the FSKit extension under Login
+   Items & Extensions, the administrator prompt for the privileged daemon)
+   is reported as `pending consent`, with where to grant it. It is not a
+   failure, so an unattended deploy does not fail every time, and it stays
+   in the output until the consent is granted.
+8. **The emergency lane's keys (A4).** The Apple Development certificate
+   and the development provisioning profiles are age files in
+   `agent-harbor/infra`, in a rotation group of their own beside
+   `apple-release-signing`. They are decrypted only into a temporary
+   directory, for `rcodesign sign --pem-source`, and are never imported into
+   a Keychain. ☐ Open: whether the lane is a manual `workflow_dispatch` CI
+   job that skips notarization (the keys then reach it as Actions secrets
+   rendered from those age files) or a command a person runs on a Mac (then
+   PKG-AREQ7 item 2, "no developer machine holds them", needs an exception
+   for development keys). The approval did not choose between them.
+9. **The bundled AI agents are components (A5).** "Every component the DMG
+   ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
+   `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp`. The
+   fleet bundle stages them as `just build-ai-agents-darwin` does for the
+   DMG. The ad-hoc Nix app keeps leaving them out for Nix hosts, which
+   install them from `ah-agents`
+   ([§ Nix-Built macOS App](#nix-built-macos-app)); the fleet installs the
+   signed bundle, not that app.
+10. **The fleet build is stored on high-mem-server's S3 store (A6, as
+    changed).** Operator, 2026-11-23, verbatim: "I think we have an S3-like
+    service on HMS. It can store the fleet builds." The CI-signed bundle and
+    a `SHA256SUMS` file go to the S3 artifact store on high-mem-server:
+    Garage, served at `https://s3.metacraft-labs.com/`, defined in
+    `metacraft-labs/infra` `services/s3-artifact-store/` through the
+    `mcl-s3-artifact-store` module of `metacraft-labs/nixos-modules`.
+    - The endpoint answers only from the NetBird overlay and the fleet LAN,
+      and every request needs a SigV4 key; anonymous reads are refused. The
+      signing workflow's runner and the fleet Macs reach it over NetBird.
+    - Its only bucket, `ci-artifacts`, expires objects after one day, so the
+      fleet builds need a bucket of their own with no expiry, added to that
+      module's `buckets` list in `metacraft-labs/infra`.
+    - Keys are minted on the host with
+      `mcl-garage-issue-key <name> <read|write|owner> <bucket>`, each scoped
+      to one bucket: a write key for the signing workflow, a read key for
+      fleet Macs.
+    - Both keys reach their consumers only through age/agenix: the
+      workflow's key as an age file in `agent-harbor/infra`'s GitHub
+      governance root (`bootstrap/github/agent-harbor-governance-prod/`),
+      rendered into this repository's Actions secrets, as
+      `ATTIC_PULL_TOKEN.age`, also minted on high-mem-server, is today; the
+      read key as an agenix secret on each fleet Mac. The store's own
+      `configure-github-repo.sh` sets a key directly in GitHub and is not
+      used for these.
+    - The dotfiles fetch the bundle with `fetchurl`, pinned to the SHA-256
+      recorded with the pin, so a mismatch fails the fetch. ☐ To specify
+      with the deploy path: how the fetch presents the read key without
+      writing it into the Nix store or a derivation.
+
+    ☐ Pending the operator's decision: PKG-AREQ9 item 7 publishes the same
+    files to R2, under `fleet/macos/<revision>/` in `downloads-agent-harbor`.
+    The two locations conflict. Which store holds the fleet build (the HMS
+    store only, R2 only, or both) is not decided, and neither is implemented
+    until it is.
+
+11. **The hand-held Developer ID copy is removed (A7).** m3's hand-made
+    build of 2026-08-27 was signed with the Developer ID, so that identity
+    was in some Mac's Keychain. Once the production signing set is under
+    age, that copy is found and removed, as PKG-AREQ7 item 2 requires. Where
+    it is was not known on 2026-11-23.
+12. **Profile expiry warns loudly from 30 days out, and fails only once
+    expired (A8, as changed).** Operator, 2026-11-23, verbatim: "Can we
+    create a very loud warning instead of failing the job somehow when the
+    profile is about to expire?" From 30 days before a provisioning profile
+    used for a fleet build expires (its `ExpirationDate`), three places warn,
+    and none of them fails for that reason:
+    - the signing workflow writes a `::warning::` annotation for each such
+      profile and a section at the top of its job summary, naming the
+      profile, its expiry date and the days left;
+    - the post-deploy check prints a line that starts with
+      `agent-harbor: DEPLOY CHECK WARNING:` with the same facts and records
+      it in `deploy-check.json`;
+    - fleet monitoring alerts: the check writes the expiry as a metric to
+      the node-exporter textfile directory of the fleet Mac
+      (`/private/var/lib/prometheus-node-exporter/textfile`, where
+      `metacraft-labs/infra`'s Darwin collectors write theirs), and an alert
+      rule in `metacraft-labs/infra` `services/monitoring/rules/`, with its
+      rule test under `services/monitoring/rule-tests/`, warns from 30 days
+      before the expiry.
+
+    Once a profile has expired, the workflow refuses to sign with it and the
+    check fails under item 6.
 
 _Why:_ the operator requires each new deployment to be fully functional. The
 app the fleet's `home-switch` installed on 2026-11-21 is the ad-hoc-signed
