@@ -976,8 +976,11 @@ image. It is an operator or release-environment step:
 other mode.
 
 _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, items Q2 and Q4; technical decision
-fm-mgr, item Q3; the drafted wording awaits the operator's review; **specified, not yet
-implemented**, because `.github/workflows/cloud-launcher-release.yml` does not yet contain the job):_
+fm-mgr, item Q3; the drafted wording awaits the operator's review; **implemented in
+`.github/workflows/cloud-launcher-release.yml` (job `oss-hub-images`) on 2026-11-23; the arm64 leg is
+gated off by the repository variable `OSS_HUB_IMAGE_ARM64` until the `eph-linux-arm64` facts below are
+verified; "attached to the release" is implemented as workflow artifacts of the tag run (question H,
+reading (a)); nothing has run on CI**):_
 the sentence "The workflow assembles artifacts and prints the plans; it does not build or publish an
 image, attach release assets, or hold credentials" is replaced. **The release workflow builds the
 images; publishing them to the providers is the external step.** The workflow gains one job, run on
