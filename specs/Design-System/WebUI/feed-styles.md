@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything -->
+<!-- cspell:words AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -27,6 +27,253 @@ an avatar-like icon floating in the upper right corner of the event for
 example. Color coding can be used to distinguish between user messages and
 agent messages, etc (including different colors for messages sent by other
 operators)."
+
+## R4. Round 4: the chat style, the operator's corrections (2026-11-22)
+
+### R4.1 The operator's words (verbatim)
+
+"OK, the "Chat" family is emerging as the winner so far, but I'd like to
+make few corrections to it: 1) The collapsing behavior goes a bit too far
+right now. The information that's currently displayed in DETAILS and RAW
+EVENTS should really be accessible only through the RAW LLM interface. The
+first level of collapsing that contains real task-specific content is
+good. 2) The user messages baloons seem to have maximum width which is not
+OK. The invariant in the design that should exist is that the avatar icons
+for users and agents should be horizontally aligned (positioned near the
+right edge of the central column). 3) I think we can put a bit more
+emphasis on the agent prose by slightly dimming the contrast of Read,
+Edit, etc events. The expanded content doesn't have to be dimmed, because
+the user has clearly indicatd interest in reading it. 4) The demonstrated
+scenarios don't include example of coalescing across event types (read 3
+files, execued 5 tools). I'd like to see that. 5) pipeline commands should
+be first displayed in the way that the current feed displays them (as a
+single line mimicing how a shell command might look, with syntax
+highlighting, color coding of successful/failed/not-executed and still
+running commands, with the byte counters displayed after the pipes, etc -
+it's all in the spec, right?). I expand the details about a particular
+command by clicking on it. Clicking the byte counter expands the bytes
+that have flown through the pipe. if they are text only, they expand as
+text. If they are binary, they expand as a hex dump plus text column. 5)
+Care should be taken to ensure that expanding an event doesn't move its
+text around - right now it moves because line numbers are displayed when
+expanded and they are not displayed when not expanded. I suggest
+displaying them in both modes. 6) Let's assign labels to the GUI styles -
+Executive, Compact (cross-event coalescing), Detailed, Full. The GUI
+button will be drawn like [GUI [E]] where the E is a nested slightly
+tinted box which when clicked shows the popup menu for selecting the GUI
+style. […]"
+
+The rest of point 6 (the Executive style's HTML turn summary written by
+the manager) is specified separately; here only its place in the feed is
+shown (FST-B-19). Consequences: the chat style (§3) is the direction; the
+document style (§4) and the compact log (§2) stay as they are, for
+reference. The requirements below bind the chat style and supersede, for
+it, FST-24's steps 3–4 (details, raw), FST-25's "reachable from the entry"
+for the facts listed there (they are reachable through RAW LLM instead),
+FST-B-9's details/raw nesting, FST-B-10's "no line numbers at Default",
+FEED-24's "gutter only when expanded" and the TUI PRD's "clicking the byte
+indicator opens the Output Inspection Modal". Each is testable as its
+_Check:_ line says.
+
+### R4.2 One expansion level (operator point 1)
+
+- **FST-B-11 An entry expands once, to its task content.** The disclosure
+  of a chat entry toggles between rest and open; open shows the content
+  of the task: a read's file text, an edit's diff, a command's output (a
+  pipeline per FST-B-20..22), a group's members (each of which expands
+  once in turn), a thought's full text, a sub-agent's report, a question
+  with its answer. There is no details (facts list) level and no raw event
+  level: `data-fd-level` takes only `0` and `1`, and no `fd-details` or
+  `fd-raw` element is rendered by the chat style.
+  _Check:_ in each recording, clicking every disclosure twice returns
+  the entry to rest; the DOM of the chat stories contains no
+  `[data-testid=fd-details]` or `[data-testid=fd-raw]` at any state.
+- **FST-B-12 Open in RAW LLM.** Every entry that comes from an LLM exchange
+  (agent prose, thoughts, tool calls, commands, edits, groups through
+  their members) offers a quiet "Open in RAW LLM" action: a link-styled
+  icon button among the hover/focus actions (FEED-46, ≥ 24 × 24 px, its
+  name in the tooltip) and an item of the row's context menu (right click
+  or the `⋯` button, FEED-47). It switches the page's view to RAW LLM and
+  selects the exchange that produced the entry (the view switch and
+  `onOpenExchange` of `ExchangeDetail`; the prototype may stub the jump
+  with a toast or a logged call naming the exchange id). Facts that were
+  only in details or raw (tool input JSON, source events, model id,
+  tokens) are read there.
+  _Check:_ hover or focus any work row: the action is present, has an
+  accessible name containing "RAW LLM", and activating it calls the stub
+  with the entry's exchange id; the context menu lists it.
+
+### R4.3 Avatars in one right-hand column (operator point 2)
+
+- **FST-B-13 One avatar column.** Every avatar (model marks, person
+  marks, "You") sits in one column of fixed width at the right edge of
+  the central column's content box (inside its scroll padding, left of
+  the scrollbar), at the same x for every entry of every author, top-
+  aligned with the entry's first text line. Times (FST-21/22) sit in a
+  fixed slot immediately left of that column, never in it.
+  _Check:_ in the multi-author story at 1280, 1600 and 1920 the
+  `getBoundingClientRect().right` (and `.left`) of every visible avatar is
+  equal (± 0.5 px) and is ≤ 24 px from the feed column's inner right edge.
+- **FST-B-14 Bubbles have no artificial max width.** A human bubble (self
+  or another operator) is as wide as its text needs, up to the whole text
+  column (from the feed's left text edge to the time slot); it has no
+  percentage or `ch`/`em` cap of its own. A bubble ends at the time slot,
+  so its right edge lines up with the avatar column. Agent prose uses the
+  same text column. The ≤ 75-character measure of FEED-63 is relaxed for
+  the chat style: prose may use the text column at every width; the
+  longest line at 1920 is measured and reported (§5).
+  _Check:_ a long `self` message at 1920 wraps at the same right edge as
+  agent prose (± 1 px); no `max-width` below 100 % on the bubble.
+- **FST-B-15 Authors stay distinct without alignment.** With every
+  avatar on the right, `self`, other operators and the agent are told
+  apart by colour **plus** shape or label: `self` a bubble with its tint
+  and the "You" mark; another operator a bubble with their tint, initials
+  mark and name on the first line; the agent no bubble and its model
+  mark (FST-1..10 otherwise unchanged).
+  _Check:_ in the achromatopsia capture of the multi-author story each
+  of the three is identified from shape and label alone.
+
+### R4.4 Quieter work rows (operator point 3)
+
+- **FST-B-16 Work rows are dimmed at rest.** The header lines of collapsed
+  work entries (read, edit, run/command, search, tool, groups, thoughts,
+  hidden markers) use a lower-contrast foreground than agent prose: text
+  at least 4.5:1 and visibly below the prose (`--text-primary`): at most
+  about 60 % of the prose's contrast ratio (e.g. prose 15:1, work text
+  6–9:1), glyphs and icons ≥ 3:1, in both themes, measured against the
+  page background. Status colour cues
+  (failed, running) keep full strength. Hover or keyboard focus on a row
+  restores full contrast.
+  _Check:_ computed colours of a Read row's verb, subject and icon against
+  the background in both themes meet the ranges; the prose is visibly the
+  brightest text in a `rest` capture.
+- **FST-B-17 Expanded content is not dimmed.** An open entry's content
+  (file text, diff, output, pipeline stages, pipe bytes, group members'
+  own content once opened) and the open entry's header line render at
+  full contrast.
+  _Check:_ an open Read shows its header and file text at the prose
+  colour (`--text-primary`) and the code colours.
+
+### R4.5 Coalescing across event types; the executive summary's place (operator points 4 and 6)
+
+- **FST-B-18 Cross-type groups (the Compact GUI style).** In the Compact
+  style, consecutive work entries of different kinds between two prose
+  entries coalesce into one row whose title counts each kind, in order of
+  first appearance: "Read 3 files, ran 5 commands, edited 2 files" (plural
+  rules, "1 file"; searches "searched 2 patterns", other tools "used 2
+  tools"), the failures said in text in error colour (`1 failed`), the
+  total duration when ≥ 1 s, a combined state glyph and one disclosure.
+  Opened, its members appear in order, each in its own one-line form and
+  each expandable once (FST-B-11). The multi-author synthetic session
+  carries at least one such run with ≥ 3 kinds, one failing member and a
+  pipeline member.
+  _Check:_ the `group` capture shows the row at rest and open; the row's
+  text counts match its members.
+- **FST-B-19 The Executive turn summary's place.** In the Executive style
+  each finished agent turn ends with one summary message (an HTML block
+  written by the manager, specified elsewhere); its prototype placeholder
+  is the turn's last message: responsive HTML content (a heading, a short
+  paragraph, a list or small table, an inline link) in the agent's prose
+  styles with the agent's model mark, followed at its bottom by one quiet
+  row "Show everything in this turn (N events)" that expands, in place, to
+  the turn's entries in the Compact form. Everything else of the turn is
+  hidden in Executive until expanded.
+  _Check:_ the `executive` capture shows the placeholder at rest and with
+  the turn expanded; N equals the number of the turn's entries.
+
+### R4.6 Pipelines as production shows them (operator point 5)
+
+- **FST-B-20 The pipeline line at rest.** A command that is a pipeline or
+  chain (`|`, `&&`, `||`, `;`) is, at rest, one shell-like line in the
+  code font, as production's `PipelineCommandDisplay` and the TUI PRD's
+  unified command display (Agent-Activity-TUI-PRD "Tool Execution"): the
+  `$` prompt; syntax-highlighted arguments, flags, strings and operators;
+  each stage's command name coloured by its status — succeeded
+  (`--status-success`), failed (`--status-error`), not executed (muted,
+  `--text-muted`-class at ≥ 3:1), running (`--status-active`/accent with a
+  pulse that stops under reduced motion); after each `|` the bytes that
+  flowed through that pipe as an inline counter `|1.2K|` (≥ 11 px, a
+  token colour, the exact bytes, lines and estimated tokens in its
+  tooltip); a non-zero overall exit, a failed middle stage and a running
+  command also said in text on the line (`exit 1`, `stage 2 failed`,
+  `running`) so colour is never the only cue (FEED-1, FEED-23). The line
+  wraps at operators, never mid-word, and stays within the column.
+  _Check:_ the `pipeline` capture of the multi-author session shows the
+  four statuses and the counters; each stage name's computed colour is the
+  status token.
+- **FST-B-21 Clicking a stage opens its details.** Each stage's command is
+  a button (≥ 24 px target via padding, focusable, `aria-expanded`); it
+  opens, under the line, that stage's details: its own output (stdout and
+  stderr, stderr marked by a gutter mark, with line numbers per
+  FST-B-24), its exit code (or "not executed", "running"), its duration
+  and its bytes in/out. One stage open at a time per entry; clicking it
+  again closes it.
+  _Check:_ the `stage` capture shows a failed middle stage opened with its
+  exit code, duration and output.
+- **FST-B-22 Clicking a byte counter opens the pipe's bytes.** The counter
+  is a button; it opens, under the line, the bytes that flowed through
+  that pipe: as text (with line numbers) when they decode as UTF-8 with no
+  control characters other than tab, newline, carriage return and ANSI
+  colour sequences; otherwise as a hex dump — offset (8 hex digits), 16
+  bytes per line in two groups of 8, and an ASCII column with `.` for
+  non-printable bytes — in the code font. Long contents show their first
+  4 KiB (256 hex lines) and "… N more bytes" with Open full output.
+  _Check:_ the `binary` capture shows a hex dump with offsets and the
+  ASCII column; a text pipe shows text.
+- **FST-B-23 Fixture coverage.** The multi-author synthetic session carries
+  pipelines with real per-stage results covering: a binary pipe (e.g.
+  `gzip -c … | base64` or `xxd`-style data), a failed stage, a not-executed
+  stage (a chain after a failure), a running stage, and a text pipe with
+  several hundred bytes. The recordings keep FST-28's parsed fallback.
+  _Check:_ the In Page multi-author story shows each case.
+
+### R4.7 Expanding never moves text (operator's second point 5)
+
+- **FST-B-24 Stable text on expansion.** Expanding or collapsing an entry
+  moves none of its visible text and nothing above it: output, file text
+  and diffs show their line-number gutter at rest and open, with the
+  gutter width reserved for the largest line number of the full content,
+  so every visible line keeps its x and y; content only grows downward.
+  The header line keeps its x and y. The disclosure glyph changes in
+  place.
+  _Check:_ a capture script records the bounding box of a reference text
+  node (the header's subject and the first output line) before and after
+  expanding a Read, a command and a group; the boxes are equal (± 0.5 px);
+  a before/after overlay image (difference blend) shows no movement above
+  the newly revealed lines.
+
+### R4.8 The GUI style control (operator point 6)
+
+- **FST-B-25 `[GUI [E]]`.** In the view switch at the bottom of the
+  central column, the GUI choice is drawn as the word "GUI" with a nested,
+  slightly tinted box (a 4–8 % tint of the switch's accent, 1 px edge ≥
+  3:1 against the choice's fill, radius one step smaller than the
+  choice's) holding the current GUI style's initial: **E** Executive,
+  **C** Compact (cross-event coalescing), **D** Detailed, **F** Full.
+  Clicking "GUI" switches views as today; clicking the nested box opens
+  the style popup (production's verbosity popup, commit 47718ca7e3, on
+  the shared popup surface): the four styles as radio items with their
+  initial, label and a one-line description, the separator and Save as
+  default, `Alt+V`. The nested box is a separate button (≥ 24 × 24 px
+  target, accessible name "GUI style: Executive", `aria-haspopup=menu`).
+  In the prototype the four styles map onto the chat rendering as:
+  Executive → the turn summaries of FST-B-19; Compact → Default verbosity
+  with cross-type groups (FST-B-18); Detailed → one row per call; Full →
+  Detailed plus technical rows inline. Production labels change with the
+  Executive spec, not in this round.
+  _Check:_ the `gui-popup` capture shows `[GUI [E]]` and the popup; the
+  initial follows the chosen style and the feed changes accordingly.
+
+### R4.9 Captures and review (round 4)
+
+- **FST-B-26** Captures in `~/.cache/ah/design-captures/feed-styles-r4/`:
+  chat and current, In Page, 1280/1600/1920, dark and light, states
+  `rest`, `group` (a cross-type group open), `pipeline` (at rest),
+  `stage` (a stage open), `binary` (a binary pipe open), `shift` (a
+  before/after overlay per FST-B-24), `gui-popup` and `executive`; one
+  composite. Reviewers rate the whole page with the chat style against
+  this document and [activity-feed.md](activity-feed.md), visual appeal
+  explicitly; target ≥ 8, at most three iterations.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
@@ -407,6 +654,8 @@ in bubbles, the agent answers in open blocks, its work folded into a quiet
 - **FST-B-9 Expansion (round 3).** Work-strip lines step through the
   FST-24 ladder in place; an open line becomes a contained surface inside
   the strip (raised surface, 8 px radius), details and raw nest inside it.
+- **Round 4:** FST-B-11..26 (§R4) bind the chat style and supersede the
+  parts of FST-B-1, FST-B-9 and FST-B-10 they contradict.
 - **FST-B-10 Round-2 findings fixed (§6).** An edit of an existing file is
   never labelled `new` (only a file the session created); the operator hues
   are re-tuned away from the warning hue (FST-30); output at Default has no
