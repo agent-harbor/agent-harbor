@@ -1874,7 +1874,7 @@
 ** BPP-M2p: One agent-harbor package combines the CLI core and the Electron app on every platform
    :PROPERTIES:
    :status: in_progress
-   :landed: agent-harbor agents: 98d4b98b8e0 (spec); 53377797086 (packages); 22c9ef373ad (installer); 31e45450b6e (Homebrew)
+   :landed: agent-harbor agents: 98d4b98b8e0 (spec); 53377797086 (packages); 22c9ef373ad (installer); 31e45450b6e (Homebrew); 42a78d93591 (name guard); f4a403b132b (AppImage only); 0749064095a (RETIRED); ff3591e68b2 (desktop integration); 8ccf510c582 (Electron libraries, locales, reflink); c8e52f68ce3 (docs)
    :depends_on: BPP-M2m, BPP-M2n, BPP-M2o, IS-M9
    :complexity: large
    :requires: linux, macos, docker
@@ -1925,24 +1925,28 @@
 *** Deliverables
     - [ ] Tests first: every Verification entry below is written and fails on
           origin/agents before the packaging change it covers.
-    - [ ] Package-name guard: scripts/check-repo-package-names.py (library + CLI),
+    - [X] Package-name guard: scripts/check-repo-package-names.py (library + CLI),
           just check-repo-package-names, run in build-and-upload-repos after
           check-repo-package-versions.sh and before the first build-*-repo step,
           on build and republish input. It refuses a name no
           packaging/nfpm/*.yaml declares, so agent-harbor-cli is refused.
-    - [ ] release.yml: build-and-upload-repos downloads no electron-linux-*
+          Done (42a78d93591).
+    - [X] release.yml: build-and-upload-repos downloads no electron-linux-*
           package and does not need the Electron jobs for packages; the
           republish patterns match no electron-builder name; publish carries no
           electron-builder .deb/.rpm; nothing builds, checks, uploads or installs
           agent-harbor-cli; the repository installs take agent-harbor from all
           four repositories.
-    - [ ] electron-builder.yml linux.target AppImage only (x64, arm64); deb:/rpm:
+          Done (f4a403b132b). The job still needs the Electron jobs, as
+          publish does, so the repositories never move to a release whose
+          publish cannot run; it downloads nothing from them.
+    - [X] electron-builder.yml linux.target AppImage only (x64, arm64); deb:/rpm:
           blocks removed; collect-electron-artifacts.sh collects one AppImage;
-          verify-electron-linux requires the AppImage only.
+          verify-electron-linux requires the AppImage only. Done (f4a403b132b).
     - [X] packaging/nfpm/agent-harbor-cli.yaml deleted; build-lightweight-packages.sh,
           the repository scripts, check_nfpm_packages.py and the size metrics
           stop naming it.
-    - [ ] packaging/nfpm/agent-harbor.yaml:
+    - [X] packaging/nfpm/agent-harbor.yaml:
           - depends on agent-harbor-fs and agent-harbor-ai-tools of its own
             version, and drops the five AgentHarborFS files;
           - the Electron runtime libraries as hard dependencies (deb names with
@@ -1953,18 +1957,25 @@
             agent-harbor-gui; the plain agent-harbor-cli conflict kept; the
             conflict and takeover of agent-harbor-fs removed;
           - icons and /usr/bin/agent-harbor-gui.
-          Done (53377797086) except the icons and /usr/bin/agent-harbor-gui,
-          which go with the desktop-integration scripts below.
+          Done (53377797086); the icons and /usr/bin/agent-harbor-gui
+          (ff3591e68b2).
     - [X] packaging/nfpm/agent-harbor-fs.yaml: deb Replaces and Breaks
           agent-harbor (<< version), apk replaces agent-harbor, so it takes its
           files back from a pre-BPP-M2p agent-harbor.
-    - [ ] packaging/nfpm/scripts/{postinstall,preremove}.sh:
+    - [X] packaging/nfpm/scripts/{postinstall,preremove}.sh:
           - chrome-sandbox mode;
           - update-desktop-database and update-mime-database;
           - AppArmor profile install and removal on Ubuntu 24.04+;
           - removal of electron-builder's stale /etc/apparmor.d profile;
           - RPM %posttrans restore of /usr/bin/agent-harbor-gui;
           - %posttrans notice when the snapshot socket is not enabled.
+          Done (ff3591e68b2): the RPM %posttrans is
+          packaging/nfpm/scripts/posttrans-rpm.sh; the profile is installed
+          wherever AppArmor is enabled and its parser accepts abi/4.0 (Ubuntu
+          24.04+), as electron-builder's script did. The desktop and MIME
+          databases are refreshed on install; after the final removal the
+          distributions' file triggers refresh them (preremove runs before the
+          files are gone).
     - [X] scripts/check_nfpm_packages.py: no two packages own a path; agent-harbor
           carries the Electron launcher; only the three packages are present.
     - [ ] Tests that used agent-harbor-cli as the light N/N+1 package
@@ -1992,8 +2003,8 @@
           update-homebrew-formula.sh, verify-homebrew-formula.sh and their
           recipes removed; the channel probe reports a formula in the tap as
           RETIRED; agent-harbor/homebrew-tap deletes Formula/agent-harbor.rb.
-          In-repo part done; the probe's RETIRED status and the tap change
-          are open.
+          In-repo part and the probe's RETIRED status done (0749064095a); the
+          tap change is open (decision H1, asked 2026-11-23).
     - [ ] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
@@ -2003,6 +2014,12 @@
           - the activation copy uses cp --reflink=auto, falling back to a copy;
           - electron-builder's electronLanguages prunes the locales to the
             shipped UI languages.
+          The reflink copy and electronLanguages (en-US only) are done
+          (8ccf510c582). The symlinked CLI copies and the stripped ah are
+          open: the Electron tree's content digest that build-linux checks
+          against the electron-linux-x64-app manifest (BPP-M2m) counts those
+          files, so the symlinks need verify-unified to resolve them against
+          the payload first.
     - [ ] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
           Installing-And-Upgrading.md, Ask-Expert-Command.md,
           Release-Checklist.md, install/README.md); the collect-size and
@@ -2039,7 +2056,7 @@
         an empty directory exits 1.
       allowed_mocks: the decoy is built with nFPM. The guard reads only the header,
         and the real file is 178 MB in an internal release.
-      status: pending
+      status: passing (2026-11-23; failed first: the script did not exist; 9 of 9 pass)
     - test_name: release workflow contracts (extended)
       file: tests/release-linux-repo-packages-test, tests/electron_linux_release_channels.py,
         tests/collect_electron_artifacts_test.py
@@ -2049,7 +2066,7 @@
         electron-builder name. No step names agent-harbor-cli. linux.target is
         AppImage only, and the collector copies one AppImage.
       fails_first: today's release.yml downloads the Electron Linux packages.
-      status: pending
+      status: passing (2026-11-23; failed first: the guard's position, the electron-linux-x64 download, and 8 of 8 collector cases; tests/linux_background_package_test.py's planned targets follow)
     - test_name: just test-nfpm-package-relations (rewritten)
       file: tests/nfpm_package_relations_test.py
       description: Builds every config in every format and reads back the
@@ -2073,7 +2090,7 @@
         agent-harbor-cli config exists.
       negative_control: a copy of agent-harbor-fs.yaml without the deb Replaces
         fails the container upgrade.
-      status: passing (2026-11-23; failed first with 49 failures; static 8 of 8; containers 1 test, 7 upgrades, OK; negative control: without the deb Replaces/Breaks both deb starts fail. The NEEDED check reads the v0.6.17 list as a constant; reading the real Electron executable at release is open)
+      status: passing (2026-11-23; failed first with 49 failures; static 8 of 8; containers 1 test, 7 upgrades, OK; negative control: without the deb Replaces/Breaks both deb starts fail. The release reads the real Electron executable's NEEDED list: check_nfpm_packages.py --electron-libraries, 8ccf510c582; ElectronLibrariesCheckTest failed first and passes, and the check found every library declared in a package carrying v0.6.17's real executable)
     - test_name: headless CLI without the desktop stack (container)
       file: tests/native-linux-package-headless/
       description: In debian:12 and fedora, installs agent-harbor with recommends
@@ -2093,7 +2110,17 @@
         Ubuntu 24.04 Incus VM with apparmor_restrict_unprivileged_userns=1, the
         same, plus ah browser reaching the automation host.
       fails_first: no icon file in the nFPM agent-harbor (v0.6.17 file list).
-      status: pending
+      status: passing (locally, 2026-11-23); tests/nfpm_desktop_integration_test.py
+        failed first (6 failures, 1 error) and passes with its container cases
+        (debian:12 under both seccomp settings, rockylinux:9 upgrading from an
+        electron-builder-style package, negative control without %posttrans);
+        verify-electron-linux.sh --deb/--rpm passed on packages carrying
+        v0.6.17's real linux-unpacked tree (Ubuntu 24.04, Fedora 40): the app
+        ran from the activated payload with the namespace sandbox, and Ubuntu's
+        apparmor_parser accepted the profile. The containers run with
+        seccomp=unconfined: under Docker's default profile neither Chromium
+        sandbox can start. The Incus VM case with
+        apparmor_restrict_unprivileged_userns=1 and the release run are open
     - test_name: installer --variant retirement
       file: tests/install-script-rerun-test, tests/install-script-native-routes-test
       description:
@@ -2113,14 +2140,16 @@
         the cask and no Formula/; no recipe or release step names the formula;
         the channel probe reports a recorded tap with a formula as RETIRED.
       fails_first: the formula and its staging exist.
-      status: passing for the repository checks (2026-11-23; 3 of 3 failed first); the probe case is open
+      status: passing (2026-11-23; repository checks 3 of 3 failed first; the probe's RETIRED cases in tests/check-public-channels-test, 256 of 938 checks failed on the old library, 938 pass, the gate test 37)
     - test_name: size follow-ups
       description: check_nfpm_packages.py refuses an agent-harbor whose Electron
         resources/cli/ah is a regular file rather than a link to the payload's
         bin/ah, and an unstripped ah; the activation test asserts a reflink-capable
         copy still yields an independent versions/<v>/; the Electron tree has
         only the configured locales.
-      status: pending
+      status: pending (2026-11-23): tests/nfpm_activation_copy_test.py
+        (the reflink case failed first) and ElectronLocalesCheckTest pass;
+        the symlink and stripped-ah checks are open with their deliverable
     - test_name: release.yml dry run on agents (BPP-M2p)
       description: no electron-builder .deb/.rpm and no agent-harbor-cli in any
         artifact; the name guard passes; check_nfpm_packages passes on the twelve
