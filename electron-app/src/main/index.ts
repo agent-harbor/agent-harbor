@@ -356,6 +356,22 @@ const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
 const WINDOW_HEIGHT = 800;
 
+/**
+ * Where macOS draws the window controls (the traffic lights) over the WebUI
+ * under the `hiddenInset` title bar: the cluster's top-left corner, in px from
+ * the window's top-left. y = 25 centres the 14 px button frames (12 px lights)
+ * on y = 32, the centre of the WebUI top bar's control row (a 10 px edge strip
+ * and a 44 px row); x = 16 puts the lights' centres at 23, 43 and 63, so the
+ * cluster ends at x ~= 70. The WebUI's CSS twin of these numbers is
+ * `--window-controls-inset-start` (80 px) and `--window-controls-center-y`
+ * (32 px) in webui/app/src/app.css (specs/Agent-Harbor-GUI.md § Window
+ * Management); change them together.
+ */
+const TRAFFIC_LIGHT_POSITION = { x: 16, y: 25 } as const;
+
+/** The channel telling the WebUI the window entered or left full screen. */
+const WINDOW_FULL_SCREEN_CHANNEL = 'window:full-screen';
+
 /** Log tags for the `level` of a WebContents `console-message` event. */
 const CONSOLE_MESSAGE_TAGS: Readonly<Record<string, string>> = {
   debug: '[verbose]',
@@ -498,7 +514,13 @@ function createMainWindow(): void {
     x: windowState?.x,
     y: windowState?.y,
     title: APP_NAME,
+    // macOS: no title bar, the traffic lights over the WebUI's top-left corner;
+    // the WebUI reserves that corner and provides the drag area (its
+    // `data-window-controls="macos-inset"` safe area). No `titleBarOverlay`:
+    // the lights' position is fixed here, so the WebUI does not need the
+    // `titlebar-area-*` env() variables. Windows and Linux keep the native frame.
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    ...(process.platform === 'darwin' ? { trafficLightPosition: TRAFFIC_LIGHT_POSITION } : {}),
     // The WebUI's page colour, so no frame is ever painted in another
     // colour between the loading page and the WebUI (DAPP-AREQ2).
     backgroundColor: LOADING_PAGE_BACKGROUND,
@@ -679,6 +701,19 @@ function createMainWindow(): void {
       saveWindowState(mainWindow);
     }
   });
+
+  // In full screen macOS hides the traffic lights, so the WebUI drops its
+  // window-controls safe area (src/lib/window-controls.ts in the WebUI).
+  if (process.platform === 'darwin') {
+    const sendFullScreen = () => {
+      if (mainWindow) {
+        mainWindow.webContents.send(WINDOW_FULL_SCREEN_CHANNEL, mainWindow.isFullScreen());
+      }
+    };
+    mainWindow.on('enter-full-screen', sendFullScreen);
+    mainWindow.on('leave-full-screen', sendFullScreen);
+    mainWindow.webContents.on('did-finish-load', sendFullScreen);
+  }
 
   mainWindow.on('maximize', () => {
     if (mainWindow) {
