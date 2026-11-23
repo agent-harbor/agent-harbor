@@ -670,13 +670,13 @@
 
       # The scheduled cleanup of the shared cargo-target root (#692;
       # specs/Cargo-Target-Lifetime.md CTL-AREQ6..9): scripts/prune-cargo-target-root.sh
-      # and the two scripts and two libraries it runs, wrapped so that a
+      # and the two scripts and three libraries it runs, wrapped so that a
       # systemd user timer or a launchd agent can call `ah-cargo-target-prune`
       # with no checkout and no dev shell. The scripts need GNU coreutils,
       # findutils, grep, sed and awk (`stat -c`, `find -printf`, `mv -T`,
-      # `rm --one-file-system`, `date -d`) and util-linux's flock(1) on both
-      # systems. Holders are read from /proc on Linux; procps and lsof are
-      # there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
+      # `rm --one-file-system`, `date -d`, `timeout`) and util-linux's
+      # flock(1) on both systems. Holders are read from /proc on Linux; procps
+      # and lsof are there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
       # the lsof backend uses the system's lsof, ps and mount, which the
       # wrapper appends to PATH: they are the ones written against its
       # kernel (and the ones the backend's ps flags were chosen for).
@@ -688,6 +688,7 @@
         cp ${../scripts/prune-cargo-target-units.sh} $dir/prune-cargo-target-units.sh
         cp ${../scripts/lib/cargo-target-holders.sh} $dir/lib/cargo-target-holders.sh
         cp ${../scripts/lib/cargo-target-root.sh} $dir/lib/cargo-target-root.sh
+        cp ${../scripts/lib/cargo-target-run-bound.sh} $dir/lib/cargo-target-run-bound.sh
         chmod +x $dir/*.sh
       '';
       cargo-target-prune = pkgs.writeShellApplication {
