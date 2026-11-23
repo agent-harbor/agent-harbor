@@ -1,0 +1,56 @@
+#+TITLE: No AWS session guest has an agent CLI, and no spec says how one gets there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =agents= at =889a930db8a=, by reading the session image and plain-base provisioning while preparing NSP11 (milestones/2026-11-13-Named-Starting-Points.milestones.org)
+  :area: infra/packer/aws-session-base.pkr.hcl, infra/packer/scripts/install-ah.sh, packaging/sc27-base-images/ubuntu/, crates/ah-named-starting-points/src/session_guest.rs, crates/ah-agents/src/binary_resolver.rs
+  :END:
+
+* Observed
+
+  - The AWS session base image (=infra/packer/aws-session-base.pkr.hcl=)
+    installs Agent Harbor (=install-ah.sh=, the =install.agent-harbor.com=
+    installer) and the session services
+    (=install-ah-session-services.sh=: enrollment accounts, the sudoers
+    bridge, =ah-server-enrollment-agent.service=,
+    =ah-bootstrap-from-carrier.service=). Nothing in the template, either
+    script or =packaging/sc27-base-images/ubuntu/= installs any agent CLI
+    (=opencode=, =claude=, =codex=, ...).
+  - A session on a plain base instance (CVA-AREQ3 option A,
+    =session_guest.rs=) runs the same two scripts, so it has no agent CLI
+    either.
+  - The guest finds an agent through =ah-agents='s =binary_resolver=: an
+    override variable, a user-local directory or =PATH=. Nothing installs
+    an agent on demand when =ExecuteAgent= names one.
+
+  So an =ExecuteAgent= for any agent on an AWS session guest finds no
+  binary. The local NSP10 tests do not show it: their stand-in VMs and test
+  agents provide the binary themselves.
+
+* Expected
+
+  NSP11 (=live_aws_smoke_launches_enrolls_and_terminates=, and "one real
+  session started from the AH CLI that runs an agent command") needs the
+  session's agent, which the operator chose as OpenCode with a
+  Chinese-provider =llmProvider= key, present on the guest.
+
+  No spec states how it gets there. =specs/Cloud-VM-Base-Images.md= and
+  =specs/Cloud-VM-Adapters.md= describe what the session image holds (=ah=
+  and the session services) and say nothing about agent CLIs. The options
+  are a product decision, so this is recorded rather than built:
+  - bake a fixed set of agents into the session image;
+  - install the session's agent during provisioning (both paths), pinned
+    through =reprobuild-llm-agent-packages=;
+  - deliver it in a named starting point's bundle (NSP12's territory).
+
+  The decision needs a spec amendment approved by a human, then an
+  implementation with a local test that runs a real agent binary on the
+  stand-in guest. That test should come before NSP11 spends money.
+
+* Reproduce
+
+  =git grep -n -iE "opencode|claude|codex" -- infra/packer packaging/sc27-base-images=
+  finds nothing. =crates/ah-agents/src/binary_resolver.rs= resolves an
+  agent only from an override, a user-local directory or =PATH=.
