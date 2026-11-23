@@ -485,6 +485,29 @@ impl<'a> TaskStore<'a> {
         Ok(scope)
     }
 
+    /// The catalog workspace (`ws_<ULID>`) task `id` runs for, as task
+    /// creation recorded it (`tasks.workspace_uid`, WA1): `None` when the task
+    /// is not the tenant's or names no workspace. The spend dispatch gate
+    /// reads it to find the workspace whose circuit breaker the task's work
+    /// is weighed against (`specs/Spend-Circuit-Breakers.md`
+    /// §"Workspace-Template Circuit Breaker").
+    pub async fn workspace_uid(&self, id: &TaskId) -> crate::Result<Option<String>> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "SELECT workspace_uid FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let uid = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .flatten()
+            .filter(|uid| !uid.is_empty());
+        tx.commit().await?;
+        Ok(uid)
+    }
+
     /// The department key of every team-owned task of the tenant: the slug of
     /// the task's owning team, keyed by task id.
     ///

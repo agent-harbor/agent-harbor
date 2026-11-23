@@ -87,6 +87,10 @@ pub(crate) struct DispatchTarget {
     pub(crate) department: Option<String>,
     /// The campaign (task); `None` for work of no task.
     pub(crate) campaign: Option<String>,
+    /// The catalog workspace (`ws_<ULID>`) the work runs for, whose
+    /// Workspace-Template circuit breaker it is weighed against
+    /// ([`crate::workspace_breaker`]); `None` for work of no workspace.
+    pub(crate) workspace_uid: Option<String>,
 }
 
 /// The target of work dispatched into `task_id`.
@@ -134,11 +138,59 @@ async fn target_of(
             })?)
         }
     };
+    let workspace_uid = task_workspace(state, tenant_ctx, task_id).await?;
     Ok(DispatchTarget {
         org_id: tenant_ctx.org_id().as_str().to_string(),
         team_id: team.map(|team| team.as_str().to_string()),
         department,
         campaign: Some(task_id.to_string()),
+        workspace_uid,
+    })
+}
+
+/// The future of a lookup a dispatch target needs, boxed (see
+/// [`task_workspace`]).
+type BoxedLookup<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<Option<String>>> + Send + 'a>>;
+
+/// The catalog workspace task `task_id` runs for (`tasks.workspace_uid`).
+///
+/// Built and boxed by this synchronous call, so the lookup's future lives on
+/// the heap rather than on the poll frame of the dispatch that awaits it: a
+/// debug build's dispatch already runs close to its 2 MiB thread stack
+/// (issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org).
+fn task_workspace<'a>(
+    state: &'a AppState,
+    tenant_ctx: &'a TenantContext,
+    task_id: &'a str,
+) -> BoxedLookup<'a> {
+    Box::pin(async move {
+        TaskStore::for_database(state.db.as_ref(), tenant_ctx)
+            .workspace_uid(&TaskId(task_id.to_string()))
+            .await
+            .map_err(|error| ServerError::Internal(format!("reading task workspace: {error}")))
+    })
+}
+
+/// The catalog workspace session `session_id` of `org_id` runs for, boxed as
+/// [`task_workspace`] is.
+fn session_workspace<'a>(
+    state: &'a AppState,
+    org_id: &'a str,
+    session_id: &'a str,
+) -> BoxedLookup<'a> {
+    Box::pin(async move {
+        Ok(
+            crate::config::session_config_scope(&state.db, org_id, session_id)
+                .await
+                .map_err(|error| {
+                    ServerError::Internal(format!(
+                        "reading session {session_id}'s workspace: {error}"
+                    ))
+                })?
+                .and_then(|scope| scope.workspace_uid)
+                .filter(|uid| !uid.is_empty()),
+        )
     })
 }
 
@@ -163,12 +215,18 @@ pub(crate) async fn session_target(
             let team = task_team(state, &tenant_ctx, &task_id).await?.flatten();
             target_of(state, &tenant_ctx, &task_id, team).await
         }
-        None => Ok(DispatchTarget {
-            org_id: tenant_ctx.org_id().as_str().to_string(),
-            team_id: None,
-            department: None,
-            campaign: None,
-        }),
+        None => {
+            // Work of no task still runs for the session's own workspace.
+            let org_id = tenant_ctx.org_id().as_str().to_string();
+            let workspace_uid = session_workspace(state, &org_id, &session.id).await?;
+            Ok(DispatchTarget {
+                org_id,
+                team_id: None,
+                department: None,
+                campaign: None,
+                workspace_uid,
+            })
+        }
     }
 }
 
@@ -943,7 +1001,11 @@ impl<'a> DispatchRequest<'a> {
 }
 
 /// Admit `request` into `target` against every hierarchical cap, counting the
-/// organization's in-flight reservations (`in_flight`).
+/// organization's in-flight reservations (`in_flight`), and against the
+/// circuit breaker of the workspace the work runs for, when it runs for one
+/// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
+/// The breaker is measured, and its transition recorded, first: a tripped
+/// breaker refuses whatever the hierarchy would say.
 ///
 /// `Err(BudgetExhausted)` when it does not fit. The caller holds the
 /// organization's [`spend_lock`] across this check and the creation of what
@@ -965,8 +1027,19 @@ pub(crate) async fn admit_dispatch(
         tokens: request.tokens,
     };
     let reserved = reservation_rows(target, in_flight);
-    let gate = gate_for(&caps, limits, state, target, request.role, &branch_id)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(workspace_uid) = &target.workspace_uid {
+        let breaker =
+            crate::workspace_breaker::measure_boxed(state, &target.org_id, workspace_uid, now_ms)
+                .await?;
+        breaker
+            .admit(
+                org_calendar_reservation(&reserved),
+                request.usd_microdollars,
+            )
+            .map_err(ServerError::BudgetExhausted)?;
+    }
+    let gate = gate_for(&caps, limits, state, target, request.role, &branch_id)?;
     let admission = gate
         .admit_dispatch(&reserved, &reservation, now_ms)
         .await
@@ -977,6 +1050,24 @@ pub(crate) async fn admit_dispatch(
             refusal_body(&refusal),
         ))),
     }
+}
+
+/// The USD the organization's in-flight reservations hold against its
+/// `daily` and `monthly` windows: the larger of the two (every reservation
+/// holds against all of the organization's calendar windows, so they agree).
+fn org_calendar_reservation(reserved: &[ScopeSpend]) -> u64 {
+    reserved
+        .iter()
+        .filter(|row| {
+            row.scope_kind == SpendScopeKind::Org
+                && matches!(
+                    row.window,
+                    SpendWindowKind::Daily | SpendWindowKind::Monthly
+                )
+        })
+        .map(|row| row.spent_microdollars)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The policy's cap of one ledger window as the layers resolve it now, with
@@ -1438,6 +1529,7 @@ mod tests {
             team_id: None,
             department: Some("platform".to_string()),
             campaign: Some("task-a".to_string()),
+            workspace_uid: None,
         };
         let rows = reservation_rows(
             &target,

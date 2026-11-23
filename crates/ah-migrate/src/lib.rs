@@ -804,6 +804,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_wait_state`: each session's projected wait state and the fold
 ///   it was projected from.
 ///
+/// The recorded state of each workspace's spend circuit breaker
+/// (Spend-Circuit-Breakers.md "Workspace-Template Circuit Breaker"; migration
+/// `20261123000100_workspace_breaker_states`), which the dispatch gate writes
+/// in the local daemon and on the open server only, like the ledger it reads:
+///
+/// * `workspace_breaker_states`: each workspace breaker window epoch's state.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -811,7 +818,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 39] = [
+const UNSERVED_TENANT_TABLES: [&str; 40] = [
     "agents",
     "runtimes",
     "operations",
@@ -851,6 +858,7 @@ const UNSERVED_TENANT_TABLES: [&str; 39] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "workspace_breaker_states",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
