@@ -245,11 +245,79 @@ const SUB_REPORT = `Found 4 call sites of send_request, none retries on its own:
 - src/batch.rs:12 (run_batch)
 - examples/status.rs:9 (main)`;
 
-const SUMMARY = `Done:
+/**
+ * The agent explains the change (the operator, 2026-11-23: "The agent
+ * messages in the scenarios should feature more markdown features to
+ * demonstrate our markdown rendering"): a heading, inline code and quoted
+ * symbols, bold and italic, a Rust block, a table with aligned columns.
+ */
+const EXPLAIN = `### What changed in \`src/client.rs\`
 
-- Added \`RetryBudget\` (attempts + backoff) to the client, configurable per tenant as Alice asked; \`cargo test\` passes (12 tests).
-- The sub-agent checked the 4 call sites of \`send_request\`: none retries on its own, so nothing else changes.
-- Documented the retry budget in the README and added the changelog entry under "Unreleased".`;
+The retry count was a bare integer; it is now a **\`RetryBudget\`** with an attempt cap _and_ an exponential backoff, so each tenant can tune both. \`Client::send_request\` asks the budget before every retry and gives up once \`RetryBudget::attempts\` is spent:
+
+\`\`\`rust
+#[derive(Clone, Debug)]
+pub struct RetryBudget {
+    pub attempts: u32,
+    pub backoff: Duration,
+}
+
+impl RetryBudget {
+    /// The delay before retry \`n\` (0-based): \`backoff * 2^n\`.
+    pub fn delay(&self, n: u32) -> Duration {
+        self.backoff * 2u32.pow(n)
+    }
+}
+\`\`\`
+
+With the default budget (3 attempts from 200 ms), a request that keeps failing with a 5xx waits:
+
+| Retry | Delay  | Total waited |
+| :---- | -----: | -----------: |
+| 1     | 200 ms |       200 ms |
+| 2     | 400 ms |       600 ms |
+| 3     | 800 ms |        1.4 s |
+
+A 4xx is never retried; \`client::tests::no_retry_on_404\` covers it.`;
+
+/**
+ * The turn's closing summary (markdown coverage, as EXPLAIN): a blockquote,
+ * a numbered list with nested bullets, a diff, a TypeScript and a shell
+ * block, a task list, a link.
+ */
+const SUMMARY = `### Done
+
+> Keep the retry budget configurable — we tune it per tenant, so don't hard-code the attempts.
+
+1. **Client**: \`RetryBudget\` replaces the integer.
+   - \`Client::with_budget\` sets it per tenant; the default is 3 attempts from 200 ms.
+   - \`src/sync.rs\` now passes the tenant's budget (the diff below).
+2. **Docs**: the README's new _Retries_ section, and a changelog entry under "Unreleased".
+3. **Checks**: the sub-agent found 4 call sites of \`send_request\`; none retries on its own, so nothing else changes.
+
+\`\`\`diff
+-        let client = Client::new(base);
++        let client = Client::new(base).with_budget(tenant.retry_budget());
+\`\`\`
+
+The TypeScript SDK takes the same setting, so its callers change nothing:
+
+\`\`\`ts
+const client = new HarborClient({ baseUrl, retry: { attempts: 3, backoffMs: 200 } });
+\`\`\`
+
+#### To verify
+
+\`\`\`shell
+cargo test -p harbor-api
+cargo clippy -p harbor-api -- -D warnings
+\`\`\`
+
+- [x] \`cargo test\` passes (13 tests)
+- [x] Clippy is clean
+- [ ] Tag v0.4.0 (your call, below)
+
+Why only 5xx: [RFC 9110 § 15.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.6) leaves a server error open to a retry; a client error is not.`;
 
 /** A wire pipeline stage (SessionToolExecutionEvent `pipeline_stages`, rest-client `PipelineStage`). */
 interface Stage {
@@ -761,6 +829,7 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     '   Compiling harbor-api v0.3.0 (/workspace/harbor-api)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.84s\n     Running unittests src/lib.rs\n\nrunning 12 tests\ntest client::tests::retries_on_503 ... ok\ntest client::tests::gives_up_after_budget ... ok\ntest client::tests::no_retry_on_404 ... ok\n\ntest result: ok. 12 passed; 0 failed; 0 ignored',
     { duration: 2.1 },
   ),
+  thought(12.4, `${EXPLAIN}\n`),
   // A run of technical events (hidden, `· N hidden ·` from Detailed).
   ...llm(13.5, SONNET),
   observation(13.6),

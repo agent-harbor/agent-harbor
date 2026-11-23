@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -710,6 +710,22 @@ commands`;
   _Check:_ the divider's box equals the feed's content box horizontally
   and the label's centre is the column's centre
   (`chat-round-2/hidden-events-*.png`).
+
+- **FST-B-51 The scenarios show the markdown renderer.** "The agent
+  messages in the scenarios should feature more markdown features to
+  demonstrate our markdown rendering (quoted symbols, tables, code
+  snipepts, etc)". The synthetic multi-author session (the
+  `authors-and-models` fixture; the recorded sessions stay untouched, as
+  editing them would re-record) carries two realistic agent messages
+  that between them use: h3 and h4 headings, bold and italic, inline
+  code and quoted symbols (`RetryBudget::attempts`, `src/sync.rs`),
+  fenced blocks in Rust, TypeScript, shell and diff (Shiki-highlighted),
+  a table with left- and right-aligned columns, a numbered list with
+  nested bullets, a blockquote, a GFM task list and a link. Code blocks
+  render at the content code size (12.5 px, FST-B-46); a table or code
+  line wider than the column scrolls inside its own box.
+  _Check:_ `chat-round-2/markdown-*.png` in both themes; every code
+  block's computed size is 12.5 px; no table widens the column.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
