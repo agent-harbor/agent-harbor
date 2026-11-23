@@ -699,6 +699,18 @@ commands`;
   the mark's; the time's box is inside its row
   (`chat-round-2/avatar-time-zoom-*.png`).
 
+- **FST-B-50 Dividers span the column.** "The N hidden events line is
+  currently not spanning the entire width of the central column (it
+  should be)". The `N hidden events` divider and the system dividers
+  (FST-B-5) draw their rule from the feed's left content edge to its
+  right content edge, over the avatar column (they had an 84 px blank
+  before them), with the label centred on the column; a pinned time
+  still sits at the right as on any row. Production's `· N hidden ·`
+  marker has no rule, so nothing changes there.
+  _Check:_ the divider's box equals the feed's content box horizontally
+  and the label's centre is the column's centre
+  (`chat-round-2/hidden-events-*.png`).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

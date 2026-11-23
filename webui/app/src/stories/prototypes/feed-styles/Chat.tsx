@@ -1577,14 +1577,13 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
-/** FST-B-5 / FEED-29: `N hidden events`, centred; open, its technical rows. */
+/** FST-B-5 / FEED-29: `N hidden events`, centred on a rule across the whole column (FST-B-50); open, its technical rows. */
 function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
   const count = () => props.item.hiddenCount ?? props.item.children.length;
   return (
     <>
       <div class="flex items-center">
-        <span class="w-[84px] shrink-0" />
         <div class="cr-divider min-w-0 flex-1">
           <button
             type="button"
@@ -1632,7 +1631,6 @@ function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
   return (
     <>
       <div class="flex items-center">
-        <span class="w-[84px] shrink-0" />
         <div class="cr-divider min-w-0 flex-1" title={props.item.text || text()}>
           <span class="cr-divider-label">{text()}</span>
         </div>
