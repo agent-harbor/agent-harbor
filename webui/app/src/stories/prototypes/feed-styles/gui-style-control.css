@@ -1,0 +1,115 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The `[GUI [E]]` control (feed-styles.md FST-B-25, FST-B-43). The nested
+ * box: no frame — a smaller (16 px) box told apart from the GUI choice by
+ * a slightly different background only (the text colour at 9 % over the
+ * choice's fill, 14 % on hover / open), a 3 px radius, its initial in the
+ * choice's own ink: low contrast against the larger GUI button, centred in
+ * a 24 x 24 px target.
+ */
+
+.gsc-button {
+  --gsc-ink: color-mix(in oklab, var(--text-secondary) 88%, transparent);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gsc-button.gsc-shown {
+  --gsc-ink: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
+}
+
+.gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--text-primary) 9%, transparent);
+  display: inline-flex;
+  font-family: var(--font-jetbrains-mono);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--gsc-fill);
+  color: var(--gsc-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 120ms ease;
+}
+
+/* On the shown GUI choice (its own tinted fill), the box is a step of the accent. */
+.gsc-button.gsc-shown .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 14%, transparent);
+}
+
+.gsc-button:hover .gsc-box,
+.gsc-button[aria-expanded='true'] .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--text-primary) 14%, transparent);
+}
+
+.gsc-button.gsc-shown:hover .gsc-box,
+.gsc-button.gsc-shown[aria-expanded='true'] .gsc-box {
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 22%, transparent);
+}
+
+.gsc-button:hover {
+  --gsc-ink: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
+}
+
+.gsc-button:focus {
+  outline: none;
+}
+
+.gsc-button:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--brand-primary) 60%, transparent);
+  outline-offset: 0;
+}
+
+/* The menu's letters: the same box, on the popup surface. */
+.gsc-item-box {
+  --gsc-ink: var(--text-secondary);
+  margin-top: 1px;
+}
+
+.gsc-item[aria-checked='true'] .gsc-item-box {
+  --gsc-ink: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
+  --gsc-fill: color-mix(in oklab, var(--brand-primary) 14%, transparent);
+}
+
+.gsc-check {
+  flex: none;
+  width: 12px;
+  margin-top: 1px;
+  color: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gsc-box {
+    transition: none;
+  }
+}
+
+/* The popup reads in the UI sans (production's menus); only the initials and
+   the Alt+V shortcut are mono. */
+.gsc-menu {
+  font-family: var(--font-manrope);
+}
+
+.gsc-menu kbd {
+  font-family: var(--font-jetbrains-mono);
+}

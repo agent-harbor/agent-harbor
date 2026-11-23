@@ -16,6 +16,11 @@ import { MetaProvider } from '@solidjs/meta';
 import { create } from 'storybook/theming';
 
 import '../src/app.css';
+// app.css's own `@import`s of these two are not inlined by Storybook's
+// Tailwind pipeline (the served app.css has none of their rules), so every
+// <Markdown> story rendered unstyled; load them directly.
+import '../src/components/markdown/markdown.css';
+import '../src/styles/tom-select.css';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -26,6 +31,7 @@ import {
   setNetworkProfile,
   storyNetworkDefault,
 } from '../src/stories/stand-in-network';
+import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -188,6 +194,10 @@ export const globalTypes = {
       ],
     },
   },
+  // The macOS app's traffic lights over a full-page story, with the production
+  // safe area applied (./window-controls.tsx, WUI-SH-9). Windows and Linux
+  // keep the native frame, so they need no option.
+  windowControls: WINDOW_CONTROLS_GLOBAL_TYPE,
   network: {
     name: 'Network',
     description: 'Simulated network conditions for stand-in services (WTA-AREQ12)',
@@ -208,7 +218,7 @@ export const globalTypes = {
 };
 
 const preview: Preview = {
-  decorators: [withMetaProvider, withTheme, withNetworkProfile, withRouter],
+  decorators: [withMetaProvider, withTheme, withWindowControls, withNetworkProfile, withRouter],
 
   parameters: {
     controls: {
@@ -246,6 +256,7 @@ const preview: Preview = {
     },
     theme: 'dark',
     network: DEFAULT_NETWORK_PROFILE_ID,
+    windowControls: 'none',
   },
 };
 

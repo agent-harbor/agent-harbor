@@ -38,6 +38,8 @@ export interface NavbarProps {
   onCreateWorkspace?: () => void;
   /** The New Workspace template picker; see `WorkspaceSwitcherProps.templatePicker`. */
   templatePicker?: WorkspaceSwitcherProps['templatePicker'];
+  /** The switcher rows' issue and AREQ counts; see `WorkspaceSwitcherProps.loadIndexSummary`. */
+  loadIndexSummary?: WorkspaceSwitcherProps['loadIndexSummary'];
   /** Number of unread notifications (0 hides badge). */
   unreadNotificationCount?: number;
   /** Called when the notification bell is clicked. */
@@ -68,7 +70,11 @@ export const Navbar = (props: NavbarProps) => {
     // `relative z-30`: the backdrop blur makes the header a stacking context,
     // and without a z-index the page content after it paints over its
     // dropdowns (the Portal pages menu, the workspace switcher).
-    <header class="relative z-30 border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
+    //
+    // `window-titlebar` and `window-inset:`: in the macOS app the bar is the
+    // window's drag area, starts after the OS window controls and centres its
+    // 36 px row on them (14 + 18 = --window-controls-center-y; TOP-57..TOP-59).
+    <header class="window-titlebar relative z-30 border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4 window-inset:py-3.5 window-inset:pl-[var(--window-controls-inset-start)]">
       <div class="flex flex-wrap items-center gap-2">
         {/* The brand label is the hamburger menu (TDP-AREQ8). */}
         <HamburgerMenu sections={menuSections()} isActive={isActive} />
@@ -79,6 +85,7 @@ export const Navbar = (props: NavbarProps) => {
             {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
             {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
             {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
+            {...(props.loadIndexSummary ? { loadIndexSummary: props.loadIndexSummary } : {})}
           />
         </Show>
         <Breadcrumbs />

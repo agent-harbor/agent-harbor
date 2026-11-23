@@ -5,7 +5,7 @@
  * Every surface that names a model shows its user-facing name (the one
  * mapping, assets/model-names.json): no story of the task page, and none of
  * the components that name a model, renders a raw `claude-*` / `gpt-*` id as
- * text. A raw id may appear only in a tooltip (an attribute), in the RAW LLM
+ * text. A raw id may appear only in a tooltip (an attribute), in the LLM
  * view's raw tabs and on the model dialog's id line; the TUI view is the
  * agent's own screen and is not ours to rename.
  */
@@ -38,7 +38,7 @@ beforeAll(() => {
   }
 });
 
-/** Where a raw id is allowed: the agent's terminal, the dialog's id line, the RAW LLM raw tabs. */
+/** Where a raw id is allowed: the agent's terminal, the dialog's id line, the LLM raw tabs. */
 const EXEMPT = [
   '.xterm',
   '[data-testid="model-switch-model-id"]',
@@ -91,7 +91,7 @@ describe('no story renders a raw model id outside a tooltip', () => {
   );
 
   for (const [name, story] of pageStories) {
-    it(`TaskDetails/${name}: the feed, the status row and RAW LLM name models`, async () => {
+    it(`TaskDetails/${name}: the feed, the status row and LLM name models`, async () => {
       renderPageStory(story);
       fireEvent.click(await screen.findByTestId('center-view-tab-activity', {}, TIMEOUT));
       await waitFor(

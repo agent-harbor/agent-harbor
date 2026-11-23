@@ -32,9 +32,10 @@ use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 
 use crate::filter::TrafficFilter;
 use crate::model::{
-    ApiKind, BlockKind, BodiesState, CapNotice, Conversation, ExchangeDetail, ExchangeOrigin,
-    ExchangeState, ExchangeSummary, PartView, PromptDelta, TimingPrecision, TrafficAvailability,
-    TrafficLinks, TrafficList, TrafficThread, TrafficUpdate, TunnelSummary, Usage,
+    ApiKind, BlockKind, BodiesState, CapNotice, Conversation, CostLine, ExchangeCost,
+    ExchangeDetail, ExchangeOrigin, ExchangeState, ExchangeSummary, PartView, PromptDelta,
+    TimingPrecision, TrafficAvailability, TrafficLinks, TrafficList, TrafficThread, TrafficUpdate,
+    TunnelSummary, Usage,
 };
 use crate::parse::{self, RequestFacts};
 use crate::sources::SourceTally;
@@ -132,14 +133,14 @@ fn prompt_delta(previous_id: &str, previous: &PromptPrint, current: &PromptPrint
 }
 
 /// The API-equivalent cost of an exchange's usage, from the built-in price
-/// table (`ah_llm_cost`). Anthropic reports its input without the cached
-/// part; the other APIs include it.
+/// table (`ah_llm_cost`), with its split by token category. Anthropic
+/// reports its input without the cached part; the other APIs include it.
 fn cost_usd(
     api: ApiKind,
     model: Option<&str>,
     usage: &Usage,
     started_at_ms: Option<u64>,
-) -> Option<f64> {
+) -> Option<(f64, ExchangeCost)> {
     let model = model?;
     if usage.is_empty() {
         return None;
@@ -164,8 +165,39 @@ fn cost_usd(
         .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
         .map(|time| time.date_naive());
     let table = ah_llm_cost::PriceTable::builtin_shared()?;
-    let (_, cost) = table.cost(model, &tokens, day)?;
-    Some(cost.total())
+    let (rates, cost) = table.cost(model, &tokens, day)?;
+    Some((cost.total(), exchange_cost(&tokens, &rates, &cost)))
+}
+
+/// The cost by category, for the RAW LLM view's stacked prompt bar and its
+/// Cost section (LTV-AREQ10).
+fn exchange_cost(
+    tokens: &ah_llm_cost::UsageBreakdown,
+    rates: &ah_llm_cost::ResolvedRates,
+    cost: &ah_llm_cost::CostBreakdown,
+) -> ExchangeCost {
+    let line = |tokens: u64, usd: f64, rate: f64| CostLine {
+        tokens,
+        usd_per_mtok: rate,
+        usd,
+    };
+    let written = tokens.cache_write_5m + tokens.cache_write_1h + tokens.cache_write_default;
+    let written_usd = cost.cache_write_5m + cost.cache_write_1h + cost.cache_write_default;
+    let written_rate = if written > 0 {
+        written_usd * 1_000_000.0 / written as f64
+    } else if rates.cache_write_5m > 0.0 {
+        rates.cache_write_5m
+    } else {
+        rates.cache_write_default
+    };
+    let prompt = tokens.uncached_input + tokens.cache_read + written;
+    ExchangeCost {
+        uncached_input: line(tokens.uncached_input, cost.uncached_input, rates.input),
+        cache_read: line(tokens.cache_read, cost.cache_read, rates.cache_read),
+        cache_write: line(written, written_usd, written_rate),
+        output: line(tokens.output, cost.output, rates.output),
+        without_cache_usd: prompt as f64 * rates.input / 1_000_000.0 + cost.output,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -750,6 +782,7 @@ fn derive_proxy(redactor: &TrafficRedactor, entry: &Entry, record: &ProxyRequest
         origin: ExchangeOrigin::RemoteProxy,
         prompt_delta: None,
         cost_usd: None,
+        cost_breakdown: None,
     };
     let thread = ThreadInput {
         id: entry.id.clone(),
@@ -980,14 +1013,18 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
         origin: ExchangeOrigin::Session,
         prompt_delta: None,
         cost_usd: None,
+        cost_breakdown: None,
     };
     let mut summary = summary;
-    summary.cost_usd = cost_usd(
+    if let Some((total, breakdown)) = cost_usd(
         summary.api,
         summary.model.as_deref(),
         &summary.usage,
         summary.started_at_ms,
-    );
+    ) {
+        summary.cost_usd = Some(total);
+        summary.cost_breakdown = Some(breakdown);
+    }
     let prompt = conversation.as_ref().and_then(PromptPrint::of);
 
     let key = if !inference {

@@ -28,8 +28,14 @@
  * as `inbox/upsert` / `inbox/retract` (specs/Plugin-Framework.md § Extension
  * Points, `inbox-item`).
  *
- * Pure: `inboxItems(state, options)` and `inboxChanges(held, items)` return
- * data and read nothing else.
+ * While owning sessions are unknown (a failed sessions read), the two
+ * owner-dependent conditions cannot be decided either way: an item of theirs
+ * already held is kept ({@link heldWhileSessionsUnknown}), neither re-raised
+ * nor retracted, except a `stale-stabilising` item whose repository GitHub
+ * shows is no longer stale-stabilising.
+ *
+ * Pure: `inboxItems(state, options)`, `heldWhileSessionsUnknown(state, held)`
+ * and `inboxChanges(held, items, keep)` return data and read nothing else.
  */
 
 import {
@@ -258,20 +264,48 @@ export function inboxItems(state, options = {}) {
 }
 
 /**
- * What to send so the inbox holds exactly `items`: an upsert for every item
- * that is new or differs from the one held (its JSON text), and a retraction
- * for every held id no longer raised, i.e. a condition that cleared. An
- * unchanged item is not sent again, so a refresh that changes nothing sends
- * nothing.
+ * The held owner-dependent items to keep as they are because the state does
+ * not know the owners (`sessionsKnown` false, or the hub unreachable): every
+ * held `awaiting-input:` item, and every held `stale-stabilising:<repo>` item
+ * whose repository is still stale-stabilising in the state's rows. Empty when
+ * the owners are known (then the items raised decide) or the state is not
+ * ready (its rows are stale or absent, and no item is decided from it).
+ *
+ * @param {PanelState} state
+ * @param {ReadonlyMap<string, string>} held item id -> the JSON text of the item last upserted
+ * @returns {Map<string, string>}
+ */
+export function heldWhileSessionsUnknown(state, held) {
+  /** @type {Map<string, string>} */
+  const keep = new Map();
+  if (state.status !== 'ready' || (state.sessionsKnown && state.hub !== 'unreachable')) return keep;
+  const stale = new Set(state.rows.filter(r => r.phase === 'stale-stabilising').map(r => r.repo));
+  for (const [id, text] of held) {
+    if (id.startsWith('awaiting-input:')) keep.set(id, text);
+    else if (id.startsWith('stale-stabilising:') && stale.has(id.slice('stale-stabilising:'.length))) {
+      keep.set(id, text);
+    }
+  }
+  return keep;
+}
+
+/**
+ * What to send so the inbox holds exactly `items` plus the held items in
+ * `keep`: an upsert for every item that is new or differs from the one held
+ * (its JSON text), and a retraction for every held id neither raised nor
+ * kept, i.e. a condition that cleared. An unchanged item is not sent again,
+ * so a refresh that changes nothing sends nothing; a kept item is not sent at
+ * all (an item raised now wins over a kept one of the same id).
  *
  * @param {ReadonlyMap<string, string>} held item id -> the JSON text of the item last upserted
  * @param {PromotionInboxItem[]} items the items raised now (ids unique)
+ * @param {ReadonlyMap<string, string>} [keep] held items to keep unsent (see {@link heldWhileSessionsUnknown})
  * @returns {{ upserts: PromotionInboxItem[], retracts: string[], held: Map<string, string> }}
  *   `held` is what the inbox holds once they are sent
  */
-export function inboxChanges(held, items) {
+export function inboxChanges(held, items, keep = new Map()) {
   /** @type {Map<string, string>} */
-  const next = new Map();
+  const next = new Map(keep);
   const upserts = [];
   for (const item of items) {
     const text = JSON.stringify(item);

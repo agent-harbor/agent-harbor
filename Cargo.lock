@@ -1393,13 +1393,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-bundled-oq"
-version = "0.6.17"
-dependencies = [
- "org-query-cli",
-]
-
-[[package]]
 name = "ah-cache-algebra"
 version = "0.6.17"
 dependencies = [
@@ -3062,6 +3055,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-process-output",
  "ah-recorder",
+ "ah-recovery-capability",
  "ah-rest-api-contract",
  "ah-vault",
  "ah-vault-crypto",
@@ -4662,6 +4656,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "config-core",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
@@ -15135,16 +15130,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "org-query-cli"
-version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
-dependencies = [
- "org-query",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

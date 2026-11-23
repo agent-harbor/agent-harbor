@@ -219,8 +219,12 @@ fn admission(session_id: &str, capability_revision: &str) -> NewSessionObligatio
         integration_kind: "native-cli".to_string(),
         agent_version_constraint: "=fixture-1".to_string(),
         capability_revision: capability_revision.to_string(),
+        // The identities the proofs below name: `commit_terminal` refuses a
+        // proof that names no identity the obligation recorded (SS-14).
         native_identities: NativeSessionIdentities {
             native_session_id: Some(format!("native:{session_id}")),
+            acp_session_id: Some(format!("acp:{session_id}")),
+            provider_job_id: Some(format!("job:{session_id}")),
             ..Default::default()
         },
         launch_capsule: RedactedLaunchCapsule {

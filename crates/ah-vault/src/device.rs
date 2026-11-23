@@ -295,6 +295,75 @@ impl DeviceRoster {
     pub fn contains(&self, id: &str) -> bool {
         self.devices.iter().any(|d| d.id == id)
     }
+
+    /// The devices of this roster that the vault identity invited, with the
+    /// identity's signature over their keys ([`DeviceRecord::inviter_signature`]):
+    /// every device but a self-enrolled first device. See
+    /// [`InvitedDeviceKeys`].
+    pub fn invited_device_keys(&self) -> Vec<InvitedDeviceKeys> {
+        self.devices
+            .iter()
+            .filter(|device| !device.inviter_signature.is_empty())
+            .map(|device| InvitedDeviceKeys {
+                x25519_public: device.x25519_public,
+                ed25519_public: device.ed25519_public,
+                inviter_signature: device.inviter_signature.clone(),
+            })
+            .collect()
+    }
+}
+
+/// An invited device's public keys and the vault identity's signature over
+/// them, as a roster records it ([`DeviceRecord::inviter_signature`],
+/// [`sign_device_invite`]).
+///
+/// It is evidence of **which vault** a roster belongs to that needs neither
+/// `umk.json` nor the UMK. The identity's public key cannot be recovered from
+/// an Ed25519 signature (the signature binds the key but does not carry it),
+/// so no vault fingerprint can be derived from it; but a candidate identity
+/// key, the one an [`EnrollmentGrant`] carries, can be checked against it
+/// ([`identity_signed_all`]). Only a holder of that identity's private key
+/// makes such a signature, and the identity keys never change (a UMK rotation
+/// re-wraps them), so every invited device of one vault verifies under the
+/// same key. A join of a host whose `umk.json` is gone is pinned this way
+/// (`specs/Self-Hosted-Fleet.md` §3.2.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitedDeviceKeys {
+    /// The device's X25519 public key.
+    #[serde(with = "crate::hex::array32")]
+    pub x25519_public: [u8; 32],
+    /// The device's Ed25519 public key.
+    #[serde(with = "crate::hex::array32")]
+    pub ed25519_public: [u8; 32],
+    /// The vault identity's Ed25519 signature over both.
+    #[serde(with = "crate::hex::vec")]
+    pub inviter_signature: Vec<u8>,
+}
+
+impl InvitedDeviceKeys {
+    /// Whether the vault identity whose Ed25519 public key is
+    /// `identity_ed25519_public` made this signature.
+    pub fn signed_by(&self, identity_ed25519_public: &[u8; 32]) -> bool {
+        verify_device_invite(
+            identity_ed25519_public,
+            &self.x25519_public,
+            &self.ed25519_public,
+            &self.inviter_signature,
+        )
+        .is_ok()
+    }
+}
+
+/// Whether the vault identity `identity_ed25519_public` signed **every** one of
+/// `invited`, and there is at least one: the check a grant passes when a join
+/// is pinned by a roster rather than by a fingerprint ([`InvitedDeviceKeys`]).
+/// An empty list proves nothing and is `false`; so is a list one entry of
+/// which another identity signed, which no roster of one vault holds.
+pub fn identity_signed_all(
+    identity_ed25519_public: &[u8; 32],
+    invited: &[InvitedDeviceKeys],
+) -> bool {
+    !invited.is_empty() && invited.iter().all(|keys| keys.signed_by(identity_ed25519_public))
 }
 
 /// This host's own device identity (`vault/this-device.json`): its id plus its
@@ -461,6 +530,14 @@ pub struct PendingDeviceEnrollment {
     /// resuming without it still refuses a grant from another vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_vault_fingerprint: Option<String>,
+    /// The invited devices of the roster of a vault this host held whose
+    /// `umk.json` was gone (a dangling symlink) when the request was posted:
+    /// the vault identity of the grant must have signed every one
+    /// ([`identity_signed_all`]). Kept, like the fingerprint pin, so that it
+    /// survives the roster being moved aside and a restart. Empty when the
+    /// request is not pinned this way (an older file reads as empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expect_vault_signed_devices: Vec<InvitedDeviceKeys>,
     /// When this host posted the request (Unix milliseconds).
     pub posted_at_ms: i64,
     /// Argon2id parameters (cost and salt) of the Root Unlock Key.
@@ -509,6 +586,7 @@ impl PendingDeviceEnrollment {
             server: server.to_string(),
             request: request.clone(),
             expect_vault_fingerprint: expect_vault_fingerprint.map(str::to_string),
+            expect_vault_signed_devices: Vec::new(),
             posted_at_ms,
             kdf,
             secret_key,

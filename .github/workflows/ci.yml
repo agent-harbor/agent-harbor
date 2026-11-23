@@ -191,8 +191,14 @@ jobs:
       - name: Verify the four nFPM formats of each package install the same files
         run: just test-nfpm-format-parity
 
-      - name: Verify agent-harbor and agent-harbor-cli cannot be installed together
+      - name: Verify the CLI-only Homebrew formula is retired in favour of the cask
+        run: just test-homebrew-formula-retired
+
+      - name: Verify the nFPM packages' relations, dependency tiers and file ownership
         run: just test-nfpm-package-relations
+
+      - name: Verify the native-package upgrade harnesses install agent-harbor and its components
+        run: just test-native-linux-package-upgrade-harnesses
 
       # No Nix build: the packaging script's attribute mode and the workflow.
       - name: Verify the release's nFPM packages carry release-channel binaries
@@ -215,6 +221,9 @@ jobs:
 
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
+
+      - name: Verify the MSI puts the CLI on the user Path
+        run: just test-msi-user-path-hook
 
       - name: Verify Electron Linux collection takes each architecture's AppImage
         run: just test-collect-electron-artifacts
@@ -289,6 +298,9 @@ jobs:
       - name: Verify the public channel probe
         run: just test-check-public-channels
 
+      - name: Verify the SDK transparency-log carrier refuses rather than resets
+        run: just test-publish-sdk-transparency-log
+
       - name: Verify the release gate retries and names a lagging channel
         run: just test-public-channels-gate
 
@@ -318,6 +330,12 @@ jobs:
 
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
+
+      - name: Verify the macOS app's claude-code-acp runs from the bundle
+        run: just test-macos-claude-code-acp-contract
+
+      - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
+        run: just test-macos-fleet-signing-contract
 
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract

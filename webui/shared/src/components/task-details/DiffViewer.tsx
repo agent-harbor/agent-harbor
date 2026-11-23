@@ -289,7 +289,12 @@ function renderLineContent(
 // DiffLine Component
 // =============================================================================
 
-function DiffLine(props: { line: DiffLineProps }): JSX.Element {
+/**
+ * FST-B-35: `digits` (of the largest line number in the diff) sizes a lean
+ * gutter — tabular numbers, a hairline edge instead of padding. Without it
+ * the gutter keeps its former 48 px width.
+ */
+function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element {
   const lineType = () => props.line.type;
   const lineStyle = () => {
     const type = lineType();
@@ -305,10 +310,19 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
       role="row"
       data-diff-line-type={lineType()}
     >
-      <div class="w-12 pr-2 text-right text-white/[0.25] text-[12px] select-none" role="cell">
+      <div
+        class={
+          props.digits
+            ? 'flex-none box-content px-1 text-right tabular-nums text-muted text-[11px] select-none border-r border-bdr'
+            : 'w-12 pr-2 text-right text-white/[0.25] text-[12px] select-none'
+        }
+        style={props.digits ? { width: `${props.digits}ch` } : undefined}
+        data-diff-gutter
+        role="cell"
+      >
         {props.line.lineNumber ?? ''}
       </div>
-      <div class="flex-1 pl-2" role="cell">
+      <div class={props.digits ? 'flex-1 pl-1.5' : 'flex-1 pl-2'} role="cell">
         {renderLineContent(
           props.line.content,
           props.line.highlightRanges,
@@ -461,6 +475,10 @@ export const DiffViewer = (props: DiffViewerProps) => {
   const displayLines = () => highlightedLines() ?? rawLines();
 
   const totalLineCount = createMemo(() => displayLines().length);
+  /** FST-B-35: the gutter is as wide as the largest line number of the whole diff. */
+  const gutterDigits = createMemo(
+    () => String(rawLines().reduce((max, line) => Math.max(max, line.lineNumber ?? 0), 1)).length,
+  );
 
   const shouldLazyLoad = createMemo(() => {
     if (props.lazyLoad === false) return false;
@@ -497,7 +515,8 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
   return (
     <div
-      class="font-mono text-sm leading-relaxed"
+      // FST-B-46: the content code size (12.5 px), as the feed's output and code blocks.
+      class="font-mono text-(length:--content-code-size) leading-(--content-code-line)"
       role="table"
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
@@ -510,7 +529,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
             </Show>
             <div class="overflow-x-auto" role="rowgroup" data-testid="diff-hunk">
               <div class="w-max min-w-full">
-                <For each={hunk}>{line => <DiffLine line={line} />}</For>
+                <For each={hunk}>{line => <DiffLine line={line} digits={gutterDigits()} />}</For>
               </div>
             </div>
           </>

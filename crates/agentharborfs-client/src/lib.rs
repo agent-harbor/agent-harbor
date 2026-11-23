@@ -394,7 +394,11 @@ impl AgentHarborFsClient {
     /// Create a snapshot via the daemon.
     ///
     /// When `branch_id` is `Some`, the snapshot captures the state of that
-    /// specific branch. When `None`, the daemon's default branch is used.
+    /// specific branch. When `None`, the daemon snapshots the caller's own
+    /// branch: the branch this process is bound to under interpose, or the
+    /// default branch when it is not bound. A process bound to a branch may
+    /// name only a branch in its own scope (`outside_branch_scope`
+    /// otherwise).
     pub fn snapshot_create(
         &mut self,
         name: Option<String>,

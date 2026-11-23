@@ -132,10 +132,15 @@ export function ShortcutButton(props: {
       }}
       onClick={() => props.shortcut.run()}
     >
-      <span class="font-bold text-secondary group-hover:text-heading group-disabled:text-muted">
+      {/* One look on both sides of the bar: the key and its label in the same
+          colour, the key set apart by its weight only, never brighter than
+          the label (the operator, 2026-11-21). */}
+      <span class="font-semibold text-secondary group-enabled:group-hover:text-heading">
         {props.shortcut.keys}
       </span>
-      <span class="text-muted group-hover:text-heading">{props.shortcut.label}</span>
+      <span class="text-secondary group-enabled:group-hover:text-heading">
+        {props.shortcut.label}
+      </span>
     </button>
   );
 }

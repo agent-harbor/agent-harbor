@@ -7,7 +7,7 @@
 # install-script-and-nix-route-draft.md §0 A11, S4 steps 2 and 5;
 # issues/2026-11-19-re-running-the-installer-never-upgrades-and-ignores-the-requested-variant.org).
 #
-# When the selected variant's package is installed (dpkg-query, rpm -q,
+# When the agent-harbor package is installed (dpkg-query, rpm -q,
 # pacman -Q, apk info -e), the installer asks
 # "Agent Harbor <version> is installed. Upgrade? [y/N]":
 #   - an answer of n changes nothing and exits 0;
@@ -16,9 +16,9 @@
 #     `apk add --upgrade`;
 #   - with no terminal and no --yes it changes nothing and exits 0;
 #   - --dry-run shows the upgrade plan and asks nothing.
-# Another variant being installed (agent-harbor-fs, or agent-harbor-cli with
-# its `ah` on PATH) does not stop the requested one. Before IS-M3 the check
-# was `ah` on PATH, with no prompt and no upgrade.
+# An agent-harbor-fs alone is not an installation, and the retired
+# agent-harbor-cli is neither named nor removed (BPP-M2p). Before IS-M3 the
+# check was `ah` on PATH, with no prompt and no upgrade.
 #
 # The host is faked; the mock justification is in
 # tests/lib/install-script-harness.sh. The interactive answers are given on a
@@ -90,7 +90,7 @@ expect_no_changes "installed, no terminal"
 expect_contains "installed, no terminal" "$out" "Agent Harbor 0.6.16-1 is installed"
 expect_contains "installed, no terminal" "$out" "--yes"
 expect_lacks "installed, no terminal" "$out" "already installed"
-# The query is for the variant's package, not for `ah` on PATH.
+# The query is for the package, not for `ah` on PATH.
 expect_contains "installed, no terminal" "$calls" "Q dpkg-query"
 expect_contains "installed, no terminal" "$calls" "agent-harbor"
 
@@ -126,58 +126,11 @@ expect_contains "installed --dry-run" "$out" "Agent Harbor 0.6.16-1 is installed
 expect_contains "installed --dry-run" "$out" "sudo apt-get install -y agent-harbor tmux"
 ISH_ENV=()
 
-# --- another variant installed: the requested one proceeds ------------------
-# Only agent-harbor-fs (which has no `ah`) is installed; --variant agent-harbor
-# is installed, with no terminal (the plan's own confirmation defaults to yes).
-ISH_ENV=(FAKE_INSTALLED=agent-harbor-fs)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --variant agent-harbor
-expect_rc "fs installed, agent-harbor requested" 0
-expect_lacks "fs installed, agent-harbor requested" "$out" "is installed. Upgrade?"
-expect_contains "fs installed, agent-harbor requested" "$(changes)" "sudo apt-get install -y agent-harbor tmux"
-rm -f "${apt_bin:?}/ah" "${apt_bin:?}/oq" "${apt_bin:?}/agentharborfs-fuse"
-# The same variant again is the installed one.
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --variant agent-harbor-fs
-expect_rc "fs installed, fs requested" 0
-expect_no_changes "fs installed, fs requested"
-expect_contains "fs installed, fs requested" "$out" "is installed"
-ISH_ENV=()
-
-# agent-harbor-cli installed, its `ah` on PATH: --variant agent-harbor proceeds.
-# The setup run puts only `ah` on PATH; its verification then fails at
-# `oq --version` (exit 1), which is not what is checked here.
-ISH_ENV=(FAKE_INSTALLED=agent-harbor-cli FAKE_INSTALLS=ah)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
-ISH_ENV=(FAKE_INSTALLED=agent-harbor-cli)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --variant agent-harbor
-expect_rc "cli installed with ah, agent-harbor requested" 0
-expect_lacks "cli installed with ah, agent-harbor requested" "$out" "already installed"
-expect_contains "cli installed with ah, agent-harbor requested" "$(changes)" "sudo apt-get install -y agent-harbor tmux"
-ISH_ENV=()
-rm -f "${apt_bin:?}/ah" "${apt_bin:?}/oq" "${apt_bin:?}/agentharborfs-fuse"
-
-# --- a conflicting variant installed: the plan replaces it ------------------
-# agent-harbor and agent-harbor-cli conflict in every format, and on Arch
-# agent-harbor also conflicts with agent-harbor-fs (packaging/nfpm/*.yaml
-# `overrides:`, IS-M9; tests/nfpm_package_relations_test.py). APT's
-# Conflicts + Replaces switch in `apt-get install -y` itself. DNF, pacman
-# --noconfirm and apk refuse the requested variant while the other is
-# installed, so the plan replaces it: `dnf swap`, `pacman -R` and `apk del`
-# before the install, shown in the plan the confirmation lists.
-switch_case() { # switch_case WHAT BIN OSR INSTALLED VARIANT WANT_REMOVAL BEFORE
-  local what="$1" bin="$2" f="$3" installed="$4" variant="$5" want="$6" before="$7"
-  ISH_ENV=(FAKE_INSTALLED="$installed")
-  ish_run "$bin" "$f" "stdin:dash" "$bundle" --yes --variant "$variant"
-  expect_rc "$what" 0
-  expect_contains "$what" "$(changes)" "$want"
-  expect_order "$what" "$want" "$before"
-  expect_contains "$what" "$out" "replaces the installed ${installed%% *}"
-  ish_run "$bin" "$f" "stdin:dash" "$bundle" --dry-run --variant "$variant"
-  expect_rc "${what} --dry-run" 0
-  expect_no_changes "${what} --dry-run"
-  expect_contains "${what} --dry-run" "$out" "$want"
-  ISH_ENV=()
-  rm -f "${bin:?}/ah" "${bin:?}/oq" "${bin:?}/agentharborfs-fuse"
-}
+# --- agent-harbor-fs alone is not an installation ----------------------------
+# The script installs agent-harbor beside it (agent-harbor depends on it), with
+# no terminal (the plan's own confirmation defaults to yes), and removes
+# nothing (BPP-M2p, specs/Packaging.md § Native Installation Flow, steps 2
+# and 5).
 fedora="$(osr fedora ID=fedora)"
 arch="$(osr arch ID=arch)"
 alpine="$(osr alpine ID=alpine)"
@@ -185,47 +138,39 @@ sw_dnf="$(bin_for sw-dnf dnf rpm)"
 sw_yum="$(bin_for sw-yum yum rpm)"
 sw_pacman="$(bin_for sw-pacman pacman)"
 sw_apk="$(bin_for sw-apk apk)"
-switch_case "dnf cli to full" "$sw_dnf" "$fedora" "agent-harbor-cli agent-harbor-fs" agent-harbor \
-  "sudo dnf swap -y agent-harbor-cli agent-harbor" "sudo dnf install -y agent-harbor tmux"
-switch_case "dnf full to cli" "$sw_dnf" "$fedora" agent-harbor agent-harbor-cli \
-  "sudo dnf swap -y agent-harbor agent-harbor-cli" "sudo dnf install -y agent-harbor-cli tmux"
-switch_case "yum cli to full" "$sw_yum" "$(osr centos ID=centos ID_LIKE="rhel fedora")" agent-harbor-cli agent-harbor \
-  "sudo yum swap -y agent-harbor-cli agent-harbor" "sudo yum install -y agent-harbor tmux"
-switch_case "pacman cli to full" "$sw_pacman" "$arch" "agent-harbor-cli agent-harbor-fs" agent-harbor \
-  "sudo pacman -R --noconfirm agent-harbor-cli agent-harbor-fs" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
-switch_case "pacman fs to full" "$sw_pacman" "$arch" agent-harbor-fs agent-harbor \
-  "sudo pacman -R --noconfirm agent-harbor-fs" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
-switch_case "pacman full to cli" "$sw_pacman" "$arch" agent-harbor agent-harbor-cli \
-  "sudo pacman -R --noconfirm agent-harbor" "sudo pacman -Syu --needed --noconfirm agent-harbor-cli tmux"
-switch_case "apk cli to full" "$sw_apk" "$alpine" "agent-harbor-cli agent-harbor-fs" agent-harbor \
-  "sudo apk del agent-harbor-cli" "sudo apk add --upgrade agent-harbor tmux"
-switch_case "apk full to cli" "$sw_apk" "$alpine" agent-harbor agent-harbor-cli \
-  "sudo apk del agent-harbor" "sudo apk add --upgrade agent-harbor-cli tmux"
-# The repository is set up before anything is removed.
-ISH_ENV=(FAKE_INSTALLED=agent-harbor)
-ish_run "$sw_apk" "$alpine" "stdin:dash" "$bundle" --yes --variant agent-harbor-cli
-expect_order "apk: update before del" "sudo apk update" "sudo apk del agent-harbor"
-ish_run "$sw_pacman" "$arch" "stdin:dash" "$bundle" --yes --variant agent-harbor-cli
-expect_order "pacman: repository before -R" "sudo tee -a /etc/pacman.conf" "sudo pacman -R --noconfirm agent-harbor"
-ISH_ENV=()
-rm -f "${sw_apk:?}/ah" "${sw_apk:?}/oq" "${sw_apk:?}/agentharborfs-fuse"
-rm -f "${sw_pacman:?}/ah" "${sw_pacman:?}/oq" "${sw_pacman:?}/agentharborfs-fuse"
-# Nothing to replace: APT switches by itself; agent-harbor-fs conflicts with
-# nothing outside Arch; and no variant installed means no removal.
-no_removal() { # no_removal WHAT BIN OSR INSTALLED VARIANT
+# no_removal WHAT BIN OSR INSTALLED WANT: the install names agent-harbor and
+# tmux only, and nothing is swapped or removed.
+no_removal() {
   ISH_ENV=(FAKE_INSTALLED="$4")
-  ish_run "$2" "$3" "stdin:dash" "$bundle" --yes --variant "$5"
+  ish_run "$2" "$3" "stdin:dash" "$bundle" --yes
   expect_rc "$1" 0
+  expect_lacks "$1" "$out" "is installed. Upgrade?"
+  expect_contains "$1" "$(changes)" "$5"
   if changes | grep -qE ' swap | -R | del | remove '; then fail "[$1] removed a package: $(changes | tr '\n' ';')"; else pass; fi
+  if changes | grep -q 'agent-harbor-cli\|agent-harbor-fs'; then fail "[$1] named another package: $(changes | tr '\n' ';')"; else pass; fi
   expect_lacks "$1" "$out" "replaces the installed"
   ISH_ENV=()
   rm -f "${2:?}/ah" "${2:?}/oq" "${2:?}/agentharborfs-fuse"
 }
-no_removal "apt cli to full" "$apt_bin" "$ubuntu" "agent-harbor-cli agent-harbor-fs" agent-harbor
-no_removal "apt full to cli" "$apt_bin" "$ubuntu" agent-harbor agent-harbor-cli
-no_removal "dnf fs to full" "$sw_dnf" "$fedora" agent-harbor-fs agent-harbor
-no_removal "apk fs to full" "$sw_apk" "$alpine" agent-harbor-fs agent-harbor
-no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" agent-harbor
+no_removal "apt fs only" "$apt_bin" "$ubuntu" agent-harbor-fs "sudo apt-get install -y agent-harbor tmux"
+no_removal "dnf fs only" "$sw_dnf" "$fedora" agent-harbor-fs "sudo dnf install -y agent-harbor tmux"
+no_removal "pacman fs only" "$sw_pacman" "$arch" agent-harbor-fs "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+no_removal "apk fs only" "$sw_apk" "$alpine" agent-harbor-fs "sudo apk add --upgrade agent-harbor tmux"
+no_removal "pacman nothing installed" "$sw_pacman" "$arch" "" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+
+# --- the retired agent-harbor-cli: not handled ------------------------------
+# IS-M9's variant swap (dnf swap, pacman -R, apk del) is deleted: it removed
+# the old package, which ran its final-removal script. agent-harbor-cli had no
+# users (operator decision 2026-11-21), so the script neither names nor
+# removes it on any family; the package manager's conflict applies.
+for spec in "dnf|${sw_dnf}|${fedora}|sudo dnf install -y agent-harbor tmux" \
+  "yum|${sw_yum}|$(osr centos ID=centos ID_LIKE="rhel fedora")|sudo yum install -y agent-harbor tmux" \
+  "pacman|${sw_pacman}|${arch}|sudo pacman -Syu --needed --noconfirm agent-harbor tmux" \
+  "apk|${sw_apk}|${alpine}|sudo apk add --upgrade agent-harbor tmux" \
+  "apt|${apt_bin}|${ubuntu}|sudo apt-get install -y agent-harbor tmux"; do
+  IFS='|' read -r pm bin f want <<<"$spec"
+  no_removal "${pm} with agent-harbor-cli" "$bin" "$f" "agent-harbor-cli agent-harbor-fs" "$want"
+done
 
 # --- each family: the query, the refusal without --yes, the upgrade ---------
 rerun_family() { # rerun_family NAME BIN OSR QUERY
@@ -282,4 +227,4 @@ expect_no_changes "macos answer n"
 expect_contains "macos answer n" "$out" "Upgrade? [y/N]"
 ISH_ENV=()
 
-ish_finish install-script-rerun "an installed variant is offered the upgrade ([y/N]), left as it is on n or without a terminal, upgraded with --yes, per family"
+ish_finish install-script-rerun "an installed agent-harbor is offered the upgrade ([y/N]), left as it is on n or without a terminal, upgraded with --yes, per family"

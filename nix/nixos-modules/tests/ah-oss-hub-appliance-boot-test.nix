@@ -51,6 +51,33 @@
 #   instance does. It must be mounted as it is: same UUID, sentinel intact (the
 #   volume is formatted only when blank).
 #
+# Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
+# TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
+# need no further mode; stage 2 of the selector). The three machines above carry
+# a launcher document whose `hub-launcher.env` asks for the defaults, so they
+# also show, on the booted image: the selection record on the volume (internal
+# CA, SQLite, source launcher document, mode 0600, owned by the hub's account),
+# the tmpfs markers, nginx serving the internal CA's chain, the bootstrap token
+# minted after the selection, and, on `aws`, a reboot that keeps the choice and
+# does not rewrite the record. Two more machines carry a document the selector
+# must refuse and show the fail-closed behaviour of § 6:
+#
+# * `refused`: the AWS document with a key the contract does not know
+#   (`AH_FUTURE_KEY`); then, in place, a malformed line;
+# * `absent`: the AWS document whose `hub-launcher.env` is written under another
+#   name, so the file the selector reads does not exist after cloud-init's
+#   config stage.
+#
+# Each refusal asserts the unit failed with a message naming the key, that no
+# listener exists on 80, 443, 9443 or the hub's and PostgreSQL's ports (read
+# from `ss -lntu`, not from firewall rules), that the hub, nginx, the CA, the
+# token unit and the payload consumer never started, that no record, CA, token
+# or PostgreSQL directory exists, and that sshd and cloud-init are up. The spec
+# also says the operator can then log in as `admin`; on a first boot the only
+# writer of `admin`'s key is the payload consumer, which § 4 forbids to start
+# in a refused boot, so the test asserts what holds (sshd answers and refuses
+# the key) and the milestone records the clash.
+#
 # No mocks of the system under test: the real appliance configuration, systemd,
 # cloud-init, udev, ext4, nginx, sshd and the real `ah` binary. The test-only
 # facts are the machine layout, the snakeoil SSH key pair, the documentation
@@ -165,6 +192,21 @@ let
       ]
       (builtins.readFile (launcherDir + "/terraform/aws/user-data.yaml.tftpl"));
 
+  # The refusal variants of the AWS document (see the header). The unknown key
+  # goes in front of the first key of `hub-launcher.env`; the absent file is the
+  # same entry under another path, so cloud-init writes it where the selector
+  # does not look.
+  awsDocumentUnknownKey =
+    builtins.replaceStrings
+      [ "      AH_TLS_MODE=auto" ]
+      [ "      AH_FUTURE_KEY=1\n      AH_TLS_MODE=auto" ]
+      awsDocument;
+  awsDocumentAbsentEnv =
+    builtins.replaceStrings
+      [ "path: /etc/ah/hub-launcher.env" ]
+      [ "path: /etc/ah/hub-launcher.env.not-here" ]
+      awsDocument;
+
   # A NoCloud seed (https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html):
   # a file system labelled `cidata` holding user-data and meta-data.
   mkSeed =
@@ -255,6 +297,7 @@ let
 
       environment.systemPackages = with pkgs; [
         curl
+        openssl
         openssh
         e2fsprogs
         util-linux
@@ -281,6 +324,20 @@ pkgs.testers.runNixOSTest {
       name = "retained";
       seed = mkSeed "retained" awsDocument;
       volume = retainedVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    refused = mkNode {
+      name = "refused";
+      seed = mkSeed "refused" awsDocumentUnknownKey;
+      volume = blankVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    absent = mkNode {
+      name = "absent";
+      seed = mkSeed "absent" awsDocumentAbsentEnv;
+      volume = blankVolume;
       vendor = "AWS";
       sdfLink = true;
     };
@@ -311,8 +368,8 @@ pkgs.testers.runNixOSTest {
     def poll_cmd(command, tries=60):
         return f"for i in $(seq {tries}); do {command} && exit 0; sleep 2; done; exit 1"
 
-    def boot(machine):
-        machine.start()
+    def boot(machine, allow_reboot=False):
+        machine.start(allow_reboot=allow_reboot)
         machine.wait_for_unit("multi-user.target", timeout=600)
         # cloud-init's four stages are done when its status says so.
         machine.execute("cloud-init status --wait", timeout=300)
@@ -418,12 +475,103 @@ pkgs.testers.runNixOSTest {
         if failed:
             problems.append(f"[{machine.name}] failed units:\n{failed}")
 
+    RUN = "/run/ah-hub/selection"
+    RECORD = VOL + "/config/hub-selection.toml"
+
+    def unit_prop(machine, unit, prop):
+        return machine.execute(f"systemctl show -p {prop} --value {unit}")[1].strip()
+
+    def check_selection(machine):
+        """Spec scenario internal-ca/sqlite: the choice, its record and markers."""
+        expect(machine, "the selection unit succeeded", "systemctl is-active ah-hub-selection.service")
+        expect(machine, "the record names the internal CA", f"grep -qx 'tls_mode = \"internal-ca\"' {RECORD}")
+        expect(machine, "the record names SQLite", f"grep -qx 'database = \"sqlite\"' {RECORD}")
+        expect(machine, "the record's source is the launcher document", f"grep -qx 'source = \"launcher-document\"' {RECORD}")
+        expect(machine, "the record is 0600 and the hub account's", f"test \"$(stat -c '%a %U' {RECORD})\" = '600 ah'")
+        expect(machine, "the record holds no secret", f"! grep -Eqi 'secret|token|password|PRIVATE' {RECORD}")
+        for marker in ("tls-internal-ca", "db-sqlite", "selection.env", "hub.env"):
+            expect(machine, f"the marker {marker} exists", f"test -e {RUN}/{marker}")
+        for marker in ("tls-acme", "tls-custom", "db-postgresql", "refusal"):
+            expect(machine, f"the marker {marker} does not exist", f"test ! -e {RUN}/{marker}")
+        expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
+        expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
+        expect(machine, "no PostgreSQL process runs", "! pgrep -x postgres")
+        expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
+        expect(machine, "the internal CA exists on the volume", f"test -s {VOL}/identity/tls-internal/root-ca.crt")
+        # The unit that mints the token and the CA ran after the selection.
+        selected = int(unit_prop(machine, "ah-hub-selection.service", "ActiveEnterTimestampMonotonic"))
+        for unit in ("ah-hub-tls-internal.service", "ah-hub-first-boot.service", "ah-fleet-hub.service", "nginx.service", "ah-bootstrap-from-carrier.service"):
+            started = int(unit_prop(machine, unit, "ExecMainStartTimestampMonotonic") or 0)
+            if not (0 < selected < started):
+                problems.append(f"[{machine.name}] {unit} did not start after the selection (selection active at {selected}, unit started at {started})")
+
+    def check_tls_chain(machine):
+        """nginx serves the internal CA's chain (spec section 3, internal-ca column)."""
+        tls = VOL + "/identity/tls-internal"
+        served = machine.execute("openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256", timeout=60)[1].strip()
+        on_disk = machine.execute(f"openssl x509 -in {tls}/server-chain.crt -noout -fingerprint -sha256")[1].strip()
+        if not served or served != on_disk:
+            problems.append(f"[{machine.name}] nginx does not serve the internal CA's server certificate: served {served!r}, on disk {on_disk!r}")
+        expect(machine, "the served certificate verifies under the hub's own root", f"openssl s_client -connect 127.0.0.1:443 -CAfile {tls}/root-ca.crt -verify_return_error </dev/null 2>&1 | grep -q 'Verify return code: 0'")
+        # Only that port 80 redirects to HTTPS: the build-time front end answers 301,
+        # and the spec's 308 (section 3) belongs to the runtime nginx mode (a later stage).
+        expect(machine, "port 80 redirects to HTTPS", "curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1/x | grep -Eq '^30[18] https://'")
+
+    def snapshot_record(machine):
+        return machine.execute(f"sha256sum {RECORD}; stat -c '%Y %i' {RECORD}")[1].strip()
+
+    LISTEN_FORBIDDEN = {80, 443, 9443, 3001, 5432, 6432}
+
+    def check_refused(machine, key):
+        """Spec section 6: the selection failed closed."""
+        n = machine.name
+        expect(machine, "the selection unit failed", "systemctl is-failed ah-hub-selection.service")
+        message = machine.execute("journalctl -b --no-pager -o cat -u ah-hub-selection.service")[1]
+        if f"ah-hub-selection refused: {key}:" not in message:
+            problems.append(f"[{n}] the journal does not show a refusal naming {key!r}: {message.strip()[-600:]}")
+        # What is listening, from the kernel (`ss`), not from the firewall rules.
+        listening = machine.execute("ss -H -lntu")[1]
+        ports = set()
+        for line in listening.splitlines():
+            fields = line.split()
+            if len(fields) >= 5 and ":" in fields[4]:
+                ports.add(int(fields[4].rsplit(":", 1)[1]))
+        bad = ports & LISTEN_FORBIDDEN
+        if bad:
+            problems.append(f"[{n}] listeners on {sorted(bad)} in a refused boot:\n{listening}")
+        if 22 not in ports:
+            problems.append(f"[{n}] sshd is not listening in a refused boot:\n{listening}")
+        for unit in ("ah-fleet-hub.service", "nginx.service", "postgresql.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
+            state = unit_prop(machine, unit, "ActiveState")
+            entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
+            if state in ("active", "activating") or entered not in ("", "0"):
+                problems.append(f"[{n}] {unit} started in a refused boot (state {state}, entered {entered})")
+        for path in (RECORD, VOL + "/postgresql", VOL + "/identity/tls-internal/root-ca.crt", VOL + "/identity/tls-internal/server.key", "/run/ah-bootstrap/initial-token", VOL + "/bootstrap/bootstrap-token.hash", "/run/ah-hub/selection/tls-internal-ca", "/run/ah-hub/selection/db-sqlite", "/run/ah-hub/selection/hub.env"):
+            expect(machine, f"{path} does not exist", f"test ! -e {path}")
+        expect(machine, "the refusal is left for `ah server status`", f"grep -q 'ah-hub-selection refused' {RUN}/refusal")
+        expect(machine, "sshd is active", "systemctl is-active sshd.service")
+        expect(machine, "sshd is configured as on a booted hub", "sshd -T | grep -qx 'permitrootlogin no'")
+        # `cloud-init status` exits 2 for a done-but-degraded boot (the recoverable
+        # warnings every machine of this test logs), so the text decides.
+        status_text = machine.execute("cloud-init status 2>&1")[1]
+        if "status: done" not in status_text and "status: degraded" not in status_text:
+            problems.append(f"[{n}] cloud-init did not finish: {status_text.strip()[-200:]}")
+        expect(machine, "the break-glass account exists", "id admin")
+        # The key of `admin` is written by the payload consumer, which a
+        # refused boot must not start (spec section 4): sshd answers, and
+        # refuses, which is all that can be asserted.
+        machine.copy_from_host(KEY, "/root/operator-key")
+        machine.succeed("chmod 600 /root/operator-key")
+        out = machine.execute(ADMIN_SSH + "true 2>&1", timeout=120)
+        if "Permission denied (publickey" not in out[1]:
+            problems.append(f"[{n}] sshd did not answer a login as admin with a publickey refusal: {out}")
+
     def finish(machine):
         # Journal and cloud-init logs belong to the evidence of a failing run.
         if problems:
             for cmd in (
                 "cloud-init status --long",
-                "journalctl -b --no-pager -u cloud-init -u cloud-config -u cloud-final -u ah-hub-volume-mount -u ah-fleet-hub -u ah-hub-first-boot -u ah-bootstrap-from-carrier -u sshd | grep -v 'cloud-init\\[' | tail -150",
+                "journalctl -b --no-pager -u cloud-init -u cloud-config -u cloud-final -u ah-hub-volume-mount -u ah-fleet-hub -u ah-hub-first-boot -u ah-hub-selection -u ah-bootstrap-from-carrier -u sshd | grep -v 'cloud-init\\[' | tail -150",
                 "cat /home/admin/.ssh/authorized_keys; ssh-keygen -y -f /root/operator-key; ssh -vv -i /root/operator-key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null admin@127.0.0.1 true 2>&1 | tail -40",
                 "cat /var/lib/ah/enrollment-daemon/enrollments.toml; ls -laR /home/admin; getent passwd admin; sshd -T | grep -i 'authorizedkeysfile\\|permitroot'",
                 "lsblk -o NAME,SIZE,LABEL,FSTYPE,MOUNTPOINTS,SERIAL; ls -l /dev/disk/by-id /dev/disk/by-label",
@@ -441,11 +589,13 @@ pkgs.testers.runNixOSTest {
     check_polish(hetzner)
     check_admin(hetzner)
     check_services(hetzner)
+    check_selection(hetzner)
+    check_tls_chain(hetzner)
     finish(hetzner)
     hetzner.shutdown()
 
     # ---------------------------------------------------------------------- aws
-    boot(aws)
+    boot(aws, allow_reboot=True)
     check_cloud_init(aws)
     check_host_keys(aws)
     check_volume(aws)
@@ -454,6 +604,29 @@ pkgs.testers.runNixOSTest {
     check_polish(aws)
     check_admin(aws)
     check_services(aws)
+    check_selection(aws)
+    check_tls_chain(aws)
+    # A reboot keeps the choice and does not rewrite the record (spec section 5).
+    before_reboot = snapshot_record(aws)
+    # The root is never replaced (spec section 5); the server certificate is
+    # re-issued on a boot (milestone M6 boot finding, not part of the selection),
+    # so only the root is compared.
+    root = aws.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1]
+    aws.reboot()
+    aws.wait_for_unit("multi-user.target", timeout=600)
+    aws.execute("cloud-init status --wait", timeout=300)
+    if snapshot_record(aws) != before_reboot:
+        problems.append(f"[aws] the record changed across a reboot: {before_reboot!r} -> {snapshot_record(aws)!r}")
+    expect(aws, "the second boot applied the record", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+    check_selection(aws)
+    expect(aws, "the hub is healthy after the reboot", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
+    expect(aws, "nginx serves TLS after the reboot", poll_cmd("curl -fsSk https://127.0.0.1/api/v1/healthz"), timeout=180)
+    if aws.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1] != root:
+        problems.append("[aws] the internal CA's root changed across a reboot")
+    check_tls_chain(aws)
+    failed = aws.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[aws] failed units after the reboot:\n{failed}")
     finish(aws)
     aws.shutdown()
 
@@ -466,8 +639,27 @@ pkgs.testers.runNixOSTest {
     expect(retained, "the retained volume keeps its content", f"grep -qx retained-from-an-earlier-instance {VOL}/sentinel")
     check_bootstrap_consumed(retained)
     check_polish(retained)
+    check_selection(retained)
     finish(retained)
     retained.shutdown()
+
+    # ------------------------------------------------------------------ refused
+    # An unknown key, then (in place, the unit fails identically on every boot
+    # until the input is corrected, spec section 6) a malformed line.
+    boot(refused)
+    check_volume(refused)
+    check_refused(refused, "AH_FUTURE_KEY")
+    refused.succeed("printf 'AH_TLS_MODE internal-ca\\n' > /etc/ah/hub-launcher.env")
+    refused.execute("systemctl restart ah-hub-selection.service", timeout=120)
+    check_refused(refused, "line 1")
+    refused.shutdown()
+
+    # ------------------------------------------------------------------- absent
+    boot(absent)
+    check_volume(absent)
+    expect(absent, "cloud-init wrote no hub-launcher.env", "test ! -e /etc/ah/hub-launcher.env")
+    check_refused(absent, "/etc/ah/hub-launcher.env")
+    absent.shutdown()
 
     assert not problems, "the appliance boot found %d problem(s):\n" % len(problems) + "\n".join(problems)
   '';

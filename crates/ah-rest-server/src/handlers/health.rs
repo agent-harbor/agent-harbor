@@ -3,11 +3,14 @@
 
 //! Health check endpoints
 
+use crate::config::DeploymentMode;
+use crate::config::ServerConfig;
 use crate::{ServerResult, error::ServerError, state::AppState};
 use ah_local_db::SessionStore as DbSessionStore;
 use ah_rest_api_contract::ProblemDetails;
 use axum::{Json, extract::State};
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use utoipa::ToSchema;
 
 /// Health check response
@@ -61,6 +64,137 @@ pub async fn health_check() -> ServerResult<Json<HealthResponse>> {
         timestamp: chrono::Utc::now().to_rfc3339(),
     };
     Ok(Json(response))
+}
+
+/// Detail response of `GET /api/v1/server/status`
+/// (`specs/One-Click-Cloud-Launchers.md` § Health Check & Operational
+/// Verification). Deployment facts live here, behind authentication, and never
+/// on the public [`HealthResponse`] probe.
+#[derive(Serialize, ToSchema)]
+pub struct ServerStatusResponse {
+    /// Always `"ok"`: the server answered.
+    pub status: String,
+    /// The build's edition. This server is the open-source edition: `"oss"`.
+    pub edition: String,
+    /// `"single-user"` or `"multi-tenant"` ([`DeploymentMode`]).
+    pub deployment_mode: String,
+    /// Whether the hub's owner claim happened: `bootstrap/redeemed.marker` or
+    /// the owner key's verifier exists under the hub state directory. `false`
+    /// for a deployment without bootstrap state.
+    pub bootstrap_redeemed: bool,
+    /// Whether the hub state directory (`AH_HUB_STATE_DIR`, else
+    /// `/var/lib/ah`) is a mount point of its own, i.e. the persistent data
+    /// volume is attached. `false` when the mount table cannot be read.
+    pub storage_mounted: bool,
+}
+
+/// Mount table of the manager's view (`proc_pid_mountinfo(5)`): a service's own
+/// namespace bind-mounts its writable paths, which would make any directory
+/// look like a mount point, so PID 1's table is the truthful one.
+const PID1_MOUNTINFO: &str = "/proc/1/mountinfo";
+/// This process's own table, used when PID 1's is unreadable (not root).
+const SELF_MOUNTINFO: &str = "/proc/self/mountinfo";
+
+/// Whether `path` is listed as a mount point in `mountinfo` text. The mount
+/// point is the fifth field; whitespace and backslash in it are octal escapes
+/// (`\040`). See <https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html>.
+pub fn is_mount_point(path: &Path, mountinfo: &str) -> bool {
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|field| Path::new(&unescape_mountinfo(field)) == path)
+    })
+}
+
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = (bytes[index] == b'\\' && index + 3 < bytes.len())
+            .then(|| std::str::from_utf8(&bytes[index + 1..index + 4]).ok())
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match octal {
+            Some(byte) => {
+                out.push(byte);
+                index += 4;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The hub state directory: the bootstrap state's, else `AH_HUB_STATE_DIR`,
+/// else the appliance default.
+fn hub_state_dir(config: &ServerConfig) -> PathBuf {
+    if let Some(state) = &config.bootstrap_state {
+        return state.state_dir().to_path_buf();
+    }
+    std::env::var_os(crate::bootstrap_token::STATE_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::bootstrap_token::DEFAULT_STATE_DIR))
+}
+
+/// Whether `state_dir` is a mount point of its own. Any failure (missing
+/// directory, unreadable table) is "not verified as mounted", never an error:
+/// the endpoint reports a fact and must stay answerable on a broken host.
+fn storage_mounted(state_dir: &Path, mountinfo_override: Option<&Path>) -> bool {
+    let Ok(resolved) = state_dir.canonicalize() else {
+        return false;
+    };
+    let table = match mountinfo_override {
+        Some(path) => std::fs::read_to_string(path),
+        None => std::fs::read_to_string(PID1_MOUNTINFO)
+            .or_else(|_| std::fs::read_to_string(SELF_MOUNTINFO)),
+    };
+    table.is_ok_and(|table| is_mount_point(&resolved, &table))
+}
+
+fn deployment_mode_label(mode: DeploymentMode) -> &'static str {
+    match mode {
+        DeploymentMode::SingleUser => "single-user",
+        DeploymentMode::MultiTenant => "multi-tenant",
+    }
+}
+
+/// Authenticated server status (deployment facts). Authentication is the
+/// ordinary `/api/v1` middleware: only the probes and the OpenAPI document are
+/// exempt, so this route is protected without a new exemption.
+#[utoipa::path(
+    get,
+    path = "/api/v1/server/status",
+    responses(
+        (status = 200, description = "Deployment facts of this server", body = ServerStatusResponse),
+        (status = 401, description = "Missing or invalid credentials", body = ProblemDetails)
+    )
+)]
+pub async fn server_status(
+    State(state): State<AppState>,
+) -> ServerResult<Json<ServerStatusResponse>> {
+    let config = &state.config;
+    let state_dir = hub_state_dir(config);
+    let bootstrap_redeemed = config.bootstrap_state.as_ref().is_some_and(|bootstrap| {
+        bootstrap.status() == crate::bootstrap_token::ClaimStatus::Redeemed
+    });
+    // File system reads, off the async worker.
+    let mountinfo = config.hub_mountinfo_path.clone();
+    let storage_mounted =
+        tokio::task::spawn_blocking(move || storage_mounted(&state_dir, mountinfo.as_deref()))
+            .await
+            .unwrap_or(false);
+    Ok(Json(ServerStatusResponse {
+        status: "ok".to_string(),
+        edition: "oss".to_string(),
+        deployment_mode: deployment_mode_label(config.deployment_mode).to_string(),
+        bootstrap_redeemed,
+        storage_mounted,
+    }))
 }
 
 /// Readiness check endpoint.
@@ -209,4 +343,35 @@ pub async fn version() -> ServerResult<Json<VersionResponse>> {
         },
     };
     Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_point_is_the_fifth_field_and_whole_path() {
+        let table = "41 22 8:2 / /var/lib/ah rw - ext4 /dev/sdb1 rw\n";
+        assert!(is_mount_point(Path::new("/var/lib/ah"), table));
+        assert!(!is_mount_point(Path::new("/var/lib"), table));
+        assert!(!is_mount_point(Path::new("/var/lib/ah/sub"), table));
+    }
+
+    #[test]
+    fn mount_point_octal_escapes_are_decoded() {
+        let table = "41 22 8:2 / /mnt/with\\040space rw - ext4 /dev/sdb1 rw\n";
+        assert!(is_mount_point(Path::new("/mnt/with space"), table));
+    }
+
+    #[test]
+    fn deployment_modes_have_stable_labels() {
+        assert_eq!(
+            deployment_mode_label(DeploymentMode::SingleUser),
+            "single-user"
+        );
+        assert_eq!(
+            deployment_mode_label(DeploymentMode::MultiTenant),
+            "multi-tenant"
+        );
+    }
 }
