@@ -476,7 +476,14 @@ impl UsageBreakdown {
     /// Split a typed usage record into billing categories.
     pub fn from_usage(usage: &TokenUsage) -> Self {
         let input = usage.input_tokens.unwrap_or(0);
-        let output = usage.output_tokens.unwrap_or(0);
+        // Gemini reports its thinking apart from the candidates and bills it
+        // as output (https://ai.google.dev/gemini-api/docs/pricing); no other
+        // dialect fills `output_thoughts_tokens`, and OpenAI's reasoning is
+        // already inside its output.
+        let output = usage
+            .output_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.output_thoughts_tokens.unwrap_or(0));
         match input_semantics(usage) {
             InputSemantics::Exclusive => {
                 let tier_5m = usage.cache_creation_ephemeral_5m_input_tokens.unwrap_or(0);
@@ -646,5 +653,34 @@ mod tests {
         let breakdown = UsageBreakdown::from_usage(&usage);
         assert_eq!(breakdown.uncached_input, 1000);
         assert_eq!(breakdown.cache_read, 3000);
+    }
+
+    /// Gemini reports thinking as `thoughtsTokenCount`, apart from
+    /// `candidatesTokenCount`, and bills both as output; the breakdown's
+    /// output is all of it (issues/2026-11-23-gemini-thinking-tokens-are-left-
+    /// out-of-the-usage-breakdown-so-gemini-thinking-is-never-priced.org).
+    #[test]
+    fn gemini_thoughts_are_output() {
+        let usage = normalize_usage(
+            UsageDialect::GeminiGenerateContent,
+            &json!({"usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 120,
+                    "thoughtsTokenCount": 880, "totalTokenCount": 1500}}),
+            TokenUsageSource::ProxyResponse,
+        );
+        // Vacuity guard: the thoughts are read, and apart from the candidates.
+        assert_eq!(usage.output_tokens, Some(120));
+        assert_eq!(usage.output_thoughts_tokens, Some(880));
+        let breakdown = UsageBreakdown::from_usage(&usage);
+        assert_eq!(breakdown.output, 1000);
+        assert_eq!(breakdown.uncached_input, 500);
+
+        // OpenAI's reasoning is already inside its output: not added twice.
+        let openai = normalize_usage(
+            UsageDialect::OpenAiResponses,
+            &json!({"usage": {"input_tokens": 50, "output_tokens": 300,
+                    "output_tokens_details": {"reasoning_tokens": 200}}}),
+            TokenUsageSource::ProxyResponse,
+        );
+        assert_eq!(UsageBreakdown::from_usage(&openai).output, 300);
     }
 }
