@@ -4629,6 +4629,17 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
+    the user's copy of their personal `[ui.activity]` configuration table
+    (the saved GUI style, the style rules, each style's overrides and the
+    Executive trigger and budget), with the schema of
+    [Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](../Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration).
+    A local server reads and writes that table in the user's configuration
+    file instead. The server reads it to decide whether a parked turn gets
+    an executive summary. A `PUT` whose `ui_activity` fails the schema is
+    `400` with the offending keys named. `GET /api/v1/user/reader-hints` ☐
+    returns the reader hints of ETS-AREQ6 that do not depend on a view
+    (`presence`, `quiet_hours`, `busyness` with its figures, `local_time`).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
 
@@ -5552,7 +5563,7 @@ sidebar's data in the Manager-conversation and branch-session scopes, are owned 
 ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
 Their shapes are specified with the sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
-not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
+not here. Their Requirements category (the AREQs) reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 

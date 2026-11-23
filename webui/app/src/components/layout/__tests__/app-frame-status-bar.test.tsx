@@ -150,7 +150,11 @@ describe("the status bar's inbox", () => {
     expect(next.getAttribute('aria-label')).toBe('Next in inbox (Alt+])');
     // The key before the label, bold, as every hint of the bar.
     expect(next.firstElementChild!.textContent).toBe('Alt+]');
-    expect(next.firstElementChild!.className).toContain('font-bold');
+    // The key is set apart by its weight, never by a brighter colour than its
+    // label (the operator, 2026-11-21).
+    expect(next.firstElementChild!.className).toContain('font-semibold');
+    const textColour = (el: Element) => el.className.split(' ').find(c => c.startsWith('text-'));
+    expect(textColour(next.firstElementChild!)).toBe(textColour(next.lastElementChild!));
   });
 
   it("the bell's number sits inside its button, never over a neighbour", async () => {

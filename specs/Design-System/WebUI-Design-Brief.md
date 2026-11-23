@@ -1,3 +1,5 @@
+<!-- cspell:words cardless -->
+
 # WebUI — Visual Review Brief
 
 **Inherits**: Read [Design-System.md](Design-System.md) first. Evaluate against that palette and spacing system exclusively.
@@ -8,11 +10,24 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 
 ## Pages
 
+> Note (2026-11-19): the facts below were corrected for the operator's
+> 2026-11-18/19 decisions. A full rewrite of this brief (audience and style,
+> competitor benchmark, reading measure, review groups) is work of the planned
+> visual design iteration campaign
+> ([WebUI-PRD.md → Visual design iteration campaign](../WebUI-PRD.md#visual-design-iteration-campaign-planned)).
+
+### Shell shared by the home, Manager conversation and Task Details pages
+
+- **Top bar**: one row: sidebar toggles, hamburger, workspace selector, progress pie, priority chevrons, title, active-agent icons, Share and Open in IDE icons, search; the session timeline is a thin strip on the viewport's top edge ([WebUI-Task-Details-Page.md → Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9))
+- **Status bar**: one row: the inbox bell, Next in inbox, New conversation and All shortcuts on the left, contextual shortcuts right-aligned, every hint a button, 12px (TDP-AREQ21)
+- **Instructions Card bottom row**: GUI / TUI / RAW LLM switch, centered indicator chips (model, spend, context pie, halts prevented, changes recorded), composer buttons before Go (TDP-AREQ24)
+- **Surfaces**: one background with very subtle section borders; scrollbars hidden until hovered (TDP-AREQ23); popups on a distinct elevated surface ([WebUI-PRD.md → WUI-AREQ2](../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page))
+
 ### Home (conversation page)
 
-- **Left**: the tree sidebar: New Conversation and the Manager conversations on top, then the Active Branches with their live sessions, then a collapsed History; a double click on its top-bar toggle maximizes it into a card grid (not the Dashboard)
-- **Center**: the Manager conversation as a chat; the input names no model or repository, with a settings icon
-- **Right**: the changes sidebar (tabs Requirements, Specs, Implementation Details, Tests, Code); feedback requests are Questions rows at the top of the centre
+- **Left**: the tree sidebar: New Conversation and the Manager conversations on top, then the Active Branches, one row per branch (pie, title, sub-session count) with their live sessions, then a collapsed History; widening it reflows it into a card grid and a double click on its top-bar toggle maximizes it (not the Dashboard)
+- **Center**: the Manager conversation as a cardless chat; the input names no model or repository, with a settings icon; feedback requests are Questions rows at the top of the column
+- **Right**: the changes sidebar (tabs Requirements, Specs, Implementation Details, Tests, Code, with a filter box below the tab bar)
 - Specified in [WebUI-PRD.md → Home: the Conversation Page](../WebUI-PRD.md#home-the-conversation-page)
 
 ### Dashboard
@@ -20,14 +35,14 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 - A page of its own at `/dashboard`, reached from the hamburger menu
 - **InstructionsCard**: Draft task input with agent selector, compact action bar
 - **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature catalogs, milestone timelines)
-- **Filter bar**: Repo and status dropdowns + "Auto-show Inbox" toggle docked right
+- **Filter bar**: Repo and status dropdowns (the "Auto-show Inbox" toggle was retired on 2026-11-05)
 - **Footer**: Context-sensitive keyboard shortcuts, micro text (9px)
 
 ### Task Details (3-column layout)
 
-- **Left sidebar**: Task list with progress bars, collapsible
-- **Center**: Agent activity timeline (chat-style cards: thinking, read, edited, ran, user input). Follow-up InstructionsCard pinned at bottom.
-- **Right panel**: File diff viewer with syntax highlighting, file navigation tabs
+- **Left sidebar**: the same tree sidebar as the home page, collapsible
+- **Center**: Agent activity feed (cardless chat with model-family avatars: thinking, read, edited, ran, user input), or the TUI or RAW LLM view. Follow-up InstructionsCard pinned at bottom.
+- **Right panel**: the changes sidebar; its Code tab is the file diff viewer with syntax highlighting
 
 ## Design Principles
 
