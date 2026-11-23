@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed
+  :status: open
   :recorded: 2026-11-22
   :observed_in: agent-harbor =anti-halting-channel= on m4 (macOS 15.5, 16 cores), fleet pin agent-harbor-cli-0.6.17
   :area: crates/ah-command-trace-client/src/lib.rs, crates/ah-command-trace-client/src/io_trait.rs
@@ -88,6 +88,55 @@
   - =a_message_is_written_as_one_frame= — a recording =SocketIO= double
     asserts the buffer is asked for, that each message is exactly one
     write, and that its first four bytes are the length of the rest.
+
+* 2026-11-23: the landed change does NOT fix this
+
+  =0c2a60a669= landed the send-buffer sizing and the single-frame write,
+  and its commit message claims they remove the per-exec cost. **That
+  claim is wrong and is withdrawn here.** The change is correct, and it
+  is proven at the library level, but it does not reach the path that
+  costs.
+
+  Measured with the fleet-pinned 0.6.17 shim against this tree's build of
+  the shim, same recorder, same child, 20 =fork=+=exec= per arm, three
+  repetitions, voluntary and involuntary context switches reported
+  separately:
+
+  | arm                      | voluntary (blocking) | involuntary | child CPU   | minor faults |
+  |--------------------------+----------------------+-------------+-------------+--------------|
+  | pinned 0.6.17 (unfixed)  |              24--25  |   133--139  | 14.0--14.4  |          597 |
+  | this tree (fixed)        |                  24  |   137--147  | 15.3--16.0  |     666--674 |
+  | no shim                  |                   0  |     42--47  | 11.2--11.9  |          418 |
+
+  The blocking count does not move. It is the payload that drives it:
+  under the fixed shim, a traced exec carrying the full 187 KB
+  environment blocks 24 times, and one carrying about 1 KB blocks once.
+
+  Why the fix does not reach it: =CommandTraceClient::connect= is never
+  called in the shim's traced-exec path. A diagnostic build that logs
+  every entry to =connect= and to =set_send_buffer= produces lines for
+  the client's own =StandardIO= tests
+  (=set_send_buffer fd=500 asked=1048576 rc=0 effective=1048576=) and
+  none at all for a traced =exec=, including the =execbench= run that
+  shows the 24 blocking waits in the same invocation. So the shim's hot
+  path obtains its connection some other way, and where those 24
+  payload-proportional waits occur is **not yet identified**.
+
+  Two further measurements worth keeping:
+
+  - With a reader that drains promptly, a 187 KB write to a unix socket
+    completes in **one** =write()= call even at the 8 KiB default, so the
+    send buffer is not a hard cap; it matters only when the reader
+    stalls, which is what the library-level test exercises.
+  - The earlier "about 125 extra context switches" was a sum of
+    voluntary and involuntary. Split, it is about 24 blocking waits and
+    about 90 preemptions, the latter from the CPU and page-fault cost of
+    copying the environment.
+
+  What =0c2a60a669= does stand on: a client whose recorder stalls no
+  longer waits for it (=a_large_command_start_does_not_wait_for_the_recorder=
+  fails at the reader's full 2 s when the =set_send_buffer= call is
+  reverted), and every message is one frame in one write.
 
 * Corrections to the earlier diagnosis
 
