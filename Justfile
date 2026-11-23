@@ -5343,11 +5343,17 @@ test-reap-orphan-test-binaries:
 # nothing, and held artifacts, a live session's units and everything outside
 # the root survive. Both deleting sweeps also run through the lsof holder
 # backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Then the run bound of the two deleting scripts (CTL-AREQ11): a sweep, or a
+# unit prune holding a profile's .cargo-lock, that hangs (reproduced: a
+# subshell deadlocked on its own pipe, as on m3 in 2026-11) is stopped by
+# --max-run-seconds and releases its locks, and a lock held past its holder's
+# bound is reported, never broken; on macOS as well as Linux.
 # Last, the scheduled entry point over a whole root, and its flake package
 # outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/cargo-target-run-bound-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
