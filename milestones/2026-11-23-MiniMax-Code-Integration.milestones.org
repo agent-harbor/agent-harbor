@@ -243,7 +243,7 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M4
    :END:
 
@@ -251,7 +251,7 @@
    directory through the index.
 
 *** Deliverables
-    - [ ] Watcher plus path inference; =ah session-file= support
+    - [X] Watcher plus path inference; =ah session-file= support (=MinimaxCodeSessionWatcher= over =messages.jsonl=; session id from =manifest.json= or the base64url directory name; =SessionFileAgent::MinimaxCode=, read-only until M10)
 
 *** Verification
     - Watcher unit tests over captured fixtures

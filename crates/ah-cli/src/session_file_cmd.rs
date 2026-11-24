@@ -295,6 +295,10 @@ pub enum SessionFileAgent {
     /// (read-only; `ah_agents::session_watchers::zcode`). Agent Harbor writes
     /// no ZCode store until the ZCode campaign's M10.
     Zcode,
+    /// MiniMax Code: `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/messages.jsonl`
+    /// (read-only; `ah_agents::session_watchers::minimax_code`). Agent Harbor
+    /// writes no MiniMax Code session until its campaign's M10.
+    MinimaxCode,
 }
 
 /// A native session file found by directory discovery.
@@ -2357,6 +2361,9 @@ pub(crate) async fn create_watcher(
             SessionFileAgent::Zcode => Box::new(
                 ah_agents::session_watchers::zcode_session_watcher(path.to_path_buf()),
             ),
+            SessionFileAgent::MinimaxCode => Box::new(
+                ah_agents::session_watchers::MinimaxCodeSessionWatcher::new(path.to_path_buf()),
+            ),
         };
         return Ok((watcher, agent));
     }
@@ -3235,6 +3242,9 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Zcode => {
             ah_agents::session_watchers::is_zcode_session_store(&path.to_string_lossy())
         }
+        SessionFileAgent::MinimaxCode => {
+            ah_agents::session_watchers::is_minimax_code_session_log(&path.to_string_lossy())
+        }
     }
 }
 
@@ -3319,6 +3329,13 @@ pub(crate) fn writer_for_agent(
                 "ZCode session stores are read-only here until Agent Harbor's ZCode session \
                  writer exists (milestones/2026-11-23-Zai-ZCode-Integration.milestones.org M10); \
                  converting or exporting to ZCode is not supported"
+            )
+        }
+        SessionFileAgent::MinimaxCode => {
+            bail!(
+                "MiniMax Code sessions are read-only here until Agent Harbor's MiniMax Code \
+                 session writer exists (milestones/2026-11-23-MiniMax-Code-Integration.milestones.org \
+                 M10); converting or exporting to MiniMax Code is not supported"
             )
         }
     };
@@ -3768,6 +3785,7 @@ impl SessionFileAgent {
             SessionFileAgent::Zed => "zed",
             SessionFileAgent::Muse => "muse",
             SessionFileAgent::Zcode => "zcode",
+            SessionFileAgent::MinimaxCode => "minimax-code",
         }
     }
 
@@ -3813,6 +3831,10 @@ impl SessionFileAgent {
                  ~/.local/share/muse/sessions/<YYYY>/<MM>/<DD>/<id>/)"
             }
             SessionFileAgent::Zcode => "expected the .zcode/cli/db/db.sqlite store (as under ~/)",
+            SessionFileAgent::MinimaxCode => {
+                "expected messages.jsonl files (as under \
+                 ~/.minimax/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<id>/)"
+            }
         }
     }
 
@@ -3841,7 +3863,8 @@ impl SessionFileAgent {
             | SessionFileAgent::Windsurf
             | SessionFileAgent::Zed
             | SessionFileAgent::Muse
-            | SessionFileAgent::Zcode => "jsonl",
+            | SessionFileAgent::Zcode
+            | SessionFileAgent::MinimaxCode => "jsonl",
         }
     }
 
@@ -3862,6 +3885,7 @@ impl SessionFileAgent {
             SessionFileAgent::Zed => AgentType::Zed,
             SessionFileAgent::Muse => AgentType::Muse,
             SessionFileAgent::Zcode => AgentType::Zcode,
+            SessionFileAgent::MinimaxCode => AgentType::MinimaxCode,
         }
     }
 
@@ -3882,10 +3906,8 @@ impl SessionFileAgent {
             AgentType::Zed => Some(SessionFileAgent::Zed),
             AgentType::Muse => Some(SessionFileAgent::Muse),
             AgentType::Zcode => Some(SessionFileAgent::Zcode),
-            // `ah session import` reads no MiniMax Code store until its
-            // campaign's M8 adds `SessionFileAgent::MinimaxCode` with its
-            // watcher.
-            AgentType::MinimaxCode | AgentType::MockAgent | AgentType::Unknown(_) => None,
+            AgentType::MinimaxCode => Some(SessionFileAgent::MinimaxCode),
+            AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
 }
@@ -3955,6 +3977,7 @@ mod tests {
                             | SessionFileAgent::Zed
                             | SessionFileAgent::Muse
                             | SessionFileAgent::Zcode
+                            | SessionFileAgent::MinimaxCode
                     ),
                     "{}",
                     agent.as_str()
