@@ -444,13 +444,12 @@ def tcp_probe(url: str, timeout: float = 5.0) -> None:
 
 async def transcribe_words(stt, pcm16: bytes) -> tuple[str, list]:
     """The conductor client's request (stt.HttpSTT: its URL, model, language
-    and session), asking for verbose_json with word timestamps; (text,
+    and session, whose pool drops idle connections before the server does),
+    asking for verbose_json with word timestamps; (text,
     [[word, start, end], ...])."""
     import aiohttp
     from stt import wav_bytes
 
-    if stt._session is None:
-        stt._session = aiohttp.ClientSession()
     form = aiohttp.FormData()
     form.add_field("file", wav_bytes(pcm16), filename="dictation.wav", content_type="audio/wav")
     form.add_field("model", stt.model)
@@ -458,7 +457,7 @@ async def transcribe_words(stt, pcm16: bytes) -> tuple[str, list]:
     form.add_field("timestamp_granularities[]", "word")
     if stt.language:
         form.add_field("language", stt.language)
-    async with stt._session.post(stt.url, data=form, timeout=aiohttp.ClientTimeout(total=60)) as r:
+    async with stt.session().post(stt.url, data=form, timeout=aiohttp.ClientTimeout(total=60)) as r:
         if r.status != 200:
             raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
         body = await r.json(content_type=None)
