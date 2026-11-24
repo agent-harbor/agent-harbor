@@ -224,17 +224,19 @@ export function AccountMenu(props: AccountMenuProps) {
       {/* Dropdown */}
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
-        <div class="popup-surface absolute right-0 top-full z-50 mt-1 w-64 max-w-[calc(100vw-1rem)] overflow-hidden">
+        {/* The whole menu is at most 70 vh (POP-8): the user header and the
+            footer links stay, and the teams scroll between them. */}
+        <div class="popup-surface absolute right-0 top-full z-50 mt-1 flex max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] flex-col overflow-hidden">
           {/* User info (platform mode) */}
           <Show when={!isLocal() && props.data.user}>
-            <div class="px-3.5 py-2 border-b border-bdr-subtle">
+            <div class="flex-none px-3.5 py-2 border-b border-bdr-subtle">
               <div class="text-[13px] font-medium text-heading">{props.data.user!.name}</div>
               <div class="popup-item-meta">{props.data.user!.email}</div>
             </div>
           </Show>
 
           {/* Team sections */}
-          <div class="popup-scroll max-h-80">
+          <div class="popup-scroll flex-1">
             <For each={props.data.teams}>
               {(team, index) => (
                 <div classList={{ 'border-t border-bdr-subtle': index() > 0 }}>
@@ -252,7 +254,7 @@ export function AccountMenu(props: AccountMenuProps) {
           </div>
 
           {/* Footer links */}
-          <div class="popup-list border-t border-bdr-subtle">
+          <div class="popup-list flex-none border-t border-bdr-subtle">
             <Show
               when={!isLocal()}
               fallback={

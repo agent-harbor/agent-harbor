@@ -1429,7 +1429,7 @@ select option {
   @keyframes popup-scroll-fade {
     0%,
     98% {
-      --popup-scroll-fade: 1.5rem;
+      --popup-scroll-fade: 2rem;
     }
     100% {
       --popup-scroll-fade: 0px;

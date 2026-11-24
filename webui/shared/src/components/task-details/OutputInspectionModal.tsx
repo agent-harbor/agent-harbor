@@ -181,7 +181,7 @@ function signalOf(exitCode: number | null): string | undefined {
 function TextView(props: { lines: OutputLine[] }): JSX.Element {
   return (
     <div
-      class="font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] [font-variant-ligatures:none]"
       data-testid="text-view"
     >
       <For each={props.lines}>
@@ -236,7 +236,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
   const rows = () => chunkArray(allBytes(), 16);
 
   return (
-    <div class="font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
+    <div class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
       <For each={rows()}>
         {(row, rowIndex) => (
           <div class="flex hover:bg-surface-hover/50" data-testid={`hex-row-${rowIndex()}`}>
@@ -308,7 +308,7 @@ function BytesHexView(props: { bytes: Uint8Array }): JSX.Element {
   );
   return (
     <div
-      class="font-mono text-sm overflow-auto max-h-[60vh] py-1"
+      class="popup-scroll font-mono text-sm overflow-auto max-h-[60vh] py-1"
       data-testid="hex-view"
       data-hex-source="bytes"
     >

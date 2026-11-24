@@ -44,7 +44,7 @@ export interface LlmRequestDetailModalProps {
 
 export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.Element {
   const totalTokens = () => props.inputTokens + props.outputTokens;
-  const label = 'text-[11px] font-medium text-secondary';
+  const label = 'text-xs font-medium text-secondary';
   const value = 'text-[13px] text-primary tabular-nums';
 
   return (

@@ -291,7 +291,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           data-testid="workspace-switcher-popup"
         >
           {/* Workspace list */}
-          <ul class="popup-list max-h-80 overflow-y-auto" aria-label="Workspaces">
+          <ul class="popup-list popup-scroll max-h-80" aria-label="Workspaces">
             <For each={sorted()}>
               {workspace => {
                 const isCurrent = () => workspace.id === props.currentWorkspace.id;
