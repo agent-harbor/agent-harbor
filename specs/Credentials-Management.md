@@ -3179,10 +3179,42 @@ analytics, and this estimate is labelled as one wherever it is shown.
   has one, else its longest window with an estimate. An account with no estimate (no prior row and
   no measurement) or no plan price has no plan cost; an API-key account's plan cost is its
   API-equivalent cost.
+- **Real cost of a subscription request** (operator decision, 2026-11-23). A request served on a
+  subscription plan has as its real cost the plan cost above, from its account's estimate for the
+  request's model class and speed mode (the series of the plan-worth listing,
+  [Account-Limits-Dashboard.md § AL-AREQ12](Account-Limits-Dashboard.md#al-areq12)). It is an
+  estimate and is shown as one: the status row writes the real figure `≈$`
+  ([Session-Viewer-Status-Bar.md § Segments](Session-Viewer-Status-Bar.md#segments)), the cost
+  popup states each estimate's state (`assumed` for the prior alone, `blended`, `measured`) and
+  its interval ([§ Cost popup](Session-Viewer-Status-Bar.md#cost-popup)), and the usage summary
+  counts the request in its `planEstimate` basis
+  ([LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)). The figure's interval
+  is the plan cost at the two ends of $K$'s 90% interval. A subscription request whose series has
+  no estimate (an account with no priced plan, or a class or mode the listing has no row for) has
+  no real cost, and the real figure uses its API-equivalent cost in its place, marked `~$`. A
+  Claude plan's fast-mode request is such a request until its series has window observations: the
+  priors give Anthropic no speed multiplier, and no evidence says how fast mode draws on a Claude
+  plan's window, so its plan cost is not guessed from the standard prior. `~$` therefore stays for
+  accounts with no priced plan and for the classes and modes of a priced plan that have neither a
+  prior nor observations.
 
-  **As implemented (M6, 2026-11-15).** The estimate is `ah_account_limits::plan_cost`
-  (pure: readings and served usage in, estimate out) and the priors load in
-  `ah_llm_cost::plan_priors`. The section left these decisions open; M6 makes them:
+  **As implemented (M6, 2026-11-15; M6b, 2026-11-24).** The estimate is
+  `ah_account_limits::plan_cost` (pure: readings and served usage in, estimate out) and the
+  priors load in `ah_llm_cost::plan_priors`. The section left these decisions open; M6 and M6b
+  make them:
+  - _Series._ A series is one account's model class in one speed mode. A plan has a series for
+    each row in force (standard mode); for each class whose `[weights]` entry gives its value per
+    limit as another class's (`value_per_limit_as`), with that class's row (`sonnet-5.5` takes
+    the Opus row: Claude Sonnet has the Opus row's prior); and, where the provider's `[weights]`
+    give a speed multiplier and the price table prices none of the provider's models in fast
+    mode, for the fast mode of each, at the standard prior over the multiplier (a fast request
+    costs the same API-equivalent and uses `fast` times the window: ChatGPT plans, 2.5;
+    `ah_llm_cost::plan_priors::prior_series`). A class whose entry is a `limit_per_token` needs
+    the price ratio of two models the class names do not fix and has no prior series. Anthropic
+    has no speed multiplier, so a Claude plan's fast mode has a series only once it has window
+    observations. A served request's class is its model's family (`opus`, `sonnet`, `sol`,
+    `gemini-pro`, `grok-build`; `ah_llm_cost::plan_worth::model_class`) and its mode `fast` when
+    its usage reports the fast speed.
   - _Fit._ An increment is the span between two consecutive readings of one window
     with the same reset, and its served usage is the dollars completed in `(start,
 end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
@@ -3210,19 +3242,47 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     the 5th and 95th percentiles. It is symmetric in log space about the median, so it
     equals (low, high) only when the percentiles are log-symmetric.
   - _Month._ A month is 30.45 days: weekly is 4.35 windows, a 5-hour window 146.16.
-  - _Mix rescale: not implemented._ The price table gives no meter weight per token
-    kind and the rows give no numeric cache share (issue
-    `issues/2026-11-15-the-plan-prior-mix-rescale-has-no-meter-weight-per-token-kind.org`).
-    A prior is used without that rescale until the operator settles this.
+  - _Mix rescale: fitted from fleet data (operator decision, 2026-11-23)._ The price table gives
+    no meter weight per token kind and the rows give no numeric cache share (issue
+    `issues/2026-11-15-the-plan-prior-mix-rescale-has-no-meter-weight-per-token-kind.org`). Each
+    token kind's weight on the window meter is estimated from the fleet's own data: a regression
+    of the movement of `utilization_ratio` on the tokens served by kind, across accounts with
+    different mixes, from the `ah_llm_proxy_account_tokens_total{agent,account,direction}`
+    metric; the prior is then rescaled with those weights (milestone M6c). Until M6c lands the
+    prior is used without the rescale, and every row in the `prior` state, in the listing and in
+    the cost popup, is labelled `unrescaled`.
 
-**Claude plan rows (approved by the operator, relayed by the manager, 2026-11-15).** An
-account's recorded Claude plan tier picks its prior row: `pro` is Claude Pro; `max_5x` and
-`default_claude_max_5x` are Claude Max; `max_20x`, `default_claude_max_20x` and `ultra` are Claude
-Ultra. A bare `max` with no other evidence is priced as Claude Max and is marked as an assumed tier
-on every surface that shows the figure (the CLI, the REST field and the WebUI), so a reader knows it
-is inferred. Labels other than these are left unpriced. Open question, for the operator: which row
-(if any) each further stable `plan_tier` label takes; until it is decided those accounts have no
-plan cost. The rule is `ah_llm_cost::plan_priors::claude_plan_for`.
+**Claude plan rows (approved by the operator, relayed by the manager, 2026-11-15), and plan tiers
+mapped by evidence (operator decision, 2026-11-23).** An account's recorded plan tier, read under
+its limit provider, picks its prior rows. A bare `max` with no other evidence is priced as Claude
+Max. A new `plan_tier` label is mapped without asking when the provider's own plan page or API
+names the plan unambiguously; the mapping is added here with its source and is `assumed` until the
+operator confirms it. An assumed mapping, and the bare `max`, is marked `assumed tier` on every
+surface that shows the figure (the CLI, the REST field `assumed_tier` and the cost popup), so a
+reader knows it is inferred. Labels not listed are unpriced, and those accounts have no plan cost.
+The table is `ah_llm_cost::plan_priors::PLAN_MAPPINGS`; confirming a mapping moves it to
+`confirmed` there and here.
+
+| Limit provider   | `plan_tier`                                  | Prior rows        | Status    | Source                                                                                                                                                                                                                                            |
+| ---------------- | -------------------------------------------- | ----------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `anthropic`      | `pro`                                        | `claude-pro`      | confirmed | operator, 2026-11-15                                                                                                                                                                                                                              |
+| `anthropic`      | `max_5x`, `default_claude_max_5x`            | `claude-max`      | confirmed | operator, 2026-11-15                                                                                                                                                                                                                              |
+| `anthropic`      | `max_20x`, `default_claude_max_20x`, `ultra` | `claude-ultra`    | confirmed | operator, 2026-11-15                                                                                                                                                                                                                              |
+| `anthropic`      | `max`                                        | `claude-max`      | assumed   | operator, 2026-11-15: a bare `max` spans both Max plans and is priced as Claude Max by default                                                                                                                                                    |
+| `openai-chatgpt` | `plus`                                       | `chatgpt-plus`    | assumed   | OpenAI's Codex client, not the plan page or the API: the usage API's `plan_type` `plus` is shown as "Plus" by [`codex-rs/tui/src/subscription.rs`](https://github.com/openai/codex/blob/f69c660a83/codex-rs/tui/src/subscription.rs) (2026-11-05) |
+| `openai-chatgpt` | `prolite`                                    | `chatgpt-pro-100` | assumed   | as above: "Pro 100"                                                                                                                                                                                                                               |
+| `openai-chatgpt` | `pro`                                        | `chatgpt-pro-200` | assumed   | as above: "Pro 200"                                                                                                                                                                                                                               |
+| `openai-chatgpt` | `promax`                                     | `chatgpt-pro-500` | assumed   | as above: "Pro 500"                                                                                                                                                                                                                               |
+
+The ChatGPT rows rest on weaker evidence than the rule asks for: the usage API answers with a
+bare `plan_type`, and the plan each value stands for is the name OpenAI's own Codex client
+displays for it, not a statement of OpenAI's plan page or of the API. They are priced as `assumed`
+and need the operator's confirmation like every assumed row; until then every surface marks them
+`assumed tier`.
+
+No Gemini Code Assist tier is mapped: `loadCodeAssist` names the tier by an id (`standard-tier`,
+`g1-pro-tier`, ...) that neither Google's quota page nor Gemini CLI ties to a Google AI plan, so the
+Google AI Pro and Ultra rows price no account until such evidence is found.
 
 The prior table's main rows (`version = "2026-11-04.1"`; weekly windows, median and 90% range,
 API-equivalent USD; month = week × 4.35; the file has the 5-hour rows, mixes, notes and sources):

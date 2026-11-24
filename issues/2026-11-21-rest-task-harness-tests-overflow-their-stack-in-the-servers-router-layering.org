@@ -86,3 +86,17 @@
   =manager_full_loop_e2e= works around it for now at =966902b116=: it runs its
   body on =run_on_entrypoint_stack=, with a runtime whose workers get the same
   stack.
+
+* Progress
+
+  2026-11-24 (milestone M6b of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org): the
+  layering half of the plan above is built. =build_app= applies the
+  middleware as two =ServiceBuilder=s with two =Router::layer= calls, HTTP
+  layers outside the auth layers, so =Router::layer='s boxing of each route
+  cuts the nested =Stack::layer= frames short. Measured on
+  =account_limits_api= (issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org):
+  the layering's share of the stack fell from 965 KiB to 460 KiB, and the
+  ten tests of that binary that overflowed pass on the default stack. The
+  tests this issue lists were not rerun, and =build_app='s own 410 KiB
+  frame and the server start's frames remain, so the issue stays open.
