@@ -445,5 +445,73 @@ fn immediate_escape(
     }
 }
 
+/// The per-test log file of the repository's test guideline (`AGENTS.md`,
+/// "Test writing guidelines"): a test that uses the suite writes its full
+/// output here and nothing to the terminal; when it fails, dropping the log
+/// names the file and its size on stderr, so the output can be opened without
+/// flooding the console.
+///
+/// The file is `<temp>/ah-test-logs/<name>-<pid>-<nanos>.log`, unique per
+/// run. Only the isolated body of a test (`linux::isolated`) creates one: the
+/// enclosing stages report the body's failure, and the body's own message
+/// names the log.
+#[derive(Debug)]
+pub struct TestLog {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl TestLog {
+    /// Create the log of the test `name`.
+    ///
+    /// # Errors
+    ///
+    /// The directory or the file cannot be created.
+    pub fn new(name: &str) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join("ah-test-logs");
+        fs::create_dir_all(&dir)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        let file = fs::File::create(&path)?;
+        Ok(Self { path, file })
+    }
+
+    /// Append one line. A failed write is reported once on stderr and
+    /// otherwise ignored: losing a log line must not change a test's outcome.
+    pub fn record(&mut self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        if let Err(error) = writeln!(self.file, "{}", line.as_ref()) {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log {}: write failed: {error}",
+                self.path.display()
+            );
+        }
+    }
+
+    /// The log's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = self.file.metadata().map_or(0, |metadata| metadata.len());
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux;

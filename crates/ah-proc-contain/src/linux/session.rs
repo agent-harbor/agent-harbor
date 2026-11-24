@@ -412,17 +412,25 @@ impl Execution {
             return Ok(());
         }
         let mut denied = Vec::new();
+        // A failed `cgroup.kill` write is reported, but it never stops the
+        // identity kills below: they reach every member the controller has
+        // seen, and a kill that gives up on the first failure would leave
+        // the tree running.
+        let mut cgroup_kill_error: Option<ContainError> = None;
         for pass in 0..KILL_PASSES {
             let observation = self.observe();
             if let Boundary::Cgroup { dir } = &self.boundary {
                 let kill_file = dir.join("cgroup.kill");
                 if kill_file.exists() {
-                    fs::write(&kill_file, "1").map_err(|error| {
-                        ContainError::IoError(format!(
-                            "cannot write {}: {error}",
-                            kill_file.display()
-                        ))
-                    })?;
+                    if let Err(error) = fs::write(&kill_file, "1") {
+                        warn!(path = %kill_file.display(), %error, "cgroup.kill failed; killing members by identity");
+                        cgroup_kill_error.get_or_insert_with(|| {
+                            ContainError::IoError(format!(
+                                "cannot write {}: {error}",
+                                kill_file.display()
+                            ))
+                        });
+                    }
                 }
             }
             if self.root_termination().is_none() {
@@ -455,13 +463,12 @@ impl Execution {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        if denied.is_empty() {
-            Ok(())
-        } else {
-            Err(ContainError::permission_denied(format!(
+        if !denied.is_empty() {
+            return Err(ContainError::permission_denied(format!(
                 "not permitted to SIGKILL session members {denied:?}"
-            )))
+            )));
         }
+        cgroup_kill_error.map_or(Ok(()), Err)
     }
 
     fn kill_root(&self) {
@@ -1060,6 +1067,82 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "cgroup.procs", "a b"] {
             assert!(!valid_session_name(bad), "{bad:?}");
         }
+    }
+
+    /// The libtest name of [`kill_falls_through_when_cgroup_kill_fails`],
+    /// which re-executes itself isolated.
+    const FALL_THROUGH: &str = "linux::session::tests::kill_falls_through_when_cgroup_kill_fails";
+
+    /// P1 review (a): a failed `cgroup.kill` write is reported, and the
+    /// identity kills still run. The boundary is a scratch directory whose
+    /// `cgroup.kill` is a directory (the write fails with `EISDIR`) and
+    /// whose `cgroup.procs` lists a member; no cgroup is involved, and the
+    /// processes are this test's own children, in a delegated scope and a
+    /// PID namespace of their own (`contract::linux::isolated`).
+    #[test]
+    fn kill_falls_through_when_cgroup_kill_fails() {
+        use crate::contract::TestLog;
+        use crate::contract::linux::{Isolation, isolated};
+        if isolated(FALL_THROUGH, Isolation::DelegatedScopeAndPidNamespace).is_none() {
+            return;
+        }
+        let mut log = TestLog::new("kill_falls_through_when_cgroup_kill_fails").expect("log");
+        let scratch = tempfile::tempdir().expect("scratch");
+        fs::create_dir(scratch.path().join("cgroup.kill")).expect("cgroup.kill as a directory");
+        let root = Command::new("sleep").arg("600").spawn().expect("root");
+        let mut member = Command::new("sleep").arg("600").spawn().expect("member");
+        fs::write(
+            scratch.path().join("cgroup.procs"),
+            format!("{}\n", member.id()),
+        )
+        .expect("cgroup.procs");
+        let root_pid = root.id() as i32;
+        let start = match read_stat(root_pid) {
+            StatRead::Entry(entry) => entry.start,
+            _ => panic!("cannot read the root's start time"),
+        };
+        let identity = Identity {
+            pid: root_pid,
+            start,
+        };
+        let execution = Execution {
+            root: identity,
+            boundary: Boundary::Cgroup {
+                dir: scratch.path().to_path_buf(),
+            },
+            child: Mutex::new(Some(root)),
+            root_pidfd: PidFd::open(root_pid as u32).ok(),
+            members: Mutex::new(vec![identity]),
+            root_exit: Mutex::new(None),
+            confirmed: AtomicBool::new(false),
+        };
+        let result = execution.kill();
+        log.record(format!("kill: {result:?}"));
+        assert!(
+            matches!(&result, Err(ContainError::IoError(message)) if message.contains("cgroup.kill")),
+            "the failed cgroup.kill write is not reported: {result:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while execution.root_termination().is_none() && Instant::now() < deadline {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let root_end = execution.root_termination();
+        log.record(format!("root: {root_end:?}"));
+        assert_eq!(
+            root_end,
+            Some(RootTermination::Signaled {
+                signal: libc::SIGKILL,
+                core_dumped: false
+            }),
+            "the root was not killed after cgroup.kill failed"
+        );
+        let member_end = member.wait().expect("member wait");
+        log.record(format!("member: {member_end:?}"));
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&member_end),
+            Some(libc::SIGKILL),
+            "the member was not killed by identity after cgroup.kill failed"
+        );
     }
 
     #[test]

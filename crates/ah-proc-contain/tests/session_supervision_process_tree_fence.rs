@@ -1,9 +1,6 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Test diagnostics go to the terminal (Logging Guidelines, test exception).
-#![allow(clippy::disallowed_methods)]
-
 //! Agent Session Supervision §4 step 6 and Task-Resource-Management §8.3:
 //! the shared process-tree fence contract suite
 //! (`ah_proc_contain::contract`), run on Linux against both boundaries of
@@ -17,13 +14,14 @@
 //! `ns_last_pid`. The test runs isolated (`contract::linux::isolated`): in a
 //! delegated systemd user scope and a new user and PID namespace, so every
 //! process it can see or signal is its own. It fails with the remedy when
-//! the host cannot provide that isolation.
+//! the host cannot provide that isolation. Its output goes to its own log
+//! file (`contract::TestLog`), named on stderr only when it fails.
 
 #![cfg(target_os = "linux")]
 
 use ah_proc_contain::ProcessContainer;
 use ah_proc_contain::contract::linux::{Isolation, LinuxHost, isolated};
-use ah_proc_contain::contract::{Boundaries, ContractReport, run};
+use ah_proc_contain::contract::{Boundaries, ContractReport, TestLog, run};
 use ah_proc_contain::linux::SessionContainer;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -43,6 +41,7 @@ fn test_session_supervision_process_tree_fence_platform_contract() {
     let Some(env) = isolated(NAME, Isolation::DelegatedScopeAndPidNamespace) else {
         return;
     };
+    let mut log = TestLog::new(NAME).expect("test log");
     let host = LinuxHost::new().unwrap_or_else(|missing| panic!("contract host: {missing}"));
     let work = tempfile::tempdir().expect("scratch directory");
     let serial = AtomicU32::new(0);
@@ -75,8 +74,11 @@ fn test_session_supervision_process_tree_fence_platform_contract() {
         Boundaries::SharedPerContainer,
     );
 
-    println!("{}", summarize("session cgroup", &cgroup));
-    println!("{}", summarize("process group", &group));
+    log.record(summarize("session cgroup", &cgroup));
+    log.record(summarize("process group", &group));
+    for failure in cgroup.failures.iter().chain(&group.failures) {
+        log.record(format!("failure: {failure}"));
+    }
     // Vacuity guards: every case made its checks, and the escape-proof case
     // ran for the cgroup tier and was declared out of reach for the
     // process-group tier only.

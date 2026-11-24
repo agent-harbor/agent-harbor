@@ -1,9 +1,6 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Test diagnostics go to the terminal (Logging Guidelines, test exception).
-#![allow(clippy::disallowed_methods)]
-
 //! Agent Session Supervision §5 and milestone M4 (deliverable 12): the
 //! authoritative OOM evidence of a supervised Linux execution is collected
 //! from the session cgroup the containment controller creates, and handed to
@@ -27,6 +24,9 @@
 //!    would show an OOM kill here);
 //! 3. a shell that exits 137 by itself: the generic unexpected termination,
 //!    counters unchanged.
+//!
+//! Its output goes to its own log file (`contract::TestLog`), named on stderr
+//! only when it fails.
 
 #![cfg(target_os = "linux")]
 
@@ -37,6 +37,7 @@ use std::time::Duration;
 use ah_domain_types::RecoveryCause;
 use ah_domain_types::session_supervision::{OomEvidenceSource, RecoveryEvidenceClass};
 use ah_proc_contain::ContainedProcess;
+use ah_proc_contain::contract::TestLog;
 use ah_proc_contain::contract::linux::{Isolation, isolated};
 use ah_proc_contain::linux::SessionContainer;
 use ah_session_supervision::session_oom::{
@@ -77,15 +78,20 @@ fn retire(execution: &SupervisedExecution) {
 }
 
 /// Execution 2 or 3: generic unexpected termination with unchanged counters.
-fn assert_generic(what: &str, execution: &SupervisedExecution, failures: &mut Vec<String>) {
+fn assert_generic(
+    log: &mut TestLog,
+    what: &str,
+    execution: &SupervisedExecution,
+    failures: &mut Vec<String>,
+) {
     let (evidence, collected) = execution.classify_end();
     let collected = collected.expect("collected evidence");
     let cgroup = collected.sources.iter().find_map(counters);
-    println!(
+    log.record(format!(
         "{what}: {:?} cause {:?}, counters {cgroup:?}",
         evidence.class(),
         evidence.recovery_cause()
-    );
+    ));
     if evidence.recovery_cause() != Some(RecoveryCause::UnexpectedTermination)
         || evidence.class() != RecoveryEvidenceClass::VanishedProcess
         || evidence.oom_source().is_some()
@@ -114,6 +120,7 @@ fn test_session_supervision_oom_evidence_is_collected_from_the_session_cgroup() 
     let Some(env) = isolated(NAME, Isolation::DelegatedScope) else {
         return;
     };
+    let mut log = TestLog::new(NAME).expect("test log");
     let session = SessionContainer::with_cgroup(&env.delegated_root, "ah-oom-session")
         .unwrap_or_else(|error| panic!("session cgroup: {error}"));
     let dir = session.cgroup_dir().expect("cgroup tier").to_path_buf();
@@ -144,13 +151,13 @@ fn test_session_supervision_oom_evidence_is_collected_from_the_session_cgroup() 
     let ended = oom.process.wait_root(Duration::from_secs(120));
     let (evidence, collected) = oom.classify_end();
     let collected = collected.expect("collected evidence");
-    println!(
+    log.record(format!(
         "OOM: root {} ended {ended:?}; {:?} source {:?}; kernel log {:?}",
         oom.process.root_pid(),
         evidence.class(),
         evidence.oom_source(),
         collected.kernel_log
-    );
+    ));
     if evidence.recovery_cause() != Some(RecoveryCause::ConfirmedOom) {
         failures.push(format!(
             "OOM: classified {:?} / {:?}",
@@ -178,7 +185,9 @@ fn test_session_supervision_oom_evidence_is_collected_from_the_session_cgroup() 
             }
         }
         KernelLogAccess::Unavailable { reason } => {
-            println!("OOM: the kernel record is not readable without privileges here: {reason}");
+            log.record(format!(
+                "OOM: the kernel record is not readable without privileges here: {reason}"
+            ));
         }
         KernelLogAccess::NotConsulted => {
             failures.push("OOM: the kernel log was not consulted".into())
@@ -204,7 +213,7 @@ fn test_session_supervision_oom_evidence_is_collected_from_the_session_cgroup() 
             "SIGKILL: the baseline should hold execution 1's kill: {baseline:?}"
         ));
     }
-    assert_generic("SIGKILL from outside", &killed, &mut failures);
+    assert_generic(&mut log, "SIGKILL from outside", &killed, &mut failures);
     retire(&killed);
 
     // 3. Exit 137 by itself.
@@ -215,10 +224,13 @@ fn test_session_supervision_oom_evidence_is_collected_from_the_session_cgroup() 
         exited.process.wait_root(Duration::from_secs(30)).is_some(),
         "exit 137 did not end"
     );
-    assert_generic("exit 137", &exited, &mut failures);
+    assert_generic(&mut log, "exit 137", &exited, &mut failures);
     retire(&exited);
 
     session.remove().expect("remove the session cgroup");
+    for failure in &failures {
+        log.record(format!("failure: {failure}"));
+    }
     assert!(
         failures.is_empty(),
         "OOM collection failures:\n{}",
