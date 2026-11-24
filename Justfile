@@ -9731,6 +9731,17 @@ ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
 
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    cargo build --release -p ah-cli --bin ah -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
+
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.
 test-benchmark-throughput-contracts:
