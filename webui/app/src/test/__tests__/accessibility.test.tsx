@@ -558,10 +558,9 @@ describe('M13: Accessibility Tests', () => {
         expect(classes).toMatch(/(bg|text)-status-[a-z]+/);
       }
 
-      // Verify cyan selection highlight has sufficient contrast (dark theme)
-      // Cyan-400 on dark background (#0d1117) provides good contrast
-      if (card.className.includes('border-cyan-400/50')) {
-        expect(card.className).toContain('ring-cyan-400/50');
+      // Verify the brand selection highlight pairs its border with its ring
+      if (card.className.includes('border-brand/50')) {
+        expect(card.className).toContain('ring-brand/50');
       }
     });
 

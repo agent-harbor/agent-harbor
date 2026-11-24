@@ -14,10 +14,7 @@
  * **M19 Implementation**: Full-text search across chat history (WebUI-PRD lines 363-366).
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-surface-page)
- * - Background Tertiary: #111827 (bg-surface-overlay)
- * - Surface: #1f2937 (bg-gray-850)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
@@ -179,11 +176,11 @@ function getRoleLabel(role: string): string {
  */
 function getRoleColorClass(role: string): string {
   const colors: Record<string, string> = {
-    user: 'text-orange-400',
-    assistant: 'text-cyan-400',
+    user: 'text-[var(--lane-8)]',
+    assistant: 'text-[var(--lane-1)]',
     system: 'text-secondary',
-    thought: 'text-purple-400',
-    tool: 'text-green-400',
+    thought: 'text-[var(--lane-7)]',
+    tool: 'text-[var(--lane-4)]',
   };
   return colors[role] || 'text-secondary';
 }
@@ -379,7 +376,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
               transition-colors duration-200
               ${
                 caseSensitive()
-                  ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
+                  ? 'bg-brand-primary/20 text-brand border border-brand-primary/50'
                   : 'text-muted hover:text-primary hover:bg-surface-hover'
               }
             `}
@@ -450,7 +447,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                     transition-colors duration-200
                     ${
                       index() === selectedIndex()
-                        ? 'bg-cyan-500/10 border-l-2 border-cyan-400'
+                        ? 'bg-brand-primary/10 border-l-2 border-brand-primary'
                         : 'hover:bg-surface-hover/50 border-l-2 border-transparent'
                     }
                   `}
@@ -505,7 +502,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
 
                   {/* Selection indicator */}
                   <Show when={index() === selectedIndex()}>
-                    <div class="flex-shrink-0 text-cyan-400">
+                    <div class="flex-shrink-0 text-brand">
                       <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path
                           stroke-linecap="round"

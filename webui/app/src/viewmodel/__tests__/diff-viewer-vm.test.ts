@@ -994,8 +994,8 @@ describe('Diff Viewer ViewModel Tests', () => {
      * This test validates the line type assignment which determines the background color.
      *
      * Design spec colors:
-     * - bg_acc (added): #193223 (green-tinted background)
-     * - bg_err (removed): #3c1923 (red-tinted background)
+     * - added: --diff-add-bg (a tint of the success status)
+     * - removed: --diff-del-bg (a tint of the error status)
      */
     it('test_diff_line_background_colors: verifies added lines are green, removed are red', () => {
       // Arrange
@@ -1034,8 +1034,8 @@ describe('Diff Viewer ViewModel Tests', () => {
       }
 
       // The line types directly map to CSS classes in the component:
-      // - 'deletion' -> red background (#3c1923)
-      // - 'addition' -> green background (#193223)
+      // - 'deletion' -> --diff-del-bg
+      // - 'addition' -> --diff-add-bg
       // - 'context' -> neutral background
     });
 
@@ -1047,8 +1047,8 @@ describe('Diff Viewer ViewModel Tests', () => {
      * that changed should have highlight ranges for visual emphasis.
      *
      * Design spec colors:
-     * - bg_acc_hl (added highlight): #285038 (brighter green)
-     * - bg_err_hl (removed highlight): #64283a (brighter red)
+     * - added highlight: --diff-add-hl (a stronger success tint)
+     * - removed highlight: --diff-del-hl (a stronger error tint)
      */
     it('test_diff_intraline_highlight_ranges: verifies changed characters are highlighted', () => {
       // Arrange

@@ -176,11 +176,11 @@ const mockRepoFilters: FilterOption[] = [
 ];
 
 const mockStatusFilters: FilterOption[] = [
-  { value: 'all', label: 'All status', color: 'bg-gray-400' },
-  { value: 'running', label: 'running', color: 'bg-orange-400' },
-  { value: 'completed', label: 'completed', color: 'bg-green-400' },
-  { value: 'failed', label: 'failed', color: 'bg-red-400' },
-  { value: 'paused', label: 'paused', color: 'bg-yellow-400' },
+  { value: 'all', label: 'All status', color: 'bg-secondary' },
+  { value: 'running', label: 'running', color: 'bg-status-active' },
+  { value: 'completed', label: 'completed', color: 'bg-status-success' },
+  { value: 'failed', label: 'failed', color: 'bg-status-error' },
+  { value: 'paused', label: 'paused', color: 'bg-status-paused' },
 ];
 
 /**
@@ -493,8 +493,8 @@ export const NewTaskPage: Story = {
                   (sandbox, delivery, execution settings).
                 </p>
                 <p>
-                  ⚔ Select an <span class="text-yellow-400">Arena</span> mode from the agent picker
-                  to compare models head-to-head.
+                  ⚔ Select an <span class="text-status-waiting-text">Arena</span> mode from the
+                  agent picker to compare models head-to-head.
                 </p>
               </div>
             </div>

@@ -598,7 +598,11 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_active', () => {
       const dot = statusDot('running');
       expect(dot.getAttribute('data-tone')).toBe('running');
-      expect(dot.classList.contains('animate-pulse')).toBe(true);
+      // A running ring pulses its centre, never the ring itself (the ring keeps
+      // its full colour, >= 3:1).
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
+      const pulse = dot.querySelector('[data-testid="progress-dot-pulse"]');
+      expect(pulse?.classList.contains('animate-pulse')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
@@ -614,7 +618,7 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_merged', () => {
       // Verifies merged status shows 🔀 icon
       // NOTE: 'merged' status not yet in API - this test prepares for future support
-      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-purple-600', bg: 'bg-purple-50' }
+      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-status-queued-text', bg: 'bg-status-queued-bg' }
       // For now, we verify the test structure is in place
       const session = createSession({ status: 'completed' });
       setupMocks({ sessions: [session] });

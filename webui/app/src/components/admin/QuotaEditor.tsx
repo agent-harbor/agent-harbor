@@ -267,7 +267,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -277,7 +277,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Success Message */}
       <Show when={success()}>
         <div
-          class="rounded-lg border border-green-500/30 bg-green-900/20 p-4 text-sm text-green-400"
+          class="rounded-lg border border-status-success/30 bg-status-success-bg p-4 text-sm text-status-success-text"
           role="status"
         >
           Quotas updated successfully!
@@ -421,7 +421,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             </button>
             <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {saving() ? 'Saving...' : 'Save Quotas'}
             </button>

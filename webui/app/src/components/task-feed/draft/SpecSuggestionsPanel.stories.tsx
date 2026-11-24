@@ -67,7 +67,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[560px] p-4 bg-[#0d1117] font-mono">
+      <div class="w-[560px] p-4 bg-surface-page font-mono">
         <Story />
       </div>
     ),
@@ -77,7 +77,7 @@ export default {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#0d1117' },
+        dark: { name: 'dark', value: 'var(--surface-page)' },
       },
     },
   },

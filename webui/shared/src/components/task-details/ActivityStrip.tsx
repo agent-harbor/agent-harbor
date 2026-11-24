@@ -4,13 +4,14 @@
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
  * discreet activity strip, the top edge of the task header (flush with the
- * top of the viewport). One hairline
- * track over the session's span: active time in a faint brand tint, idle time
- * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
- * At rest the strip stays in the background ("the timeline can be more
- * subtle, both the line itself and the events", operator, 2026-11-18); the
- * line thickens and the dots take their full colour only while the pointer is
- * over the strip or it has the keyboard focus.
+ * top of the viewport). One thin (2 px)
+ * track over the session's span: active time in a brand tint, idle time a
+ * muted hatch, both on an interactive-border base so the track keeps a 3:1
+ * edge at rest in both themes. Events are small dots on the track, tinted by
+ * kind. At rest the strip stays in the background ("the timeline can be more
+ * subtle, both the line itself and the events", operator, 2026-11-18) but is
+ * never a hairline; the line thickens and the dots take their full colour
+ * while the pointer is over the strip or it has the keyboard focus.
  *
  * The interactions come from the earlier session timeline scrubber: a dot
  * grows under the pointer or the keyboard and a tooltip anchored at it gives
@@ -86,7 +87,7 @@ export interface ActivityStripProps {
 const DOT_CLASS: Record<ActivityEvent['kind'], string> = {
   session_started: 'bg-text-muted',
   session_ended: 'bg-text-muted',
-  compaction: 'bg-violet-400/90',
+  compaction: 'bg-[var(--lane-7)]/90',
   commit: 'bg-status-success',
   question: 'bg-status-warning',
   sub_agent_started: 'bg-brand-hover',
@@ -305,7 +306,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-surface-hover/40 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -320,8 +321,8 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               <div
                 class={`absolute inset-y-0 transition-colors duration-200 ${
                   segment.kind === 'active'
-                    ? 'bg-brand/20 group-hover/strip:bg-brand/45 group-focus-within/strip:bg-brand/45'
-                    : 'text-text-muted/25 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted/50 group-focus-within/strip:text-text-muted/50'
+                    ? 'bg-brand/75 group-hover/strip:bg-brand group-focus-within/strip:bg-brand'
+                    : 'text-text-muted/70 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted group-focus-within/strip:text-text-muted'
                 }`}
                 style={{ left: `${segment.startPct}%`, width: `${segment.widthPct}%` }}
                 data-testid={`activity-strip-${segment.kind}`}
@@ -373,7 +374,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                   } ${branchPoint ? 'h-[5px] w-[5px] outline outline-1 outline-offset-1 outline-brand/20 group-hover/strip:outline-brand/40' : 'h-1 w-1'} ${
                     current()
                       ? 'scale-[2] opacity-100 ring-1 ring-surface-page'
-                      : 'scale-100 opacity-45 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
+                      : 'scale-100 opacity-80 group-hover/strip:scale-125 group-hover/strip:opacity-100 group-focus-within/strip:opacity-100'
                   }`}
                   data-testid={`activity-strip-tick-${marker.id}`}
                   data-kind={marker.kind}

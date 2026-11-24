@@ -60,9 +60,9 @@ export default function MarketplaceRoute() {
                 tabIndex={tab() === entry.id ? 0 : -1}
                 onClick={() => setTab(entry.id)}
                 onKeyDown={onTabKeyDown}
-                class={`cursor-pointer rounded-t border-b-2 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                class={`cursor-pointer rounded-t border-b-2 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-brand-primary ${
                   tab() === entry.id
-                    ? 'border-cyan-400 text-heading'
+                    ? 'border-brand-primary text-heading'
                     : 'border-transparent text-secondary hover:text-heading'
                 }`}
               >

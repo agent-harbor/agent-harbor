@@ -235,10 +235,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                   }
                   if (term.type === 'filter') {
                     // A shortcut chip says its canonical form (`branch:…`) in its
-                    // tooltip; the box writes it out once it loses focus.
+                    // tooltip; the box writes it out once it loses focus. A neutral
+                    // bordered chip, not a brand fill (which reads as a text
+                    // selection). It must keep the text's width under the caret, so
+                    // its fill grows by a 1 px shadow and its edge is an outline.
                     return (
                       <span
-                        class="rounded-sm bg-brand/15 text-brand ring-1 ring-brand/30"
+                        class="rounded-[3px] bg-surface-hover text-primary shadow-[0_0_0_1px_var(--surface-hover)] outline outline-1 outline-offset-1 outline-bdr-interactive"
                         data-history-chip
                         data-key={term.key}
                         data-negated={term.negated ? 'true' : 'false'}

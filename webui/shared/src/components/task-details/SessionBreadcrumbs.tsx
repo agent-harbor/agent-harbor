@@ -462,7 +462,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
           >
             <div
               class={`flex h-5 items-center rounded-full pl-0.5 transition-colors ${
-                props.isManagerPopupOpen ? 'bg-purple-400/15' : 'hover:bg-purple-400/10'
+                props.isManagerPopupOpen ? 'bg-[var(--lane-7)]/15' : 'hover:bg-[var(--lane-7)]/10'
               }`}
             >
               <AgentAvatar
@@ -477,7 +477,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                   e.stopPropagation();
                   props.onToggleManagerPopup?.();
                 }}
-                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-purple-300/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lane-7)]"
                 aria-label="Message Manager"
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"

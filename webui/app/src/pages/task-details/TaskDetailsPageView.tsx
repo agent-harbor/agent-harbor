@@ -606,7 +606,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
           />
           <Show when={managerFollowup.submissionState() === 'error'}>
-            <div class="mt-1 px-1 text-[10px] text-red-400">
+            <div class="mt-1 px-1 text-[10px] text-status-error-text">
               Failed to send: {managerFollowup.lastError()}
             </div>
           </Show>
@@ -1059,7 +1059,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             </span>
             <button
               type="button"
-              class="flex-none text-muted hover:text-red-400"
+              class="flex-none text-muted hover:text-status-error-text"
               aria-label={`Remove ${attachment.name}`}
               data-testid="composer-attachment-remove"
               onClick={() => composer.remove(attachment.id)}
@@ -1071,7 +1071,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </For>
       <Show when={composer.error()}>
         {message => (
-          <span class="text-[10px] text-red-400" role="alert" data-testid="composer-error">
+          <span
+            class="text-[10px] text-status-error-text"
+            role="alert"
+            data-testid="composer-error"
+          >
             {message()}
           </span>
         )}
@@ -1809,7 +1813,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             updates the footprint override so the header chip refreshes live. */}
         <Show when={showSnapshotBrowser()}>
           <div
-            class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-6"
+            class="modal-backdrop fixed inset-0 z-40 flex items-center justify-center p-6"
             data-testid="snapshot-browser-overlay"
           >
             <div class="popup-surface max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl p-5">

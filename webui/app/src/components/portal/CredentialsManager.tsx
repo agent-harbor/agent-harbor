@@ -319,7 +319,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   {/* Reset recommendation */}
                   <Show when={model.reset.recommended}>
                     <div
-                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-sky-500/5 px-4 py-2 text-xs"
+                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-status-active/5 px-4 py-2 text-xs"
                       data-testid={`reset-recommendation-${model.id}`}
                     >
                       <span class="text-secondary">{model.reset.reason}</span>

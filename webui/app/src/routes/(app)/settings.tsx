@@ -221,7 +221,9 @@ export default function Settings(props: { initialTab?: TabId }) {
         {/* The page title above its tabs, as on Arena and Leaderboard: one
             header pattern for the secondary pages in the app frame. */}
         <div class="border-b border-bdr px-6">
-          <h1 class="py-4 text-xl font-semibold text-heading">Settings</h1>
+          <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+            Settings
+          </h2>
           <nav class="flex gap-0" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (

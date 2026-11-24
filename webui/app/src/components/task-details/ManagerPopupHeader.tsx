@@ -27,18 +27,19 @@ export interface ManagerPopupHeaderProps {
 export function ManagerPopupHeader(props: ManagerPopupHeaderProps): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 border-b border-white/[0.04] px-3 py-1.5 text-[10px] uppercase tracking-wider text-muted"
+      class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-[10px] uppercase tracking-wider text-muted"
       style={{
-        background: 'linear-gradient(90deg, rgba(192,132,252,0.08), transparent 60%)',
+        background:
+          'linear-gradient(90deg, color-mix(in oklab, var(--manager-accent) 8%, transparent), transparent 60%)',
       }}
       data-testid="manager-popup-header"
     >
       <AgentAvatar agent={props.managerAgent} size="sm" hideStatus />
-      <span class="text-purple-200/80">Manager — {props.managerAgent.label}</span>
+      <span class="text-manager">Manager — {props.managerAgent.label}</span>
       <span class="ml-auto text-muted">
         {props.hint ?? (
           <>
-            ⇧ Appends to <code class="text-cyan-300">.ah/instructions.md</code>
+            ⇧ Appends to <code class="text-brand">.ah/instructions.md</code>
           </>
         )}
       </span>

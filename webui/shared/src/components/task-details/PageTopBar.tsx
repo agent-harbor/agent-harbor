@@ -171,7 +171,7 @@ export interface TopBarSearchProps {
   title?: string;
   /** How long typing pauses before a query is sent, in ms (default 150). */
   debounceMs?: number;
-  /** A query typed in when it mounts, its list open (a story's). */
+  /** A query typed in when it mounts, its list open and the box focused (a story's). */
   initialQuery?: string;
   testId?: string;
 }
@@ -271,6 +271,8 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
   onMount(() => {
     if (props.initialQuery) {
       setQuery(props.initialQuery);
+      // Typed in means focused: the box shows its focus ring with the list.
+      input?.focus({ preventScroll: true });
       setOpen(true);
       run(props.initialQuery);
     }

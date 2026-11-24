@@ -33,21 +33,16 @@ export interface TenantDetailProps {
 /**
  * Status actions configuration.
  */
-const STATUS_ACTIONS: Record<
-  TenantStatus,
-  { label: string; nextStatus: TenantStatus; color: string }[]
-> = {
+const STATUS_ACTIONS: Record<TenantStatus, { label: string; nextStatus: TenantStatus }[]> = {
   active: [
-    { label: 'Suspend', nextStatus: 'suspended', color: 'text-yellow-600 hover:text-yellow-700' },
-    { label: 'Delete', nextStatus: 'deleted', color: 'text-red-600 hover:text-red-700' },
+    { label: 'Suspend', nextStatus: 'suspended' },
+    { label: 'Delete', nextStatus: 'deleted' },
   ],
   suspended: [
-    { label: 'Activate', nextStatus: 'active', color: 'text-green-600 hover:text-green-700' },
-    { label: 'Delete', nextStatus: 'deleted', color: 'text-red-600 hover:text-red-700' },
+    { label: 'Activate', nextStatus: 'active' },
+    { label: 'Delete', nextStatus: 'deleted' },
   ],
-  deleted: [
-    { label: 'Restore', nextStatus: 'active', color: 'text-green-600 hover:text-green-700' },
-  ],
+  deleted: [{ label: 'Restore', nextStatus: 'active' }],
 };
 
 export function TenantDetail(props: TenantDetailProps) {
@@ -252,13 +247,13 @@ export function TenantDetail(props: TenantDetailProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-400 underline hover:text-red-300"
+            class="ml-2 text-status-error-text underline hover:opacity-80"
           >
             Dismiss
           </button>
@@ -480,7 +475,7 @@ export function TenantDetail(props: TenantDetailProps) {
                 class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 transition-all duration-200"
               >
                 <div class="flex items-center">
-                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
+                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-success-bg text-status-success-text group-hover:bg-status-success/25">
                     <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"
@@ -502,7 +497,7 @@ export function TenantDetail(props: TenantDetailProps) {
                 class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 transition-all duration-200"
               >
                 <div class="flex items-center">
-                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">
+                  <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-queued-bg text-status-queued-text group-hover:bg-status-queued/25">
                     <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"

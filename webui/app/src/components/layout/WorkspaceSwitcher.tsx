@@ -77,6 +77,18 @@ export interface WorkspaceSwitcherProps {
   loadIndexSummary?: (workspace: Workspace) => Promise<WorkspaceIndexSummary | null>;
 }
 
+/**
+ * Asks the loader for a workspace's counts. A loader that throws synchronously
+ * counts as one that rejects: the counters are hidden and the page still
+ * renders (WSIX-AREQ2).
+ */
+function askIndexSummary(
+  load: NonNullable<WorkspaceSwitcherProps['loadIndexSummary']>,
+  workspace: Workspace,
+): Promise<WorkspaceIndexSummary | null> {
+  return new Promise<WorkspaceIndexSummary | null>(resolve => resolve(load(workspace)));
+}
+
 // =============================================================================
 // Component
 // =============================================================================
@@ -97,7 +109,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     };
     setCounts(Object.fromEntries(props.workspaces.map(w => [w.id, { kind: 'loading' as const }])));
     for (const workspace of props.workspaces) {
-      load(workspace).then(
+      askIndexSummary(load, workspace).then(
         summary =>
           set(workspace.id, summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
         () => set(workspace.id, { kind: 'unavailable' }),
@@ -118,7 +130,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     const set = (state: WorkspaceCountsState) => {
       if (mine === currentGeneration) setCurrentCounts(state);
     };
-    load(workspace).then(
+    askIndexSummary(load, workspace).then(
       summary => set(summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
       () => set({ kind: 'unavailable' }),
     );
@@ -290,6 +302,20 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           aria-label="Select workspace"
           data-testid="workspace-switcher-popup"
         >
+          {/* With the counters, a caption names their columns (WSI-50); its
+              slots match the counters' (52 px, left-aligned) and the row's end
+              inset (the list's and the row's 4 px). */}
+          <Show when={props.loadIndexSummary}>
+            <div
+              class="popup-section-label flex items-end gap-1 pb-0 pr-2"
+              aria-hidden="true"
+              data-testid="workspace-switcher-columns"
+            >
+              <span class="min-w-0 flex-1 truncate">Workspaces</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">Issues</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">AREQs</span>
+            </div>
+          </Show>
           {/* Workspace list */}
           <ul class="popup-list popup-scroll max-h-80" aria-label="Workspaces">
             <For each={sorted()}>

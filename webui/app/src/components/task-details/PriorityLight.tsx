@@ -51,9 +51,9 @@ export interface PriorityLightProps {
  * "The priority button still looks too different from the others").
  */
 const ACCENT_CLASS: Record<PriorityLightTone, string> = {
-  urgent: 'fill-red-400',
-  high: 'fill-amber-300',
-  normal: 'fill-cyan-400',
+  urgent: 'fill-status-error',
+  high: 'fill-status-waiting',
+  normal: 'fill-brand',
   low: 'fill-transparent',
 };
 
