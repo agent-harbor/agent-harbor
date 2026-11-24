@@ -468,14 +468,14 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                     <Show when={canCreateBranch(current())}>
                       <div class="mt-1.5 border-t border-bdr pt-1.5">
                         <div
-                          class="mb-1 text-[11px] text-brand/80"
+                          class="mb-1 text-[11px] text-secondary"
                           data-testid="activity-strip-branch-point"
                         >
                           Fork point · right-click the dot
                         </div>
                         <button
                           type="button"
-                          class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-brand transition-colors hover:bg-brand/20"
+                          class="btn btn-secondary btn-sm"
                           data-testid="activity-strip-create-branch"
                           onClick={() => props.onCreateBranch?.(current())}
                         >

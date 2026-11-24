@@ -24,7 +24,9 @@
 #   <channel> | <version found> | <source URL> | <STATUS>[: <detail>]
 #
 # STATUS is OK, LAGS (another version, or the expected one is missing),
-# UNREADABLE (not readable anonymously), MACOS (version right, but the
+# UNREADABLE (not readable anonymously), RETIRED (the channel still serves the
+# CLI-only agent-harbor-cli or Homebrew formula, which PKG-AREQ10 retired; the
+# tap's formula line appears only while the formula exists), MACOS (version right, but the
 # macOS entry names Intel or the website does not say Apple Silicon) or INFO
 # (informational: the GitHub release repository, which is not a public channel
 # while it is internal; INFO never affects the exit status).

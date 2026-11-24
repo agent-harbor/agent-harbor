@@ -78,12 +78,23 @@ never writes the user's own daemon log; before 2026-11-05 only its state was
 namespaced, and a worktree daemon on a macOS host wrote the primary's
 `~/Library/Logs/daemon.log` for twelve days; nothing moves the logs a
 worktree wrote at the old location, and a reader of a dev-mode daemon's log
-looks in the namespace), the ACP socket in
+looks in the namespace), the recordings root
+(`ah_core::session_report_file::session_recordings_root`, which the daemon's
+`ah_server::recorder::default_recordings_dir` and the direct launcher's
+recorder use: `<data dir>/agent-harbor/<suffix>/recordings/`; a namespaced
+daemon indexes and summarizes only that directory, never the primary's
+`recordings/`), the ACP socket in
 `ah-acp-bridge` and the Windows task-manager pipe name in
 `ah_core::task_manager_wire`, only when `AH_DEV_MODE=1` and the working
 directory is inside a git worktree: a run-time, cwd-dependent heuristic, which
-DBISO-AREQ2 rules out. The checkout id replaces it. Until then a `release`
-build ignores the suffix whatever its environment, so an installed `ah` run
+DBISO-AREQ2 rules out. A process whose working directory is removed under it
+keeps the suffix of the last directory it resolved
+(`ah_domain_types::workspace::detect_workspace_root`): before 2026-11-23 it
+fell back to no suffix, so a dev-mode daemon whose fixture repository a test
+removed could resolve its recordings root in the primary root while its
+database stayed in the namespace, and index the user's own recordings into it
+(issue of 2026-11-20, resolved). The checkout id replaces it. Until then a
+`release` build ignores the suffix whatever its environment, so an installed `ah` run
 from a shell that loaded a dev environment uses the user's primary daemon and
 state; the suffix is for dev builds and explicit dev-build tests only.
 For the same reason a `release` build resolves the FS-snapshots daemon socket

@@ -316,6 +316,7 @@ only once every OpenAI account is really exhausted.
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                             |
 | [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                   |
+| [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)             | Token counts by type, list-price dollars and rate-limit headroom as Prometheus series (RUM-AREQ1-5); proposed                                              |
 | [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62   |
 | [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                                 |
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24           |
@@ -602,6 +603,10 @@ digest, credential, device id or capture session id is exported.
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
+The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
+`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are proposed in
+[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and not exported yet.
+
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
 milliseconds), the unit before the suffix, `_total` on counters. The names
@@ -760,6 +765,40 @@ session id, prompt, model or path.
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
   snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
   `five_hour_state="absent"`.
+
+#### Usage metrics
+
+The tokens, list-price dollars and coverage of the traffic the proxy relays are
+specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
+(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+  which also counts, as `absent`, each fault answer the proxy replays or detours,
+  under the account that attempt was sent on.
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+  EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
+  provider's own `usage.cost`) or `price_table`, computed by the function the session
+  viewer's `request_cost` uses;
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+  exchanges with usage that cannot be priced, which add no dollar.
+- `account_ratelimit_limit`, `account_ratelimit_remaining` and
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  EWS12 S3): gauges of the headroom an API-key account's provider reports
+  (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
+  `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
+  subscription account's unified windows set none (they are
+  `account_window_*`), so the family is empty on a fleet of subscription accounts.
+
+The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
+dollars) are exported at `0` for every account served and every allow-listed model
+of its provider from the first scrape; the others are created at their first
+increment.
+
+`agent` and `account` are written as every `account_*` family writes them, and
+`model` is an id of the price table's section of the exchange's provider, else
+`other` (RUM-AREQ5).
 
 ## Decisions
 

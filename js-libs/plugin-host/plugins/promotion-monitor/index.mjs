@@ -21,12 +21,20 @@
  * Step 5 owed, a pull request closed unmerged, a red pull request with no push
  * for the `pr-red-quiet` option) and retracts the item of a condition that
  * cleared, by its stable id; a changed `pr-red-quiet` re-evaluates the last
- * read at once. Owning sessions are not read: the Plugin Framework gives a
- * plugin no read of the server's session list yet (PMON-M3, operator decision
- * pending), so the Session column shows "—" and the two conditions that need
- * the owner (stale-stabilising with no owning session, a session awaiting
- * input) raise nothing; `sessions.mjs` holds the join for when a source
- * exists.
+ * read at once.
+ *
+ * Owning sessions (PMON-M3): every refresh also reads the tenant's running
+ * sessions through the `sessions.read` capability (`ctx.sessions.list`,
+ * protocol 1.3; the manifest declares `"sessions": ["read"]`, the operator's
+ * decision of 2026-11-22), at the same time as GitHub, and joins them to the
+ * rows through the `campaigns` option (`sessions.mjs`). With sessions known,
+ * a stale stabilisation branch that no session owns and an owning session
+ * that awaits input raise their items too. A failed sessions read leaves
+ * owners unknown, not absent: the rows stay, the Session column shows "—",
+ * nothing new is raised from owners, and the owner-dependent items already
+ * held are kept (`heldWhileSessionsUnknown`), since their conditions were not
+ * seen to clear. A host with no session source (code `unavailable`, an older
+ * host or core) is shown as owners not read, with no error.
  *
  * For the live tests the host's environment may name recorded GitHub
  * responses (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`), read instead of
@@ -45,7 +53,12 @@ import { PANEL_ID, renderWeb } from './render-web.mjs';
 import { renderTui } from './render-tui.mjs';
 import { Poller, monitorSettings, sameRepos } from './settings.mjs';
 import { recordingFromEnv, replayFetch } from './fixture-reader.mjs';
-import { INBOX_CONTRIBUTION_ID, inboxChanges, inboxItems } from './inbox-items.mjs';
+import {
+  INBOX_CONTRIBUTION_ID,
+  heldWhileSessionsUnknown,
+  inboxChanges,
+  inboxItems,
+} from './inbox-items.mjs';
 import { joinSessions } from './sessions.mjs';
 
 /**
@@ -120,12 +133,33 @@ export function boxOfResize(event) {
  * @property {Record<string, string | undefined>} [env] the host's environment
  *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only (see
  *   `fixture-reader.mjs`)
- * @property {() => Promise<readonly import('./sessions.mjs').PlainSession[]>} [readSessions]
- *   the server's sessions. The plugin host offers no such read yet (see the
- *   module comment), so in production this is absent and owning sessions stay
- *   unknown; the tests pass one to drive the join and the two session
- *   conditions through `activate`.
  */
+
+/**
+ * The read of the tenant's running sessions the context offers: the
+ * `sessions.read` capability's `ctx.sessions.list` (protocol 1.3), or `null`
+ * on a host that predates it (owners then stay unknown).
+ *
+ * @param {any} ctx
+ * @returns {(() => Promise<readonly import('./sessions.mjs').PlainSession[]>) | null}
+ */
+export function sessionsReader(ctx) {
+  const api = ctx?.sessions;
+  if (!api || typeof api.list !== 'function') return null;
+  return () => api.list({ status: 'running' });
+}
+
+/**
+ * The code of a failed sessions read (`unavailable` when the host or core has
+ * no session source, `not-granted`, `failed`, ...), or `failed` when the error
+ * names none.
+ *
+ * @param {unknown} err
+ */
+function sessionsErrorCode(err) {
+  const code = /** @type {{ code?: unknown }} */ (err ?? {}).code;
+  return typeof code === 'string' && code.length > 0 ? code : 'failed';
+}
 
 /**
  * Activate the monitor. Its settings come from `ctx.options` (the repositories,
@@ -151,10 +185,10 @@ export async function activate(ctx, deps = {}) {
   const recording = deps.reader ? null : recordingFromEnv(deps.env ?? process.env);
   const now = deps.now ?? (recording ? () => recording.clockMs : () => Date.now());
 
-  // Owning sessions are known only once a read of them succeeded; with no
-  // sessions source (production today) they stay unknown and the Session
-  // column shows "—".
+  // Owning sessions are known only once a read of them succeeded; until then,
+  // and after a failed read, they are unknown and the Session column shows "—".
   let sessionsKnown = false;
+  const readSessions = sessionsReader(ctx);
   let state = panelState({ sessionsKnown });
   // The TUI box the host last reported; until then the panel's minSize.
   let tuiBox = MIN_SIZE_TUI_BOX;
@@ -192,34 +226,60 @@ export async function activate(ctx, deps = {}) {
   const syncInbox = (/** @type {typeof state | null} */ from) => {
     inboxState = from;
     const items = from ? inboxItems(from, { redQuietHours: settings.redQuietHours }) : [];
-    const { upserts, retracts, held } = inboxChanges(heldInbox, items);
+    // Owners unknown is not "no owner": an owner-dependent item already held
+    // stays until a read shows its condition cleared.
+    const keep = from ? heldWhileSessionsUnknown(from, heldInbox) : new Map();
+    const { upserts, retracts, held } = inboxChanges(heldInbox, items, keep);
     heldInbox = held;
     for (const item of upserts) ctx.upsertInbox?.(INBOX_CONTRIBUTION_ID, item);
     for (const id of retracts) ctx.retractInbox?.(INBOX_CONTRIBUTION_ID, id);
   };
 
   /**
-   * The rows with their owning sessions, when a sessions source exists and
-   * answers; sets `sessionsKnown` and returns a note for a failed read.
+   * Start reading the tenant's running sessions, alongside the GitHub read.
+   * Settles to the sessions, or to the failure (never rejects).
+   *
+   * @returns {Promise<{ sessions: readonly import('./sessions.mjs').PlainSession[] } | { error: unknown } | null>}
+   */
+  const startSessionsRead = () =>
+    readSessions
+      ? Promise.resolve()
+          .then(readSessions)
+          .then(
+            sessions => ({ sessions: Array.isArray(sessions) ? sessions : [] }),
+            error => ({ error }),
+          )
+      : Promise.resolve(null);
+
+  /**
+   * The rows with their owning sessions from a settled sessions read; sets
+   * `sessionsKnown` and returns a note for a failed read.
    *
    * @param {Awaited<ReturnType<typeof collectRows>>} rows
-   * @returns {Promise<{ rows: typeof rows, note: string | null }>}
+   * @param {Awaited<ReturnType<typeof startSessionsRead>>} read
+   * @returns {{ rows: typeof rows, note: string | null }}
    */
-  const attachSessions = async rows => {
-    if (!deps.readSessions) {
+  const attachSessions = (rows, read) => {
+    if (read === null) {
+      // A host that predates `sessions.read`: owners are not read.
       sessionsKnown = false;
       return { rows, note: null };
     }
-    try {
-      const sessions = await deps.readSessions();
+    if ('sessions' in read) {
       sessionsKnown = true;
-      return { rows: withSessions(rows, joinSessions(settings.campaigns, sessions, now())), note: null };
-    } catch (err) {
-      // Unknown, not absent: the rows show "—" and no owner-dependent item is raised.
-      sessionsKnown = false;
-      const why = err instanceof Error ? err.message : String(err);
-      return { rows, note: `Reading sessions failed: ${why}. Sessions show as unknown.` };
+      return {
+        rows: withSessions(rows, joinSessions(settings.campaigns, read.sessions, now())),
+        note: null,
+      };
     }
+    // Unknown, not absent: the rows show "—", no owner-dependent item is
+    // raised, and those already held are kept.
+    sessionsKnown = false;
+    // No session source (an older host or core, or none on this server): owners
+    // are simply not read, as on a host that predates the capability.
+    if (sessionsErrorCode(read.error) === 'unavailable') return { rows, note: null };
+    const why = read.error instanceof Error ? read.error.message : String(read.error);
+    return { rows, note: `Reading sessions failed: ${why}. Sessions show as unknown.` };
   };
   /** @type {ReturnType<typeof createGithubReader> | undefined} */
   let reader = deps.reader;
@@ -248,8 +308,11 @@ export async function activate(ctx, deps = {}) {
     if (state.rows.length === 0) {
       show(panelState({ status: 'loading', filter: state.filter, sessionsKnown }));
     }
+    // Sessions are read at the same time as GitHub, so a slow answer costs no
+    // extra wait; a GitHub failure discards it with the rows.
+    const sessionsRead = startSessionsRead();
     try {
-      const { rows, note } = await attachSessions(await collectRows(reader, repos, now()));
+      const { rows, note } = attachSessions(await collectRows(reader, repos, now()), await sessionsRead);
       show(
         panelState({
           rows,
@@ -315,8 +378,7 @@ export async function activate(ctx, deps = {}) {
         void poller.start(settings.refreshMs);
       } else if (
         !sameRepos(previous, settings) ||
-        (deps.readSessions &&
-          JSON.stringify(previous.campaigns) !== JSON.stringify(settings.campaigns))
+        (readSessions && JSON.stringify(previous.campaigns) !== JSON.stringify(settings.campaigns))
       ) {
         // New repositories, or (with a sessions source) a new campaign map
         // whose owners only a read can join: read at once.

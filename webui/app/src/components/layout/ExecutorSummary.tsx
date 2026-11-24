@@ -52,21 +52,18 @@ export const ExecutorSummary = () => {
     <div class="relative">
       <button
         type="button"
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 font-mono text-sm sm:px-3
-               transition-all duration-200 hover:bg-gray-800/50
-               focus-visible:ring-2 focus-visible:ring-cyan-400
-               focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950"
+        // A top-bar text button: the bar's bordered 28 px button, as Settle
+        // on the conversation page (TOP-35, WUI-HF-8).
+        class="btn btn-secondary h-7 px-2 text-xs"
         onClick={() => setOpen(prev => !prev)}
         aria-expanded={open()}
         aria-haspopup="true"
         aria-label={`Executor fleet: ${vm().hasData ? vm().countText : 'loading'}`}
       >
-        <span class={`text-base ${vm().statusColor}`} aria-hidden="true">
+        <span class={`text-[11px] ${vm().statusColor}`} aria-hidden="true">
           {vm().isEmpty ? '\u25CB' : '\u25CF'}
         </span>
-        <span class="hidden text-gray-300 sm:inline">
-          {vm().hasData ? vm().countText : 'Loading...'}
-        </span>
+        <span class="hidden sm:inline">{vm().hasData ? vm().countText : 'Loading...'}</span>
       </button>
 
       <Show when={open()}>

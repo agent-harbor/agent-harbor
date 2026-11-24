@@ -63,7 +63,7 @@ run_logged() {
 copy_evidence_snapshot() {
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon.pid.json" 2>/dev/null || true
-  run_logged apk-query apk info -vv agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
+  run_logged apk-query apk info -vv agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
   if [ -d "$ACTIVATION_STORE/live-references" ]; then
     mkdir -p "$EVIDENCE_DIR/live-references"
     cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references/" 2>/dev/null || true
@@ -261,7 +261,7 @@ apk_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     apk add --allow-untrusted \
     "$PACKAGES_DIR/$version"/agent-harbor-fs_*.apk \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli_*.apk \
+    "$PACKAGES_DIR/$version"/agent-harbor_*.apk \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.apk
 }
 

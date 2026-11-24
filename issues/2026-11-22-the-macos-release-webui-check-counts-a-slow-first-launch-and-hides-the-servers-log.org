@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed in working tree, pending review; confirm on the next macOS release job
+  :status: the check's fix is confirmed (three macOS release jobs, 2026-11-22 and 23); the first-launch cost is still unexplained, and NT1 waits on it (below)
   :recorded: 2026-11-22
   :observed_in: agent-harbor @ d5682cdb09ca (release dry run 44977765846, macOS job on m3-agent-harbor-001); also 44996473048 (m3-agent-harbor-002)
   :area: scripts/assert-ah-webui-embedded.sh; .github/workflows/release.yml ("Verify macOS ah serves the embedded WebUI")
@@ -120,6 +120,66 @@
   Confirm on the next macOS release job: the step passes, and its "First
   launch took" and "Server answered after" lines give the two durations
   separately.
+
+* Confirmed on the macOS release jobs (2026-11-23)
+
+  The fixed check passed in every macOS job since, and printed both
+  durations:
+
+  | run         | job (Build macOS app)         | first launch | server answered after | result |
+  |-------------+-------------------------------+--------------+-----------------------+--------|
+  | 45043650560 | 137273448818, m3-agent-harbor-001 | 46 s     | 117 s                 | PASS   |
+  | 45140727924 | 137578593892, m3-agent-harbor-001 | 35 s     | 10 s                  | PASS   |
+  | 45219458527 | 137849659552, m3-agent-harbor-002 | 36 s     | 3 s                   | PASS   |
+
+  So the cost is paid by the first execution of the freshly re-signed
+  binary, on both runners, every time (35-46 s for an =--help= that only
+  parses arguments). The second launch is usually fast (3 s, 10 s), but in
+  45043650560 the server took 117 s, within 3 s of its 120 s budget, after a
+  46 s first launch, which a one-time assessment of the executable does not
+  explain.
+
+* NT1: notarizing the standalone CLI binary (operator decision, waiting on evidence)
+
+  The operator decided NT1 (a) on 2026-11-23 (Zahary Karadjov,
+  =bpp-answers-2026-11-23.md= Part 2): "notarize the standalone macOS CLI
+  binary once the next run confirms Gatekeeper as the cause". The runs above
+  do not confirm it. They show *when* the cost is paid (the first exec), not
+  *what* pays it: Gatekeeper/XProtect (=syspolicyd=) assessing a new,
+  ad-hoc-signed, unnotarized executable fits, but so does a cold first load of
+  the binary and the dylib closure =package-macos-cli-tarball.sh= re-signs
+  beside it (over a hundred dylibs under =lib/=), and neither job logged
+  anything that tells them apart. The 117 s second launch is also unexplained.
+
+  Evidence still missing, any one of which would settle it:
+
+  - the unified log of the first launch's window, from =syspolicyd= and
+    XProtect (for example =log show --start <t0> --end <t1> --predicate
+    'process == "syspolicyd" OR process BEGINSWITH "XProtect"'=), showing an
+    assessment of =ah-macos-arm64/ah= (or of its dylibs) that lasts most of
+    the 35-46 s;
+  - a first launch of the same binary, on the same runner, that is fast once
+    the binary is notarized (Developer ID signed, submitted, =Accepted=), or
+    after =spctl --assess --type execute= has already assessed it.
+
+  No scheduled run will provide it: the release check does not capture that
+  log, and the fleet signing workflow (=fleet-pin-sign-macos.yml=), which
+  already notarizes its standalone =ah= (7de9b31890e), never launches it.
+  The evidence needs a diagnostic in the release check's first launch (the
+  =log show= capture above, printed with the "First launch took" line),
+  after which the next release dry run's "Build macOS app" job provides it.
+  That diagnostic is not added yet: it needs the operator's go-ahead, since
+  his decision was to act on the next run's evidence, not to add
+  instrumentation. Until then release.yml notarizes the app and the DMG only.
+
+  If it is confirmed, the release notarizes the standalone =ah= the way the
+  fleet job does: zip it with =ditto -c -k --keepParent=, submit it with
+  =xcrun notarytool submit --wait --output-format json= and require the
+  status =Accepted= (=notary_outcome= in =scripts/fleet_sign_macos.py=). A
+  bare Mach-O cannot be stapled (=stapler= staples bundles, disk images and
+  installer packages), so the ticket is not shipped with the tarball:
+  Gatekeeper fetches it from Apple's notarization service, by the binary's
+  cdhash, on the first launch, which needs the network at that moment.
 
 * Suggested direction (not done)
 

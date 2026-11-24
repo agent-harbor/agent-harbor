@@ -14854,7 +14854,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // a terminal state (Stop → Clear) even when the agent doesn't emit an
                                 // explicit completion status.
                                 if let Some(link) = control_link.as_ref() {
-                                    link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                    link.send_exit_status(exit_code).await;
                                 }
 
                                 // Followers (passthrough mode) should exit immediately rather than waiting
@@ -15396,7 +15396,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     let exit_code = u32::MAX;
 
                                     if let Some(link) = control_link.as_ref() {
-                                        link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                        link.send_exit_status(exit_code).await;
                                     }
 
                                     if let Some(sock) = session_socket_broadcast.as_ref() {

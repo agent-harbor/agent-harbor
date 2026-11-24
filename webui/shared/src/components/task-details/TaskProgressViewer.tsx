@@ -8,14 +8,21 @@
  * same thing. A toggle switch alternates between MilestoneTracker and
  * SessionGraph views.
  *
- * Triggered by clicking any progress bar (dashboard cards, sidebar, top bar).
- * From the top bar it is `anchored`: a popup under its pie, like the bar's
- * other popups (share, open in IDE), not a full-screen dialog; its top row
- * shows the branch with a copy button in place of the title (the operator,
- * 2026-11-19). Elsewhere it stays a dialog.
+ * Triggered by clicking a progress pie (the top bar, the left sidebar): a
+ * popup under its pie, like the bar's other popups (share, open in IDE),
+ * never a full-screen dialog and without a backdrop (TDP-AREQ19, LSB-35); its
+ * top row shows the branch with a copy button in place of the title (the
+ * operator, 2026-11-19). It is portalled and placed by the shared anchored
+ * popup position (4 px under its `anchor`, clamped to the viewport).
  */
 
-import { createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { createEffect, createSignal, onCleanup, Show, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import { MilestoneTracker } from './MilestoneTracker.js';
 import { SessionGraph } from './SessionGraph.js';
 import type { Milestone } from '../../viewmodel/milestone-vm.js';
@@ -26,6 +33,9 @@ import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm.js';
 // =============================================================================
 
 export type ViewMode = 'milestones' | 'sessions';
+
+/** The popup's width (28 rem). */
+const POPUP_WIDTH_PX = 448;
 
 export interface TaskProgressViewerProps {
   isOpen: boolean;
@@ -38,12 +48,13 @@ export interface TaskProgressViewerProps {
   sessions: SessionInfo[];
   currentSessionId: string;
   onNavigate: (sessionId: string) => void;
-  /**
-   * A popup under its trigger (the caller's `relative` box) instead of a
-   * dialog: no backdrop; a click outside it and `anchor`, or Escape, closes it.
-   */
+  /** @deprecated The viewer is always the anchored popup; kept for callers that still pass it. */
   anchored?: boolean;
-  /** The trigger's box, whose clicks are the trigger's own (anchored). */
+  /**
+   * The trigger the popup opens under; its clicks are the trigger's own. A
+   * click outside the popup and it, or Escape, closes the popup. Without one
+   * (a story) the popup renders in place.
+   */
   anchor?: HTMLElement | undefined;
   /** The branch the top row shows, with a copy button (anchored). */
   branch?: string | null | undefined;
@@ -59,22 +70,20 @@ export interface TaskProgressViewerProps {
 
 /** The [Milestones | Sessions] switch. */
 function ViewToggle(props: { mode: ViewMode; onMode: (mode: ViewMode) => void }): JSX.Element {
-  const button = (mode: ViewMode, label: string, extra = '') => (
+  const button = (mode: ViewMode, label: string) => (
     <button
       type="button"
       onClick={() => props.onMode(mode)}
       aria-pressed={props.mode === mode}
-      class={`cursor-pointer px-2.5 py-1 text-[10px] transition-colors ${extra} ${
-        props.mode === mode ? 'bg-cyan-500/15 text-cyan-400' : 'text-muted hover:text-primary'
-      }`}
+      class="segmented-item cursor-pointer"
     >
       {label}
     </button>
   );
   return (
-    <div class="flex flex-none overflow-hidden rounded-md border border-white/[0.08]">
+    <div class="segmented flex-none" role="group" aria-label="View">
       {button('milestones', 'Milestones')}
-      {button('sessions', 'Sessions', 'border-l border-white/[0.08]')}
+      {button('sessions', 'Sessions')}
     </div>
   );
 }
@@ -112,7 +121,9 @@ function BranchCopy(props: {
         {onCopy => (
           <button
             type="button"
-            class="flex h-5 flex-none cursor-pointer items-center rounded px-1 text-[10px] text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+            class={`flex h-6 flex-none cursor-pointer items-center rounded px-1.5 text-[11px] transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
+              props.state === 'failed' ? 'font-medium text-status-error-text' : 'text-muted'
+            }`}
             onClick={() => onCopy()()}
             aria-label={`Copy branch ${props.branch}`}
             title={
@@ -147,31 +158,41 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
   const [viewMode, setViewMode] = createSignal<ViewMode>('milestones');
   let popup: HTMLDivElement | undefined;
 
-  onMount(() => {
-    if (!props.anchored || typeof document === 'undefined') return;
-    // A click outside the popup and its trigger, or Escape, closes it.
+  const [position, setPosition] = createSignal<AnchoredPopupPosition | null>(null);
+
+  // While open: placed under its anchor (again when the window resizes), and
+  // a click outside it and its anchor, or Escape, closes it.
+  createEffect(() => {
+    if (!props.isOpen || typeof document === 'undefined') return;
+    const place = () => {
+      const anchor = props.anchor;
+      setPosition(anchor ? anchoredPopupPosition(anchor, POPUP_WIDTH_PX, { side: 'below' }) : null);
+    };
+    place();
     const onPointer = (event: PointerEvent) => {
-      if (!props.isOpen) return;
       const target = event.target as Node | null;
       if (target && (popup?.contains(target) || props.anchor?.contains(target))) return;
       props.onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && props.isOpen) {
+      if (event.key === 'Escape') {
         event.preventDefault();
         props.onClose();
+        props.anchor?.focus?.();
       }
     };
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', place);
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', place);
     });
   });
 
   const content = () => (
-    <div class="flex-1 overflow-y-auto">
+    <div class="popup-scroll flex-1">
       <Show when={viewMode() === 'milestones'}>
         <div class="p-4">
           <MilestoneTracker
@@ -190,65 +211,46 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
     </div>
   );
 
-  if (props.anchored) {
-    return (
-      <Show when={props.isOpen}>
-        <div
-          ref={popup}
-          class="popup-surface absolute left-0 top-full z-50 mt-1 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden"
-          role="dialog"
-          aria-label="Milestones and sessions"
-          data-testid="task-progress-viewer"
-          data-anchored=""
-        >
-          <div class="flex flex-none items-center gap-3 border-b border-bdr px-3 py-2">
-            <ViewToggle mode={viewMode()} onMode={setViewMode} />
-            <Show when={props.branch}>
-              {branch => (
-                <BranchCopy
-                  branch={branch()}
-                  onCopy={props.onCopyBranch}
-                  state={props.branchCopy ?? 'idle'}
-                />
-              )}
+  const panel = () => (
+    <div
+      ref={popup}
+      class={`popup-surface z-50 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden ${
+        position() ? 'fixed' : ''
+      }`}
+      style={position() ? anchoredPopupStyle(position()!) : {}}
+      role="dialog"
+      aria-label="Milestones and sessions"
+      data-testid="task-progress-viewer"
+      data-anchored=""
+    >
+      <div class="flex flex-none items-center gap-3 border-b border-bdr-subtle px-3 py-2">
+        <ViewToggle mode={viewMode()} onMode={setViewMode} />
+        <Show
+          when={props.branch}
+          fallback={
+            <Show when={props.taskName}>
+              <span class="min-w-0 truncate text-xs text-secondary">{props.taskName}</span>
             </Show>
-          </div>
-          {content()}
-        </div>
-      </Show>
-    );
-  }
+          }
+        >
+          {branch => (
+            <BranchCopy
+              branch={branch()}
+              onCopy={props.onCopyBranch}
+              state={props.branchCopy ?? 'idle'}
+            />
+          )}
+        </Show>
+      </div>
+      {content()}
+    </div>
+  );
 
   return (
     <Show when={props.isOpen}>
-      <div
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-        onClick={() => props.onClose()}
-        data-testid="task-progress-viewer"
-      >
-        <div
-          class="popup-surface w-full max-w-lg max-h-[80vh] rounded-xl flex flex-col overflow-hidden"
-          onClick={e => e.stopPropagation()}
-        >
-          {/* Header with toggle */}
-          <div class="flex items-center justify-between px-4 py-2.5 border-b border-bdr flex-shrink-0">
-            <div class="flex items-center gap-3">
-              <ViewToggle mode={viewMode()} onMode={setViewMode} />
-              <Show when={props.taskName}>
-                <span class="text-xs text-secondary truncate">{props.taskName}</span>
-              </Show>
-            </div>
-            <button
-              onClick={() => props.onClose()}
-              class="text-muted hover:text-primary cursor-pointer p-1"
-            >
-              ✕
-            </button>
-          </div>
-
-          {content()}
-        </div>
-      </div>
+      <Show when={props.anchor} fallback={panel()}>
+        <Portal>{panel()}</Portal>
+      </Show>
     </Show>
   );
 }

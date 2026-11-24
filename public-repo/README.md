@@ -52,8 +52,8 @@ You can run Agent Harbor fully locally or connect it to an **on-prem execution c
 #### macOS
 
 ```bash
-# Via Homebrew
-brew install agent-harbor/tap/agent-harbor
+# Via Homebrew (the same app as the DMG, with `ah` on PATH)
+brew install --cask agent-harbor/tap/agent-harbor
 ```
 
 #### Nix-enabled OS (macOS, Linux)

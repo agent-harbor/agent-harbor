@@ -29,7 +29,7 @@ const FeedbackResponseStory = (props: {
   };
 
   return (
-    <div class="max-w-md">
+    <div class="popup-surface w-[28rem] max-w-full overflow-hidden">
       <FeedbackResponse
         feedbackId={props.feedbackId}
         feedbackType={props.feedbackType}
@@ -56,17 +56,11 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="bg-gray-950 p-8 rounded-xl">
+      <div class="bg-surface-section p-8">
         <Story />
       </div>
     ),
   ],
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
 } satisfies Meta<typeof FeedbackResponseStory>;
 
 type Story = StoryObj<typeof FeedbackResponseStory>;

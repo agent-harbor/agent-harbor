@@ -6,8 +6,8 @@
 
 //! The remote proxy re-posts a usage batch it got no answer for, and the hub
 //! takes the re-post once (`specs/REST-Service/API.md`
-//! `POST /api/v1/llm-proxy/usage`, "Re-posts"; M2c of
-//! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`).
+//! `POST /api/v1/llm-proxy/usage`, "The proxy's backlog", "Re-posts"; M2c and
+//! M2e of `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`).
 //!
 //! The proxy's real forwarder (`UsageForwarder`) posts through its real
 //! server client (`ServerClient`, with a short per-request limit) to the real
@@ -21,6 +21,13 @@
 //!
 //! Either way the proxy posts the same batch again, and the session's stream
 //! carries each record exactly once.
+//!
+//! The third case is the hub outage of 2026-11-22: the hub's port **refuses
+//! every connection** for two minutes of the feed's clock while records keep
+//! coming, far past the 15 s the proxy once re-posted for, and then the hub
+//! takes the first post and its answer is withheld. Every record reaches the
+//! session's stream exactly once, which relies on the hub's de-duplication of
+//! the re-post, and nothing is dropped.
 //!
 //! # Mocks
 //!
@@ -36,6 +43,18 @@
 //!   database) would not let the test tell the two cases apart. The relay
 //!   also reads the status line the server answered the withheld post with,
 //!   which is how the test knows the server took it.
+//! - **The outage is a real refused port**: no listener is bound on it, so
+//!   the proxy's real client gets the kernel's `Connection refused`, as it
+//!   did from the fleet hub. The relay is bound on that port to end it.
+//! - **The feed's clock is virtual** (`VirtualClock`, the forwarder's
+//!   `FeedClock`): each wait between posts advances it at once, after a
+//!   real millisecond or two, so two minutes of waits run in moments.
+//!   Pausing tokio's clock instead would also fire the client's and the
+//!   server's real-time limits while real network I/O is pending. The
+//!   client's 1.5 s limit on the withheld post still runs in real time.
+//! - **The poster is observed** (`Observed`): a pass-through around the real
+//!   client that records each post's outcome, for the vacuity guard (the
+//!   posts during the outage really failed, and were refusals).
 //!
 //! Each test writes its transcript to its own log file and prints the path
 //! only on failure.
@@ -44,18 +63,20 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_rest_api_contract::{LlmProxyUsageItem, SessionLlmUsageEvent};
+use ah_rest_api_contract::{LlmProxyUsageBatch, LlmProxyUsageItem, SessionLlmUsageEvent};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
 use futures::StreamExt as _;
+use futures::future::BoxFuture;
 use llm_api_proxy::remote::{
-    RetryPolicy, ServerClient, ServiceToken, UsageForwarder, UsageSink as _,
+    FeedClock, RetryPolicy, ServerClient, ServiceToken, UsageFeedConfig, UsageForwarder,
+    UsagePoster, UsageSink as _,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -113,6 +134,11 @@ struct WithholdingRelay {
 impl WithholdingRelay {
     async fn start(upstream: SocketAddr, first: FirstPost) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+        Self::start_on(listener, upstream, first)
+    }
+
+    /// The relay on `listener`.
+    fn start_on(listener: TcpListener, upstream: SocketAddr, first: FirstPost) -> Self {
         let url = format!("http://{}", listener.local_addr().expect("relay addr"));
         let connections = Arc::new(AtomicUsize::new(0));
         let withheld_answer = Arc::new(Mutex::new(None));
@@ -332,7 +358,6 @@ async fn run(first: FirstPost, name: &str) {
         Arc::new(client),
         16,
         RetryPolicy {
-            attempts: 3,
             first_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(100),
         },
@@ -407,4 +432,267 @@ async fn a_reposted_batch_the_hub_took_is_not_duplicated() {
 #[tokio::test]
 async fn a_reposted_batch_the_hub_never_saw_is_delivered_once() {
     run(FirstPost::Swallow, "lost").await;
+}
+
+/// The feed's clock for the outage test (see the module documentation,
+/// "Mocks"): a wait completes after a real moment and advances the clock by
+/// its whole length.
+#[derive(Debug, Clone, Default)]
+struct VirtualClock {
+    now_ms: Arc<AtomicU64>,
+}
+
+impl VirtualClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.now_ms.load(Ordering::SeqCst))
+    }
+}
+
+impl FeedClock for VirtualClock {
+    fn now(&self) -> Duration {
+        VirtualClock::now(self)
+    }
+
+    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {
+        let now_ms = self.now_ms.clone();
+        let target = self.now() + wait;
+        Box::pin(async move {
+            // A real moment, so a feed that waits in a loop cannot spin.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            now_ms.fetch_max(
+                u64::try_from(target.as_millis()).unwrap_or(u64::MAX),
+                Ordering::SeqCst,
+            );
+        })
+    }
+}
+
+/// The real server client, each post's outcome recorded (`Ok(status)`, or
+/// the error's whole chain) with the feed's clock reading when it ended.
+#[derive(Debug)]
+struct Observed {
+    inner: ServerClient,
+    clock: VirtualClock,
+    outcomes: Mutex<Vec<(Duration, Result<u16, String>)>>,
+}
+
+impl Observed {
+    fn outcomes(&self) -> Vec<(Duration, Result<u16, String>)> {
+        self.outcomes.lock().expect("lock").clone()
+    }
+}
+
+impl UsagePoster for Observed {
+    fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+        Box::pin(async move {
+            let result = self.inner.post(batch).await;
+            let seen = match &result {
+                Ok(status) => Ok(*status),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            self.outcomes.lock().expect("lock").push((self.clock.now(), seen));
+            result
+        })
+    }
+}
+
+/// The log lines written on this thread (the test's current-thread runtime
+/// runs the forwarder's task on it).
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+    }
+}
+
+/// How long the hub refuses connections, on the feed's clock: the outage of
+/// 2026-11-22 lasted six minutes; two are eight times the proxy's old re-post
+/// window of about 15 s (five posts, 1, 2, 4 and 8 s apart).
+const OUTAGE: Duration = Duration::from_secs(120);
+
+/// The hub refuses every connection for two minutes, then takes the first
+/// post and its answer is withheld: every record arrives exactly once and
+/// nothing is dropped.
+#[tokio::test]
+async fn a_hub_refusing_connections_for_two_minutes_gets_every_record_once() {
+    let mut log = TestLog::new("outage");
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let hub = Hub::start().await;
+    let service = hub
+        .created_token(
+            "/service-tokens",
+            json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]}),
+        )
+        .await;
+    let device = uuid::Uuid::new_v4().simple().to_string();
+    let device_token = hub
+        .created_token(
+            "/device-tokens",
+            json!({"device_id": device, "label": "proxy device"}),
+        )
+        .await;
+    // A port with no listener: the kernel refuses every connection to it.
+    let refused = {
+        let parked = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        parked.local_addr().expect("reserved address")
+    };
+    let clock = VirtualClock::default();
+    let poster = Arc::new(Observed {
+        inner: ServerClient::without_connection_reuse(
+            &format!("http://{refused}"),
+            ServiceToken::new(&service).expect("service token"),
+            None,
+            POST_LIMIT,
+        )
+        .expect("server client"),
+        clock: clock.clone(),
+        outcomes: Mutex::new(Vec::new()),
+    });
+    // The proxy's own waits and bounds; only the clock is the test's.
+    let forwarder = UsageForwarder::start_configured(
+        poster.clone(),
+        UsageFeedConfig {
+            clock: Arc::new(clock.clone()),
+            ..UsageFeedConfig::new(64)
+        },
+    );
+    let session = format!("ses-outage-{}", uuid::Uuid::new_v4().simple());
+    let token_sha256 = hex::encode(Sha256::digest(device_token.as_bytes()));
+    let mut ids: Vec<String> = Vec::new();
+    let emit = |ids: &mut Vec<String>| {
+        let id = format!("outage-req-{:02}", ids.len());
+        forwarder.emit(LlmProxyUsageItem {
+            capture_session_id: "cs-outage".into(),
+            ah_session_id: session.clone(),
+            device_id: device.clone(),
+            token_sha256: token_sha256.clone(),
+            record: Some(SessionLlmUsageEvent {
+                request_id: id.as_bytes().to_vec(),
+                role: b"main".to_vec(),
+                source: b"remote-proxy".to_vec(),
+                session_id: Some(session.as_bytes().to_vec()),
+                ..Default::default()
+            }),
+        });
+        ids.push(id);
+    };
+    for _ in 0..3 {
+        emit(&mut ids);
+    }
+    // The outage: two more records after each refused post, until the
+    // feed's clock has run two minutes.
+    let real_limit = std::time::Instant::now() + Duration::from_secs(60);
+    let mut seen = 0;
+    while clock.now() < OUTAGE {
+        assert!(
+            std::time::Instant::now() < real_limit,
+            "the feed stopped posting during the outage: {:?}",
+            poster.outcomes()
+        );
+        let outcomes = poster.outcomes().len();
+        if outcomes > seen {
+            seen = outcomes;
+            emit(&mut ids);
+            emit(&mut ids);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let during = poster.outcomes();
+    // The hub is back: its first post's answer is withheld past the
+    // client's limit, and every later one is forwarded.
+    let listener = TcpListener::bind(refused)
+        .await
+        .expect("bind the refused port once the outage ends");
+    let relay = WithholdingRelay::start_on(listener, hub.address(), FirstPost::Withhold);
+    let delivered = std::time::Instant::now() + Duration::from_secs(60);
+    while forwarder.held() > 0 || relay.posts() < 2 {
+        assert!(
+            std::time::Instant::now() < delivered,
+            "the backlog was not delivered: held {}, posts {}, outcomes {:?}",
+            forwarder.held(),
+            relay.posts(),
+            poster.outcomes()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let text = hub.stream_text(&session, &id_refs).await;
+    let logs = captured.text();
+    log.line(format!("records: {ids:?}"));
+    log.line(format!("outcomes: {:?}", poster.outcomes()));
+    log.line(format!(
+        "posts through the relay: {}; withheld answer: {:?}",
+        relay.posts(),
+        relay.withheld_answer()
+    ));
+    log.line(format!("logs:\n{logs}"));
+    log.line(format!("stream: {text}"));
+
+    // Vacuity: the outage outlasted the old window, every post in it was
+    // refused, and the hub took the post whose answer was withheld, so the
+    // re-post after it really was a duplicate the hub had to recognize.
+    assert!(
+        during.len() > 5,
+        "more refused posts than the old five: {during:?}"
+    );
+    assert!(
+        during.iter().all(|(_, outcome)| outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("Connection refused"))),
+        "every post of the outage was refused: {during:?}"
+    );
+    let last_refused = during.last().map(|(at, _)| *at).unwrap_or_default();
+    assert!(
+        last_refused >= Duration::from_secs(90),
+        "refused for far longer than 15 s of the feed's clock: {during:?}"
+    );
+    assert_eq!(
+        relay.withheld_answer().as_deref(),
+        Some("HTTP/1.1 200 OK"),
+        "the hub took the post whose answer was withheld"
+    );
+    assert!(
+        ids.len() > 10,
+        "records kept coming during the outage: {ids:?}"
+    );
+
+    for id in &ids {
+        assert_eq!(
+            text.matches(id.as_str()).count(),
+            1,
+            "{id} exactly once on the session's stream: {text}"
+        );
+    }
+    assert_eq!(forwarder.dropped(), 0);
+    assert_eq!(forwarder.backlog_dropped(), 0);
+    // The forwarder's own lines (its target is its module).
+    let feed_lines: Vec<&str> = logs.lines().filter(|line| line.contains("usage_feed")).collect();
+    assert!(
+        feed_lines.iter().any(|line| line.contains("answers usage posts again")),
+        "the feed's log is captured: {logs}"
+    );
+    assert!(
+        !feed_lines.iter().any(|line| line.contains("dropped")),
+        "nothing logged as dropped: {logs}"
+    );
 }

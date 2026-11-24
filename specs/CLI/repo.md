@@ -724,6 +724,22 @@ indexed`); its status stays `ok`. A daemon that does not answer leaves it
 `unknown`, a daemon that is not running `not-applicable`, both without a
 finding.
 
+**Browser automation host (`automation-host`, added 2026-11-23, milestone
+BPP-M2p).** `ah` starts without the Electron app, so this check lists what a
+command that needs the automation host would fail on
+([Packaging.md § Package Hierarchy](../Packaging.md#package-hierarchy), last
+paragraph: "`ah health` lists the same"). It resolves the app exactly as those
+commands do, then runs the dynamic loader's listing (`ldd`, else the glibc
+loader's `--list`) on it, and checks for a display; it starts nothing else. Each
+problem is a `warning` finding with remedy text and no fix action (the remedy is
+a package install), and the check's status is `warning` while any is present:
+`automation-host.app-missing` (no app: it is part of the `agent-harbor` package
+on Linux, the DMG or cask on macOS, the MSI on Windows),
+`automation-host.library-missing` (Linux; the summary names each library the
+loader cannot find) and `automation-host.sway-missing` (Linux; neither
+`WAYLAND_DISPLAY` nor `DISPLAY` is set and neither `sway` nor the `weston`
+fallback is on `PATH`). A command that needs the host fails with the same text.
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it

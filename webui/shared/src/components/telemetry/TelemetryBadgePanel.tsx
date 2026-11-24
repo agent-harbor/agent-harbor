@@ -253,7 +253,7 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                   <div class="flex items-center gap-3">
                     <button
                       type="button"
-                      class="cursor-pointer rounded-lg bg-brand-primary px-4 py-2 text-sm font-medium text-black transition-colors hover:bg-brand-primary/80 disabled:cursor-not-allowed disabled:opacity-50"
+                      class="btn btn-primary"
                       disabled={props.saving}
                       aria-busy={props.saving}
                       data-testid="telemetry-badge-save"

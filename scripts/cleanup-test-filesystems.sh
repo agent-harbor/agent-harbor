@@ -126,12 +126,15 @@ if command -v zfs >/dev/null 2>&1; then
     ZFS_CLEANUP_FAILED=1
   fi
 
-  # Clean up native dataset if it exists.
+  # Clean up the native dataset if it exists. An empty baseline tree (the
+  # parent and test_dataset, no snapshot, no data) is kept, since
+  # create-test-filesystems reuses it; anything else is destroyed one exact
+  # resource at a time and fails the cleanup when that destroy fails.
   if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
     NATIVE_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
     if zfs list "$NATIVE_DATASET" >/dev/null 2>&1; then
-      echo "Destroying native ZFS test tree $NATIVE_DATASET one exact resource at a time..."
-      if ! destroy_zfs_test_tree_exact "$NATIVE_DATASET"; then
+      echo "Cleaning native ZFS test tree $NATIVE_DATASET one exact resource at a time..."
+      if ! cleanup_native_zfs_test_tree_exact "$NATIVE_DATASET"; then
         ZFS_CLEANUP_FAILED=1
       fi
     fi

@@ -224,3 +224,123 @@ def test_cli_on_files(tmp_path):
     path.write_text(json.dumps(bad))
     assert subprocess.run([sys.executable, str(HERE.parent / "check_coverage.py"), str(path)],
                           capture_output=True, text=True).returncode == 1
+
+
+# --------------------------------------------------------------------------
+# run 2 (preregistration/run2.md): run 1's briefs and answers, graded again
+# --------------------------------------------------------------------------
+
+RUN1_SHA = cc.RUN1_EXPORT_SHA256
+
+
+def make_run2(run1, regrade_bad=()):
+    """Run 1's export re-graded: every answer kept, the verdicts changed."""
+    e = copy.deepcopy(run1)
+    e["meta"].update(run=2, prereg_sha256=cc.prereg_hashes(2),
+                     reused_from={"export": cc.RUN1_EXPORT.name, "sha256": RUN1_SHA})
+    for s in e["situations"]:
+        for r in s["primary"]:
+            r["grader_run1"] = r["grader"]
+            good = r["question_id"] not in regrade_bad
+            r["grader"] = {"verdict": "correct" if good else "incorrect", "reason": "r", "unparsed": False}
+            r["answered"] = cc.answered(r["grader"]["verdict"], r["exact"])
+    return resummarize(e)
+
+
+def problems2(e, run1, sha=RUN1_SHA):
+    return cc.check(e, cc.markdown(e), run1=run1, run1_sha256=sha)
+
+
+def test_run2_honest_regrade_passes_and_is_labelled():
+    run1 = make_export(bad=["S01-Q1"])
+    e = make_run2(run1, regrade_bad=["S02-Q1"])
+    assert problems2(e, run1) == []
+    assert e["summary"]["answered"] == 58  # S01-Q1's answer is NOT IN BRIEF; S02-Q1 now graded incorrect
+    md = cc.markdown(e)
+    assert ", run 2" in md.splitlines()[0] and "grader_run2.txt" in md
+
+
+def test_run2_is_bound_to_the_run2_grader_prompt():
+    run1 = make_export()
+    e = make_run2(run1)
+    e["meta"]["prereg_sha256"] = cc.prereg_hashes(1)  # graded with run 1's prompt
+    found = problems2(e, run1)
+    assert any("grader_prompt" in p for p in found) and any("file run2" in p for p in found)
+
+
+def test_run2_with_a_changed_answer_or_brief_fails():
+    run1 = make_export()
+    e = make_run2(run1)
+    e["situations"][0]["primary"][0]["answer"] += " And more."
+    e["situations"][0]["primary"][0]["exact"] = cc.exact_check(e["situations"][0]["primary"][0]["answer"],
+                                                               SITUATIONS[0]["questions"][0]["must_contain"])
+    assert any("answer differs from run 1" in p for p in problems2(resummarize(e), run1))
+    e = make_run2(run1)
+    e["situations"][1]["summary_tokens"] = 900
+    assert any("summary_tokens differs" in p for p in problems2(resummarize(e), run1))
+
+
+def test_run2_needs_the_preregistered_run1_export():
+    run1 = make_export()
+    e = make_run2(run1)
+    assert any("must not be modified" in p for p in problems2(e, run1, sha="1" * 64))
+    e["meta"]["reused_from"]["sha256"] = "2" * 64
+    assert any("reused an export" in p for p in problems2(e, run1))
+
+
+def test_unknown_run_is_refused():
+    e = make_export()
+    e["meta"]["run"] = 4
+    assert problems(e) == ["run 4 is not a pre-registered run"]
+
+
+# --------------------------------------------------------------------------
+# run 3 (preregistration/run3.md, VUC-C9): briefs with Expected questions
+# --------------------------------------------------------------------------
+
+def brief_md_expected(kind):
+    why = tpl.WhyNow("production_impact", "It fails now.", "100 failures per 10 minutes.") if kind == "urgent" else None
+    return tpl.render(tpl.Brief(
+        title="t", kind=kind, situation="Something happened.",
+        questions=[tpl.Question("Do it?", [tpl.Option("A", "yes"), tpl.Option("B", "no")], "A", "Because.")],
+        facts={"figures": ["1 figure"]}, not_known=["x"], why_now=why,
+        expected_questions=[tpl.ExpectedQuestion("How many figures are there?", "1 figure.")]))
+
+
+def make_run3(bad=()):
+    e = make_export(bad=bad)
+    e["meta"].update(run=3, prereg_sha256=cc.prereg_hashes(3))
+    for s in e["situations"]:
+        s["brief_markdown"] = brief_md_expected(s["kind"])
+    return resummarize(e)
+
+
+def test_run3_honest_export_passes_and_is_labelled():
+    e = make_run3(bad=["S01-Q1"])
+    assert problems(e) == []
+    assert ", run 3" in cc.markdown(e).splitlines()[0] and "Expected questions" in cc.markdown(e)
+
+
+def test_run3_is_bound_to_run3_md_the_run2_grader_and_the_writer_prompts():
+    assert cc.run_files(3)["grader_prompt"].name == "grader_run2.txt"
+    e = make_run3()
+    for name in ("run3", "grader_prompt", "writer_brief"):
+        bad = copy.deepcopy(e)
+        bad["meta"]["prereg_sha256"][name] = "0" * 64
+        assert any(f"file {name}" in p for p in problems(bad)), name
+
+
+def test_run3_briefs_must_have_expected_questions_and_earlier_ones_must_not():
+    e = make_run3()
+    e["situations"][0]["brief_markdown"] = brief_md(e["situations"][0]["kind"])
+    assert any("brief: sections" in p for p in problems(resummarize(e)))
+    e = make_export()
+    e["situations"][0]["brief_markdown"] = brief_md_expected(e["situations"][0]["kind"])
+    assert any("brief: sections" in p for p in problems(resummarize(e)))
+
+
+def test_committed_run1_export_still_checks_as_fail():
+    run1 = json.loads(cc.RUN1_EXPORT.read_text())
+    assert cc.sha256(cc.RUN1_EXPORT) == RUN1_SHA
+    assert cc.check(run1, cc.RUN1_EXPORT.with_suffix(".md").read_text()) == []
+    assert cc.summarize(run1, SITUATIONS)["answered"] == 45 and not cc.summarize(run1, SITUATIONS)["passed"]

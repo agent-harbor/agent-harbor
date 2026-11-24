@@ -178,7 +178,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
               </div>
 
               <div class="relative">
-                <select class="appearance-none cursor-pointer border-0 bg-transparent text-xs text-muted pr-5 focus:text-primary focus:outline-none">
+                <select class="h-6 appearance-none cursor-pointer border-0 bg-transparent text-xs text-muted pr-5 focus:text-primary focus:outline-none">
                   <option>GPT-4</option>
                   <option>Claude-3</option>
                   <option>Gemini Pro</option>

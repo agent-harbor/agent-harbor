@@ -48,7 +48,7 @@ const inboxFor = (fixture: ReturnType<typeof twelve>): InboxItem[] =>
     priority: 'normal',
     effectivePriority: 'normal',
     position: index + 1,
-    explanation: 'Feedback requested',
+    explanation: 'Normal priority · agent still working',
     enteredAt: '2026-01-26T10:24:00Z',
   }));
 

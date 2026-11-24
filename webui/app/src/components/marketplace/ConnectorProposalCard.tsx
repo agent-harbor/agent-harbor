@@ -125,7 +125,7 @@ function DecisionActions(props: {
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
-            class="rounded bg-emerald-500/20 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-primary btn-sm"
             disabled={busy()}
             onClick={() => {
               setRefusal(undefined);
@@ -136,7 +136,7 @@ function DecisionActions(props: {
           </button>
           <button
             type="button"
-            class="rounded bg-red-500/15 px-3 py-1 text-xs font-medium text-red-300 hover:bg-red-500/25 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-danger btn-sm"
             disabled={busy()}
             onClick={() => {
               setRefusal(undefined);
@@ -171,14 +171,15 @@ function DecisionActions(props: {
           <div class="flex gap-2">
             <button
               type="submit"
-              class="rounded bg-emerald-500/30 px-3 py-1 text-xs font-medium text-emerald-200 disabled:opacity-50"
+              class="btn btn-primary btn-sm"
               disabled={busy()}
+              aria-busy={busy() ? 'true' : undefined}
             >
               {busy() ? 'Approving…' : 'Confirm Approve & Execute'}
             </button>
             <button
               type="button"
-              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              class="btn btn-secondary btn-sm"
               disabled={busy()}
               onClick={cancel}
             >
@@ -210,14 +211,14 @@ function DecisionActions(props: {
           <div class="flex gap-2">
             <button
               type="submit"
-              class="rounded bg-red-500/30 px-3 py-1 text-xs font-medium text-red-200 disabled:opacity-50"
+              class="btn btn-danger btn-sm"
               disabled={busy() || feedbackError(feedback()) !== undefined}
             >
               {busy() ? 'Rejecting…' : 'Reject'}
             </button>
             <button
               type="button"
-              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              class="btn btn-secondary btn-sm"
               disabled={busy()}
               onClick={cancel}
             >
@@ -267,7 +268,7 @@ export function ConnectorProposalCardView(props: {
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <span
-            class="rounded-full bg-cyan-400/15 px-2 py-0.5 font-mono text-xs text-cyan-300"
+            class="chip chip-brand"
             data-testid="proposal-authority"
             title="The authority an approver must hold"
           >

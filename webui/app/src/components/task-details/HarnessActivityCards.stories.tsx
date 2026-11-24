@@ -20,7 +20,7 @@ import {
   SubAgentActivityCard,
   DelegationActivityCard,
   OrchestrationActivityCard,
-} from './HarnessActivityCards';
+} from '@agent-harbor/webui-shared/components/task-details/HarnessActivityCards';
 
 // =============================================================================
 // SubAgent Stories

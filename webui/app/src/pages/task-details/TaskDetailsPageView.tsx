@@ -33,9 +33,11 @@ import {
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
-import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import { ActivityFeed } from '../../components/task-details/ActivityFeed';
+import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
@@ -59,6 +61,7 @@ import { LlmTrafficTab } from './LlmTrafficTab';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
@@ -74,11 +77,8 @@ import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwit
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
-import {
-  VerbosityControl,
-  isVerbosityKey,
-  nextVerbosity,
-} from '../../components/task-details/VerbosityControl';
+import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
+import { isVerbosityKey, nextVerbosity } from '../../components/task-details/VerbosityControl';
 import {
   readVerbositySetting,
   saveVerbositySetting,
@@ -101,6 +101,7 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
@@ -122,9 +123,8 @@ function isSessionCompleted(status: string | undefined): boolean {
   );
 }
 
-const CENTER_TAB_CLASS = 'rounded px-2.5 py-1 text-xs font-medium transition-colors';
-const CENTER_TAB_SELECTED = 'bg-brand/15 text-brand shadow-sm';
-const CENTER_TAB_IDLE = 'text-secondary hover:bg-surface-hover hover:text-primary';
+/** A tab of the centre's view switch: a segment of the shared segmented control. */
+const CENTER_TAB_CLASS = 'segmented-item';
 
 function ExportButton(props: {
   label: string;
@@ -350,6 +350,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     createTerminalEventSource,
@@ -532,7 +533,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   scroll
                   initialPinned={filesListPinned}
                   class="min-h-0 flex-1"
-                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  title={forkDisplayTitle(
+                    promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80),
+                    forkTitleName(),
+                  )}
                   {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
                   files={filteredModifiedFiles()}
                   diffFor={getDiffForFile}
@@ -557,7 +561,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         class="px-4 py-2 text-xs"
                         classList={{
                           'text-muted': modifiedFilesEmptyState().tone !== 'warning',
-                          'text-status-warning': modifiedFilesEmptyState().tone === 'warning',
+                          'text-status-warning-text': modifiedFilesEmptyState().tone === 'warning',
                         }}
                         data-testid="changed-files-notice"
                       >
@@ -680,26 +684,43 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // end of the instructions card's bottom row (the operator, 2026-11-19).
   const viewSwitch = () => (
     <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
-      <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
+      <div class="segmented flex-none">
         <div
-          class="flex items-center gap-0.5"
+          class="flex items-stretch gap-0.5"
           role="tablist"
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'activity'}
-            data-testid="center-view-tab-activity"
-            title="GUI: the conversation and the agent's activity, rendered"
-            onClick={() => switchCenterView('activity')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
+              "GUI" opens the style menu; "GUI" itself switches views. */}
+          <span
+            class={`${CENTER_TAB_CLASS} gap-0 p-0`}
+            data-selected={centerView() === 'activity'}
+            role="presentation"
           >
-            GUI
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class="self-stretch py-0.5 pl-2.5 pr-1"
+            >
+              GUI
+            </button>
+            <GuiStyleMenuButton
+              level={verbosity()}
+              saved={savedVerbosity()}
+              onChange={setVerbosity}
+              onSave={() => {
+                saveVerbositySetting(verbosity());
+                setSavedVerbosity(verbosity());
+              }}
+              guiShown={centerView() === 'activity'}
+              onShowGui={() => switchCenterView('activity')}
+            />
+          </span>
           <button
             type="button"
             role="tab"
@@ -707,9 +728,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             data-testid="center-view-tab-terminal"
             title="TUI: the agent's own terminal interface"
             onClick={() => switchCenterView('terminal')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+            class={CENTER_TAB_CLASS}
           >
             TUI
           </button>
@@ -722,25 +741,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 loadAvailability={loadLlmTrafficAvailability}
                 selected={centerView() === 'raw-llm'}
                 onSelect={() => switchCenterView('raw-llm')}
-                class={`${CENTER_TAB_CLASS} ${
-                  centerView() === 'raw-llm' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                }`}
+                class={CENTER_TAB_CLASS}
               />
             )}
           </Present>
         </div>
       </div>
-      <Show when={centerView() === 'activity'}>
-        <VerbosityControl
-          level={verbosity()}
-          saved={savedVerbosity()}
-          onChange={setVerbosity}
-          onSave={() => {
-            saveVerbositySetting(verbosity());
-            setSavedVerbosity(verbosity());
-          }}
-        />
-      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
@@ -749,20 +755,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // instruction card buttons in TUI mode").
   const watchOnlyToggle = () => (
     <Show when={centerView() === 'terminal' && !terminalEnded()}>
-      <button
-        type="button"
-        aria-pressed={terminalWatchOnly()}
-        data-testid="terminal-watch-only-toggle"
+      {/* A state with its switch (CARD-25, VIEW-8): the label names the mode,
+          the shared Switch shows whether it is on, and the strip above the
+          terminal explains it while it is. */}
+      <label
+        class="flex h-7 flex-none cursor-pointer items-center gap-2 text-xs text-secondary"
         title="Watch the terminal without typing into it"
-        onClick={() => setTerminalWatchOnly(value => !value)}
-        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
-          terminalWatchOnly()
-            ? 'bg-amber-500/15 text-amber-300'
-            : 'text-secondary hover:text-primary'
-        }`}
       >
         Watch only
-      </button>
+        <Switch
+          checked={terminalWatchOnly()}
+          onChange={setTerminalWatchOnly}
+          label="Watch only"
+          testId="terminal-watch-only-toggle"
+        />
+      </label>
     </Show>
   );
   // The downloads of what the centre shows, in the Share popup's Download
@@ -775,7 +782,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     >
       <Show when={exportError()}>
         <span
-          class="mr-1 min-w-0 truncate text-xs text-status-error"
+          class="mr-1 min-w-0 truncate text-xs text-status-error-text"
           title={exportError()!}
           data-testid="conversation-export-error"
         >
@@ -847,17 +854,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         when={modelSwitch.available()}
         fallback={
           <span
-            class="inline-flex items-center px-2 text-xs text-secondary"
+            class="inline-flex min-w-0 shrink items-center px-2 text-xs text-secondary"
             data-testid="usage-model"
             title={modelTooltip(current())}
           >
-            {name()}
+            <span class="truncate">{name()}</span>
           </span>
         }
       >
         <button
           type="button"
-          class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
           title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
@@ -887,7 +894,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   <span class="text-heading" title={modelTooltip(row.model)}>
                     {modelLabel(row.model)}
                   </span>
-                  <span class="font-mono text-heading">{row.total}</span>
+                  <span class="tabular-nums text-heading">{row.total}</span>
                 </div>
                 <For each={row.parts}>
                   {part => (
@@ -896,7 +903,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         {part.subAgent ? '↳ ' : ''}
                         {part.who}
                       </span>
-                      <span class="font-mono">{part.cost}</span>
+                      <span class="tabular-nums">{part.cost}</span>
                     </div>
                   )}
                 </For>
@@ -983,14 +990,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       />
       <button
         type="button"
-        class="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.1] text-muted transition-colors hover:border-white/[0.18] hover:text-primary focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class={barIconButtonClass()}
         title="Attach files (sent by name only: uploading is not supported yet)"
         aria-label="Attach files"
         data-testid="composer-attach"
         onClick={() => filePicker?.click()}
       >
         <svg
-          class="h-3.5 w-3.5"
+          class="h-4 w-4"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -1007,11 +1014,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <Show when={composer.canRecord}>
         <button
           type="button"
-          class={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 ${
-            composer.recording()
-              ? 'border-red-500/60 bg-red-500/15 text-red-400'
-              : 'border-white/[0.1] text-muted hover:border-white/[0.18] hover:text-primary'
-          }`}
+          class={barIconButtonClass({ on: composer.recording() })}
           title={
             composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
           }
@@ -1021,7 +1024,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           onClick={() => void composer.toggleRecording()}
         >
           <svg
-            class="h-3.5 w-3.5"
+            class={`h-4 w-4 ${composer.recording() ? 'text-status-error' : ''}`}
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -1143,12 +1146,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 fallbackName={workspaceName()}
                 separator
               />
-              {/* Ring › priority › title (the operator, 2026-11-19), then the live
+              {/* Title › ring › priority (the operator, 2026-11-24), then the live
                   agents, a divider and the session's icons (share, open in IDE).
                   The ring, the priority and the icons sit outside the crumbs' nav,
                   which clips sideways to truncate a long title, so that their menus
                   are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
+                {/* Title › pie › priority (operator, 2026-11-24: "We can also
+                    move the title before the progress bar circle and the
+                    priority setter"; TOP-63). */}
+                <div class="min-w-0">
+                  <SessionBreadcrumbs
+                    sessionPath={[
+                      {
+                        id: focusedSessionId() ?? taskId() ?? 'task',
+                        // A fork's name is part of its title (operator, 2026-11-21).
+                        name: forkDisplayTitle(
+                          promptDisplayTitle(
+                            task()?.prompt,
+                            `Task ${focusedSessionId() ?? taskId()}`,
+                            160,
+                          ),
+                          forkTitleName(),
+                        ),
+                        isActive: true,
+                      },
+                    ]}
+                    sessions={sessionInfos()}
+                    sessionGraph={sessionGraph()}
+                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
+                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+                  />
+                </div>
                 <Present when={breadcrumbProgress()}>
                   {progress => (
                     <div class="relative flex-none" ref={progressAnchor}>
@@ -1209,25 +1238,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     />
                   )}
                 </Present>
-                <div class="min-w-0">
-                  <SessionBreadcrumbs
-                    sessionPath={[
-                      {
-                        id: focusedSessionId() ?? taskId() ?? 'task',
-                        name: promptDisplayTitle(
-                          task()?.prompt,
-                          `Task ${focusedSessionId() ?? taskId()}`,
-                          160,
-                        ),
-                        isActive: true,
-                      },
-                    ]}
-                    sessions={sessionInfos()}
-                    sessionGraph={sessionGraph()}
-                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-                  />
-                </div>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
                 <Show when={managerFollowup.activeAgents().length > 0}>
@@ -1401,7 +1411,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       <>
                         <Show when={feedbackError()?.id === item().id}>
                           <p
-                            class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                            class="m-0 border-b border-l-[3px] border-b-bdr-subtle border-l-status-error px-4 py-2 text-xs text-status-error-text"
                             role="alert"
                             data-testid="feedback-request-error"
                           >
@@ -1453,7 +1463,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
-                        <ActivityTimeline
+                        <ActivityFeed
                           agentName={agentName()}
                           agentModel={agentModel()}
                           sessionId={ownerSessionId}
@@ -1495,7 +1505,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
-                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
                       time it is shown and then kept, hidden, like the terminal. */}
                   <Show when={rawLlmOpened()}>
                     <div
@@ -1566,6 +1576,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           linkResolver={terminalLinkResolver}
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
+                          // Opens on the latest state, never a visible replay (TDP-AREQ7).
+                          loadLatest={() => {
+                            const client = terminalKeyframes();
+                            return client
+                              ? client.at(LATEST_MOMENT_MS)
+                              : Promise.reject(new Error('no keyframes'));
+                          }}
                         />
                       </Show>
                       {/* TDP-AREQ7: the terminal at the strip's moment (a hover
@@ -1585,7 +1602,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={loginRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="login-required-host"
                   >
                     <LoginRequiredCard
@@ -1598,7 +1615,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={approvalRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="approval-request-host"
                   >
                     <ApprovalRequestCard
@@ -1610,7 +1627,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={sudoApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="sudo-approval-host"
                   >
                     <SudoApprovalCard
@@ -1621,7 +1638,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={domainApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="domain-approval-host"
                   >
                     <DomainApprovalCard
@@ -1631,7 +1648,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={suggestions.hasPending()}>
-                  <div class="border-t border-bdr-subtle px-3 py-2" data-testid="suggestion-host">
+                  <div
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                    data-testid="suggestion-host"
+                  >
                     <SuggestionCard
                       vm={suggestions.vm}
                       revision={suggestions.suggestions}
@@ -1643,11 +1663,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
-                  class="border-t border-bdr-subtle"
+                  class="center-column border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
                   data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >

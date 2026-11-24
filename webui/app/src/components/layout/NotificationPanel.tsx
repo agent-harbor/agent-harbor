@@ -90,9 +90,9 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
         {/* Header */}
         <div class="flex items-center justify-between border-b border-bdr-subtle px-4 py-3">
           <div class="flex items-center gap-2">
-            <h2 class="font-mono text-sm font-semibold text-heading">Notifications</h2>
+            <h2 class="font-manrope text-sm font-semibold text-heading">Notifications</h2>
             <Show when={unreadCount() > 0}>
-              <span class="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-brand-primary px-1.5 text-xs font-medium text-black">
+              <span class="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-brand-primary px-1.5 text-xs font-semibold tabular-nums text-on-brand">
                 {unreadCount()}
               </span>
             </Show>

@@ -226,6 +226,8 @@ fn query_daemon_state_structured(
             crate_version: b"1.0.0".to_vec(),
             features: vec![b"query".to_vec()],
         },
+        // The daemon identifies a local client by the kernel's peer pid, not
+        // this claimed one, so the query registers as this test process.
         process: handshake::ProcessInfo {
             pid: 12345,
             ppid: 0,
@@ -812,7 +814,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -931,7 +933,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1052,7 +1054,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1144,7 +1146,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }
@@ -1229,7 +1231,7 @@ mod tests {
                 DaemonStateResponse::Processes(processes) => {
                     info!(process_count = processes.len(), "Daemon processes state");
                     assert!(
-                        processes.iter().any(|p| p.os_pid == 12345),
+                        processes.iter().any(|p| p.os_pid == std::process::id()),
                         "Daemon should have registered the test process"
                     );
                 }

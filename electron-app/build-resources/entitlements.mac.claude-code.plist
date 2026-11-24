@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened Runtime entitlements of the bundled Claude Code,
+	     Contents/Resources/cli/claude-code-acp-runtime/claude
+	     (specs/Packaging.md, "Bundled AI agents" and "Entitlements").
+	     Signing the app replaces Anthropic's signature on that executable, so
+	     it is given the set Anthropic signs it with (read from the darwin-arm64
+	     Claude Code 2.1.322's code signature). Claude Code is a Bun executable:
+	     JavaScriptCore needs the JIT pair; library validation is off so that
+	     it can load native modules not signed by our team; audio input serves
+	     its voice mode and Apple Events its AppleScript automation.
+	     tests/macos_claude_code_acp_contract.py holds this file to that set. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+</dict>
+</plist>

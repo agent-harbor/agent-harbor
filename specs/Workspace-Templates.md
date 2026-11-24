@@ -497,6 +497,13 @@ policy schema and the proxy and dispatch gates belong to
 ceilings land they populate this policy rather than introduce a second ceiling
 type.
 
+_Amended 2026-11-23 by Spend Circuit-Breakers M6, pending the operator's
+review:_ the two stay apart. The template's ceilings remain this policy, and
+that plan's `[spend]` caps remain its own, so work must fit both. That plan
+measures this policy over its ledger's organization windows at the dispatch
+gate and records the breaker's state per window
+([Spend Circuit-Breakers § Workspace-Template Circuit Breaker](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker)).
+
 The breaker reports one of three states: `unlimited` (no ceiling configured),
 `armed` (a ceiling is configured and no window has reached it) and `tripped`.
 A window trips when its spend **reaches** its ceiling (`spent >= ceiling`; a

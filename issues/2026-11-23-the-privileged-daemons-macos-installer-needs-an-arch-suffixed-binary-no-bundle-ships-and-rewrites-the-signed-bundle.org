@@ -1,0 +1,104 @@
+#+TITLE: The privileged daemon's macOS installer needs an arch-suffixed binary no bundle ships, and rewrites the signed bundle
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-23
+  :recorded: 2026-11-23
+  :observed_in: code reading on origin/agents 01e10daab8c, while writing BPP-M4 (b)'s dotfiles deploy step (zah/dotfiles#8); not run on a Mac
+  :area: =crates/ah-fs-snapshots-daemon/src/install.rs= (=install=), =electron-app/src/main/daemon-installer.ts= (=resolveDaemonBinaryPath=), =nix/macos-app.nix= (=cliPortable=), =electron-app/electron-builder.yml= (=extraResources=)
+  :related: [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M4]] (b) step 4 and (c); [[file:2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org]]
+  :END:
+
+* Observed
+
+  Neither macOS bundle can install its privileged daemon with the product's
+  own installers:
+
+  1. =ah-fs-snapshots-daemon install= (=install.rs=) requires
+     =Contents/Resources/cli/ah-fs-snapshots-daemon-arm64= beside itself and
+     fails with "Architecture-specific binary not found" without it. The
+     electron-builder DMG puts the binary at =cli/ah-fs-snapshots-daemon=
+     (=electron-builder.yml=, both architectures), and the Nix app does the
+     same (=nix/macos-app.nix= =cliPortable=). No file anywhere is named
+     =ah-fs-snapshots-daemon-arm64=.
+  2. When that file exists, =install= deletes
+     =Contents/Resources/cli/ah-fs-snapshots-daemon= and replaces it with a
+     symlink. That changes a sealed file of a signed bundle, so
+     =codesign --verify --deep --strict= then rejects
+     =/Applications/Agent Harbor.app=, and the LaunchDaemon plist
+     (=com.agentharbor.daemon.plist=, =ProgramArguments= that same path)
+     runs a file the signature no longer covers.
+  3. The app's first-launch prompt (=daemon-installer.ts=) looks for
+     =cli/ah-fs-snapshots-daemon-arm64= too, and skips with "daemon binary
+     not found", so it never offers the installation either.
+  4. On a reinstall, =launchctl bootstrap= answers "already loaded" and
+     =install= reports success without restarting the daemon, so an updated
+     bundle keeps running the previous daemon until a reboot.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 1 makes the privileged daemon a component of
+  the fleet install, and item 2 requires its (re)registration on each
+  deploy, with a check that it runs from the installed version (BPP-M4 (c):
+  =launchctl print system/com.agentharbor.daemon=). PKG-AREQ7 item 3 and
+  BPP-M4 (b) step 2 verify the installed bundle with =codesign --verify
+  --deep --strict=, which an installer that edits the bundle defeats. The
+  installer should take the binary at the path the bundles ship and the
+  plist names, leave the bundle unmodified, and restart a loaded daemon
+  onto the installed binary (=launchctl kickstart -k
+  system/com.agentharbor.daemon=, or a =bootout= before the =bootstrap=).
+
+* Suggested direction
+
+  Drop the arch-suffixed indirection on macOS (each bundle is one
+  architecture since PKG-AREQ4), in =install.rs= and =daemon-installer.ts=
+  together; restart the daemon when it is already loaded; test-first with a
+  temporary bundle layout as =install.rs= sees it. The dotfiles deploy step
+  of BPP-M4 (b) already calls =ah-fs-snapshots-daemon install= from the
+  installed app and reports its failure as =DEPLOY CHECK FAILED=, so the
+  first signed pin shows this until it is fixed.
+
+* Resolution
+
+  Fixed where it lives, test-first, on 2026-11-23 (BPP-M4, branch
+  =bpp-m4-check=), following [[file:../specs/Packaging.md][Packaging.md]] § "LaunchDaemon Installation",
+  which already said the daemon runs from
+  =/Library/Application Support/Agent Harbor/privileged/versions/<version>/=
+  through a =current= pointer, not from the bundle:
+
+  1. =install.rs= takes =cli/ah-fs-snapshots-daemon=, the binary both
+     bundles ship; there is no arch-suffixed lookup any more.
+  2. It copies that binary (and the bundle's =cli/lib= closure, when there
+     is one, as =bin/lib=, so its =@loader_path/lib= references resolve) into
+     =privileged/versions/<version>/bin/=, root-owned, and atomically points
+     =privileged/current= at it. It never writes inside the bundle; the
+     uninstaller no longer deletes the bundle's daemon either.
+     =com.agentharbor.daemon.plist= now runs
+     =privileged/current/bin/ah-fs-snapshots-daemon=, and =install= refuses
+     a bundle plist that names any other program, before it changes
+     anything.
+  3. =daemon-installer.ts= resolves the same path through the new
+     =daemon-binary.ts=.
+  4. A loaded daemon is booted out (waiting until launchd drops it) before
+     the bootstrap, so a reinstall runs the new payload and plist; a daemon
+     that does not run within 30 s fails the install instead of passing with
+     a warning; earlier versions are removed after the new one runs.
+
+  Tests: =install::tests= in =crates/ah-fs-snapshots-daemon/src/install.rs=
+  (a temporary root with the shipped layout and the real bundled plist; the
+  bundle tree is compared byte for byte before and after; launchd is a
+  recorder, justified in the module header). They failed against the
+  bundled plist that named the in-bundle path, and pass with the fix.
+  =electron-app/src/main/__tests__/daemon-binary.test.ts= reads the real
+  =electron-builder.yml= and =nix/macos-app.nix=. All in
+  =just test-macos-fleet-activation=.
+
+  The spec's install steps gained the copy source, the bundle rule, the
+  bootout before the bootstrap and the failure on a daemon that does not
+  start; its security note now names the staged path. The dotfiles deploy's
+  call (=sudo "$app/Contents/Resources/cli/ah-fs-snapshots-daemon" install=)
+  needs no change. Not yet run on a Mac: the first signed pin's deploy on m4
+  is the real test, and =ah system check-macos-install= checks that the
+  daemon runs from =privileged/current= and is the bundle's build.
+

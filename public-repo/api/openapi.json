@@ -4325,6 +4325,7 @@
           "Grok",
           "Amp",
           "Muse",
+          "Zcode",
           "AntiGravity",
           "Antigravity",
           "Acp",
@@ -5912,6 +5913,66 @@
           "patch_ids",
           "combined_patch_id"
         ]
+      },
+      "BadgeMergeObservation": {
+        "type": "object",
+        "description": "A merge the periodic detector observed in Git, recorded in no session\n(`specs/Public-Telemetry-Badges.md` §2 item 2, \"Session-less merge\nobservations\"): the fields of `SessionPullRequestMergeObserved` without\n`session_id`. Blinded fields only: no URL, repository, branch or remote\nname and no patch id. Unknown fields are refused.",
+        "required": [
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The request's forge."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The head commit checked: 40 or 64 lowercase hex characters."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number (never 0).",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "string",
+            "description": "The request's repository fingerprint: 64 lowercase hex characters."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the fetch round that showed the merge confirmed it, Unix\nseconds.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "BadgeObservationsRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/user/badge-observations`: at most\n[`MAX_BADGE_OBSERVATIONS`] observations in at most\n[`MAX_BADGE_OBSERVATIONS_BODY_BYTES`]. The answer is `204 No Content`\nwhether or not any of the caller's rows changed.",
+        "required": [
+          "observations"
+        ],
+        "properties": {
+          "observations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BadgeMergeObservation"
+            },
+            "description": "The observations."
+          }
+        },
+        "additionalProperties": false
       },
       "BadgePullRequestState": {
         "type": "string",
@@ -10496,6 +10557,14 @@
           }
         }
       },
+      "DeclaredCredentialRole": {
+        "type": "string",
+        "description": "Who uses a declared credential (`specs/REST-Service/API.md`\n§\"Extensions\", the credential status's `role`).\n\nAdded within `/api/v1` as an additive field: a server always sends it,\nand an entry without it, from a server that predates it, is a session\ncredential ([`Default`]), so a client of this crate reads such an answer\nunchanged.",
+        "enum": [
+          "session",
+          "executor"
+        ]
+      },
       "DeclaredCredentialState": {
         "type": "string",
         "description": "Where a declared credential stands in the vault.",
@@ -10508,9 +10577,10 @@
       },
       "DeclaredCredentialStatus": {
         "type": "object",
-        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "description": "One `[[credentials]]` or `[[executor_credentials]]` entry of the manifest\nand its state in the vault. Carries no secret and nothing derived from\none.",
         "required": [
           "name",
+          "role",
           "kind",
           "state"
         ],
@@ -10543,6 +10613,10 @@
                 "description": "Present when the matched entry is an OAuth bundle."
               }
             ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/DeclaredCredentialRole",
+            "description": "Which table declares it. Always sent; absent from an older server's\nanswer, which then reads as [`DeclaredCredentialRole::Session`]."
           },
           "service": {
             "type": [
@@ -12722,7 +12796,7 @@
             "items": {
               "$ref": "#/components/schemas/DeclaredCredentialStatus"
             },
-            "description": "Each declared credential, in manifest order."
+            "description": "Each declared credential: the session credentials, then the\nexecutor credentials, each in manifest order."
           },
           "name": {
             "type": "string",

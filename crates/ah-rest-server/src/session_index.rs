@@ -360,11 +360,15 @@ impl OpenFailure {
     }
 }
 
-/// Whether the store is being opened right now and is not open yet: the
-/// first open after an upgrade, which can include the SDS3 migration. Unlike
-/// [`index_store`] this starts nothing and asks nothing of the key store.
+/// Whether the store is not open and a request must not open it itself: it is
+/// being opened right now (the first open after an upgrade, which can include
+/// the SDS3 migration), or its open failed moments ago and is backing off. A
+/// request that opened `history.sqlite` itself in the second case would re-run
+/// a failing multi-hour migration inside the request. Unlike [`index_store`]
+/// this starts nothing and asks nothing of the key store.
 pub(crate) async fn is_opening(state: &AppState) -> bool {
-    state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
+    (state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
+        || recent_open_failure(state).is_some())
         && opened_store(state).await.is_none()
 }
 
@@ -1484,6 +1488,40 @@ mod tests {
                 ))
             }
         });
+    }
+
+    /// After a failed background open the store is still not open, and a
+    /// chat-history request must not open `history.sqlite` itself: that would
+    /// re-run a failing SDS3 migration inside the request. The gate stays
+    /// closed while the failure is recent and opens again once it ages out.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_recent_failed_open_keeps_requests_from_opening_the_store() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        assert!(!is_opening(&state).await, "nothing is opening yet");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now(),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(is_opening(&state).await, "a fresh failure closes the gate");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now() - OPEN_OTHER_RETRY_AFTER - Duration::from_secs(1),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(
+            !is_opening(&state).await,
+            "an aged failure lets the next open retry"
+        );
     }
 
     #[test]

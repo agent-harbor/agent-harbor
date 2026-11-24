@@ -1208,15 +1208,18 @@ impl Default for ProcessConfig {
 /// The mount namespace serves two genuinely different purposes in this product,
 /// and they need different mount trees:
 ///
-/// - [`Sandbox`](Self::Sandbox) is *process isolation*: on top of the
-///   path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
+/// - [`Sandbox`](Self::Sandbox) is *process isolation*: it makes the tree
+///   recursively private (host mounts made or removed after it starts do not
+///   reach it), and on top of the path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
 ///   tmpfs, tmpfs masks over the user's credential directories and prohibited
 ///   devices, and read-only host identity files. That is what `ah sandbox`
 ///   means, and every one of those steps exists to keep an untrusted agent away
 ///   from something.
 /// - [`PathPreservingViewOnly`](Self::PathPreservingViewOnly) is *path
-///   preservation and nothing else*: make the tree private, put the branch's
-///   working copy at the path the repository normally occupies, run the command.
+///   preservation and nothing else*: make the tree a recursive slave of the
+///   caller's (so the view's binds never propagate out, while the caller's
+///   later mounts and unmounts still reach the view), put the branch's working
+///   copy at the path the repository normally occupies, run the command.
 ///   It is what `ah branch exec` / `ah branch enter` need, because
 ///   `specs/Composable-Branch-Agent-Workflow.md` makes the branch (filesystem
 ///   isolation) and the sandbox (process isolation) two *composable* layers:
@@ -1230,8 +1233,9 @@ pub enum MountNamespaceScope {
     /// The full process-isolation mount tree (the default, unchanged behavior).
     #[default]
     Sandbox,
-    /// Only a private mount tree plus the configured binds, so the command sees
-    /// the prepared working copy at the original repository path.
+    /// Only a recursive-slave mount tree plus the configured binds, so the
+    /// command sees the prepared working copy at the original repository path
+    /// and otherwise follows the caller's mount table.
     PathPreservingViewOnly,
 }
 
@@ -2469,9 +2473,15 @@ impl ProcessManager {
 
     /// Mount /proc filesystem correctly for PID namespace
     ///
-    /// In a new mount namespace, the mount tree inherits the parent's mount propagation.
-    /// We need to make the root mount private first, otherwise mount operations will
-    /// propagate back to the parent namespace and fail with EPERM.
+    /// In a new mount namespace the mount tree starts with the parent's
+    /// propagation: when the namespace's user namespace is less privileged than
+    /// the parent's, the kernel has already turned every shared mount it copied
+    /// into a *slave* of the parent's peer group ("locked" propagation, see
+    /// mount_namespaces(7) and `Documentation/filesystems/sharedsubtree.rst`).
+    /// Before mounting anything we cut the outward direction explicitly, so no
+    /// mount made here can propagate back to the parent namespace. How far the
+    /// link to the parent is cut depends on the [`MountNamespaceScope`]; see the
+    /// comment at the propagation change below.
     fn mount_proc(
         &self,
         host: &HostIdentity,
@@ -2480,25 +2490,53 @@ impl ProcessManager {
     ) -> Result<()> {
         info!("Mounting /proc for PID namespace");
 
-        // Make the entire mount tree private to prevent propagation to parent namespace.
-        // This is equivalent to: mount --make-rprivate /
-        // Without this, mounting in a user namespace fails with EPERM because the kernel
-        // refuses to propagate mount events from an unprivileged namespace.
+        // Stop our mounts from propagating out to the parent namespace before
+        // making any. Both choices below do that: a private mount and a slave
+        // mount alike never send mount events to the parent (a slave only
+        // *receives* them), so the binds that follow stay inside this namespace
+        // either way, and neither choice leaves an unprivileged namespace trying
+        // to propagate to a more privileged one.
+        //
+        // - A path-preserving branch view goes recursive SLAVE
+        //   (`mount --make-rslave /`). It promises the caller's filesystem plus
+        //   the branch at the repository path, so it must keep following the
+        //   host: a host unmount has to reach the view, or every mount the host
+        //   had when the view started stays pinned for as long as the command
+        //   runs (an agent session: days). That pinned the ZFS test tree busy on
+        //   a CI host; see issues/2026-11-23-a-branch-view-captures-the-zfs-
+        //   test-trees-mounts-and-the-exact-cleanup-then-refuses-an-empty-test-
+        //   tree-it-cannot-destroy.org.
+        // - The full sandbox stays recursive PRIVATE (`mount --make-rprivate /`).
+        //   That is a deliberate scope decision for now: a hardened view should
+        //   not start seeing new host mounts appear under it. The cost is the
+        //   same pinning of host mounts the branch view had; whether the sandbox
+        //   should go slave too (and then mask what it must not see) is left to
+        //   the sandbox, as recorded in the issue above.
+        let (propagation, propagation_name) =
+            if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
+                (MsFlags::MS_SLAVE, "slave")
+            } else {
+                (MsFlags::MS_PRIVATE, "private")
+            };
         mount(
             None::<&str>,
             "/",
             None::<&str>,
-            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            MsFlags::MS_REC | propagation,
             None::<&str>,
         )
         .map_err(|e| {
-            warn!("Failed to make root mount private: {}", e);
-            Error::Execution(format!("Failed to make root mount private: {}", e))
+            warn!("Failed to make root mount tree {}: {}", propagation_name, e);
+            Error::Execution(format!(
+                "Failed to make root mount tree {}: {}",
+                propagation_name, e
+            ))
         })?;
-        debug!("Made root mount tree private");
+        debug!("Made root mount tree {}", propagation_name);
 
-        // A path-preserving view stops here plus the binds: the tree is private,
-        // so the binds cannot escape to the host, and nothing else about the
+        // A path-preserving view stops here plus the binds: the tree is a
+        // recursive slave, so the binds cannot escape to the host while host
+        // mounts and unmounts still reach the view, and nothing else about the
         // caller's filesystem is altered. See [`MountNamespaceScope`] for why a
         // branch view must not be hardened like a sandbox.
         if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {

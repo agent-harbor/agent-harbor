@@ -174,6 +174,11 @@ pub struct CapabilityGrants {
     pub webhook: bool,
     /// `capabilities.poll` is `true` — a managed poll scheduler with cursors.
     pub poll: bool,
+    /// `capabilities.sessions` contains `"read"` — read-only visibility of the
+    /// tenant's sessions (protocol 1.3, `sessions.read`). Granted only by that
+    /// explicit declaration: `data.read` never implies it.
+    #[serde(default)]
+    pub sessions_read: bool,
 }
 
 impl CapabilityGrants {
@@ -211,6 +216,12 @@ impl CapabilityGrants {
             }
         }
 
+        // sessions: ["read"] — its own capability, never implied by `data`.
+        g.sessions_read = obj
+            .get("sessions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("read")));
+
         g.timeseries = obj.get("timeseries").and_then(Value::as_bool).unwrap_or(false);
         g.webhook = obj.get("webhook").and_then(Value::as_bool).unwrap_or(false);
         g.poll = obj.get("poll").and_then(Value::as_bool).unwrap_or(false);
@@ -242,6 +253,8 @@ pub enum Capability {
     Webhook,
     /// A managed poll tick.
     Poll,
+    /// A read of the tenant's sessions (protocol 1.3, `sessions.read`).
+    SessionsRead,
 }
 
 impl Capability {
@@ -266,6 +279,7 @@ impl Capability {
             Capability::Network(host) => format!("network:{host}"),
             Capability::Webhook => "webhook".to_string(),
             Capability::Poll => "poll".to_string(),
+            Capability::SessionsRead => "sessions.read".to_string(),
         }
     }
 }
@@ -566,6 +580,14 @@ impl CapabilityBroker {
                     });
                 }
             }
+            Capability::SessionsRead => {
+                if !grants.sessions_read {
+                    return Err(CapabilityError::NotGranted {
+                        plugin: ctx.plugin.clone(),
+                        capability: "sessions.read".to_string(),
+                    });
+                }
+            }
         }
         Ok(grants)
     }
@@ -633,6 +655,55 @@ mod tests {
         let cross = CallContext::new(TenantId::new("t2"), "p");
         assert!(matches!(
             b.authorize(&cross, &Capability::Network("api.github.com".into())),
+            Err(CapabilityError::NotEnabledForTenant { .. })
+        ));
+    }
+
+    /// Protocol 1.3: `sessions.read` is granted only by `"sessions": ["read"]`;
+    /// `data.read` (with every scope) does not imply it, a shared-tier context
+    /// is denied it even when granted, and another tenant has no install.
+    #[test]
+    fn sessions_read_is_its_own_explicit_grant() {
+        assert!(!CapabilityGrants::from_manifest(&caps()).sessions_read);
+        assert!(CapabilityGrants::from_manifest(&json!({ "sessions": ["read"] })).sessions_read);
+        // Not a boolean, not another verb.
+        assert!(!CapabilityGrants::from_manifest(&json!({ "sessions": true })).sessions_read);
+        assert!(!CapabilityGrants::from_manifest(&json!({ "sessions": ["write"] })).sessions_read);
+
+        let mut b = CapabilityBroker::new();
+        b.install_from_manifest(TenantId::new("t1"), "data-only", &caps());
+        b.install_from_manifest(
+            TenantId::new("t1"),
+            "reader",
+            &json!({ "sessions": ["read"] }),
+        );
+        b.install_shared_from_manifest("reader", &json!({ "sessions": ["read"] }));
+        assert_eq!(
+            b.authorize(
+                &CallContext::new(TenantId::new("t1"), "data-only"),
+                &Capability::SessionsRead
+            ),
+            Err(CapabilityError::NotGranted {
+                plugin: "data-only".into(),
+                capability: "sessions.read".into(),
+            })
+        );
+        assert!(
+            b.authorize(
+                &CallContext::new(TenantId::new("t1"), "reader"),
+                &Capability::SessionsRead
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            b.authorize(&CallContext::shared("reader"), &Capability::SessionsRead),
+            Err(CapabilityError::SharedContextDeniedTenantResource { .. })
+        ));
+        assert!(matches!(
+            b.authorize(
+                &CallContext::new(TenantId::new("t2"), "reader"),
+                &Capability::SessionsRead
+            ),
             Err(CapabilityError::NotEnabledForTenant { .. })
         ));
     }

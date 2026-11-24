@@ -4,25 +4,15 @@
  *
  * Storybook stories for the Leaderboard page.
  *
- * Each story renders a specific leaderboard state with realistic mock data.
- * Uses the StorybookProviders wrapper for context.
+ * Each story renders the production LeaderboardPageView in one state with
+ * realistic mock data, at the page's full height (ARENA §8: no story-only copy).
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { For, Show } from 'solid-js';
-import { StorybookProviders } from '../../stories/MockProviders';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
-import { getCategoryLabel } from '../../viewmodel/arena-vm';
-import {
-  formatElo,
-  formatTrend,
-  getTrendColor,
-  formatWinRate,
-  getRankBadge,
-  getProviderColor,
-  CODING_LANGUAGES,
-  LEADERBOARD_CATEGORIES,
-} from '../../viewmodel/leaderboard-vm';
+import { AppPageFrame } from '../../stories/app-page-frame';
+import { StorybookProviders } from '../../stories/MockProviders';
+import { LeaderboardPageView } from '../../pages/leaderboard/LeaderboardPageView';
 
 // =============================================================================
 // Mock Data
@@ -258,7 +248,7 @@ const DEEP_THINKING_RATINGS: ModelRating[] = [
 ];
 
 // =============================================================================
-// Story View Component
+// Story View
 // =============================================================================
 
 interface LeaderboardStoryProps {
@@ -269,157 +259,25 @@ interface LeaderboardStoryProps {
   selectedLanguage?: string;
 }
 
-function LeaderboardStoryView(props: LeaderboardStoryProps) {
+const noop = () => {};
+
+/** The page View with the story's data, in the app frame with the Navbar, as routes/(app).tsx renders it. */
+function LeaderboardStory(props: LeaderboardStoryProps) {
   return (
     <StorybookProviders>
-      <div class="flex h-[600px] flex-col bg-surface">
-        {/* Header */}
-        <div class="border-b border-bdr px-6">
-          <h1 class="py-4 text-xl font-semibold text-primary">Leaderboard</h1>
-          <nav class="flex gap-0">
-            <For each={LEADERBOARD_CATEGORIES}>
-              {cat => (
-                <button
-                  class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
-                    props.category === cat
-                      ? 'border-brand text-brand'
-                      : 'border-transparent text-secondary'
-                  }`}
-                >
-                  {getCategoryLabel(cat)}
-                </button>
-              )}
-            </For>
-          </nav>
-        </div>
-
-        {/* Filters */}
-        <div class="flex items-center gap-4 border-b border-bdr px-6 py-3">
-          <Show when={props.category === 'coding'}>
-            <div class="relative">
-              <select
-                class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                value={props.selectedLanguage ?? 'all'}
-              >
-                <For each={[...CODING_LANGUAGES]}>
-                  {lang => (
-                    <option value={lang}>
-                      {lang === 'all'
-                        ? 'All Languages'
-                        : lang === 'c-cpp'
-                          ? 'C/C++'
-                          : lang.charAt(0).toUpperCase() + lang.slice(1)}
-                    </option>
-                  )}
-                </For>
-              </select>
-              <svg
-                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
-            </div>
-          </Show>
-          <div class="relative">
-            <select class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-              <option>All Time</option>
-              <option>Last 30 Days</option>
-              <option>Last 7 Days</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
-        </div>
-
-        {/* Table */}
-        <div class="flex-1 overflow-x-auto px-6 py-4">
-          <Show
-            when={props.ratings.length > 0}
-            fallback={
-              <div class="flex flex-col items-center justify-center py-16 text-secondary">
-                <p class="text-lg font-medium">No battles yet</p>
-                <p class="mt-1 text-sm">Start arena battles to populate the leaderboard.</p>
-              </div>
-            }
-          >
-            <table class="w-full text-left text-sm">
-              <thead>
-                <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-muted">
-                  <th class="px-3 py-3 w-16">Rank</th>
-                  <th class="px-3 py-3">Model</th>
-                  <th class="px-3 py-3">Provider</th>
-                  <th class="px-3 py-3 text-right">ELO</th>
-                  <th class="px-3 py-3 text-right">Battles</th>
-                  <th class="px-3 py-3 text-right">Win Rate</th>
-                  <th class="px-3 py-3 text-right">Trend</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={props.ratings}>
-                  {(rating, index) => (
-                    <tr class="border-b border-bdr last:border-0 hover:bg-surface-elevated transition-colors">
-                      <td class="px-3 py-3 text-center font-medium">{getRankBadge(index() + 1)}</td>
-                      <td class="px-3 py-3 font-medium text-primary">{rating.modelName}</td>
-                      <td class="px-3 py-3">
-                        <span class="inline-flex items-center gap-1.5 text-secondary">
-                          <span
-                            class="inline-block h-2 w-2 rounded-full"
-                            style={{
-                              'background-color': `var(--color-${getProviderColor(rating.provider)})`,
-                            }}
-                          />
-                          {rating.provider}
-                        </span>
-                      </td>
-                      <td class="px-3 py-3 text-right font-mono font-semibold text-primary">
-                        {formatElo(rating.elo)}
-                      </td>
-                      <td class="px-3 py-3 text-right text-secondary">{rating.battles}</td>
-                      <td class="px-3 py-3 text-right text-secondary">
-                        {formatWinRate(rating.wins, rating.battles)}
-                      </td>
-                      <td
-                        class={`px-3 py-3 text-right font-mono text-${getTrendColor(rating.trend)}`}
-                      >
-                        {formatTrend(rating.trend)}
-                      </td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </Show>
-        </div>
-
-        {/* Footer */}
-        <Show when={props.ratings.length > 0}>
-          <div class="flex items-center justify-between border-t border-bdr px-6 py-3 text-xs text-muted">
-            <span>{props.totalBattles} total battles</span>
-            <span>Last updated: {props.lastUpdated}</span>
-          </div>
-        </Show>
-      </div>
+      <AppPageFrame title="Leaderboard">
+        <LeaderboardPageView
+          category={props.category}
+          language={props.selectedLanguage ?? 'all'}
+          timeRange="all"
+          ratings={props.ratings}
+          totalBattles={props.totalBattles}
+          lastUpdated={props.lastUpdated}
+          onCategoryChange={noop}
+          onLanguageChange={noop}
+          onTimeRangeChange={noop}
+        />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }
@@ -430,8 +288,9 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
 
 const meta = {
   title: 'Pages/Leaderboard',
-  component: LeaderboardStoryView,
-} satisfies Meta<typeof LeaderboardStoryView>;
+  component: LeaderboardStory,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof LeaderboardStory>;
 
 export default meta;
 type Story = StoryObj<typeof meta>;

@@ -86,14 +86,14 @@ expect_contains "matrix unknown" "$out" "no expected outcome for ubuntu:9.99"
 run_harness FAKE_DOCKER_OUTPUT="[INFO] Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
 if [ "$rc" -eq 0 ]; then pass; else fail "[installed] exit $rc: $out"; fi
 expect_contains "docker argv" "$calls" "--rm -i --name ah-distro-test-"
-expect_contains "docker argv" "$calls" "--entrypoint sh ubuntu:24.04 -s -- --yes --variant agent-harbor-fs"
+expect_contains "docker argv" "$calls" "--entrypoint sh ubuntu:24.04 -s -- --yes"
 expect_contains "docker stdin" "$calls" "STDIN #!/bin/sh"
 case "$calls" in *--dry-run*) fail "[docker argv] --dry-run without --dry-run" ;; *) pass ;; esac
 expect_contains "docker cleanup" "$calls" "rm -f ah-distro-test-"
 
-run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor-fs tmux" -- run --dry-run ubuntu:24.04
+run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor tmux" -- run --dry-run ubuntu:24.04
 if [ "$rc" -eq 0 ]; then pass; else fail "[dry-run] exit $rc: $out"; fi
-expect_contains "dry-run argv" "$calls" "-s -- --yes --variant agent-harbor-fs --dry-run"
+expect_contains "dry-run argv" "$calls" "-s -- --yes --dry-run"
 
 printf '#!/bin/sh\necho prebuilt\n' >"${work}/given.sh"
 run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run --bundle "${work}/given.sh" debian:12

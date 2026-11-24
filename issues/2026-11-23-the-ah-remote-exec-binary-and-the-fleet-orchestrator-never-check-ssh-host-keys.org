@@ -1,0 +1,57 @@
+#+TITLE: The ah-remote-exec binary and the fleet orchestrator never check SSH host keys, and the binary has no way to turn checking on
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 3414b0166b (=cloud-launchers=)
+  :area: crates/ah-remote-exec/src/bin/ah-remote-exec.rs (=no_host_key_check=), crates/ah-remote-exec/src/config.rs (=SshConfig::for_testing=), crates/ah-fleet-orchestrator/src/{orchestrator.rs,stage.rs}
+  :END:
+
+* Observed
+
+  1. =ah-remote-exec.rs:81-84= declares =#[arg(long, default_value_t = true)] no_host_key_check: bool=
+     ("Disable host-key checking ... Useful for ephemeral VMs") and passes it as
+     =SshConfig.disable_host_key_check= (:180). A boolean flag defaulting to true
+     has no off switch, so every run of the binary adds =-o StrictHostKeyChecking=no
+     -o UserKnownHostsFile=/dev/null= (ssh.rs:247-253, control_master.rs:485-491).
+     The binary accepts =--host user@host= for any host, =--password= (sshpass) and
+     defaults to the SSH agent.
+  2. =ah-fleet-orchestrator= builds its executors with =SshConfig::for_testing()=
+     (orchestrator.rs:375,613; stage.rs:190,317,534), which sets
+     =disable_host_key_check: true= (config.rs:499). These lines are outside the
+     =#[cfg(test)]= modules. =create_remote_host= (orchestrator.rs:781-798) can use
+     password authentication to the configured lab VMs.
+
+  The =SshConfig= field documents itself as test-only (config.rs:451-456), and
+  other production callers use the strict default (=ah-cli= remote.rs:661,
+  =ah-ssh-bridge= =for_production()=, =ah-vm-provision=).
+
+* Expected
+
+  Without a spec saying otherwise, the pinned-key rule of the cloud channel
+  applies: the peer is authenticated before commands or credentials cross
+  (specs/Cloud-VM-Adapters.md, the bullet "The host key is pinned, never trusted
+  on first use"; specs/Executor-Enrollment.md section 3.1.1 and 5.1 "Clients
+  verify the executors' sshd host key"; specs/Multi-OS-Testing.md "Host key
+  verification remains end-to-end to each executor"). Neither
+  specs/Existing-VM-Fleet-Setup.md nor any ah-remote-exec spec states a host-key
+  rule for existing lab VMs; it needs one (an amendment for the owner to approve):
+  a known-hosts file (seeded by the operator or by the fleet configuration) with
+  strict checking by default, and an explicit, named opt-out for throwaway VMs.
+
+* Notes
+
+  Evidence and its limits. Code facts: the three lines above, the option strings
+  and the =for_testing()= call sites, and that those sit outside the test
+  modules. Reading of the flow: that clap offers no way to unset a =bool= with
+  =default_value_t = true= (derived from clap's =SetTrue= action; the binary was
+  not built or run), that fleet VMs can be on a network an attacker reaches (the
+  config examples use 192.168.8.75 and 10.211.55.5), and that the binary is used
+  against real hosts (it is not known to be packaged). The attack: a peer on the
+  path answers as the host and receives the password and the commands.
+
+  Minimal fix: make =--no-host-key-check= an opt-in flag (default false) and read
+  =--known-hosts=; give =VmConfig= a known-hosts path or host-key field and use
+  =SshConfig::default()=; a test that points the executor at an sshd with another
+  host key and expects refusal. Do not reuse =for_testing()= outside tests.

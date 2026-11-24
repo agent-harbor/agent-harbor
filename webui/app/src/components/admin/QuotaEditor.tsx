@@ -25,9 +25,11 @@ export interface QuotaEditorProps {
 }
 
 /**
- * Format bytes to human-readable string.
+ * A quota as the editor's input value: exact enough to parse back
+ * (`parseStorageValue`), up to two decimals (`1.5 GB`, `512 MB`). Not a
+ * display format: displays use `formatBytes` (webui-shared lib/pipe-bytes.ts).
  */
-function formatBytes(bytes: number): string {
+function quotaInputValue(bytes: number): string {
   if (bytes === 0) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -118,7 +120,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
     }
 
     if (data.max_storage_bytes !== undefined) {
-      setMaxStorageBytes(formatBytes(data.max_storage_bytes));
+      setMaxStorageBytes(quotaInputValue(data.max_storage_bytes));
       setUnlimitedStorage(false);
     } else {
       setMaxStorageBytes('');
@@ -316,7 +318,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedRequests()}
                   min="0"
                   placeholder="e.g., 10000"
-                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
                   Maximum number of API requests allowed per day (UTC).
@@ -343,7 +345,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxStorageBytes(e.currentTarget.value)}
                   disabled={unlimitedStorage()}
                   placeholder="e.g., 10GB, 500MB"
-                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
                   Maximum storage quota. Use units like KB, MB, GB, or TB.
@@ -373,7 +375,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedSessions()}
                   min="0"
                   placeholder="e.g., 5"
-                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">
                   Maximum number of sessions that can run simultaneously.
@@ -401,7 +403,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedExecutors()}
                   min="0"
                   placeholder="e.g., 10"
-                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="input block w-full px-3"
                 />
                 <p class="text-xs text-secondary">Maximum number of executor instances.</p>
               </div>
@@ -417,11 +419,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             >
               Reset
             </button>
-            <button
-              type="submit"
-              disabled={saving()}
-              class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
               </Show>

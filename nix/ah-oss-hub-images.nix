@@ -33,6 +33,11 @@
 #       `nix build .#ah-oss-hub-images-release` on x86_64-linux for x86_64.
 #       Their conversions are checked on a small synthetic disk by
 #       checks.ah-oss-hub-image-formats-test.
+#   - perSystem.packages.ah-oss-hub-images-channel-release
+#       the same directory built with the release-channel `ah`
+#       (`packages.<system>.ah-release`, not `ah`): what the release workflow
+#       builds and pushes to the attic cache. It refuses to evaluate for a
+#       dirty tree, like `ah-release`.
 #
 # As in nix/sc27-base-images.nix, the flake's own `ah` is overlaid into the
 # configuration's `pkgs`, because a bare nixpkgs has no `ah` attribute.
@@ -49,28 +54,38 @@ let
     "x86_64-linux"
     "aarch64-linux"
   ];
+  # `ahPackage` names the flake package that becomes `pkgs.ah` in the image:
+  # `ah` (a dev-channel build) for the development images, `ah-release` (the
+  # release-channel build of a committed revision; it refuses a dirty tree) for
+  # the release images.
   mkConfig =
-    system: profileModules:
+    system: ahPackage: profileModules:
     withSystem system (
       { self', ... }:
       inputs.nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
           ./ah-oss-hub-appliance.nix
-          { nixpkgs.overlays = [ (_final: _prev: { ah = self'.packages.ah; }) ]; }
+          { nixpkgs.overlays = [ (_final: _prev: { ah = self'.packages.${ahPackage}; }) ]; }
         ]
         ++ profileModules;
       }
     );
+  # The build-time PostgreSQL profile (retired by the runtime selection spec,
+  # whose stage 7 deletes it; the appliance now chooses PostgreSQL at boot): it
+  # keeps the build-time path, with runtime selection off.
   postgresqlProfile = {
-    services.agent-harbor.fleet-hub.database.backend = "postgresql";
+    services.agent-harbor.fleet-hub = {
+      database.backend = "postgresql";
+      runtimeSelection.enable = false;
+    };
   };
 in
 {
   flake.nixosConfigurations = lib.listToAttrs (
     lib.concatMap (system: [
-      (lib.nameValuePair "ah-oss-hub-${system}" (mkConfig system [ ]))
-      (lib.nameValuePair "ah-oss-hub-postgresql-${system}" (mkConfig system [ postgresqlProfile ]))
+      (lib.nameValuePair "ah-oss-hub-${system}" (mkConfig system "ah" [ ]))
+      (lib.nameValuePair "ah-oss-hub-postgresql-${system}" (mkConfig system "ah" [ postgresqlProfile ]))
     ]) systems
   );
 
@@ -84,6 +99,15 @@ in
         qcow2 = config.system.build.image;
         qcow2File = config.image.fileName;
       };
+      # The same appliance with the release-channel `ah`. It is not a flake
+      # `nixosConfigurations` output, so `nix flake check` does not evaluate it
+      # (and so does not trip over its dirty-tree refusal).
+      releaseConfig = (mkConfig system "ah-release" [ ]).config;
+      releaseFormats = imageFormats.mkFormats {
+        inherit system;
+        qcow2 = releaseConfig.system.build.image;
+        qcow2File = releaseConfig.image.fileName;
+      };
     in
     {
       packages = lib.optionalAttrs (lib.elem system systems) {
@@ -94,6 +118,10 @@ in
         ah-oss-hub-image-oci = formats.oci;
         ah-oss-hub-image-hetzner = formats.hetzner;
         ah-oss-hub-images-release = formats.release;
+        # The images the release workflow builds
+        # (.github/workflows/cloud-launcher-release.yml): the same five files
+        # and SHA256SUMS, with the release-channel `ah` of the tagged commit.
+        ah-oss-hub-images-channel-release = releaseFormats.release;
         ah-oss-hub-image-postgresql =
           self.nixosConfigurations."ah-oss-hub-postgresql-${system}".config.system.build.image;
       };

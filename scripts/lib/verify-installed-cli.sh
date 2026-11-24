@@ -2,8 +2,10 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# verify_installed_cli PM PACKAGE: prove that an installed `agent-harbor` or
-# `agent-harbor-cli` package works and is the package the release built.
+# verify_installed_cli PM PACKAGE: prove that an installed `agent-harbor`
+# package works and is the package the release built. (`agent-harbor` is the
+# only package that carries `ah`; the CLI-only package is retired: BPP-M2p,
+# PKG-AREQ10.)
 #
 # For each of `ah` and `oq` it requires that:
 #   1. /usr/bin/<cmd> exists and is executable, and is what PATH runs;
@@ -13,8 +15,8 @@
 #      (electron-builder's `agent-harbor` .rpm), a file that a script created
 #      instead of the package, or a second owner all fail here.
 #
-# specs/Packaging.md § "Package Components": both nFPM packages install
-# /usr/bin/ah and /usr/bin/oq in all four formats. The installer runs the same
+# specs/Packaging.md § "Package Components": the nFPM `agent-harbor` package
+# installs /usr/bin/ah and /usr/bin/oq in all four formats. The installer runs the same
 # two commands (install/lib/common.sh, verify_commands).
 #
 # PM is the package manager whose database is asked:

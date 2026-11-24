@@ -18,6 +18,7 @@ import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
 import { adminApiClient } from '~/services/admin/api';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 /**
  * Fetch dashboard summary data.
@@ -39,17 +40,6 @@ async function fetchDashboardData() {
     console.error('Failed to fetch dashboard data:', err);
     throw err;
   }
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**
@@ -80,9 +70,9 @@ function StatCard(props: {
                 <div
                   class={`ml-2 flex items-baseline text-sm font-semibold ${
                     props.changeType === 'positive'
-                      ? 'text-green-400'
+                      ? 'text-status-success-text'
                       : props.changeType === 'negative'
-                        ? 'text-red-400'
+                        ? 'text-status-error-text'
                         : 'text-secondary'
                   }`}
                 >
@@ -107,7 +97,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
       class="group relative flex items-center space-x-3 rounded-lg border border-bdr bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
     >
       <div class="flex-shrink-0">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-black group-hover:bg-brand-hover">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-inverse group-hover:bg-brand-hover">
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
@@ -132,7 +122,7 @@ export default function AdminDashboard() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Dashboard</h1>
+          <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">
             Overview of your Agent Harbor multi-tenant deployment.
           </p>
@@ -150,7 +140,7 @@ export default function AdminDashboard() {
             when={!data.error}
             fallback={
               <div
-                class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+                class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
                 role="alert"
               >
                 Failed to load dashboard data. Please try again later.
@@ -172,13 +162,13 @@ export default function AdminDashboard() {
                       title="Suspended Tenants"
                       value={dashboardData().summary.total_suspended_tenants}
                       icon="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"
-                      color="bg-yellow-500"
+                      color="bg-status-warning"
                     />
                     <StatCard
                       title="Active Sessions"
                       value={dashboardData().summary.total_active_sessions}
                       icon="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-                      color="bg-green-500"
+                      color="bg-status-success"
                     />
                     <StatCard
                       title="Total Storage"
@@ -268,10 +258,10 @@ export default function AdminDashboard() {
                                       <span
                                         class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
                                           tenant.status === 'active'
-                                            ? 'bg-green-900/30 text-green-400'
+                                            ? 'bg-status-success/15 text-primary'
                                             : tenant.status === 'suspended'
-                                              ? 'bg-yellow-900/30 text-yellow-400'
-                                              : 'bg-red-900/30 text-red-400'
+                                              ? 'bg-status-warning/15 text-primary'
+                                              : 'bg-status-error/15 text-primary'
                                         }`}
                                       >
                                         {tenant.status}

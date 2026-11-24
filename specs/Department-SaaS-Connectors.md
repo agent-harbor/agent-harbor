@@ -276,6 +276,10 @@ one name and gets the read key in a session and the write key in the
 executor. A sandbox escape past the gateway therefore holds only read scopes.
 `ah credentials add --service stripe --credential stripe-write-key` seals it
 like any other credential, and `ah workspace init --with` hints it too. The
+credential status of decision R reports it with `role` `executor`, so the
+WebUI card shows when it is missing (the operator's ruling of 2026-11-23 on
+M4's QuickBooks credential-card question; this sentence agent-proposed,
+pending human approval). The
 rules are in [Manifest Validation Rules](#manifest-validation-rules).
 
 Every built-in connector with write-gated tools declares one (M4/M5; the
@@ -299,13 +303,34 @@ credential (§ Finance connector handlers, "QuickBooks: every call is an
 approved call"). No session broker binds anything for QuickBooks, so no
 request a session sends, through the gateway or around it, carries a
 QuickBooks grant. The sentence above about a sandbox escape holding only
-read scopes holds for QuickBooks because it holds nothing. For the other
+read scopes holds for QuickBooks because it holds nothing, and for
+WordPress.com for the same reason (next paragraph). For the other
 connectors that declare an executor credential it holds only as far as
-their declared session scopes are read-only, and it does not hold for
-WordPress.com, whose one scope `posts` also writes (§ Marketing and CRM
-connector handlers): that session credential stays write-capable, and no
-operator decision covers it yet (the QuickBooks decision does not extend to
-it; M5, Outstanding Tasks).
+their declared session scopes are read-only. _(The WordPress.com clause of
+the last two sentences: M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr); this wording pending, M5 Spec Changes.)_
+
+**WordPress.com gives the session no credential** (operator decision on the
+M5 WordPress.com question, option 2, approved 2026-11-23 by operator
+(relayed by fm-mgr); this text pending, M5 Spec Changes). WordPress.com's
+OAuth scope `posts` is "Read and manage posts"
+(<https://developer.wordpress.com/docs/oauth2/>), and no WordPress.com scope
+reads posts without also managing them, so no WordPress.com credential a
+session could hold would be read-only. `cms-social-publisher` therefore
+declares no WordPress.com `[[credentials]]` entry: `wordpress-com-write-oauth`
+(service `wordpress-com`, scope `posts`) is its only WordPress.com
+credential, and only the executor of an approved call binds it. Its one
+WordPress.com read, `wordpress.posts.list`, which also reads the scheduled
+queue (`status: future`), is in `write_gated_tools`, so every WordPress.com
+call a session makes is held as a proposal and runs, once approved, in the
+executor's sandbox with that credential (§ Marketing and CRM connector
+handlers, "WordPress.com: every call is an approved call"). No session
+broker binds anything for `wordpress-com`, so no request a session sends,
+through the gateway or around it, carries a WordPress.com grant. The
+connector's other providers are unchanged: Webflow (`webflow-site-token`,
+`cms:read`), X (`x-oauth`, `tweet.read` and `users.read`) and LinkedIn
+(`linkedin-oauth`, `r_organization_social`) keep their read-scoped session
+credentials, and their reads stay in `read_only_tools`.
 
 ### The connector server (`ah-mcp-connector`)
 
@@ -470,11 +495,12 @@ manifests are the reference for the lists. What every finance handler does:
   consent boundary: the gateway holds every write a session sends. It
   protects only as far as the session's own credential is narrower than the
   executor's: a process that set the variable itself reaches the provider
-  with the session's `[[credentials]]`. QuickBooks' session has none;
-  WordPress.com's is write-capable (§ The executor's write credential), so
-  there the marker adds nothing beyond the gateway; for the other
-  connectors it protects as far as their declared session scopes are
-  read-only. The mode still
+  with the session's `[[credentials]]`. QuickBooks' session has none, and
+  neither has WordPress.com's (§ The executor's write credential; this
+  clause M5, operator option 2, approved 2026-11-23 by operator (relayed by
+  fm-mgr), wording pending), so a process there that set the variable
+  reaches those providers with no grant at all; for the other connectors it
+  protects as far as their declared session scopes are read-only. The mode still
   applies: a connector whose resolved `--mode` is `read-only` lists no write
   tool, so its approved
   call is an unknown tool (`-32602`), which the executor records as
@@ -568,7 +594,10 @@ manifests are the reference for the lists. What every finance handler does:
 > Salesforce connector reaching Salesforce (the per-tenant host template, §
 > Manifest Validation Rules); ✓ the stdio executor (M7e, decision I); ✓ the
 > server running an approved write through its write functions (§ Finance
-> connector handlers, "Approved execution"); ☐ webhook and polling triggers (decisions L, N); ✓ the
+> connector handlers, "Approved execution"); ✓ no session credential for
+> WordPress.com, whose every call, its reads included, runs only as an
+> approved call (operator option 2, approved 2026-11-23 by operator (relayed
+> by fm-mgr); this item pending, M5 Spec Changes); ☐ webhook and polling triggers (decisions L, N); ✓ the
 > `marketing-suite` preset and the `marketing-operations` practice (decision
 > K); ☐ staging drafts on a provider
 > (decision P: they are in no tier and not offered until it is decided).
@@ -586,17 +615,62 @@ and the server writing no file, with these differences and additions:
   approved execution (§ Finance connector handlers, "Approved execution").
   The `salesforce` handler, which has no client yet, sends nothing even then.
   `google-analytics-search-console` forbids `"*"`, has no write tier and its
-  manifest fixes `--mode read-only`.
+  manifest fixes `--mode read-only`. `cms-social` serves its WordPress.com
+  read as a write tool ("WordPress.com: every call is an approved call"
+  below; this sentence pending, M5 Spec Changes): `read-only` mode does not
+  list it, `write-gated` mode lists it after the read tier and runs it only
+  as an approved execution.
 - **Credentials and hosts.** Each credential is read from its `inject_as`
   variable (`HUBSPOT_ACCESS_TOKEN`, `SALESFORCE_ACCESS_TOKEN`,
   `GOOGLE_ANALYTICS_ACCESS_TOKEN`, and for `cms-social` one per provider:
-  `WORDPRESS_COM_ACCESS_TOKEN`, `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`,
-  `LINKEDIN_ACCESS_TOKEN`) and sent only as a bearer header value to its own
+  `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`, `LINKEDIN_ACCESS_TOKEN`, and
+  `WORDPRESS_COM_ACCESS_TOKEN`, which, WordPress.com having no
+  `[[credentials]]` entry, is the variable its `[[executor_credentials]]`
+  entry names, set only in the executor's sandbox; that clause pending, M5
+  Spec Changes) and sent only as a bearer header value to its own
   compile-time base: `api.hubapi.com`; `analyticsdata.googleapis.com` and
   `searchconsole.googleapis.com` (one token for both); and
   `public-api.wordpress.com`, `api.webflow.com`, `api.x.com` and
   `api.linkedin.com`, one credential each, independent of the others. A
   missing credential is a tool error naming the variable, with nothing sent.
+- **WordPress.com: every call is an approved call** _(operator option 2,
+  approved 2026-11-23 by operator (relayed by fm-mgr); this text pending,
+  M5 Spec Changes)_. Because no WordPress.com credential can be read-only
+  (§ The executor's write credential, "WordPress.com gives the session no
+  credential"), `cms-social-publisher` lists `wordpress.posts.list` in
+  `write_gated_tools`, first, with `approval_category =
+"publication.approve"` (the category its publications use: the marketing
+  department's approvers, who decide what is published, also decide what of
+  the site is read; a read publishes nothing, so it names no
+  `amount_field`), `artifact_dir =
+"departments/marketing/inbox/wordpress/reads"` (the shape of QuickBooks'
+  `departments/finance/inbox/quickbooks/reads`: under the department's inbox
+  because nothing goes out, a fixed directory because a rule's
+  `artifact_dir` is not an option) and `idempotent = true` (a `GET` sent
+  again changes nothing at WordPress.com, so the executor may re-send one
+  whose answer was lost). That one rule covers both WordPress.com reads the
+  catalog names: the existing posts, and the scheduled queue, which is the
+  same tool with `status: future`. The Connector Tool Gateway holds it as it
+  holds a write, and the handler runs it only as an approved execution,
+  under the three conditions of a write function (§ Finance connector
+  handlers, "Approved execution"; no idempotency key is sent, as for every
+  marketing provider); any other call of it is the not-executed tool error
+  and sends nothing. The approved read runs in the executor's sandbox with
+  `wordpress-com-write-oauth`, and its records reach the session through the
+  proposal's execution receipt (§ Approval Proposals, "What the session
+  receives"). Every WordPress.com read is therefore a decision of a person
+  in the `publication.approve` chain, made one call at a time. The rule is
+  the same in either mode, because a manifest's tiers do not depend on an
+  option: in `read-only` mode the handler does not list the tool, so the
+  gateway does not advertise it, and an approved call of it is an unknown
+  tool (`-32602`) that the executor records as `execution_failed`, exactly
+  as for a write in that mode; WordPress.com is then unavailable, while the
+  Webflow, X and LinkedIn reads and the local preview are served
+  unattended in both modes with their own session credentials. No validator
+  rule is added for this: as for QuickBooks (§ Manifest Validation Rules,
+  the `[[executor_credentials]]` item), that the connector declares no
+  WordPress.com session credential is the package's own property, held by
+  its tests.
 - **Providers served.** `cms-social` serves only providers whose API host is
   the same for every customer: WordPress.com, Webflow, X and LinkedIn. Ghost
   and self-hosted WordPress (a host per site) wait for the per-tenant host
@@ -698,8 +772,9 @@ and the server writing no file, with these differences and additions:
   `crm.objects.deals.write`, `crm.objects.contacts.write` and
   `automation.sequences.enrollments.write`, Webflow `cms:write`, X
   `tweet.write`, LinkedIn `w_organization_social`, and WordPress.com `posts`,
-  whose one scope also covers reading, so the WordPress.com session
-  credential cannot be narrowed to reads).
+  whose one scope also covers reading, so the session holds no
+  WordPress.com credential at all: "WordPress.com: every call is an
+  approved call" above; this clause pending, M5 Spec Changes).
 
 ### Legal and knowledge connector handlers
 
@@ -1453,7 +1528,12 @@ classification in `[connector_policy]`:
    read-only (operator option 4, approved 2026-11-21 by operator, relayed by
    fm-mgr; this sentence approved 2026-11-23 by operator (relayed by fm-mgr);
    § Finance connector handlers,
-   "QuickBooks: every call is an approved call").
+   "QuickBooks: every call is an approved call"), and `cms-social-publisher`
+   lists its WordPress.com read `wordpress.posts.list` there, because no
+   WordPress.com credential can be read-only either (M5, operator option 2,
+   approved 2026-11-23 by operator (relayed by fm-mgr); this clause pending,
+   M5 Spec Changes; § Marketing and CRM connector handlers, "WordPress.com:
+   every call is an approved call").
 2. **`write_gated_tools` (Intercepted → Approval Proposal):**
    Tools that mutate external state or send outward communications are
    **structurally blocked from direct execution** through the connector's MCP
@@ -1995,7 +2075,9 @@ receipt is absent.
 
 **What the session receives** _(M4, for QuickBooks' approved reads, operator
 option 4 approved 2026-11-21 by operator, relayed by fm-mgr; this text
-approved 2026-11-23 by operator (relayed by fm-mgr))_. The receipt's `response` is the connector server's whole
+approved 2026-11-23 by operator (relayed by fm-mgr); it serves WordPress.com's
+approved reads the same way, M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr), this note pending)_. The receipt's `response` is the connector server's whole
 JSON-RPC answer to the call, so an executed tool's `result` (its
 `structuredContent` and text content) is in it, and the session reaches it
 through the two surfaces that already carry a receipt, with no new one: the
@@ -2494,6 +2576,18 @@ answer when the polling adapters are built.
 | `google-analytics-search-console` | Google Analytics 4 & Search Console | `oauth_subscription` (Google OAuth2)      | GA4 acquisition/conversion funnels, landing-page bounce rates, Search Console keyword impressions, CTR regressions, crawl errors | **None** (pure telemetry & SEO/GEO intelligence connector feeding `specs/Marketing/` and `llms.txt` audits) | Scheduled `0 7 * * *` CTR/traffic anomaly detector triggering `marketing-ops-cycle`                         |
 | `cms-social-publisher`            | Ghost, WordPress, Webflow, X, LI    | `api_key` / `oauth_subscription`          | Existing posts, sitemap inventory, scheduled queue status, post engagement analytics, broken-link verification                   | Staging draft upload (unrestricted preview) + live publication to production CMS or social channels         | Post-publish engagement poll (`+2h`, `+24h`, `+7d`) feeding outcomes back into the Marketing knowledge base |
 
+`cms-social-publisher`'s WordPress.com read capabilities (existing posts and
+the scheduled queue) are not immediate either: the session holds no
+WordPress.com credential, so each is held for `publication.approve` and runs
+only as an approved call (M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr); this note pending, M5 Spec Changes; § Marketing
+and CRM connector handlers, "WordPress.com: every call is an approved
+call"). Its Webflow, X and LinkedIn reads stay immediate. Its post-publish
+engagement poll (decision N, not declared yet) can name only those: the
+engagement counts are X's and LinkedIn's (`x.posts.list`,
+`linkedin.posts.list`), and a poll of WordPress.com posts would have no
+read-only tool to name, as for QuickBooks.
+
 ### 3. Legal, Ops & Knowledge Connectors (`--with legal-suite`)
 
 | Connector ID              | External System                | Auth Kind (`ah credentials`)            | Read-Only Capabilities (Default)                                                                                                  | Write-Gated Capabilities (`legal.approve` / `publication.approve`)                                     | Webhook / Polling Triggers                                                                                   |
@@ -2679,8 +2773,18 @@ wording agent-proposed, pending human approval):
 
 - Each connector card asks `GET /api/v1/extensions/{name}/credential-status`
   ([REST: Extensions](REST-Service/API.md#extensions)) and computes its badge
-  from the answer, first rule that applies:
-  1. the Extension declares no credentials: no badge (nothing to set up);
+  from the answer, first rule that applies. The answer lists the session
+  credentials (`[[credentials]]`) and the executor credentials
+  (`[[executor_credentials]]`), each with its `role`, and every rule below
+  applies to a credential of either role: a missing executor credential
+  makes the card _Needs Setup_, because every approved write-gated call of
+  the connector would then fail at execution (the operator's ruling on M4's
+  QuickBooks credential-card question, option 1, approved 2026-11-23 by
+  operator (relayed by fm-mgr); this wording agent-proposed, pending human
+  approval). An entry without `role`, from a server that predates it, is a
+  session credential.
+  1. the Extension declares no credentials of either role: no badge
+     (nothing to set up);
   2. the vault is `locked` or `unreadable`, or the request fails: no badge,
      and the card says the credential status is unavailable and why;
   3. a declared credential is `missing` or `ambiguous` (several vault
@@ -2699,9 +2803,12 @@ wording agent-proposed, pending human approval):
 
   A server that answers `404` (multi-tenant, or one with no device vault) is
   shown as not reporting credential status, with no badge. The card lists
-  each declared credential with its state, its OAuth expiry and its
+  each declared credential with its role, its state, its OAuth expiry and its
   intersected hosts; nothing on it is a secret, because the endpoint returns
-  none.
+  none. A server that predates `role` lists no executor credential; a card
+  whose catalog entry declares executor credentials that such an answer
+  omits says that this server does not report their status, and with no
+  session credential it is not "nothing to set up".
 
 - "The role spend envelope" (formerly "the remaining role spend envelope"):
   [Organizational-Context.md](Organizational-Context.md) keeps the envelope a
@@ -2783,16 +2890,18 @@ guides the operator to the CLI and seals nothing:
   it only for services with a sign-in profile is an open operator question,
   recorded in the issue on connector hints and `--client-id`). The page has
   no field for a secret.
-- Each session credential's state is the credential status the badge reads
-  (decision R, above). That status reports session credentials only, so an
-  executor credential's state is shown as not reported by the server
-  (whether it should report them is an open operator question, recorded in
-  the issue on the credential status and executor credentials). A
-  connector that declares only executor credentials (QuickBooks, under the
-  operator's option 4) therefore still has its steps; "nothing to set up"
-  is said only when the manifest declares no credential of either role, and
-  its card says that it has executor credentials to seal instead of "No
-  credentials needed".
+- Each credential's state, of either role, is the credential status the
+  badge reads (decision R, above), matched by its name and `role`; the
+  summary counts the ready credentials of each role (the operator's ruling
+  of 2026-11-23 on M4's QuickBooks credential-card question, option 1; this
+  wording agent-proposed, pending human approval). A connector that
+  declares only executor credentials (QuickBooks, under the operator's
+  option 4) therefore has its steps with their states, and its card shows
+  _Needs Setup_ while `qbo-write-oauth` is not sealed; "nothing to set up"
+  is said only when the manifest declares no credential of either role.
+  Only against a server that predates `role`, whose answer lists no
+  executor credential, is an executor credential's state shown as not
+  reported by that server.
 - **Re-check** reloads the credential status, and the card's badge with it.
   The server reuses one vault read for up to 15 seconds, so a credential
   sealed just before may show on a later re-check.
@@ -2834,7 +2943,7 @@ and M6, and the department presets; the triggers are later):
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
-- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
+- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
 - The Configure Credentials wizard (M6, decision H; no in-browser sealing): the shared command in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`Credential::add_command`, also the `ah workspace init --with` hint's), the catalog's declared credentials in [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (`declared_credentials`) and their wire type `ConnectorDeclaredCredentialNode`; the wizard in [`webui/app/src/components/portal/ConfigureCredentialsWizard.tsx`](../webui/app/src/components/portal/ConfigureCredentialsWizard.tsx) over `webui/app/src/viewmodel/configure-credentials-vm.ts`, opened from each card of `DepartmentConnectors.tsx`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 - Where a connector's server is found (decision S): `resolve_connector_server` in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs), called by the gateway (`load_connector`, `connector_server_program` in `gateway.rs`) with the origin `LayeredExtensionStore::resolve` reports ([`crates/ah-extensions/src/builtin.rs`](../crates/ah-extensions/src/builtin.rs)). Shipping it beside `ah`: the `ah` derivations and `ah-mcp-connector-portable` in [`nix/packages.nix`](../nix/packages.nix), [`nix/macos-app.nix`](../nix/macos-app.nix), the stagers and packagers under [`scripts/`](../scripts/), the nfpm and Homebrew manifests under [`packaging/`](../packaging/) and [`electron-app/electron-builder.yml`](../electron-app/electron-builder.yml); the production-build check in [`scripts/verify-package-completeness.sh`](../scripts/verify-package-completeness.sh)
@@ -2849,7 +2958,7 @@ and M6, and the department presets; the triggers are later):
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `test_write_gated_connector_with_brokered_credential_is_launched`, `a_brokered_credential_that_cannot_be_bound_is_refused_at_launch`, `handed_off_connectors_are_brokered_by_the_launch`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, and [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch` (M7d, decision C lifted): placeholders in the env, file and keychain targets and the broker's proxy and CA on the connector's server; a credential missing from the vault, an empty host intersection and a broker that cannot start each refuse the launch naming the connector and credential; a launch without a broker, and a REST role set, still refuse the cleartext credential
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `approving_a_proposal_for_a_stdio_connector_runs_the_call_once`, `a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent`, `an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed` (M7e): with no integration action registered, an approval starts the store's command (never the workspace's copy) through the server's `ah extensions connector-call` with a plan carrying the session's sandbox profile, sends one `tools/call` keyed by the proposal id, and refuses a replay; a concurrent double approval runs once; a server that reads the call and exits is `ambiguous` and never started again, unless the tool is declared `idempotent` (three sends); one that never answers `initialize` is `dispatch_failed` and retried by approving again; an `http`-only connector is refused unclaimed
 - [`connector_approved_call.rs`](../crates/ah-cli/tests/connector_approved_call.rs) `the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials`, `an_approved_write_uses_the_executor_write_credential`, and [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `the_session_never_sees_the_executor_write_credential` (M7e): the real `ah` runs the approved call's server in a new sandbox (the approver credential hidden, the host's processes invisible, a private home) with only the executor credential's placeholder and the call's broker, and the loopback mock SaaS receives the write key; the session's broker substitutes the read key and refuses the executor credential's placeholder; a real brokered session launch carries the executor credential nowhere
-- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
+- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); `approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts` (M5, operator option 2; pending with its Spec Changes entry): an approved `wordpress.posts.list` of the scheduled queue reaches WordPress.com once, as one `GET` with the executor's `wordpress-com-write-oauth` and no other executor token, and its normalised posts are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` under `departments/marketing/inbox/wordpress/reads/`, with no token in either; `the_builtin_cms_social_connector_launches_with_no_wordpress_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `cms-social-publisher` binds only the Webflow, X and LinkedIn session credentials and materializes no WordPress.com variable, placeholder or credential name; `a_session_side_wordpress_read_is_not_executed` and `the_executors_keyed_wordpress_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_proposals_approve_executes_against_a_stdio_connector` (M7e): the gateway holds a refund and `ah proposals approve` runs it once against the stdio connector the server starts in a fresh sandbox, with the receipt appended to the artifact
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `the_broker_admits_only_a_client_holding_the_session_proxy_secret` (M7d): without the session's proxy secret every `CONNECT`, to an allowed host or not, is answered `407` and nothing is dialled
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
@@ -2878,12 +2987,12 @@ and M6, and the department presets; the triggers are later):
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_accounting_operations_practice_wraps_the_skill` and `test_with_finance_suite_expands_to_the_practice_and_four_connectors`: the practice is an opt-in `practice` whose one skill is `Accounting-Operations.md`, and `--with finance-suite` selects exactly the preset, the four connectors and the practice, whose launch decision C refuses where nothing brokers it
 - [`marketing_connectors.rs`](../crates/ah-mcp-connector/tests/marketing_connectors.rs): each marketing and CRM connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, reaches each read endpoint with its own bearer credential and normalises the answer (pipeline summary, CTR regressions, local preview sending nothing); the Salesforce connector sends nothing; a write tool is never executed, a staging-draft tool is listed in no mode and never run (decision P), and a missing credential sends nothing
 - [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
-- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
+- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes an X read, refuses a deletion and an unclassified staging draft, and holds a publication and a WordPress.com scheduled-queue read (operator option 2; this clause pending) as `publication.approve` proposals on a real server, with nothing sent to WordPress.com
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_marketing_operations_practice_wraps_the_skill` and `test_with_marketing_suite_expands_to_the_practice_and_its_connectors`: the same for `Marketing-Operations.md` and `--with marketing-suite` (three connectors and the practice)
 - [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
-- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`
-- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and states, copies a command, and re-checks the status, refreshing the badge
+- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential
