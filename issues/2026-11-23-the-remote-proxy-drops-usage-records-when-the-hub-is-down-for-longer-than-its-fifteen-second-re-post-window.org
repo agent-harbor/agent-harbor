@@ -87,7 +87,7 @@
 * Resolution (2026-11-23, Status Row And Cost Meter M2e)
 
   Resolved by M2e of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
-  (commit: filled in by the reviewer). The proxy no longer gives up on a
+  (commit bfaa64ac70). The proxy no longer gives up on a
   batch for its number of posts. Every item the hub has not taken waits in a
   backlog bounded by size, 32,768 items and 32 MiB, and an item that does
   not fit drops the oldest, counted and logged. A post with no answer or a
