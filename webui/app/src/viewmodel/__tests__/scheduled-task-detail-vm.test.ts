@@ -11,8 +11,8 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-import { ScheduledTaskDetailVM } from '../scheduled-task-detail-vm';
-import type { ScheduledTasksDetailClient } from '../scheduled-task-detail-vm';
+import { ScheduledTaskDetailVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-task-detail-vm';
+import type { ScheduledTasksDetailClient } from '@agent-harbor/webui-shared/viewmodel/scheduled-task-detail-vm';
 import type {
   ScheduledTaskDto,
   ScheduledTaskRunDto,

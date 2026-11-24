@@ -110,7 +110,7 @@ import {
   type AccountLimitsFilters,
   type AccountLimitsSortMode,
   type AccountLimitsState,
-} from '~/viewmodel/account-limits-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';

@@ -7,7 +7,10 @@ import { For, Show, createEffect, createMemo } from 'solid-js';
 import type { RepositoryCatalog } from '../../../state/repository-catalog';
 
 import { DraftTaskCard } from './DraftTaskCard';
-import { NO_REPOSITORY, type DraftRepository } from './draftCardUtils';
+import {
+  NO_REPOSITORY,
+  type DraftRepository,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 import { useDrafts } from '../../../contexts/DraftContext';
 
 type TaskFeedDraftsSectionProps = {

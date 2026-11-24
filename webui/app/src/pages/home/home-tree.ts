@@ -29,7 +29,7 @@ import type { Session, SessionPriority } from '@agent-harbor/rest-client';
 
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 
-import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
+import type { TaskListItemProps } from '@agent-harbor/webui-shared/components/task-details/TaskListItem';
 
 import type {
   CampaignState,

@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-lib
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { TomSelectComponent } from './TomSelect';
+import { TomSelectComponent } from '@agent-harbor/webui-shared/components/common/TomSelect';
 
 type Repository = {
   id: string;

@@ -28,7 +28,7 @@ import {
   type RecordedKeyframes,
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 
-import { ActivityStrip } from './ActivityStrip';
+import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import { ActivityFeed } from './ActivityFeed';
 import { TerminalSeekPreview } from './TerminalSeekPreview';
 

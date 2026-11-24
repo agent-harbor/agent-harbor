@@ -7,7 +7,11 @@ import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-lib
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ModelsDropdown, modelChoiceLabel, type ModelEntry } from '../ModelsDropdown';
+import {
+  ModelsDropdown,
+  modelChoiceLabel,
+  type ModelEntry,
+} from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 
 describe('ModelsDropdown, the one agent picker', () => {
   afterEach(() => cleanup());

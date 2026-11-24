@@ -113,8 +113,8 @@ import {
   toExpiryModel,
   weeklyExpiryOf,
   ORDERING_DECIDED_LABEL,
-} from '../account-limits-vm';
-import { expirySeverity } from '../credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
+import { expirySeverity } from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 
 // =============================================================================
 // Fixtures
