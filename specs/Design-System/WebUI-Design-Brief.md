@@ -99,18 +99,29 @@ A Manager conversation and the new-conversation page show only the
 - **WUI-SH-3** The dashboard and secondary pages' `Navbar` matches the shell
   top bar's height, padding, hamburger position and icon-button style (today
   it is a taller, blurred, wrapping header).
-- **WUI-SH-9** In the desktop app on macOS the OS window controls (the
-  traffic lights) are drawn over the WebUI's top-left corner
-  ([Agent-Harbor-GUI.md § Window Management](../Agent-Harbor-GUI.md#window-management)).
-  The WebUI marks that case `data-window-controls="macos-inset"` on the root
-  element; every top bar then starts its first control after the lights
-  (`--window-controls-inset-start`, 80 px), centres its row on them
-  (`--window-controls-center-y`, 32 px), and is the window's drag area with
-  every control in it still clickable. No control, text or popup trigger
-  sits under the lights; a page frame without a top bar draws a blank
-  54 px drag band instead. In a browser and in the Windows/Linux app
-  (native frame) nothing changes. Storybook previews it with the
-  `windowControls` global; the capture tool with `--window-controls macos`
+- **WUI-SH-9** In the desktop app the WebUI draws the whole window and
+  the OS window controls are drawn over its top bar, on every OS: "we draw
+  the entire window, but we leave room for the window control buttons and
+  we let the desktop system to draw them" (the operator, 2026-11-24;
+  [Agent-Harbor-GUI.md § Window Management](../Agent-Harbor-GUI.md#window-management)).
+  macOS's traffic lights sit at the top-left, Windows' and Linux's
+  minimize / maximize / close at the top-right (Linux: drawn by Electron).
+  The WebUI learns where they are from the Window Controls Overlay
+  (`navigator.windowControlsOverlay`, its titlebar area and
+  `geometrychange`), one code path for every OS, and marks the root element
+  `data-window-controls="start|end|both"` with the room they take
+  (`--window-controls-inset-start`, `--window-controls-inset-end`), their
+  vertical centre (`--window-controls-center-y`) and the overlay's height
+  (`--window-titlebar-height`). Every top bar then keeps its controls clear
+  of both insets and is the window's drag area with every control in it
+  still clickable. No control, text, strip tick or popup trigger sits under
+  the window controls; a page frame without a top bar draws a blank drag
+  band as tall as the overlay instead. In a browser, with the native frame
+  (the `gui.windowFrame` setting, a Linux tiling WM) and in full screen
+  nothing changes. Storybook previews every OS with the `windowControls`
+  global (`macos`, `windows`, `linux-right`, `linux-left`), which feeds a
+  simulated overlay to the production code; the capture tool takes the
+  same values with `--window-controls`
   ([top-bar.md](WebUI/top-bar.md) TOP-57 to TOP-59).
 
 ### Three-column layout, resizable and maximizable
@@ -461,8 +472,8 @@ The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
 `pages-dashboard--default`, `pages-home--left-sidebar-maximized`,
 `pages-home--changes-sidebar-maximized`, at 900, 1280, 1600 and 1920, dark
 and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
-product; the same stories at 1280 dark with `--window-controls macos` check
-WUI-SH-9.
+product; the same stories at 1280 dark with `--window-controls` `macos`,
+`windows`, `linux-right` and `linux-left` check WUI-SH-9.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
 state intentional, both themes; at most 4 rounds before escalating to the
