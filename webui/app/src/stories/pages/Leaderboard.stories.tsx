@@ -10,8 +10,8 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
-import { AppPageFrame } from '../../stories/app-page-frame';
-import { StorybookProviders } from '../../stories/MockProviders';
+import { AppPageFrame } from '../app-page-frame';
+import { StorybookProviders } from '../MockProviders';
 import { LeaderboardPageView } from '../../pages/leaderboard/LeaderboardPageView';
 
 // =============================================================================

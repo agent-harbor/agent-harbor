@@ -2,16 +2,14 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page's live API reads the server's routes and, for a route the
- * server does not have yet (404, 405, 501), the fixture, saying which reads
- * are fixtures so the page can show it. Any other failure is an error, not a
- * reason to show made-up data.
+ * The home page's live API reads the server's routes and nothing else: a route
+ * the server does not serve (404, 405, 501 on a list route) is an error the
+ * page shows, never a reason to show fixture data; so is any other failure.
  */
 
 import { describe, expect, it } from 'vitest';
 
 import { createRestHomeApi } from '../rest-api';
-import { createFixtureHomeApi } from '../fixture-api';
 import { HomeProblemError } from '../types';
 
 const json = (status: number, body: unknown) =>
@@ -28,39 +26,46 @@ describe('createRestHomeApi', () => {
           hideSettledAfterSecs: 259200,
         });
       },
-      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+      listSessions: async () => [],
     });
     const items = await api.listConversations();
     expect(items.map(c => c.id)).toEqual(['srv']);
     expect(calls[0]).toBe('/api/v1/manager/conversations');
-    expect(api.mocked()).toEqual([]);
   });
 
-  it('falls back to the fixture for a missing route and says so', async () => {
-    const api = createRestHomeApi({
-      fetch: async () => json(404, { error: 'not found' }),
-      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
-    });
-    const items = await api.listConversations();
-    expect(items.length).toBeGreaterThan(0);
-    expect(api.mocked()).toEqual(['conversations']);
+  it('reports a route the server does not serve as an error, not fixture data', async () => {
+    for (const status of [404, 405, 501]) {
+      const api = createRestHomeApi({
+        fetch: async () => json(status, { error: 'not served' }),
+        listSessions: async () => [],
+      });
+      const refused = await api.listConversations().catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(HomeProblemError);
+      expect((refused as HomeProblemError).status).toBe(status);
+      expect((refused as Error).message).toContain('/api/v1/manager/conversations');
+      await expect(api.listInitiatives()).rejects.toThrow(/does not serve/);
+    }
   });
 
-  it('reports a server error instead of showing the fixture', async () => {
+  it('reports a server error', async () => {
     const api = createRestHomeApi({
       fetch: async () => json(500, { error: 'boom' }),
-      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+      listSessions: async () => [],
     });
     await expect(api.listConversations()).rejects.toThrow(/500/);
-    expect(api.mocked()).toEqual([]);
   });
 
-  it('keeps writing to the fixture once a resource fell back', async () => {
-    const fallback = createFixtureHomeApi({ replyDelayMs: 0 });
-    const api = createRestHomeApi({ fetch: async () => json(404, {}), fallback });
-    await api.listConversations();
-    const started = await api.startConversation({ message: 'hello' });
-    expect((await fallback.getConversation(started.id)).turns[0]!.text).toBe('hello');
+  it('sends a write to the server even when its list route is not served', async () => {
+    const calls: string[] = [];
+    const api = createRestHomeApi({
+      fetch: async (input, init) => {
+        calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+        return json(404, {});
+      },
+      listSessions: async () => [],
+    });
+    await expect(api.startConversation({ message: 'hello' })).rejects.toThrow(/404/);
+    expect(calls).toEqual(['POST /api/v1/manager/conversations']);
   });
 
   it('treats a 404 on one conversation as that record missing, not the route', async () => {
@@ -69,27 +74,10 @@ describe('createRestHomeApi', () => {
         String(input).endsWith('/manager/conversations')
           ? json(200, { items: [], hideSettledAfterSecs: 1 })
           : json(404, { error: 'no such conversation' }),
-      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+      listSessions: async () => [],
     });
     await api.listConversations();
     await expect(api.getConversation('gone')).rejects.toThrow(/404/);
-    expect(api.mocked()).toEqual([]);
-  });
-
-  it('decides on the fixture from the list route, also when a write comes first', async () => {
-    const calls: string[] = [];
-    const fallback = createFixtureHomeApi({ replyDelayMs: 0 });
-    const api = createRestHomeApi({
-      fetch: async (input, init) => {
-        calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
-        return json(404, {});
-      },
-      fallback,
-    });
-    const started = await api.startConversation({ message: 'first' });
-    expect(calls).toEqual(['GET /api/v1/manager/conversations']);
-    expect(api.mocked()).toEqual(['conversations']);
-    expect((await fallback.getConversation(started.id)).turns[0]!.text).toBe('first');
   });
 
   it('posts an operator turn to /turns and reads the problem of a refused settle', async () => {
@@ -117,7 +105,7 @@ describe('createRestHomeApi', () => {
           { status: 409, headers: { 'content-type': 'application/problem+json' } },
         );
       },
-      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+      listSessions: async () => [],
     });
     expect((await api.postTurn('conv:1', 'hi')).seq).toBe(4);
     expect(calls).toContain('POST /api/v1/manager/conversations/conv%3A1/turns {"text":"hi"}');

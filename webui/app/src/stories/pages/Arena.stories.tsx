@@ -15,8 +15,8 @@ import type {
   ThinkingLevel,
   ArenaMode,
 } from '@agent-harbor/rest-client';
-import { AppPageFrame } from '../../stories/app-page-frame';
-import { StorybookProviders } from '../../stories/MockProviders';
+import { AppPageFrame } from '../app-page-frame';
+import { StorybookProviders } from '../MockProviders';
 import { ArenaPageView, type BattlePhase } from '../../pages/arena/ArenaPageView';
 
 interface ArenaStoryProps {
