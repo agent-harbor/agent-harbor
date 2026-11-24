@@ -22,9 +22,9 @@ export const DraftPromptEditor = () => {
         onFocus={state.onPromptFocus}
         placeholder="Describe what you want the agent to do..."
         class={`
-          w-full resize-none rounded-md border border-slate-200 p-3 pr-20
+          w-full resize-none rounded-md border border-bdr-interactive bg-surface-input p-3 pr-20 text-primary placeholder-muted
           text-sm
-          focus:border-transparent focus:ring-2 focus:ring-blue-500
+          focus:border-transparent focus:ring-2 focus:ring-brand
           focus:outline-none
         `}
         rows="2"
