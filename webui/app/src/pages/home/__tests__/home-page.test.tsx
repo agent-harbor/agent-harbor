@@ -245,9 +245,11 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
   });
 
-  it('opens the Advanced Launch Task dialog with Send to from the settings icon', async () => {
+  it('opens the Advanced Launch dialog with Send to from the settings icon', async () => {
     setup();
     fireEvent.click(await screen.findByTestId('options-button'));
+    // One title on every entry point (the dashboard's cards, the task page).
+    expect(await screen.findByRole('dialog', { name: 'Advanced Launch Options' })).toBeTruthy();
     const select = (await screen.findByTestId('launch-send-to')) as HTMLSelectElement;
     expect([...select.options].map(o => o.value)).toEqual([
       'auto',
