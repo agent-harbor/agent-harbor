@@ -283,7 +283,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Total sessions count badge */}
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[11px] text-cyan-400 font-mono"
+          // Yields first below 1024 px, so the title keeps its room (TOP-37).
+          class="ml-1 hidden flex-shrink-0 rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-secondary lg:block"
           title={`${props.sessionGraph!.totalCount} sessions in this task`}
           data-testid="session-count-badge"
         >
@@ -382,7 +383,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
-      <div class="flex items-center -space-x-1">
+      {/* Below 1024 px only the first avatar and a "+N" count stay, so the
+          title keeps its room (TOP-37). */}
+      <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
             <AgentAvatar
@@ -394,10 +397,19 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
           )}
         </For>
       </div>
+      <Show when={leafAgents().length > 1}>
+        <span
+          class="font-mono text-[11px] leading-4 text-secondary lg:hidden"
+          aria-hidden="true"
+          data-testid="active-agents-more-narrow"
+        >
+          +{leafAgents().length - 1}
+        </span>
+      </Show>
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class="h-4 rounded px-0.5 font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class="h-4 rounded px-0.5 max-lg:hidden font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
           aria-expanded={showAll()}
           title={
             showAll()
