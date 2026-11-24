@@ -1,7 +1,7 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # Repository State Fetcher
@@ -20,7 +20,8 @@ last_updated: 2026-11-23
 > target, session-less merge observations, the daemon's SSH agent and
 > background fetching by default, each recorded where it applies. RSF-AREQ1
 > and RSF-AREQ2 restate the operator's direction of 2026-11-19; RSF-AREQ3 to
-> RSF-AREQ8 stay `[status:proposed]` (see § "Open Questions").
+> RSF-AREQ8 were confirmed 2026-11-24 by operator (relayed by fm-mgr), under
+> the design approval of 2026-11-19.
 >
 > **Milestones:** [2026-11-19-Repository-State-Fetcher](../milestones/2026-11-19-Repository-State-Fetcher.milestones.org);
 > the badge consumer is [Public-Telemetry-Badges M6](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org).
@@ -82,7 +83,7 @@ model and run no `git fetch` or `git ls-remote` of their own
 that contain the same remote cause one fetch
 (`one_mirror_per_remote_across_workspaces_and_url_forms`).
 
-### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more `[status:proposed]`
+### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more
 
 On a user's machine it fetches with the user's own git configuration,
 credential helpers and SSH agent, and never prompts: no terminal prompt, no
@@ -96,7 +97,7 @@ deputy. _Observed by:_ a remote that requires a credential the environment
 lacks yields `auth_required` with no process waiting on input
 (`fetcher_never_prompts_and_reports_auth_required`).
 
-### RSF-AREQ4: The fetcher never changes the user's checkouts `[status:proposed]`
+### RSF-AREQ4: The fetcher never changes the user's checkouts
 
 No ref, index, configuration, object store, hook or lock of a user's checkout
 is written, and no maintenance (`gc`, `maintenance`) runs in it, because of the
@@ -106,7 +107,7 @@ their repository's auto-gc at unexpected times. _Observed by:_ a checkout's
 `.git` is byte-identical before and after fetch rounds that observed remote
 changes (`fetcher_never_writes_the_users_checkout`).
 
-### RSF-AREQ5: Repository state stays on the machine that fetched it `[status:proposed]`
+### RSF-AREQ5: Repository state stays on the machine that fetched it
 
 The model (URLs, branch names, tips) is local data of the daemon or server
 that produced it. Only what a consumer's own spec already allows to leave
@@ -116,7 +117,7 @@ as the code. _Observed by:_ the fetcher makes no request other than Git's own
 to the repositories' remotes (`periodic_detection_sends_only_blinded_fields`
 for the one consumer that sends anything).
 
-### RSF-AREQ6: One unreachable or slow repository never delays the others `[status:proposed]`
+### RSF-AREQ6: One unreachable or slow repository never delays the others
 
 Each repository fails, times out and backs off on its own; going offline
 pauses fetching without losing the last known state, which stays readable and
@@ -127,11 +128,11 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 ## Non-goals
 
-- **RSF-AREQ7 `[status:proposed]`:** the fetcher does not keep the user's
+- **RSF-AREQ7:** the fetcher does not keep the user's
   checkouts up to date. Fetching into, pulling or fast-forwarding a checkout
   stays the user's (or their IDE's) action; consumers compare a checkout with
   the model read-only.
-- **RSF-AREQ8 `[status:proposed]`:** the fetcher does not query forge APIs
+- **RSF-AREQ8:** the fetcher does not query forge APIs
   (pull-request lists, review state, CI). It models what Git itself can see.
   Forge state stays with the forge integrations (badges' webhooks,
   [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3).
@@ -1018,11 +1019,6 @@ touches it.
 
 ## Open Questions
 
-> **Decision Needed:** RSF-AREQ3 to RSF-AREQ8 were proposed with the design.
-> The operator approved the design on 2026-11-19; whether that approval
-> confirms these six as authoritative requirements is not recorded, so they
-> stay `[status:proposed]` until the operator says so.
->
 > **To verify — Reprobuild's pool lock as an interface.** Rule 5 relies on
 > Reprobuild's per-entry cross-process lock. `reprobuild-pm`
 > `spec/Workspace-And-Develop-Mode.md` requires the lock ("serialized per cache
