@@ -22,12 +22,12 @@ import {
   questionStripHeader,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { StorybookProviders } from '../../stories/MockProviders';
-import { FakeInboxProvider } from '../../stories/fixtures/inbox';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
 import { manyFeedbackRequests } from '../../stories/fixtures/feedback';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { QuestionStrip } from '../../components/task-details/QuestionStrip';
 import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';

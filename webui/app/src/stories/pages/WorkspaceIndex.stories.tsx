@@ -15,18 +15,19 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { AppFrame } from '../../components/layout/AppFrame';
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
-import { createFixtureHomeApi } from '../../pages/home/fixture-api';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
+import { createFixtureHomeApi } from '../../stand-ins/home';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createWorkspaceIndexPageVM } from '../../pages/workspace-index/workspace-index-page-vm';
 import { WorkspaceIndexPageView } from '../../pages/workspace-index/WorkspaceIndexPageView';
 import type { WorkspaceIndexApi } from '../../pages/workspace-index/services';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../viewmodel/workspace-index-vm';
+import { standInServices } from '../../stand-ins';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
-import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../fixtures/workspace-index';
-import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
-import { LOCAL_CAPABILITIES } from './task-details-mock-services';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
+import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../stand-ins/workspace-index';
+import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
+import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
 
 const meta = {
   title: 'Pages/Workspace Index',
@@ -57,7 +58,7 @@ function page(opts: PageOptions) {
     setItem(url.searchParams.get('item') ?? undefined);
   };
   const vm = createWorkspaceIndexPageVM(
-    {
+    standInServices({
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
@@ -70,7 +71,7 @@ function page(opts: PageOptions) {
         navigate,
         pollMs: 0,
       }),
-    },
+    }),
     {
       workspaceId: () => opts.workspaceId ?? 'ws-agent-harbor',
       tab,

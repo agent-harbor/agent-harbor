@@ -23,14 +23,32 @@ import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
   applyTheme,
+  isThemeId,
   resolveTheme,
+  THEME_ATTRIBUTE,
   type ThemeId,
   type ThemeSetting,
 } from '@agent-harbor/webui-shared/lib/themes';
 import { readThemeSetting, saveThemeSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
 
 const [setting, setSettingSignal] = createSignal<ThemeSetting>(readThemeSetting());
-const [shown, setShown] = createSignal<ThemeId>(resolveTheme(setting()));
+/** The theme the root element names, if any (the boot script, a test, Storybook's toolbar). */
+function rootTheme(): ThemeId | undefined {
+  const id = globalThis.document?.documentElement.getAttribute(THEME_ATTRIBUTE);
+  return isThemeId(id) ? id : undefined;
+}
+
+const [shown, setShown] = createSignal<ThemeId>(rootTheme() ?? resolveTheme(setting()));
+
+// The theme on screen is the root's: follow it when something else sets it
+// (Storybook's Theme toolbar marks the root directly), so the menus never
+// show a choice other than the one on screen.
+if (typeof MutationObserver !== 'undefined' && globalThis.document) {
+  new MutationObserver(() => {
+    const id = rootTheme();
+    if (id && id !== shown()) setShown(id);
+  }).observe(document.documentElement, { attributes: true, attributeFilter: [THEME_ATTRIBUTE] });
+}
 
 function show(next: ThemeSetting) {
   const id = resolveTheme(next);
@@ -48,12 +66,23 @@ function setThemeSetting(next: ThemeSetting) {
 interface ThemeState {
   /** The user's choice (`system` or a theme id). */
   setting: () => ThemeSetting;
+  /**
+   * The choice a menu shows as selected: the setting, unless the theme on
+   * screen is not the one it gives (a theme set from outside the setting),
+   * then that theme, so the menus show the choice in effect.
+   */
+  selection: () => ThemeSetting;
   /** The theme on screen. */
   theme: () => ThemeId;
   setSetting: (setting: ThemeSetting) => void;
 }
 
-const STATE: ThemeState = { setting, theme: shown, setSetting: setThemeSetting };
+function selection(): ThemeSetting {
+  const current = setting();
+  return resolveTheme(current) === shown() ? current : shown();
+}
+
+const STATE: ThemeState = { setting, selection, theme: shown, setSetting: setThemeSetting };
 
 /** Follows the OS's dark/light preference while the choice is `system`. */
 export function ThemeProvider(props: { children: JSX.Element }) {

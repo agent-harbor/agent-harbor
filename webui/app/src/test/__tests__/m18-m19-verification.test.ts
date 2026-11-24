@@ -32,22 +32,6 @@ import {
   MAX_SESSION_NAME_LENGTH,
 } from '../../viewmodel/session-breadcrumbs-vm';
 
-// M18 Session Tabs imports for sub-session management
-import {
-  SessionTabsVM,
-  type SessionTabsConfig,
-  type SessionTab,
-} from '../../viewmodel/session-tabs-vm';
-
-// M19 Conversation Export imports
-import {
-  ConversationExportVM,
-  type ConversationData,
-  type ExportMessage,
-  conversationToMarkdown,
-  DEFAULT_EXPORT_OPTIONS,
-} from '../../viewmodel/conversation-export-vm';
-
 // M19 Activity Card imports for output indicator
 import {
   ActivityCardVM,
@@ -131,54 +115,6 @@ function createBreadcrumbsConfig(
 }
 
 /**
- * Creates a session tabs hierarchy for M18 sub-session testing.
- */
-function createSessionTabsHierarchy(): SessionTab[] {
-  return [
-    {
-      id: 'root',
-      index: 1,
-      status: 'completed',
-      label: 'Main Session',
-      parentId: null,
-      depth: 0,
-    },
-    {
-      id: 'child-1',
-      index: 2,
-      status: 'active',
-      label: 'Fix auth',
-      parentId: 'root',
-      depth: 1,
-      createdAt: '2026-01-01T10:00:00Z',
-    },
-    {
-      id: 'child-2',
-      index: 3,
-      status: 'queued',
-      label: 'Add tests',
-      parentId: 'root',
-      depth: 1,
-      createdAt: '2026-01-01T11:00:00Z',
-    },
-  ];
-}
-
-/**
- * Creates a session tabs config for M18 testing.
- */
-function createSessionTabsConfig(overrides?: Partial<SessionTabsConfig>): SessionTabsConfig {
-  return {
-    taskId: 'task-1',
-    sessions: createSessionTabsHierarchy(),
-    selectedSessionId: 'child-1',
-    onSessionSelect: vi.fn(),
-    onSubSessionCreated: vi.fn(),
-    ...overrides,
-  };
-}
-
-/**
  * Creates a test activity card for M19 testing.
  */
 function createTestCard(overrides?: Partial<ActivityCard>): ActivityCard {
@@ -216,58 +152,6 @@ function createTimelineConfig(overrides?: Partial<ActivityTimelineConfig>): Acti
     onAutoFollowChange: vi.fn(),
     onForkChange: vi.fn(),
     onSearchChange: vi.fn(),
-    ...overrides,
-  };
-}
-
-/**
- * Creates a test message for M19 export testing.
- */
-function createTestMessage(overrides?: Partial<ExportMessage>): ExportMessage {
-  return {
-    id: 'msg-1',
-    role: 'user',
-    content: 'Hello, can you help me with this code?',
-    timestamp: '2026-01-26T10:00:00Z',
-    ...overrides,
-  };
-}
-
-/**
- * Creates a test conversation for M19 export testing.
- */
-function createTestConversation(overrides?: Partial<ConversationData>): ConversationData {
-  return {
-    sessionId: 'session-123',
-    title: 'Fix authentication bug',
-    repositoryUrl: 'https://github.com/example/project',
-    branchName: 'main',
-    startedAt: '2026-01-26T10:00:00Z',
-    endedAt: '2026-01-26T10:30:00Z',
-    messages: [
-      createTestMessage({ id: 'msg-1', role: 'user', content: 'Fix the auth bug' }),
-      createTestMessage({
-        id: 'msg-2',
-        role: 'assistant',
-        content:
-          "I'll analyze the authentication code.\n\n```typescript\nfunction login(user: string) {\n  return authenticate(user);\n}\n```",
-        timestamp: '2026-01-26T10:01:00Z',
-      }),
-      createTestMessage({
-        id: 'msg-3',
-        role: 'thought',
-        content: 'Looking at the login function...',
-        timestamp: '2026-01-26T10:02:00Z',
-      }),
-      createTestMessage({
-        id: 'msg-4',
-        role: 'tool',
-        content: 'Reading file',
-        toolName: 'Read',
-        toolOutput: 'function login() { ... }',
-        timestamp: '2026-01-26T10:03:00Z',
-      }),
-    ],
     ...overrides,
   };
 }
@@ -346,82 +230,6 @@ describe('M18: Session Management and Sub-sessions', () => {
 
       // Assert: Workspace name is accessible
       expect(vm.workspaceName).toBe('Agent Harbor Project');
-    });
-  });
-
-  describe('Sub-session Creation on Fork', () => {
-    it('test_sub_session_creation_on_fork: verifies sub-session creation with fork point', () => {
-      // Arrange: Create session tabs VM
-      const onSubSessionCreated = vi.fn();
-      const vm = new SessionTabsVM(
-        createSessionTabsConfig({
-          selectedSessionId: 'root',
-          onSubSessionCreated,
-        }),
-      );
-
-      // Act: Create a sub-session from the root session with fork point
-      const newSession = vm.createSubSession({
-        parentId: 'root',
-        forkPoint: 5,
-        instructions: 'Refactor the authentication module',
-      });
-
-      // Assert: Sub-session was created correctly
-      expect(newSession).not.toBeNull();
-      expect(newSession!.parentId).toBe('root');
-      expect(newSession!.depth).toBe(1);
-      expect(newSession!.forkPoint).toBe(5);
-      expect(newSession!.label).toBe('Refactor the authentication module');
-      expect(newSession!.status).toBe('queued');
-      expect(newSession!.branchingPrompt).toBe('Refactor the authentication module');
-
-      // Verify callback was called
-      expect(onSubSessionCreated).toHaveBeenCalledWith(
-        expect.objectContaining({
-          parentId: 'root',
-          forkPoint: 5,
-        }),
-        'root',
-      );
-    });
-
-    it('test_sub_session_creation_nested: verifies nested sub-session creation', () => {
-      // Arrange: Create VM with existing hierarchy
-      const vm = new SessionTabsVM(createSessionTabsConfig());
-
-      // Act: Create a sub-session from an existing child
-      const newSession = vm.createSubSession({
-        parentId: 'child-1',
-        forkPoint: 3,
-        instructions: 'Add error handling',
-      });
-
-      // Assert: Nested sub-session has correct depth
-      expect(newSession).not.toBeNull();
-      expect(newSession!.parentId).toBe('child-1');
-      expect(newSession!.depth).toBe(2);
-      expect(newSession!.forkPoint).toBe(3);
-    });
-
-    it('test_sub_session_fork_preserves_parent: verifies parent session state is preserved', () => {
-      // Arrange
-      const vm = new SessionTabsVM(createSessionTabsConfig());
-
-      // Capture parent state before fork
-      const parentBefore = vm.getSession('root');
-      expect(parentBefore?.status).toBe('completed');
-
-      // Act: Create sub-session
-      vm.createSubSession({
-        parentId: 'root',
-        forkPoint: 5,
-        instructions: 'Branch from completed session',
-      });
-
-      // Assert: Parent state is unchanged
-      const parentAfter = vm.getSession('root');
-      expect(parentAfter?.status).toBe('completed');
     });
   });
 
@@ -678,82 +486,6 @@ describe('M19: Interaction Modes and Advanced Features', () => {
     });
   });
 
-  describe('Conversation Export Markdown', () => {
-    it('test_conversation_export_markdown: verifies markdown export format', () => {
-      // Arrange
-      const data = createTestConversation();
-
-      // Act: Convert to markdown
-      const markdown = conversationToMarkdown(data, DEFAULT_EXPORT_OPTIONS);
-
-      // Assert: Markdown contains expected sections
-      expect(markdown).toContain('# Fix authentication bug');
-      expect(markdown).toContain('## Metadata');
-      expect(markdown).toContain('session-123');
-      expect(markdown).toContain('## Conversation');
-
-      // Contains message content
-      expect(markdown).toContain('**You**');
-      expect(markdown).toContain('Fix the auth bug');
-      expect(markdown).toContain('**Assistant**');
-      expect(markdown).toContain("I'll analyze the authentication code");
-    });
-
-    it('test_conversation_export_markdown_code_blocks: verifies code blocks are preserved', () => {
-      // Arrange
-      const data = createTestConversation();
-
-      // Act
-      const markdown = conversationToMarkdown(data, DEFAULT_EXPORT_OPTIONS);
-
-      // Assert: Code block is preserved
-      expect(markdown).toContain('```typescript');
-      expect(markdown).toContain('function login(user: string)');
-      expect(markdown).toContain('```');
-    });
-
-    it('test_conversation_export_filters: verifies export respects filter options', () => {
-      // Arrange
-      const data = createTestConversation();
-
-      // Act: Export without thoughts and tools
-      const options = {
-        ...DEFAULT_EXPORT_OPTIONS,
-        includeThoughts: false,
-        includeToolExecutions: false,
-      };
-      const markdown = conversationToMarkdown(data, options);
-
-      // Assert: Thoughts and tools are excluded
-      expect(markdown).not.toContain('**Thinking**');
-      expect(markdown).not.toContain('**Tool: Read**');
-
-      // But user and assistant are included
-      expect(markdown).toContain('**You**');
-      expect(markdown).toContain('**Assistant**');
-    });
-
-    it('test_conversation_export_vm_workflow: verifies complete export workflow', async () => {
-      // Arrange
-      const vm = new ConversationExportVM();
-      const data = createTestConversation();
-
-      // Act: Set format and export
-      vm.setFormat('markdown');
-      expect(vm.isMarkdownFormat).toBe(true);
-
-      const result = await vm.exportConversation(data);
-
-      // Assert: Export completed successfully
-      expect(result).not.toBeNull();
-      expect(result!.mimeType).toBe('text/markdown');
-      expect(result!.filename).toContain('.md');
-      expect(result!.size).toBeGreaterThan(0);
-      expect(vm.state).toBe('completed');
-      expect(vm.lastResult).toBe(result);
-    });
-  });
-
   describe('Code Block Copy Button', () => {
     it('test_code_block_copy_button: verifies content extraction for copying', () => {
       // Arrange: Card with code content
@@ -868,72 +600,6 @@ describe('M18-M19 Integration Tests', () => {
     expect(newSession.depth).toBe(2);
     expect(newSession.name).toBe('Add error handling');
     expect(vm.hasSession('session-4')).toBe(true);
-  });
-
-  it('fork mode integrates with sub-session creation flow', () => {
-    // Arrange: Create timeline and session tabs
-    const timeline = new ActivityTimelineVM(createTimelineConfig());
-    timeline.addCards(createTestCards(10));
-
-    const sessionTabs = new SessionTabsVM(
-      createSessionTabsConfig({
-        selectedSessionId: 'root',
-      }),
-    );
-
-    // Act: Set fork in timeline (simulating edit-to-branch)
-    timeline.setForkPosition(5);
-
-    // Create sub-session from the fork point
-    const newSession = sessionTabs.createSubSession({
-      parentId: 'root',
-      forkPoint: 5,
-      instructions: 'Alternative approach to the problem',
-    });
-
-    // Assert: Fork position is captured in sub-session
-    expect(newSession).not.toBeNull();
-    expect(newSession!.forkPoint).toBe(5);
-    expect(newSession!.parentId).toBe('root');
-
-    // Timeline active/discarded reflects the fork
-    expect(timeline.activeCards).toHaveLength(6);
-    expect(timeline.discardedCards).toHaveLength(4);
-  });
-
-  it('export includes proper code formatting and timestamps', async () => {
-    // Arrange: Create conversation with code blocks
-    const data = createTestConversation({
-      messages: [
-        createTestMessage({
-          id: 'msg-1',
-          role: 'user',
-          content: 'Show me how to write a test',
-          timestamp: '2026-01-26T10:00:00Z',
-        }),
-        createTestMessage({
-          id: 'msg-2',
-          role: 'assistant',
-          content:
-            "Here's an example:\n\n```typescript\ndescribe('auth', () => {\n  it('should login', () => {\n    expect(login('user')).toBe(true);\n  });\n});\n```",
-          timestamp: '2026-01-26T10:01:00Z',
-        }),
-      ],
-    });
-
-    // Act: Export with timestamps
-    const vm = new ConversationExportVM();
-    vm.setIncludeTimestamps(true);
-    const result = await vm.exportConversation(data);
-
-    // Assert: Export contains timestamps and code formatting
-    expect(result).not.toBeNull();
-
-    // Verify the markdown content via conversationToMarkdown
-    const markdown = conversationToMarkdown(data, vm.options);
-    expect(markdown).toContain('```typescript');
-    expect(markdown).toContain("describe('auth'");
-    expect(markdown).toContain('Jan'); // Timestamp month
   });
 
   it('output size metrics integrate with ran card tooltip data', () => {

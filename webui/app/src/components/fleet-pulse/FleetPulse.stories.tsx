@@ -21,7 +21,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import { StorybookProviders } from '../../stories/MockProviders';
-import { createStandInWorkspaceSidebarServices } from '../sidebar/stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
 import type { DialogView } from './fleet-pulse-vm';

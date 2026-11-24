@@ -7,7 +7,7 @@
  * The shapes are the ones `ux-changes` proposed to `ux-ledger`
  * (`~/ah/ux-changes-questions.md`, P1); JSON is snake_case like
  * `crates/ah-rest-server/src/review_record.rs`. Storybook injects the stand-in
- * (`changes-mock.ts`) that implements the same `ChangesApi`.
+ * (`stand-ins/changes.ts`) that implements the same `ChangesApi`.
  */
 
 import { SESSION_CHANGES_PATH } from './changes-config';

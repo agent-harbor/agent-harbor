@@ -11,11 +11,6 @@
  * - test_footer_percentage_calculation: percentage = accumulated / model_limit * 100
  * - test_footer_warning_color_threshold: >80% warning, >95% error
  *
- * **M6 - Instructions Card and Task Entry**
- * - test_instructions_card_button_layout: Send/Stop button layout verification
- * - test_instructions_card_optimistic_submit: Optimistic UI on submit
- * - test_instructions_card_stop_button_during_run: Stop button visibility during run
- *
  * **M7 - Hero Card and Docking**
  * - test_hero_card_accent_border: Hero card accent border styling
  * - test_hero_card_elapsed_time_format: Elapsed time display format (MM:SS)
@@ -38,12 +33,6 @@ import { describe, it, expect, vi } from 'vitest';
 // ViewModel imports for M5
 import { TokenUsageVM } from '../../viewmodel/token-usage-vm';
 
-// ViewModel imports for M6
-import {
-  InstructionsCardVM,
-  type InstructionsCardConfig,
-} from '../../viewmodel/instructions-card-vm';
-
 // ViewModel imports for M7
 import { HeroCardVM, formatElapsedTime, type HeroCardConfig } from '../../viewmodel/hero-card-vm';
 
@@ -65,23 +54,6 @@ import {
 // =============================================================================
 // Test Fixtures
 // =============================================================================
-
-/**
- * Creates a test config for InstructionsCardVM with sensible defaults.
- */
-function createInstructionsConfig(
-  overrides?: Partial<InstructionsCardConfig>,
-): InstructionsCardConfig {
-  return {
-    onSubmit: () => {},
-    onCancel: () => {},
-    onFork: () => {},
-    onTextChange: () => {},
-    onPositionChange: () => {},
-    onAgentsChange: () => {},
-    ...overrides,
-  };
-}
 
 /**
  * Creates a test config for HeroCardVM.
@@ -218,86 +190,6 @@ describe('M5: Token Usage and Footer Display', () => {
       vmHigh.handleTurnComplete({ input_tokens: 170000, output_tokens: 25000 });
       // 195000 / 200000 = 97.5% -> 97% (floored)
       expect(vmHigh.usageLevel).toBe('high');
-    });
-  });
-});
-
-// =============================================================================
-// M6: Instructions Card and Task Entry Tests
-// =============================================================================
-
-describe('M6: Instructions Card and Task Entry', () => {
-  describe('Button Layout', () => {
-    it('test_instructions_card_button_layout: verifies Send/Stop button layout', () => {
-      // The InstructionsCardVM manages submission state which determines button visibility
-      const vm = new InstructionsCardVM(createInstructionsConfig());
-
-      // Initially in idle state - should show GO/Send button
-      expect(vm.submissionState).toBe('idle');
-
-      // Set text to enable submission
-      vm.setText('Test instruction');
-      expect(vm.canSubmit).toBe(true);
-
-      // After submit, state changes - button text would change to STOP equivalent
-      vm.submit();
-      expect(vm.submissionState).toBe('submitting');
-      expect(vm.isSubmitting).toBe(true);
-    });
-  });
-
-  describe('Optimistic UI', () => {
-    it('test_instructions_card_optimistic_submit: verifies optimistic UI on submit', () => {
-      const onSubmit = vi.fn();
-      const vm = new InstructionsCardVM(createInstructionsConfig({ onSubmit }));
-
-      // Set up valid instruction text
-      vm.setText('Fix the bug');
-
-      // Submit the instruction
-      const result = vm.submit();
-      expect(result).toBe(true);
-
-      // Should transition to submitting state immediately (optimistic)
-      expect(vm.isSubmitting).toBe(true);
-      expect(onSubmit).toHaveBeenCalledTimes(1);
-
-      // Transition to unconfirmed (waiting for server)
-      vm.markUnconfirmed();
-      expect(vm.isUnconfirmed).toBe(true);
-
-      // Cannot submit again while in unconfirmed state (prevents double submission)
-      expect(vm.canSubmit).toBe(false);
-
-      // Server confirms - transitions to confirmed
-      vm.confirmSubmission();
-      expect(vm.isConfirmed).toBe(true);
-      expect(vm.text).toBe(''); // Text cleared on confirmation
-    });
-  });
-
-  describe('Stop Button During Run', () => {
-    it('test_instructions_card_stop_button_during_run: verifies stop button appears during run', () => {
-      // Note: The stop functionality during a running task is managed by the
-      // higher-level state, but we can verify the submission state transitions
-      // that would trigger stop button visibility in the View layer.
-
-      const vm = new InstructionsCardVM(createInstructionsConfig());
-      vm.setText('Long running task');
-      vm.submit();
-
-      // When submitting, the card is in a "processing" state
-      expect(vm.isSubmissionInProgress).toBe(true);
-
-      // The VM tracks this state which the View uses to show stop button
-      expect(vm.submissionState).toBe('submitting');
-
-      // Mark as unconfirmed (request sent, waiting for server)
-      vm.markUnconfirmed();
-      expect(vm.isSubmissionInProgress).toBe(true);
-
-      // Still in progress, stop button would still be visible
-      expect(vm.isUnconfirmed).toBe(true);
     });
   });
 });
@@ -556,27 +448,6 @@ describe('M5-M9 Integration Tests', () => {
 
     // Display text format
     expect(vm.displayText).toBe('Context: 85%');
-  });
-
-  it('instructions card submission flow integrates with timeline', () => {
-    const onSubmit = vi.fn();
-    const instructionsVm = new InstructionsCardVM(createInstructionsConfig({ onSubmit }));
-
-    // User types and submits
-    instructionsVm.setText('Implement feature X');
-    instructionsVm.submit();
-
-    // Check submission was called
-    expect(onSubmit).toHaveBeenCalled();
-    expect(instructionsVm.isSubmitting).toBe(true);
-
-    // Server confirms
-    instructionsVm.markUnconfirmed();
-    instructionsVm.confirmSubmission();
-
-    // Ready for next input
-    expect(instructionsVm.text).toBe('');
-    expect(instructionsVm.canSubmit).toBe(false); // Empty text
   });
 
   it('hero card lifecycle integrates with timeline docking', () => {

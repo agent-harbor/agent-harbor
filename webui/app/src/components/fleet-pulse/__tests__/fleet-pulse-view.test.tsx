@@ -11,7 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { Show } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createStandInWorkspaceSidebarServices } from '../../sidebar/stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../../sidebar/workspace-sidebar-vm';
 import { FleetDialog } from '../FleetDialog';

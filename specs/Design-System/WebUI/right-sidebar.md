@@ -253,8 +253,9 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   a visible hover; disabled Previous/Next (first/last file) are visibly
   disabled but still legible (≥ 3:1).
 - **RSB-32** **Diff body:** unified diff, monospace 12–13 px, line height
-  1.5–1.6, Shiki dual-theme syntax highlighting (`github-dark` /
-  `github-light`) in both themes; word diff marks changed spans inside
+  1.5–1.6, Shiki syntax highlighting in the theme's own syntax colours
+  ([Themes.md THM-4](../Themes.md), `--syntax-token-*`, each >= 4.5:1 on
+  the diff rows); word diff marks changed spans inside
   changed lines with a stronger tint of the line's tint.
 - **RSB-33** **Gutters:** line numbers are legible (≥ 4.5:1; today
   `text-white/25` is 2.25:1 in dark and invisible in light, fails), right

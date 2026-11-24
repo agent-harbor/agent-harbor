@@ -6,7 +6,7 @@
  * `fetch` (a 401 sends the viewer to sign-in like every other WebUI call).
  * Which implementation a page gets is decided where its services are built
  * (WTA-AREQ10): the live services build this one, Storybook's setup injects
- * the stand-in (`changes-mock.ts`). Nothing here reads the URL.
+ * the stand-in (`stand-ins/changes.ts`). Nothing here reads the URL.
  */
 
 import { createAuthAwareFetch } from '../../lib/auth-redirect';

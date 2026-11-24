@@ -12,7 +12,10 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createFeatureCatalogSessionFixture, createMockChangesApi } from '../changes-mock';
+import {
+  createFeatureCatalogSessionFixture,
+  createMockChangesApi,
+} from '../../../stand-ins/changes';
 import { ChangesSidebar } from '../ChangesSidebar';
 import {
   CATALOG_DIR,

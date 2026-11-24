@@ -41,16 +41,28 @@ own. The two original themes keep their own files,
   Solar Dark / Solar Light: Solarized's base03-base02 / base3-base2 surfaces
   and its accents, lightened (dark) or darkened (light) where a word needs
   4.5:1, and in Solar Light green and red pulled apart from yellow and orange
-  so that the statuses stay distinct. Daylight: Primer's light canvas,
-  foreground and functional colours (accent, success, attention, severe,
-  danger, done).
+  so that the statuses stay distinct (Solar Dark's success a clear green,
+  away from the yellow of waiting). Daylight: GitHub as Primer draws it —
+  the white canvas with the top bar and the status bar on the subtle canvas
+  (`#f6f8fa`), white boxes on Primer's `#d1d9e0` borders (the column
+  dividers too), Primer's accent blue for links, focus and selection, and
+  GitHub's green for the one main action of a surface (`--action-primary`,
+  `.btn-primary`: Go, Approve, Send); its foreground and functional colours
+  (accent, success, attention, severe, danger, done). It must not read as
+  Figma Clean.
+- **THM-3a Statuses and the brand.** In every theme each status colour is
+  apart from every other and from the brand (THM-6): running is never the
+  brand's colour (Onyx running is One Dark's cyan, Daylight's the darker
+  Primer blue, Fjord's a clear sky blue apart from the Frost brand and from
+  paused's neutral grey), and queued is never the brand (Nocturne queued is
+  Dracula's pink, its manager accent the lighter lavender).
 
 ## THM-4 Mechanism
 
 - The root element names the theme: `<html data-theme="<id>">`. A
   light-based theme also carries the `light` class, so everything that keys
-  on `.light` (the `color-scheme`, Shiki's light colours, the modal
-  backdrop, the activity feed's light hues) follows it.
+  on `.light` (the `color-scheme`, the activity feed's light hues) follows
+  it.
 - `dark` is the `:root` block of `webui/app/src/app.css`, `light` the
   `:root.light` block; every other theme is ONE block
   `:root[data-theme='<id>']` after them that sets every token the dark block
@@ -60,6 +72,32 @@ own. The two original themes keep their own files,
 - The registry (id, name, base, inspiration) is
   `webui/shared/src/lib/themes.ts`; the app, Storybook and the capture script
   read it.
+- A theme may set a few roles apart from the section and the brand:
+  `--surface-chrome` (the top bar and the status bar; the section's colour
+  unless set), `--action-primary`, `-hover` and `-text` (the `.btn-primary`
+  fill and label; the brand unless set) and `--modal-backdrop` (a tint of the
+  theme's own darkest colour, so Solar Light's dimmed page stays in the
+  Solarized family rather than turning khaki).
+- **Code is coloured by the theme.** Shiki highlights with its CSS-variables
+  theme (`webui/shared/src/lib/syntax-highlighter.ts`): each token is
+  `var(--syntax-token-<kind>)`, and app.css derives those, once for every
+  theme, from the command line's colours (`--cmd-*`: keyword `--cmd-op`,
+  string `--cmd-string`, function `--cmd-path`, constant `--cmd-var`,
+  parameter `--cmd-flag`; comments between the muted and the secondary text).
+  A diff, a code block and a command line therefore share one palette per
+  theme; a theme changes it through its `--cmd-*` tokens.
+- **Every separate document follows the theme id, not only dark/light.** A
+  custom feedback form (a sandboxed iframe) gets, in `ah.feedback.init`, the
+  base (`theme`), the id (`themeId`) and the feedback kit's `--ah-*` tokens
+  resolved in the theme (`tokens`, mapped from the WebUI's tokens by
+  `FEEDBACK_KIT_TOKENS` in `webui/shared/src/lib/feedback-postmessage.ts`);
+  the kit sets them on its root ([Agent-Feedback.md](../Agent-Feedback.md)).
+  The lightbox draws dark in every theme from the theme's `--overlay-*`
+  tokens (its accent the theme's). Not themed, on purpose: the Agent
+  Harbor mark (the sign-in card's logo tile) is the brand asset, cyan on
+  navy in every theme ([Brand-Style-Guide.md](../Brand-Style-Guide.md)), and
+  the terminal stays dark (VIEW-4). Agent-authored HTML attachments are
+  pages, not WebUI surfaces, and keep their own colours.
 
 ## THM-5 Choosing a theme
 
@@ -71,7 +109,10 @@ own. The two original themes keep their own files,
   change of it live. The old key `agent-harbor-theme` (dark or light) is read
   when `ui.theme` is unset.
 - It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md))
-  and on the Settings page's General tab (the same list).
+  and on the Settings page's General tab (the same list). Both show the
+  choice in effect: the saved one, unless the theme on screen is not the one
+  it gives (the root was themed from outside the setting, e.g. Storybook's
+  toolbar), then the theme on screen.
 - The document's head applies the saved choice before the first paint (an
   inline script, `themeBootScript`), so a page never flashes the default
   theme first.
@@ -86,59 +127,78 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
 (WCAG 2 ratio, the tokens resolved as the cascade gives them):
 
 - text (`--text-primary`, `-secondary`, `-muted`, `-heading`) >= 4.5:1 on the
-  page, section, card, elevated, overlay, popup, hover and input surfaces; the
+  page, section, chrome, card, elevated, overlay, popup, hover and input surfaces; the
   brand as link text >= 4.5:1 on page, section, card and popup;
-  `--text-inverse` on the brand fill >= 4.5:1;
+  `--text-inverse` on the brand fill and `--action-primary-text` on the main
+  action's fill and its hover >= 4.5:1;
 - status words (`--status-<state>-text`) >= 4.5:1 and status dots
-  (`--status-<state>`) >= 3:1 on page, section, card, popup and hover; the six
-  coloured states (active, queued, waiting, warning, error, success) at least
-  0.08 apart in OKLab;
+  (`--status-<state>`) >= 3:1 on page, section, card, popup and hover;
+- status colours distinct (OKLab distance, L in 0–1): every pair of the six
+  coloured states (active, queued, waiting, warning, error, success) and the
+  two greys (paused, skipped), and the brand against each of them, at least
+  **0.08** apart — about where a 6 px dot or a chip's word still reads as a
+  different colour beside the other; success and waiting, which sit on the
+  yellow-green axis that colour-vision deficiencies shorten, at least
+  **0.10**. The two greys are not held apart from each other (their words
+  and glyphs tell them apart);
 - UI boundaries (`--border-interactive`, `--border-popup`, the focus/brand
-  ring `--brand-primary`) >= 3:1 on page, section, card, popup and input;
+  ring `--brand-primary`) >= 3:1 on page, section, chrome, card, popup and
+  input, and the control edge (`--border-interactive`) also on the hover
+  fill (a control inside a hovered or selected row);
+- a row divider (`--border-default`) >= 1.1:1 against the hover fill, so a
+  hovered row keeps its rules;
+- the diff rows (`--diff-add-bg`, `--diff-del-bg` over the section): every
+  syntax colour and the primary and secondary text >= 4.5:1 on them, and
+  each tint moves the section's colour at least 0.015 in the OKLab a/b
+  plane, so an added row reads green, not grey;
 - the question text >= 4.5:1 and its edge >= 3:1; the manager accent, the
-  command line's syntax colours and the terminal's text >= 4.5:1 where they
-  are drawn; the twelve lanes >= 3:1 on the section.
+  command line's and the code's syntax colours and the terminal's text
+  > = 4.5:1 where they are drawn; the twelve lanes >= 3:1 on the section.
 
 ## THM-7 Token values
 
 The key tokens of every theme (the full set: the theme's block in app.css).
 
-| Token                   | `dark`    | `light`   | `nocturne` | `fjord`   | `onyx`    | `solar-dark` | `solar-light` | `daylight` |
-| ----------------------- | --------- | --------- | ---------- | --------- | --------- | ------------ | ------------- | ---------- |
-| `--surface-page`        | `#05070d` | `#ffffff` | `#1b1c24`  | `#242933` | `#1b1e23` | `#00212b`    | `#fdf6e3`     | `#ffffff`  |
-| `--surface-section`     | `#111a2e` | `#ffffff` | `#282a36`  | `#2e3440` | `#282c34` | `#002b36`    | `#fdf6e3`     | `#ffffff`  |
-| `--surface-card`        | `#0a101f` | `#f3f3f3` | `#21222c`  | `#2a2f3a` | `#21252b` | `#002630`    | `#f6efdb`     | `#f6f8fa`  |
-| `--surface-elevated`    | `#131b2e` | `#f8fafc` | `#2c2e3b`  | `#323845` | `#2c313a` | `#032f3b`    | `#fbf4e1`     | `#ffffff`  |
-| `--surface-popup`       | `#16213a` | `#ffffff` | `#2f3141`  | `#353c4a` | `#2f343e` | `#05333f`    | `#fffbf0`     | `#ffffff`  |
-| `--surface-hover`       | `#1a2542` | `#f1f3f5` | `#363949`  | `#3b4252` | `#333842` | `#073642`    | `#eee8d5`     | `#eff2f5`  |
-| `--surface-input`       | `#0e1628` | `#ffffff` | `#21222c`  | `#2a2f3a` | `#21252b` | `#002630`    | `#fffbf0`     | `#ffffff`  |
-| `--text-primary`        | `#f7f5fd` | `#111827` | `#f8f8f2`  | `#eceff4` | `#d7dae0` | `#eee8d5`    | `#073642`     | `#1f2328`  |
-| `--text-secondary`      | `#abaab1` | `#4b5563` | `#c8cad8`  | `#d8dee9` | `#b4bac6` | `#a9b7b7`    | `#3f5a62`     | `#424a53`  |
-| `--text-muted`          | `#8190b5` | `#626b79` | `#9aa3cf`  | `#a7b1c6` | `#9ba2af` | `#8fa1a3`    | `#53686f`     | `#59636e`  |
-| `--text-heading`        | `#f7f5fd` | `#000000` | `#ffffff`  | `#eceff4` | `#e6e8ec` | `#fdf6e3`    | `#002b36`     | `#1f2328`  |
-| `--text-inverse`        | `#05070d` | `#ffffff` | `#1b1c24`  | `#242933` | `#1b1e23` | `#002b36`    | `#fdf6e3`     | `#ffffff`  |
-| `--border-default`      | `#243049` | `#e2e8f0` | `#3a3d4f`  | `#3b4252` | `#3a3f4b` | `#0d4351`    | `#e4ddc8`     | `#d1d9e0`  |
-| `--border-interactive`  | `#5f73a0` | `#7f8a9c` | `#7580b2`  | `#7b88a1` | `#7a839b` | `#5f7f87`    | `#74868a`     | `#818b98`  |
-| `--border-popup`        | `#5a6e9a` | `#7f8a9c` | `#7f8ac0`  | `#8590a8` | `#7a8396` | `#6b8a91`    | `#74868a`     | `#818b98`  |
-| `--brand-primary`       | `#8ff5ff` | `#1a66d9` | `#bd93f9`  | `#88c0d0` | `#61afef` | `#4aa3e3`    | `#1b6aa6`     | `#0969da`  |
-| `--brand-hover`         | `#00deec` | `#0044ff` | `#ff79c6`  | `#8fbcbb` | `#82c0f3` | `#2aa198`    | `#155a8d`     | `#0550ae`  |
-| `--status-active`       | `#38bdf8` | `#0284c7` | `#8be9fd`  | `#81a1c1` | `#61afef` | `#268bd2`    | `#1f74b3`     | `#0969da`  |
-| `--status-queued`       | `#a78bfa` | `#7c3aed` | `#bd93f9`  | `#b48ead` | `#c678dd` | `#8a8fdb`    | `#7a52b3`     | `#8250df`  |
-| `--status-waiting`      | `#fbbf24` | `#b98000` | `#f1fa8c`  | `#ebcb8b` | `#e5c07b` | `#b58900`    | `#977a00`     | `#9a6700`  |
-| `--status-warning`      | `#fb923c` | `#ea580c` | `#ffb86c`  | `#e09868` | `#d19a66` | `#e7782f`    | `#b25a00`     | `#bc4c00`  |
-| `--status-error`        | `#ff716c` | `#dc2626` | `#ff5555`  | `#de6873` | `#e06c75` | `#e8504c`    | `#c8283a`     | `#d0213a`  |
-| `--status-success`      | `#4ade80` | `#15803d` | `#50fa7b`  | `#a3be8c` | `#98c379` | `#859900`    | `#3d7f2a`     | `#1a7f37`  |
-| `--status-paused`       | `#94a3b8` | `#64748b` | `#a2aacb`  | `#8f9bb3` | `#8b93a3` | `#839496`    | `#6b7f86`     | `#6e7781`  |
-| `--status-skipped`      | `#6b7280` | `#7b8494` | `#7c82a0`  | `#8792a8` | `#7d8491` | `#6c8188`    | `#6f8186`     | `#818b98`  |
-| `--status-active-text`  | `#7dd3fc` | `#075985` | `#8be9fd`  | `#a3bfdc` | `#8cc4f3` | `#6db5ec`    | `#175d91`     | `#0550ae`  |
-| `--status-queued-text`  | `#c4b5fd` | `#6d28d9` | `#d2b6fb`  | `#cfb0c9` | `#d7a0e8` | `#a9adea`    | `#643f9c`     | `#6639ba`  |
-| `--status-waiting-text` | `#fcd34d` | `#855800` | `#f1fa8c`  | `#ebcb8b` | `#e5c07b` | `#d9a92a`    | `#735d00`     | `#7d4e00`  |
-| `--status-warning-text` | `#fdba74` | `#a63c0c` | `#ffc98f`  | `#e0a593` | `#deb38b` | `#f08d62`    | `#8f4700`     | `#953800`  |
-| `--status-error-text`   | `#fca5a5` | `#b91c1c` | `#ff8b8b`  | `#e6a0a6` | `#ec9aa0` | `#f58784`    | `#a81f30`     | `#a40e26`  |
-| `--status-success-text` | `#86efac` | `#166534` | `#8bf9a5`  | `#bcd3a8` | `#b4d59c` | `#a9bf23`    | `#2f6620`     | `#116329`  |
-| `--status-paused-text`  | `#cbd5e1` | `#475569` | `#c8cde0`  | `#c3cad8` | `#bcc2cd` | `#a9b7b7`    | `#4f6369`     | `#57606a`  |
-| `--status-skipped-text` | `#9ca3af` | `#575f6c` | `#a6abc4`  | `#a9b2c4` | `#a4aab6` | `#93a1a1`    | `#57696f`     | `#59636e`  |
-| `--question-fg`         | `#fcd34d` | `#92400e` | `#ffc98f`  | `#ebcb8b` | `#e5c07b` | `#d9a92a`    | `#6e5200`     | `#7d4e00`  |
-| `--manager-accent`      | `#c084fc` | `#7e22ce` | `#ff79c6`  | `#c9a5c2` | `#d293e5` | `#ec7fa8`    | `#5c61b8`     | `#8250df`  |
-| `--terminal-bg`         | `#0b1222` | `#151a24` | `#1e1f29`  | `#272c36` | `#1e2127` | `#002430`    | `#002b36`     | `#161b22`  |
-| `--terminal-fg`         | `#e6e9f2` | `#e6e9f2` | `#f8f8f2`  | `#e5e9f0` | `#d7dae0` | `#e6e0cd`    | `#eee8d5`     | `#e6edf3`  |
+| Token                    | `dark`        | `light`               | `nocturne`    | `fjord`       | `onyx`        | `solar-dark`  | `solar-light`         | `daylight`            |
+| ------------------------ | ------------- | --------------------- | ------------- | ------------- | ------------- | ------------- | --------------------- | --------------------- |
+| `--surface-page`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#00212b`     | `#fdf6e3`             | `#ffffff`             |
+| `--surface-section`      | `#111a2e`     | `#ffffff`             | `#282a36`     | `#2e3440`     | `#282c34`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             |
+| `--surface-card`         | `#0a101f`     | `#f3f3f3`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#f6efdb`             | `#ffffff`             |
+| `--surface-elevated`     | `#131b2e`     | `#f8fafc`             | `#2c2e3b`     | `#323845`     | `#2c313a`     | `#032f3b`     | `#fbf4e1`             | `#ffffff`             |
+| `--surface-popup`        | `#16213a`     | `#ffffff`             | `#2f3141`     | `#353c4a`     | `#2f343e`     | `#05333f`     | `#fffbf0`             | `#ffffff`             |
+| `--surface-hover`        | `#1a2542`     | `#f1f3f5`             | `#363949`     | `#3b4252`     | `#333842`     | `#073642`     | `#eee8d5`             | `#eef1f4`             |
+| `--surface-input`        | `#0e1628`     | `#ffffff`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#fffbf0`             | `#ffffff`             |
+| `--text-primary`         | `#f7f5fd`     | `#111827`             | `#f8f8f2`     | `#eceff4`     | `#d7dae0`     | `#eee8d5`     | `#073642`             | `#1f2328`             |
+| `--text-secondary`       | `#abaab1`     | `#4b5563`             | `#c8cad8`     | `#d8dee9`     | `#b4bac6`     | `#a9b7b7`     | `#3f5a62`             | `#424a53`             |
+| `--text-muted`           | `#8190b5`     | `#626b79`             | `#9aa3cf`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`             | `#59636e`             |
+| `--text-heading`         | `#f7f5fd`     | `#000000`             | `#ffffff`     | `#eceff4`     | `#e6e8ec`     | `#fdf6e3`     | `#002b36`             | `#1f2328`             |
+| `--text-inverse`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             |
+| `--border-default`       | `#243049`     | `#e2e8f0`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`             | `#d1d9e0`             |
+| `--border-interactive`   | `#5f73a0`     | `#7f8a9c`             | `#7c87bb`     | `#8792ab`     | `#7a839b`     | `#5f7f87`     | `#74868a`             | `#818b98`             |
+| `--border-popup`         | `#5a6e9a`     | `#7f8a9c`             | `#7f8ac0`     | `#8590a8`     | `#7a8396`     | `#6b8a91`     | `#74868a`             | `#818b98`             |
+| `--brand-primary`        | `#8ff5ff`     | `#1a66d9`             | `#bd93f9`     | `#88c0d0`     | `#61afef`     | `#6cb4ea`     | `#1b6aa6`             | `#0969da`             |
+| `--brand-hover`          | `#00deec`     | `#0044ff`             | `#ff79c6`     | `#8fbcbb`     | `#82c0f3`     | `#2aa198`     | `#155a8d`             | `#0550ae`             |
+| `--status-active`        | `#38bdf8`     | `#0284c7`             | `#8be9fd`     | `#5ea9e0`     | `#4cc2c6`     | `#268bd2`     | `#2a86c8`             | `#0550ae`             |
+| `--status-queued`        | `#a78bfa`     | `#7c3aed`             | `#ff79c6`     | `#c895bf`     | `#c678dd`     | `#8a8fdb`     | `#7a52b3`             | `#8250df`             |
+| `--status-waiting`       | `#fbbf24`     | `#b98000`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#b58900`     | `#977a00`             | `#9a6700`             |
+| `--status-warning`       | `#fb923c`     | `#ea580c`             | `#ffb86c`     | `#e09868`     | `#d19a66`     | `#e7782f`     | `#b25a00`             | `#bc4c00`             |
+| `--status-error`         | `#ff716c`     | `#dc2626`             | `#ff5555`     | `#de6873`     | `#e06c75`     | `#e8504c`     | `#c8283a`             | `#d0213a`             |
+| `--status-success`       | `#4ade80`     | `#15803d`             | `#50fa7b`     | `#a3be8c`     | `#98c379`     | `#5fa83c`     | `#3d7f2a`             | `#1a7f37`             |
+| `--status-paused`        | `#94a3b8`     | `#64748b`             | `#a2aacb`     | `#8a8f99`     | `#8b93a3`     | `#839496`     | `#6b7f86`             | `#6e7781`             |
+| `--status-skipped`       | `#6b7280`     | `#7b8494`             | `#7c82a0`     | `#8792a8`     | `#7d8491`     | `#6c8188`     | `#6f8186`             | `#818b98`             |
+| `--status-active-text`   | `#7dd3fc`     | `#075985`             | `#8be9fd`     | `#9ccbef`     | `#7fd3d6`     | `#6db5ec`     | `#175d91`             | `#033d8b`             |
+| `--status-queued-text`   | `#c4b5fd`     | `#6d28d9`             | `#ff9fd5`     | `#dcb5d5`     | `#d7a0e8`     | `#a9adea`     | `#643f9c`             | `#6639ba`             |
+| `--status-waiting-text`  | `#fcd34d`     | `#855800`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#735d00`             | `#7d4e00`             |
+| `--status-warning-text`  | `#fdba74`     | `#a63c0c`             | `#ffc98f`     | `#e0a593`     | `#deb38b`     | `#f08d62`     | `#8f4700`             | `#953800`             |
+| `--status-error-text`    | `#fca5a5`     | `#b91c1c`             | `#ff8b8b`     | `#e6a0a6`     | `#ec9aa0`     | `#f58784`     | `#a81f30`             | `#a40e26`             |
+| `--status-success-text`  | `#86efac`     | `#166534`             | `#8bf9a5`     | `#bcd3a8`     | `#b4d59c`     | `#8ccf6a`     | `#2f6620`             | `#116329`             |
+| `--status-paused-text`   | `#cbd5e1`     | `#475569`             | `#c8cde0`     | `#c6c9cf`     | `#bcc2cd`     | `#a9b7b7`     | `#4f6369`             | `#57606a`             |
+| `--status-skipped-text`  | `#9ca3af`     | `#575f6c`             | `#a6abc4`     | `#a9b2c4`     | `#a4aab6`     | `#93a1a1`     | `#57696f`             | `#59636e`             |
+| `--question-fg`          | `#fcd34d`     | `#92400e`             | `#ffc98f`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#6e5200`             | `#7d4e00`             |
+| `--manager-accent`       | `#c084fc`     | `#7e22ce`             | `#d6acff`     | `#c9a5c2`     | `#d293e5`     | `#ec7fa8`     | `#5c61b8`             | `#8250df`             |
+| `--surface-chrome`       | = section     | = section             | = section     | = section     | = section     | = section     | = section             | `#f6f8fa`             |
+| `--action-primary`       | = brand       | = brand               | = brand       | = brand       | = brand       | = brand       | = brand               | `#1f883d`             |
+| `--action-primary-hover` | = brand hover | = brand hover         | = brand hover | = brand hover | = brand hover | = brand hover | = brand hover         | `#1a7f37`             |
+| `--modal-backdrop`       | black 60 %    | `rgb(15 23 42 / 0.3)` | black 60 %    | black 60 %    | black 60 %    | black 60 %    | `rgb(0 43 54 / 0.28)` | `rgb(31 35 40 / 0.3)` |
+| `--terminal-bg`          | `#0b1222`     | `#151a24`             | `#1e1f29`     | `#272c36`     | `#1e2127`     | `#002430`     | `#002b36`             | `#161b22`             |
+| `--terminal-fg`          | `#e6e9f2`     | `#e6e9f2`             | `#f8f8f2`     | `#e5e9f0`     | `#d7dae0`     | `#e6e0cd`     | `#eee8d5`             | `#e6edf3`             |

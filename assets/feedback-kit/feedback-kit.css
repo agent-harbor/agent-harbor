@@ -7,9 +7,11 @@
  * index.html and write plain semantic HTML: the page then looks like the
  * WebUI around it.
  *
- * - Tokens: the WebUI's (webui/app/src/app.css), both themes. The theme is
- *   the one the parent sends in `ah.feedback.init` (feedback-client.js sets
- *   <html data-theme="dark|light">); before that, the system's.
+ * - Tokens: the WebUI's (webui/app/src/app.css), both base themes. The theme
+ *   is the one the parent sends in `ah.feedback.init` (feedback-client.js sets
+ *   <html data-theme="dark|light">); before that, the system's. A WebUI that
+ *   sends `tokens` (the `--ah-*` values resolved in its theme: Fjord,
+ *   Daylight, ...) has them set on <html>, over these defaults.
  * - Classless defaults for text, headings, tables, inputs, selects, radios,
  *   checkboxes, sliders and buttons.
  * - Layout classes: ah-stack, ah-row, ah-grid, ah-card, ah-compare,

@@ -16,8 +16,8 @@ import { describe, expect, it } from 'vitest';
 import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import { RECORDED_FIXTURES, recordedAgent, recordedModel } from '..';
-import { recordedTaskDetailsFixture } from '../../../pages/recorded-task-details';
-import { defaultTaskDetailsFixture } from '../../../pages/task-details-mock-services';
+import { recordedTaskDetailsFixture } from '../../../../stand-ins/recorded-task-details';
+import { defaultTaskDetailsFixture } from '../../../../stand-ins/task-details';
 
 const REPO_ROOT = resolve(__dirname, '../../../../../../..');
 

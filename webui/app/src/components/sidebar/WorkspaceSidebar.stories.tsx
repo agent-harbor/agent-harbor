@@ -30,7 +30,7 @@ import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/P
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 
 import { StorybookProviders } from '../../stories/MockProviders';
-import { createStandInWorkspaceSidebarServices } from './stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 import { createWorkspaceSidebarVM, type SidebarSelection } from './workspace-sidebar-vm';
 import type { WorkspaceTreeApi } from './workspace-sidebar-services';

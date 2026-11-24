@@ -22,7 +22,8 @@ import {
   PageTopBar,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { createStandInSearch } from '../fixtures/search';
+import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
+import { createStandInSearch } from '../../stand-ins/search';
 import {
   PageStatusBar,
   STATUS_BAR_CHIP_CLASS,
@@ -39,26 +40,16 @@ import type { ActiveAgent } from '../../components/task-details/agent-roles';
 import { TaskDetailsSidebarToggleButton } from '../../components/task-details/TaskDetailsShell';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { getAppMenuSections } from '../../lib/nav-registry';
-import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
 import { AppFrame } from '../../components/layout/AppFrame';
-import { FakeInboxProvider, storyInboxItems } from '../fixtures/inbox';
+import { FakeInboxProvider, storyInboxItems } from '../../stand-ins/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import {
   PageTitleCrumbs,
   PageWorkspaceSwitcher,
 } from '../../components/layout/PageWorkspaceSwitcher';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
-
-const CAPABILITIES: PlatformCapabilities = {
-  mode: 'local',
-  auth: false,
-  billing: false,
-  teams: false,
-  managedExecutors: false,
-  pdfExport: false,
-};
+import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 
 const MIN = 60_000;
 const NOW = Date.parse('2026-11-18T12:00:00Z');
@@ -165,7 +156,7 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
   return (
     <>
       <TaskDetailsSidebarToggleButton {...props.sidebars.toggle('left')} />
-      <HamburgerMenu sections={getAppMenuSections(CAPABILITIES)} isActive={() => false} />
+      <HamburgerMenu sections={getAppMenuSections(LOCAL_CAPABILITIES)} isActive={() => false} />
     </>
   );
 }
