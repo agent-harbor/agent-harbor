@@ -141,7 +141,16 @@ export const ModelSwitchFails: Story = {
           initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
         },
       },
-    ),
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
 };
 
 /**
