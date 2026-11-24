@@ -9949,6 +9949,17 @@
               "type": "string"
             }
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The Manager's consent for this session: which waiting items it may\nanswer and when it evaluates them. The same block as\n[`CreateTaskRequest::manager`], stored with the session and enforced\nthe same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive\nsession that carries it lets the Manager answer its questions and\npermission requests mid-session. Omitted, the Manager drafts only."
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",

@@ -2051,6 +2051,7 @@ impl RecordingAggregator {
             | TaskManagerMessage::PromptSubscriberReady(_)
             | TaskManagerMessage::TerminalStatusPublished(_)
             | TaskManagerMessage::DeliverQuestionAnswer(_)
+            | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
             | TaskManagerMessage::PrepareUpgrade(_) => {
                 warn!(
                     session_id = %session_id,
@@ -2517,6 +2518,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::DeliverManagerQuestionAnswer(_) => "DeliverManagerQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",

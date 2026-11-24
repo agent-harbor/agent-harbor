@@ -912,6 +912,18 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer(&mut self, answer: &str) -> bool {
+        self.deliver_answer_as(answer, SessionDeliverer::Human)
+    }
+
+    /// Deliver `deliverer`'s answer to the currently-parked question: a
+    /// human's, or the Manager's that the server sends for a held question it
+    /// decided (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question). The same recognize → drive → confirm cycle either way; the
+    /// confirmed resume names `deliverer`.
+    ///
+    /// Returns `true` when a question was parked and the keystrokes were
+    /// injected; `false` when nothing was parked.
+    pub fn deliver_answer_as(&mut self, answer: &str, deliverer: SessionDeliverer) -> bool {
         let state = std::mem::replace(&mut self.state, PipeState::Idle);
         let PipeState::Parked { recognized, .. } = state else {
             self.state = state;
@@ -922,13 +934,13 @@ impl RecorderQuestionPipe {
                 self.state = PipeState::Confirming {
                     recognized,
                     spec: Box::new(spec),
-                    deliverer: SessionDeliverer::Human,
+                    deliverer,
                     deadline: Instant::now() + CONFIRM_TIMEOUT,
                 };
                 true
             }
             Err(e) => {
-                warn!(error = %e, "failed to inject human answer keystrokes");
+                warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
                 // Re-park so the answer can be retried.
                 self.state = PipeState::Parked {
                     request: format!("{}:native-question:{}", self.session_id, self.request_seq),
@@ -1886,6 +1898,35 @@ mod tests {
                 assert_eq!(r.deliverer, SessionDeliverer::Human);
             }
             other => panic!("expected a single SessionResumed(Human), got {other:?}"),
+        }
+    }
+
+    /// The Manager's answer to a question the interactive pipe parked (the
+    /// server's answer to a held question): the same drive and confirm as a
+    /// human's, and the resume names the Manager.
+    #[test]
+    fn a_parked_question_takes_the_managers_answer_and_resumes_as_the_manager() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false, // interactive: parks, then the server answers
+            "sess-manager".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        pipe.on_settled_at(10);
+        assert!(pipe.is_parked());
+
+        assert!(pipe.deliver_answer_as("JWT (Recommended)", SessionDeliverer::Manager));
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
+
+        pipe.observe(CODEX_ANSWERED);
+        match pipe.on_settled_at(20).as_slice() {
+            [SessionEvent::SessionResumed(r)] => {
+                assert_eq!(r.deliverer, SessionDeliverer::Manager);
+            }
+            other => panic!("expected a single SessionResumed(Manager), got {other:?}"),
         }
     }
 
