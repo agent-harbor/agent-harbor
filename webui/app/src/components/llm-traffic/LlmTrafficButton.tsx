@@ -84,7 +84,7 @@ export function LlmTrafficButton(props: LlmTrafficButtonProps): JSX.Element {
           id={tooltipId()}
           role="tooltip"
           hidden={!tooltipOpen()}
-          class="absolute right-0 top-full z-20 mt-1 w-72 whitespace-normal rounded border border-bdr bg-surface-card p-2 text-left text-xs text-primary shadow"
+          class="popup-surface absolute right-0 top-full z-20 mt-1 w-72 px-2 py-1.5 text-left text-xs font-normal leading-[1.4] text-primary"
         >
           {state().tooltip}
         </span>
