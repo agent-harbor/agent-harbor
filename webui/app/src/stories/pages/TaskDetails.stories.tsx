@@ -635,12 +635,19 @@ export const RowMenuOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
   // The feed's row menu opens from a row's context menu (the menu key or a
   // right click); raised from the keyboard it opens at the row's top right.
-  // The first row that has actions takes it.
+  // The last row on screen that has actions takes it (the feed sits at its
+  // bottom: the first rows are scrolled out, and a menu at their top right
+  // would open above the viewport).
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const doc = canvasElement.ownerDocument;
+    const view = doc.defaultView!;
     await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
     await waitFor(() => {
-      for (const row of canvasElement.querySelectorAll('[data-feed-row]')) {
+      const onScreen = [...canvasElement.querySelectorAll('[data-feed-row]')].filter(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.top + 24 < view.innerHeight - 160;
+      });
+      for (const row of onScreen.reverse()) {
         if (doc.querySelector('[data-af-menu]')) break;
         row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
       }
