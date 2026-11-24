@@ -127,7 +127,7 @@ export function Modal(props: ModalProps): JSX.Element {
 
   return (
     <div
-      class="fixed inset-0 bg-black/50 [:root.light_&]:bg-[rgb(15_23_42/0.3)] z-[60] flex items-center justify-center p-4"
+      class="modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
       data-testid={props.backdropTestId}
       onClick={event => {
         // A click inside a modal is not a click on what lies beneath it (the

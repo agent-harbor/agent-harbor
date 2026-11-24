@@ -6,7 +6,10 @@
  * POP-11, POP-12): 4 px from its trigger, aligned to the trigger's start edge
  * (or its end edge), below it — or above it when the trigger sits in the
  * bottom half of the viewport (the status bar, the instruction card's bottom
- * row) — and clamped 8 px inside the viewport. The popup is `position: fixed`
+ * row) — and clamped 8 px inside the viewport; a trigger inside a
+ * `[data-popup-boundary]` container (the instruction card, which spans the
+ * centre column) also keeps the popup inside that container's width when it
+ * fits there, so it never overhangs a sidebar. The popup is `position: fixed`
  * and rendered outside any container that would offset or clip it (a portal).
  */
 
@@ -51,10 +54,13 @@ export function anchoredPopupPosition(
   const viewportHeight = typeof window === 'undefined' ? 0 : window.innerHeight;
   const clampedWidth = Math.min(width, Math.max(0, viewportWidth - 2 * POPUP_EDGE_PX));
   const preferred = options.align === 'end' ? rect.right - clampedWidth : rect.left;
-  const left = Math.max(
-    POPUP_EDGE_PX,
-    Math.min(preferred, viewportWidth - clampedWidth - POPUP_EDGE_PX),
-  );
+  const boundary = anchor.closest?.('[data-popup-boundary]')?.getBoundingClientRect();
+  const fitsBoundary = boundary !== undefined && boundary.width >= clampedWidth;
+  const minLeft = fitsBoundary ? Math.max(POPUP_EDGE_PX, boundary.left) : POPUP_EDGE_PX;
+  const maxLeft = fitsBoundary
+    ? Math.min(viewportWidth - POPUP_EDGE_PX, boundary.right) - clampedWidth
+    : viewportWidth - clampedWidth - POPUP_EDGE_PX;
+  const left = Math.max(minLeft, Math.min(preferred, maxLeft));
   // POP-8: at most 70 vh, and never squeezed below a few rows.
   const room = (space: number) =>
     Math.max(MIN_HEIGHT_PX, Math.min(Math.round(viewportHeight * 0.7), space));

@@ -190,10 +190,12 @@ export function AccountMenu(props: AccountMenuProps) {
   const isLocal = () => props.data.mode === 'local';
 
   return (
-    <div class="relative z-50">
-      {/* Trigger button */}
+    <div class="relative z-50 h-fit">
+      {/* Trigger button. The wrapper is as tall as the trigger (h-fit: a
+          stretching flex parent would push the menu down), so the menu opens
+          4 px under it, end-aligned (POP-11). */}
       <button
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 aria-expanded:bg-brand/15 aria-expanded:text-heading"
         onClick={() => setIsOpen(v => !v)}
         aria-expanded={isOpen()}
         aria-haspopup="menu"
@@ -231,7 +233,7 @@ export function AccountMenu(props: AccountMenuProps) {
           </Show>
 
           {/* Team sections */}
-          <div class="max-h-80 overflow-y-auto">
+          <div class="popup-scroll max-h-80">
             <For each={props.data.teams}>
               {(team, index) => (
                 <div classList={{ 'border-t border-bdr-subtle': index() > 0 }}>

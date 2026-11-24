@@ -214,7 +214,7 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                   </div>
                   <button
                     type="button"
-                    class="rounded bg-brand px-2 py-1 text-xs font-medium text-white disabled:opacity-50"
+                    class="btn btn-danger btn-sm"
                     data-testid={`grant-revoke-${grant.grant_id}`}
                     disabled={revoking() === grant.grant_id || grant.status === 'revoked'}
                     onClick={() => void revoke(grant.grant_id)}

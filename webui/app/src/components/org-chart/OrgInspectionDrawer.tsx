@@ -62,7 +62,7 @@ const RoleDetails = (props: { role: OrgRoleNode; chart: WorkspaceOrgChartRespons
             <ul class="flex flex-wrap gap-1">
               <For each={props.role.grants}>
                 {grant => (
-                  <li class="rounded bg-green-900/30 px-1.5 py-0.5 font-mono text-xs text-green-300">
+                  <li class="rounded bg-status-success-bg px-1.5 py-0.5 font-mono text-xs text-status-success-text">
                     {grant}
                   </li>
                 )}
@@ -112,7 +112,7 @@ const PersonDetails = (props: { person: OrgPersonNode; chart: WorkspaceOrgChartR
           <ul class="flex flex-wrap gap-1">
             <For each={grants()}>
               {grant => (
-                <li class="rounded bg-green-900/30 px-1.5 py-0.5 font-mono text-xs text-green-300">
+                <li class="rounded bg-status-success-bg px-1.5 py-0.5 font-mono text-xs text-status-success-text">
                   {grant}
                 </li>
               )}

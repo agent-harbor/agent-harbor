@@ -167,7 +167,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Profile Name</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input w-full px-3 text-sm"
                 placeholder="e.g., Work Account"
                 value={newName()}
                 onInput={e => setNewName(e.currentTarget.value)}
@@ -180,7 +180,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             </label>
             <input
               type="url"
-              class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="input w-full px-3 text-sm"
               placeholder="https://..."
               value={newLoginUrl()}
               onInput={e => setNewLoginUrl(e.currentTarget.value)}

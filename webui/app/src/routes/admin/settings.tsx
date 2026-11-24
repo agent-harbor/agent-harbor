@@ -87,7 +87,7 @@ export default function AdminSettingsPage() {
                   onInput={e => setDefaultMaxRequests(e.currentTarget.value)}
                   placeholder="Leave empty for unlimited"
                   min="0"
-                  class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="input mt-1 block w-full px-3"
                 />
               </div>
 
@@ -98,7 +98,7 @@ export default function AdminSettingsPage() {
                   value={defaultMaxStorage()}
                   onInput={e => setDefaultMaxStorage(e.currentTarget.value)}
                   placeholder="e.g., 10GB or leave empty"
-                  class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="input mt-1 block w-full px-3"
                 />
               </div>
             </div>

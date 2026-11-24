@@ -39,9 +39,7 @@ export interface ApiKeyOnboardingFormProps {
   onCancel: () => void;
 }
 
-const INPUT_CLASS =
-  'w-full rounded-md border border-white/15 bg-white/5 px-3 py-1.5 text-sm text-heading ' +
-  'focus:border-blue-500/60 focus:outline-none';
+const INPUT_CLASS = 'input w-full px-3 text-sm';
 
 export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
   let formRef: HTMLFormElement | undefined;

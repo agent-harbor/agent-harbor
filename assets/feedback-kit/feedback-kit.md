@@ -37,7 +37,7 @@ They live in `assets/feedback-kit/templates/` of the Agent Harbor checkout.
   </head>
   <body>
     <form class="ah-stack">
-      <h2>How many replicas?</h2>
+      <h2 data-ah-title>How many replicas?</h2>
       <label
         >Replicas <input name="replicas" type="number" min="1" value="3" data-ah-required
       /></label>
@@ -52,6 +52,12 @@ They live in `assets/feedback-kit/templates/` of the Agent Harbor checkout.
 ```
 
 Submitting sends `{"replicas": 3, "autoscale": false}`. No script needed.
+
+The WebUI shows your question as the form's title, so a heading that only
+restates it carries `data-ah-title`: it shows when the page is opened on its
+own and hides inside the WebUI. Keep the submit row (`ah-actions`) last: it
+sticks to the frame's bottom edge when the page is taller than the space the
+WebUI gives it.
 
 Rules of the sandbox: no CDN, no external fetch, no form navigation. Anything
 you load (images, video, a library) goes inside the content directory and is

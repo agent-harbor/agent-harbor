@@ -20,6 +20,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { templateCatalog } from '~/test/fixtures/org-chart';
 import { standInIndexSummary } from '~/stories/fixtures/workspace-index';
@@ -105,11 +106,6 @@ export default {
 
   parameters: {
     layout: 'padded',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -191,6 +187,13 @@ export const WithTemplatePicker: Story = {
         notice: `Workspace "${request.name}" was created.`,
       }),
     },
+  }, // Open: the switcher, then Create Workspace, as the operator does.
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('workspace-switcher-trigger'));
+    await userEvent.click(await canvas.findByRole('button', { name: /Create Workspace/ }));
+    const body = within(canvasElement.ownerDocument.body);
+    await expect(await body.findByRole('dialog', { name: 'New Workspace' })).toBeVisible();
   },
 };
 

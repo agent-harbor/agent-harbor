@@ -361,12 +361,27 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
               <div class="text-[13px] font-semibold text-heading">Remote workspace</div>
               <div class="popup-item-meta">{remoteInstructions().host}</div>
             </div>
+            {/* The popups' and modals' close: a 28 px × icon button (POP-21). */}
             <button
               type="button"
-              class="btn btn-ghost btn-sm"
+              class={barIconButtonClass()}
+              aria-label="Close"
               onClick={() => setRemoteInstructionsOpen(false)}
             >
-              Close
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
             </button>
           </div>
 

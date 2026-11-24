@@ -177,7 +177,7 @@ export function ModelSwitchDialog(props: {
             <Show when={vm.error()}>
               {message => (
                 <p
-                  class="mt-3 rounded-md border border-status-error/40 bg-status-error/10 px-2 py-1.5 text-xs text-status-error"
+                  class="mt-3 rounded-md border border-status-error/40 bg-status-error/10 px-2 py-1.5 text-xs text-status-error-text"
                   role="alert"
                   data-testid="model-switch-error"
                 >
@@ -188,7 +188,7 @@ export function ModelSwitchDialog(props: {
             <div class="mt-3 flex justify-end gap-2">
               <button
                 type="button"
-                class="btn btn-ghost"
+                class="btn btn-secondary"
                 disabled={vm.step() === 'switching'}
                 data-testid="model-switch-cancel"
                 onClick={() => (vm.step() === 'confirm' ? vm.backToChoice() : vm.close())}
@@ -199,6 +199,7 @@ export function ModelSwitchDialog(props: {
                 type="button"
                 class="btn btn-primary"
                 disabled={!vm.canApply()}
+                aria-busy={vm.step() === 'switching' ? 'true' : undefined}
                 data-testid="model-switch-apply"
                 onClick={() => void vm.apply()}
               >

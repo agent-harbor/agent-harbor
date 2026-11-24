@@ -197,7 +197,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
       {/* Support Form */}
       <Show when={!success()}>
-        <form onSubmit={handleSubmit} class="space-y-6">
+        <form onSubmit={handleSubmit} class="max-w-2xl space-y-6">
           <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
             {/* Subject */}
             <div>
@@ -212,7 +212,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Brief summary of your issue"
                 maxLength={200}
                 required
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3"
               />
             </div>
 
@@ -302,7 +302,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 rows={6}
                 required
                 maxLength={10000}
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3 py-2"
               />
               <p class="mt-1 text-xs text-muted">
                 Include error messages, steps to reproduce, and any other relevant information.
@@ -320,7 +320,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
                 placeholder="your@email.com"
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3"
               />
               <p class="mt-1 text-xs text-muted">Leave empty to use your account email address.</p>
             </div>

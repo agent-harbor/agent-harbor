@@ -74,6 +74,7 @@ export const WrongPassword: Story = {
     message: {
       tone: 'error',
       text: 'The password was not recognized. If the hub has no password yet, run `ah server set-password` on the hub.',
+      field: true,
     },
   },
 };

@@ -126,7 +126,6 @@ export default {
   title: 'Prototypes/Manager Followup/Option 3 — Sidebar Manager Card',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:
