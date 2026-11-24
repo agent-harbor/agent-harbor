@@ -61,7 +61,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
           <>
             <header class="flex items-baseline justify-between gap-4">
               <div>
-                <h1 class="text-2xl font-bold text-heading">{task().name}</h1>
+                <h1 class="text-xl font-semibold text-heading">{task().name}</h1>
                 <p class="text-sm text-secondary">
                   {describeScheduleSpec(task().schedule)} · {task().status}
                 </p>

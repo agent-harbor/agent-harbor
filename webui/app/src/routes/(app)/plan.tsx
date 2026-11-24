@@ -163,7 +163,7 @@ export default function PlanPage(): JSX.Element {
     <div class="h-full overflow-y-auto bg-surface-page">
       <div class="mx-auto max-w-3xl px-6 py-8" data-testid="plan-page">
         <header class="mb-6">
-          <h1 class="text-2xl font-semibold text-heading">Plan</h1>
+          <h1 class="text-xl font-semibold text-heading">Plan</h1>
           <p class="mt-1 text-sm text-secondary">
             Draft a milestone file from a high-level goal. The outer agent runs the iterative
             planning workflow until the structural and technical reviewers converge on a clean

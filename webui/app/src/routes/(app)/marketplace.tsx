@@ -89,7 +89,7 @@ export default function MarketplaceRoute() {
             aria-labelledby="marketplace-tab-department-connectors"
             class="mx-auto max-w-5xl px-4 py-6"
           >
-            <h1 class="mb-3 text-2xl font-bold text-heading">Department Connectors</h1>
+            <h1 class="mb-3 text-xl font-semibold text-heading">Department Connectors</h1>
             <DepartmentConnectors />
           </div>
         </Match>

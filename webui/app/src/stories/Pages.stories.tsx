@@ -526,7 +526,7 @@ export const AdminDashboardPage: Story = {
     <AdminPageLayout activeNav="Dashboard">
       <div class="space-y-6">
         <div>
-          <h1 class="text-xl font-medium text-heading">Dashboard</h1>
+          <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
         <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-8 text-center">
@@ -546,7 +546,7 @@ export const AdminTenantsPage: Story = {
     <AdminPageLayout activeNav="Tenants">
       <div class="space-y-6">
         <div>
-          <h1 class="text-xl font-medium text-heading">Tenants</h1>
+          <h1 class="text-xl font-semibold text-heading">Tenants</h1>
           <p class="mt-1 text-sm text-secondary">
             Manage tenant organizations and their configurations.
           </p>
@@ -561,15 +561,7 @@ export const AdminTenantsPage: Story = {
 export const AdminAuditLogsPage: Story = {
   render: () => (
     <AdminPageLayout activeNav="Audit Logs">
-      <div class="space-y-6">
-        <div>
-          <h1 class="text-xl font-medium text-heading">Audit Logs</h1>
-          <p class="mt-1 text-sm text-secondary">
-            Review security events, access decisions, and administrative actions.
-          </p>
-        </div>
-        <AuditLogViewer initialData={mockAuditLogData} />
-      </div>
+      <AuditLogViewer initialData={mockAuditLogData} />
     </AdminPageLayout>
   ),
 };
