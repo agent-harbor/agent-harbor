@@ -224,12 +224,17 @@ palette classes.
 One token per distance, so edges that are close line up exactly (the border
 rule, point 5). Tailwind spacing tokens (`@theme` in `webui/app/src/app.css`):
 
-| Token         | Value | Utility examples                  | Used by                                                                                   |
-| ------------- | ----- | --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids         |
-| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold      |
-| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content     |
-| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns |
+| Token         | Value | Utility examples                  | Used by                                                                                                                        |
+| ------------- | ----- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids; the workspace index's toolbar and card grid |
+| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold                                           |
+| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content                                          |
+| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns                                      |
+
+Bordered controls side by side (a button beside the search box in the top
+bar) are 8 px apart or merged into one group. A popup edge settles onto a
+nearby parallel edge or 8 px from it (the shared popup helper,
+[modals-and-popups.md POP-54](WebUI/modals-and-popups.md)).
 
 A tab bar starts its first tab's underline at the same gutter as the
 content under it. A nested block (a diff inside a changed-files panel, a

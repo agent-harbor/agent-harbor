@@ -126,6 +126,22 @@ modals are where they configure something larger. Top workflows:
 - **POP-13** The trigger shows its pressed state while its popup is open and
   has `aria-haspopup` + `aria-expanded`; one popup family is open at a time
   (opening another closes the first; a nested submenu is the exception).
+- **POP-54 Edges settle against the page.** The border rule's point 5
+  ([Design-System.md, "Borders"](../Design-System.md#borders)) holds for a
+  popup over the page: no popup edge runs 1–7 px beside a parallel bordered
+  edge it does not cover whole — a card's side, a column's rule, a row's
+  frame, the top bar's bottom rule, the status bar's top rule. The shared
+  popup helper (`anchoredPopupPosition`, `webui/shared/src/lib/popup-position.ts`)
+  places every anchored popup and then settles each movable edge: onto that
+  line (the two edges coincide), or, when it cannot get there (the 8 px
+  viewport margin, the trigger itself, a side that would shrink by more than
+  16 px), 8 px from it. The movable edges are both sides, the edge facing the
+  trigger (so a top-bar popup's top edge lies on the bar's bottom rule, and
+  a status-bar popup's bottom edge on the bar's top rule), and — once the
+  popup is rendered and `followAnchor` has measured its height — the free
+  edge, which grows by a few px (`min-height`) onto a row under it. The
+  share menu and the session navigator are placed by it like every other
+  anchored popup (no `absolute` call-site offsets).
 - **POP-14** Hover-opened popups (the strip, tooltips) open after ≥ 300 ms
   (tooltips 400–500 ms), stay open while the pointer moves into them, and
   close ≤ 150 ms after it leaves both.
