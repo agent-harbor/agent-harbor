@@ -885,6 +885,35 @@ OPTIONS
   no interface: pass it with `--tls-san`.
 - `--print-fingerprint`: Print only the fingerprint.
 
+### ah server hub-select (hidden)
+
+The `ExecStart` of the OSS Hub appliance's `ah-hub-selection.service`: it
+reads `/etc/ah/hub-launcher.env`, chooses the TLS mode and the database and
+records the choice, as
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#runtime-selection-of-tls-mode-and-database-appliance-image)
+specifies. It is hidden from `--help`; an operator meets it through the unit's
+messages. A refusal exits non-zero with the message on stderr.
+
+- `--launcher-env`, `--tls-env`, `--state-dir`, `--runtime-dir`, `--mountinfo`,
+  `--owner`, `--postgres-url`: the paths and values the unit passes; each has
+  the appliance's path as its default so the command can be run against a
+  temporary directory.
+- `--reset`: change the recorded choice on purpose (the explicit operator
+  action of the spec's section 5). It removes
+  `<state-dir>/config/hub-selection.toml` and nothing else: the launcher file,
+  the volume's data and certificates and the tmpfs outputs of this boot stay.
+  The next boot, or `systemctl restart ah-hub-selection.service` and then the
+  hub, selects again under the selection rules, so data of another database than
+  the one requested refuses the new choice, and no database is migrated. It
+  **refuses while the hub runs**: the hub's PID file (`--pid-file`, default
+  `<state-dir>/server.pid`) names a live process, or exists and cannot be
+  read, which is treated as running. An absent file or one naming a dead
+  process counts as stopped. A record that cannot be parsed is removed too (it
+  is the remedy its refusal names). With no record the command prints that
+  there is nothing to remove and exits `0`. It requires the state directory to
+  be the mounted data volume, like the selection. It does not combine with
+  `--owner` or `--postgres-url`, and it never reads the launcher file.
+
 ### ah server autostart / ah server remote-tasks
 
 ```text

@@ -553,9 +553,16 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   would orphan the database or invalidate the clients that pinned the old root; (c) ignoring with a
   visible reason is safe because the recorded state is complete and valid by construction. Changing
   the choice on purpose is an explicit operator action that the logged message names: with the hub
-  stopped, remove the record (the exact command is the implementer's; it MUST refuse to run while the
-  hub runs), after which the next boot selects again under §2, including the rule that data of
+  stopped, run `ah server hub-select --reset`, which removes the record and nothing else and MUST
+  refuse to run while the hub runs (its PID file names a live process, or exists and cannot be
+  read). After it the next boot (or a restart of `ah-hub-selection.service`, then of the hub)
+  selects again under §2, including the rule that data of
   another database refuses the choice. The database is never migrated by this path.
+  _Amended 2026-11-24 (M6, `--reset`; approval pending):_ the command is `ah server hub-select
+--reset` (specs/CLI/server.md § `ah server hub-select`). Chosen where this section was silent: with
+  no record it succeeds and says there is nothing to remove; an unparsable record is removed (it is
+  the remedy of its refusal); a PID file that cannot be read counts as a running hub; the state
+  directory must be the mounted volume; the tmpfs outputs of the current boot are left in place.
 - **What is not frozen.** The contents of the custom certificate and key files (read at each nginx
   start), `AH_TLS_SANS` (the internal-CA certificate is re-issued when the machine's addresses
   change, as § Mode 2 says), and the ACME certificate (renewed by its timer).

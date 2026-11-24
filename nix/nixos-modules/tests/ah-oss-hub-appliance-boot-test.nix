@@ -152,6 +152,16 @@
 #   PostgreSQL: refused likewise, the SQLite file untouched and no
 #   `postgresql/` created.
 #
+# Changing the choice on purpose (spec § 5, `ah server hub-select --reset`; at
+# the end of the `aws` machine's run, after its reboot): the command refuses
+# while the hub runs and leaves the record alone; with the hub stopped it
+# removes the record and nothing else (the SQLite file, the internal CA and
+# the launcher file stay) and a second run is a no-op; the next selection
+# resolves the edited input again, so PostgreSQL next to the SQLite data is
+# refused (no record, no `postgresql/`, the hub does not start); once the
+# database is corrected the new record holds the new input, `ah server status`
+# shows no drift, the CA's root is unchanged and the hub is healthy.
+#
 # The PostgreSQL profile's memory settings are sized for the specified 8 GiB
 # hosts; the test machines have 3 GiB, so the test lowers `sharedBuffers`,
 # `effectiveCacheSize` and `maxConnections` as ah-fleet-hub-volume-test.nix does
@@ -1315,6 +1325,51 @@ pkgs.testers.runNixOSTest {
       failed = aws.execute("systemctl --failed --no-legend --plain")[1].strip()
       if failed:
           problems.append(f"[aws] failed units after the reboot:\n{failed}")
+      # Changing the choice on purpose (spec section 5, `ah server hub-select
+      # --reset`; the hub's own PID file decides whether it may run). Every step
+      # is the operator's: the real command, as root on the console.
+      reset_record = snapshot_record(aws)
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status == 0 or "the hub is running" not in output:
+          problems.append(f"[aws] --reset did not refuse while the hub runs (exit {status}): {output.strip()[-400:]}")
+      if snapshot_record(aws) != reset_record:
+          problems.append("[aws] a refused --reset changed the record")
+      # The operator edits the input (a domain and a database that the volume's
+      # SQLite data refuses), stops the hub and resets.
+      # A domain alone would make the automatic precedence ask for ACME, so the
+      # mode is forced to the internal CA and the domain is an ignored parameter.
+      aws.succeed("sed -i '/^AH_TLS_MODE=/d; s/^AH_PUBLIC_DOMAIN=.*/AH_PUBLIC_DOMAIN=reset.example.test/; s/^AH_DATABASE_BACKEND=.*/AH_DATABASE_BACKEND=postgresql/' /etc/ah/hub-launcher.env && echo AH_TLS_MODE=internal-ca >> /etc/ah/hub-launcher.env")
+      expect(aws, "the hub stops", "systemctl stop ah-fleet-hub.service")
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status != 0 or "removed" not in output or "database sqlite" not in output:
+          problems.append(f"[aws] --reset of a stopped hub failed (exit {status}): {output.strip()[-400:]}")
+      expect(aws, "the record is gone and only the record", f"test ! -e {RECORD} && test -s {VOL}/db/daemon.sqlite && test -f {VOL}/identity/tls-internal/root-ca.crt && test ! -e {VOL}/postgresql")
+      status, output = aws.execute("ah server hub-select --reset 2>&1")
+      if status != 0 or "nothing to remove" not in output:
+          problems.append(f"[aws] a second --reset is not a no-op (exit {status}): {output.strip()[-400:]}")
+      # The next selection resolves the input again: PostgreSQL next to the
+      # SQLite data is refused (the database is never migrated), no record, the
+      # hub does not start.
+      aws.execute("systemctl restart ah-hub-selection.service")
+      expect(aws, "the selection of PostgreSQL next to SQLite data failed", "systemctl is-failed ah-hub-selection.service")
+      message = aws.execute("journalctl -b --no-pager -o cat -u ah-hub-selection.service")[1]
+      if "ah-hub-selection refused: AH_DATABASE_BACKEND:" not in message:
+          problems.append(f"[aws] the journal does not show the refusal naming AH_DATABASE_BACKEND: {message.strip()[-600:]}")
+      expect(aws, "a refused selection after a reset writes no record and creates no PostgreSQL directory", f"test ! -e {RECORD} && test ! -e {VOL}/postgresql")
+      expect(aws, "the hub did not start", "! systemctl is-active ah-fleet-hub.service")
+      # The operator corrects the database; the selection records the new input.
+      aws.succeed("sed -i 's/^AH_DATABASE_BACKEND=.*/AH_DATABASE_BACKEND=sqlite/' /etc/ah/hub-launcher.env")
+      expect(aws, "the selection succeeds after the correction", "systemctl restart ah-hub-selection.service")
+      expect(aws, "the new record holds the new input", f"grep -q 'reset.example.test' {RECORD}")
+      expect(aws, "the hub starts", "systemctl start ah-fleet-hub.service")
+      expect(aws, "the hub runs again", poll_cmd("ah server status | grep -qx running", tries=30), timeout=180)
+      check_status(aws, [r"tls: internal-ca", r"database: sqlite", r"selection drift: none"], forbidden=[r"selection drift: changed.*"], exit_code=0)
+      if aws.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1] != root:
+          problems.append("[aws] the internal CA's root changed across a reset")
+      expect(aws, "the hub is healthy after the reset", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=180)
+      failed = aws.execute("systemctl --failed --no-legend --plain")[1].strip()
+      if failed:
+          problems.append(f"[aws] failed units after the reset:\n{failed}")
       finish(aws)
       aws.shutdown()
 

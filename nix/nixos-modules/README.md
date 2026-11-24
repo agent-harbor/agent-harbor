@@ -191,6 +191,14 @@ units and the payload consumer do not start, nothing listens on 80, 443 or
 PostgreSQL profile configuration is gone: PostgreSQL is the runtime choice
 `AH_DATABASE_BACKEND=postgresql` of the one image.
 
+The recorded choice survives reboots and edits of the launcher file. To change
+it on purpose, stop the hub (`systemctl stop ah-fleet-hub`) and run
+`ah server hub-select --reset` as root: it removes the record (it refuses while
+the hub runs) and nothing else, and the next boot, or
+`systemctl restart ah-hub-selection.service`, selects again from the launcher
+file. Data of another database than the one requested still refuses the choice;
+no database is migrated.
+
 ## Quick Start
 
 ### 1. Add to your NixOS configuration
