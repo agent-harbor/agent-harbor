@@ -167,6 +167,10 @@
      #56688f was 2.9:1 on the popup fill, so a select in a dialog fell short.
      Now 3.4:1 on --surface-popup, 3.8:1 on --surface-input. */
   --border-interactive: #5f73a0;
+  /* The track under a large progress ring or bar (the context window ring,
+     the instruction card's pies, the milestone bar): quieter than the arc
+     it carries. In dark the control boundary already is. */
+  --ring-track: var(--border-interactive);
 
   /* Extended text */
   --text-ghost: rgba(255, 255, 255, 0.3);
@@ -325,6 +329,9 @@
   /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
      #8b95a5 was 2.9:1 on --surface-input) */
   --border-interactive: #7f8a9c;
+  /* A light track, so a 30 % arc dominates its ring (the mid-grey control
+     boundary was as heavy as the arc). */
+  --ring-track: #d5d9e0;
 
   /* Extended text */
   --text-ghost: rgba(0, 0, 0, 0.3);
