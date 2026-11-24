@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/admin/settings.tsx",
     "routes/auth/callback.tsx",
     "routes/auth/passkey.tsx",
     "routes/auth/password.tsx",
