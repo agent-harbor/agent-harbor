@@ -452,11 +452,11 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(context.textContent).toBe('');
     // Squeezed, the changes recorded go first (below 960 px of card), then
     // the halts (740 px), the spending rate (600 px) and the whole group
-    // (540 px): container queries, each where the group's next item no longer
-    // fits beside the view switch and the composer's buttons (measured with
-    // the default story's figures).
+    // (440 px, CARD-10: shown at 1280 with both sidebars, the model name
+    // truncating): container queries, each where the group's next item no
+    // longer fits beside the view switch and the composer's buttons.
     expect(center.className).toContain('hidden');
-    expect(center.className).toContain('@min-[540px]:flex');
+    expect(center.className).toContain('@min-[440px]:flex');
     expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
       expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
     );
