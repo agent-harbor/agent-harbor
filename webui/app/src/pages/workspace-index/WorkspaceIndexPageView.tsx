@@ -416,8 +416,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   // laid out (the next frame), and again while the grid reflows (see
   // `measure`), so the scroll lands on the whole card, not mid-list.
   createEffect(() => {
+    if (!grid || vm.loading() || vm.keys().length === 0) return;
     const key = vm.selected();
-    if (!key || !grid || vm.loading() || vm.keys().length === 0) return;
+    // Only a selection the list loaded with (a link's) is centred; a click
+    // or a key press later keeps the card where it is if it is in view.
+    if (!key) {
+      revealed = true;
+      return;
+    }
     reveal = revealed ? 'nearest' : 'center';
     revealed = true;
     const frame = requestAnimationFrame(revealSelected);
@@ -527,7 +533,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         </fieldset>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-3">
+      {/* The scroll padding keeps the list's 12 px inset on a card brought into view. */}
+      <div class="min-h-0 flex-1 scroll-py-3 overflow-y-auto p-3">
         <Switch>
           <Match when={vm.unavailable()}>
             {kind => (
