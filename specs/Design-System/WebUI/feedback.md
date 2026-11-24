@@ -85,9 +85,16 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   (TDP-AREQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
-  Current: `HomePageView` has no strip, and
-  `pages-home--conversation-started-by-an-event` ("a feedback request
-  waiting") shows none — a defect this brief fails.
+  Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
+  strip and form (one component, `OpenQuestions`) over the conversation's
+  questions (`GET /api/v1/manager/conversations/{id}/feedback`, ☐ planned on
+  the server, [API.md](../../REST-Service/API.md); the stories' stand-in serves
+  it). A server without the route gets one line where the strip would be:
+  how many questions wait (`waiting.feedbackRequests`), that they cannot be
+  listed here, and to answer from the inbox. Stories:
+  `pages-home--conversation-started-by-an-event`,
+  `…--conversation-question-open`, `…--conversation-answer-not-accepted`
+  (FB-6 with `accepted: false`), `…--conversation-questions-unavailable`.
 
 ### 2.2 The open form (`FeedbackResponse`, `feedback-request-form-<id>`)
 
