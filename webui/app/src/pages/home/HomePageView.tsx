@@ -208,7 +208,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 fallback={
                   <button
                     type="button"
-                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary h-7 px-2 text-xs"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -218,7 +218,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  class="btn btn-secondary h-7 px-2 text-xs"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
@@ -268,7 +268,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           >
             <Show when={vm.deploymentNote}>
               <div
-                class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
+                class="border-b border-status-active/30 bg-status-active-bg px-4 py-1 text-[11px] text-status-active-text"
                 role="note"
                 data-testid="home-deployment-note"
               >
@@ -277,7 +277,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.mocked().length > 0}>
               <div
-                class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
+                class="border-b border-status-waiting/30 bg-status-waiting-bg px-4 py-1 text-[11px] text-status-waiting-text"
                 data-testid="home-mock-badge"
               >
                 Fixture data (the server has no route yet): {vm.mocked().join(', ')}
@@ -285,7 +285,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.error()}>
               <div
-                class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
+                class="border-b border-status-error/30 bg-status-error-bg px-4 py-1 text-[11px] text-status-error-text"
                 role="alert"
               >
                 {vm.error()}
@@ -339,7 +339,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               data-testid="home-instructions-host"
             >
               <Show when={vm.notice()}>
-                <p class="px-3 pt-2 text-xs text-amber-300" role="status">
+                <p class="px-3 pt-2 text-xs text-status-waiting-text" role="status">
                   {vm.notice()}
                 </p>
               </Show>

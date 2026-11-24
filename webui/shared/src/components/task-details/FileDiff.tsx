@@ -8,6 +8,7 @@ import { getStatusBadge, type ModifiedFile } from './file-types.js';
 import { LineCounts } from './ModifiedFiles.js';
 import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 import { DiffViewer } from './DiffViewer.js';
+import { formatBytes } from '../../lib/pipe-bytes.js';
 import { Show, onCleanup, onMount } from 'solid-js';
 
 export type FilePreviewState = {
@@ -40,13 +41,6 @@ type FileDiffProps = {
     | undefined;
   preview?: FilePreviewState;
 };
-
-/** 416 B, 12.4 KB, 3.1 MB. */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 export const FileDiff = (props: FileDiffProps) => {
   let root: HTMLDivElement | undefined;

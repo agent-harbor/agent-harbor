@@ -254,7 +254,8 @@ const MIN_CENTER = 360;
 /**
  * The widths the two sidebars get in a shell `width` px wide: what the viewer
  * dragged them to, narrowed (the right one first, then the left, never below
- * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px. A
+ * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px beside
+ * them and their resize handles (LSB-40, WUI-SH-5: at 900 the centre is 360). A
  * sidebar the viewer turned on therefore always shows, whatever the window's
  * breakpoint (the operator, 2026-11-18: "The button for toggling the right
  * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
@@ -269,7 +270,9 @@ export function fitSidebarWidths(input: {
 }): { left: number; right: number } {
   let left = input.leftVisible ? input.left : 0;
   let right = input.rightVisible ? input.right : 0;
-  let excess = left + right + MIN_CENTER - input.width;
+  // Each visible sidebar's resize handle takes its width too.
+  const handles = HANDLE_PX * (Number(input.leftVisible) + Number(input.rightVisible));
+  let excess = left + right + handles + MIN_CENTER - input.width;
   if (excess > 0 && input.rightVisible) {
     const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
     right -= give;
@@ -423,8 +426,12 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       leftVisible: props.layout.isTaskListVisible,
       rightVisible: props.layout.isFilesVisible,
     });
+  // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
+  const centreFloor = () =>
+    MIN_CENTER +
+    HANDLE_PX * (Number(props.layout.isTaskListVisible) + Number(props.layout.isFilesVisible));
   const clamp = (w: number, other: number) =>
-    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
+    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - centreFloor()));
   // The other sidebar's width as drawn (fitted to the shell), not as dragged:
   // below the widths that fit both, the drawn one is narrower, and measuring
   // against the dragged one would stop (and widen) a sidebar too early.
@@ -446,7 +453,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
-    if (raw > width() - otherWidth(side) - MIN_CENTER + FULL_WIDTH_OVERSHOOT) {
+    if (raw > width() - otherWidth(side) - centreFloor() + FULL_WIDTH_OVERSHOOT) {
       raw = undefined;
       setDragging(false);
       props.onExpandedChange?.(side);
@@ -496,10 +503,10 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-section`}
-          // Collapsed to 0 px while the right sidebar is maximized: its border
-          // would stay as a stray 1 px line at the window's edge.
-          classList={{ 'border-r-0': props.expanded === 'right' }}
+          // No border of its own: the resize handle after it draws the one
+          // 1 px line between it and the centre (a border beside the handle's
+          // line read as a double rule), and maximized it has no neighbour.
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -510,7 +517,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="left"
             value={left()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('left') - MIN_CENTER}
+            max={width() - otherWidth('left') - centreFloor()}
             onDrag={dx => drag('left', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('left')}
@@ -533,7 +540,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="right"
             value={right()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('right') - MIN_CENTER}
+            max={width() - otherWidth('right') - centreFloor()}
             onDrag={dx => drag('right', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('right')}

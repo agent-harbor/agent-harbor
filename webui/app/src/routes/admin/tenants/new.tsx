@@ -179,7 +179,7 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Create New Tenant</h1>
+          <h1 class="text-xl font-semibold text-heading">Create New Tenant</h1>
           <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
@@ -249,7 +249,7 @@ export default function CreateTenantPage() {
               </A>
               <button type="submit" disabled={submitting()} class="btn btn-primary">
                 <Show when={submitting()}>
-                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                 </Show>
                 {submitting() ? 'Creating...' : 'Create Tenant'}
               </button>

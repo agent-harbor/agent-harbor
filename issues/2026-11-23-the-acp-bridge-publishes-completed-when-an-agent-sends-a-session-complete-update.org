@@ -1,0 +1,50 @@
+#+TITLE: The ACP bridge publishes =completed= when an agent sends a =session_complete= update, a self-completion path SS-16 rules out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 91c029cd6a (=sup-core=, with M3 P4 uncommitted)
+  :area: crates/ah-rest-server/src/acp_bridge.rs (=AcpBridge::session_update_to_event=)
+  :END:
+
+* Observed
+
+  =AcpBridge::session_update_to_event= maps a =session/update= notification
+  whose =sessionUpdate= is =session_complete= to
+  =SessionEvent::status(SessionStatus::Completed, ..)=, which the bridge
+  writes to the session store (acp_bridge.rs, the ="session_complete"= arm;
+  pinned by the unit test =test_session_update_to_event_session_complete=).
+  The mapping takes no account of whether the session is supervised: it is
+  a static function with no =AcpSupervision= in scope.
+
+  =session_complete= is not a session update kind of the Agent Client
+  Protocol (https://agentclientprotocol.com/protocol/prompt-turn, "session
+  updates"), so it is a value an agent chooses to send. Any ACP agent can
+  therefore make a supervised session read =completed= while its obligation
+  stays open.
+
+  The obligation itself is not closed by it: only
+  =SessionObligationStore::commit_terminal= closes one, and since M3 P4 no
+  ACP entry accepts a completion proof. The defect is the published status.
+
+  Found while implementing M3 P4 (Agent Session Supervision SS-15, SS-16).
+  Searched: =grep -rn session_complete issues/ milestones/ specs/= (open and
+  resolved issues alike) finds no record or plan for this update; its other
+  hits are unrelated names (=allow_session_complete=, the =session_completed=
+  lifecycle and SSE events, =test_sse_cleanup_on_session_complete=).
+
+* Expected
+
+  specs/Agent-Session-Supervision.md SS-16 (operator decision 2026-11-23):
+  an ACP session ends only by an authorized terminal action; there is no ACP
+  self-completion path. SS-15 and §2.1: a supervised session is not published
+  =completed= while its obligation is open. Not specified: what an
+  unsupervised session should publish for this update. Proposed: for a
+  supervised session, ignore the update (or record it as a log event); keep
+  the legacy mapping only for an unsupervised session, if at all.
+
+* Notes
+
+  Not fixed in M3 P4 because the brief scoped the bridge change to the
+  classification of an execution's end (=classify_acp_execution_end=).

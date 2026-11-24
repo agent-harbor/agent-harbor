@@ -221,13 +221,13 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-400 underline hover:text-red-300"
+            class="ml-2 text-status-error-text underline hover:opacity-80"
           >
             Dismiss
           </button>
@@ -326,7 +326,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 onClick={() => void copyKeyToClipboard()}
                 class={`inline-flex items-center rounded-r-md border border-l-0 px-4 py-2 text-sm font-medium ${
                   keyCopied()
-                    ? 'border-green-500/30 bg-green-900/20 text-green-400'
+                    ? 'border-status-success/30 bg-status-success-bg text-status-success-text'
                     : 'border-bdr bg-surface-hover text-primary hover:bg-surface-hover'
                 }`}
               >
@@ -359,10 +359,10 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
             </div>
           </div>
 
-          <div class="mt-4 rounded-md bg-yellow-900/20 p-3">
+          <div class="mt-4 rounded-md bg-status-waiting-bg p-3">
             <div class="flex">
               <svg
-                class="h-5 w-5 text-yellow-400"
+                class="h-5 w-5 text-status-waiting-text"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -374,7 +374,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                   d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
                 />
               </svg>
-              <p class="ml-2 text-sm text-yellow-400">
+              <p class="ml-2 text-sm text-status-waiting-text">
                 Store this key securely. It provides access to your tenant's resources.
               </p>
             </div>
@@ -481,7 +481,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                       <Show
                         when={key.is_active}
                         fallback={
-                          <span class="inline-flex rounded-full bg-red-900/30 px-2 py-1 text-xs font-semibold text-red-400">
+                          <span class="inline-flex rounded-full bg-status-error-bg px-2 py-1 text-xs font-semibold text-status-error-text">
                             Revoked
                           </span>
                         }
@@ -489,12 +489,12 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                         <Show
                           when={!isExpired(key.expires_at)}
                           fallback={
-                            <span class="inline-flex rounded-full bg-yellow-900/30 px-2 py-1 text-xs font-semibold text-yellow-400">
+                            <span class="inline-flex rounded-full bg-status-waiting-bg px-2 py-1 text-xs font-semibold text-status-waiting-text">
                               Expired
                             </span>
                           }
                         >
-                          <span class="inline-flex rounded-full bg-green-900/30 px-2 py-1 text-xs font-semibold text-green-400">
+                          <span class="inline-flex rounded-full bg-status-success-bg px-2 py-1 text-xs font-semibold text-status-success-text">
                             Active
                           </span>
                         </Show>
@@ -510,7 +510,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-red-400 hover:text-red-300"
+                          class="text-status-error-text hover:opacity-80"
                         >
                           Revoke
                         </button>

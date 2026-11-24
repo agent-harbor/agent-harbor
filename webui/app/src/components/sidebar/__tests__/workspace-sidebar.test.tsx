@@ -144,7 +144,9 @@ describe('the left sidebar', () => {
       const el = row(id)!;
       expect(el, id).toBeTruthy();
       expect(el.className, id).toMatch(/\bpx-3\b/);
-      expect(el.className, id).toMatch(/\bpy-2\b/);
+      // One 32 px row height for every kind (LSB-38).
+      expect(el.className, id).toMatch(/\bmin-h-8\b/);
+      expect(el.className, id).toMatch(/\bpy-1\.5\b/);
       expect(el.className, id).toMatch(/\brounded-lg\b/);
       expect(el.querySelector('[data-row-title]')!.className, id).toMatch(/\btext-xs\b/);
     }
@@ -287,7 +289,7 @@ describe('the left sidebar', () => {
         conversation.querySelector('[data-row-title]')!.textContent!.trim(),
       );
       expect(conversation.querySelector('[data-testid="progress-dot"]'), id).toBeTruthy();
-      expect(conversation.querySelector('.text-amber-300'), id).toBeNull();
+      expect(conversation.querySelector('.text-status-waiting-text'), id).toBeNull();
     }
     // What waits on the operator is the pie's tone, said in its tooltip.
     const waiting = row('conv-areq-ledger', 'conversation')!;
@@ -518,14 +520,14 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in 2, 3 and 4 masonry columns by container queries', async () => {
+  it('lays the cards out in as many 20 rem masonry columns as fit, 8 px apart', async () => {
     const { sidebar, loaded } = setup();
     await loaded();
     const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
     for (const cls of [
-      '@min-[600px]:columns-2',
-      '@min-[900px]:columns-3',
-      '@min-[1200px]:columns-4',
+      '@min-[600px]:columns-[20rem]',
+      '@min-[600px]:gap-2',
+      '@min-[600px]:*:mb-2',
       '@min-[600px]:*:break-inside-avoid',
     ])
       expect(grid.classList).toContain(cls);

@@ -318,9 +318,10 @@ async fn test_session_supervision_instruction_generation_idempotent() -> Result<
                 let second = crash_instruction(&crash_session, successor.recovery_attempt, None);
                 // A crash after consumption and before the send leaves an
                 // outcome nothing can tell: it is reconciled as ambiguous,
-                // and an ambiguous instruction holds back every later one
-                // (§5: no recovery input while a request outcome is
-                // ambiguous), so the successor's generation carries none.
+                // and the successor's generation is blocked until someone
+                // resolves the ambiguity (SS-12, operator decision
+                // 2026-11-23): it records no attempt, launches nothing and
+                // sends nothing.
                 let first_ambiguous = point == CrashPoint::BeforeRequestSend;
                 let earlier = store.list_recovery_attempts(&crash_session).await?;
                 let first_attempt = attempt_of(&earlier, &first_key).clone();
@@ -349,23 +350,75 @@ async fn test_session_supervision_instruction_generation_idempotent() -> Result<
                     store.record_instruction_delivery(&crash_session, &successor, &first_key, &evidence).await?;
                     checks += 1;
                     if first_ambiguous {
-                        let held = store
-                            .record_recovery_attempt(&crash_session, &successor, RecoveryCause::AgentCrash, &second_key, Some(&second))
-                            .await;
+                        let reconciled = store.list_recovery_attempts(&crash_session).await?;
                         anyhow::ensure!(
-                            matches!(held, Err(ah_local_db::Error::Conflict(_))),
-                            "{context}: an ambiguous earlier instruction holds the next instruction: {held:?}"
+                            ah_local_db::ambiguous_instruction_generation(&reconciled)
+                                == Some(first.recovery_attempt),
+                            "{context}: the ledger names the ambiguous generation"
                         );
-                        checks += 1;
+                        // With or without an instruction, the next
+                        // generation's attempt is refused.
+                        for instruction in [Some(&second), None] {
+                            let held = store
+                                .record_recovery_attempt(&crash_session, &successor, RecoveryCause::AgentCrash, &second_key, instruction)
+                                .await;
+                            anyhow::ensure!(
+                                matches!(&held, Err(ah_local_db::Error::Conflict(message)) if message.contains("ambiguous_instruction_delivery")),
+                                "{context}: an ambiguous earlier instruction blocks the next generation (instruction={}): {held:?}",
+                                instruction.is_some()
+                            );
+                        }
+                        // The supervisor records the block (SS-3), shown to
+                        // the user and not retried automatically.
+                        let blocked = store
+                            .update_recovery_status(
+                                &crash_session,
+                                &successor,
+                                successor.obligation_revision,
+                                &RecoveryStatusUpdate {
+                                    cause: Some(RecoveryCause::AgentCrash),
+                                    attempt: successor.recovery_attempt,
+                                    blocked: Some(BlockedRecovery {
+                                        kind: BlockedRecoveryKind::AmbiguousInstructionDelivery,
+                                        public_reason: format!(
+                                            "it is not known whether the agent received the recovery \
+                                             instruction of generation {}",
+                                            first.recovery_attempt
+                                        ),
+                                        retryable: false,
+                                        automatic_attempts_exhausted: false,
+                                    }),
+                                    ..RecoveryStatusUpdate::default()
+                                },
+                            )
+                            .await?;
+                        anyhow::ensure!(
+                            blocked.observed_execution() == ObservedExecution::Blocked
+                                && blocked.blocked_recovery.as_ref().map(|b| b.kind)
+                                    == Some(BlockedRecoveryKind::AmbiguousInstructionDelivery)
+                                && blocked.desired_progress() == DesiredProgress::Progressing
+                                && !blocked.is_automatic_recovery_candidate(),
+                            "{context}: recovery_blocked / ambiguous_instruction_delivery, open, not \
+                             an automatic candidate: {blocked:?}"
+                        );
+                        let stored = store.get(&crash_session).await?.context("row")?;
+                        anyhow::ensure!(
+                            stored.blocked_recovery == blocked.blocked_recovery
+                                && serde_json::to_value(BlockedRecoveryKind::AmbiguousInstructionDelivery)?
+                                    == serde_json::json!("ambiguous_instruction_delivery"),
+                            "{context}: the block is durable under its reason: {stored:?}"
+                        );
+                        checks += 3;
                     }
                 }
+                if !first_ambiguous {
                 store
                     .record_recovery_attempt(
                         &crash_session,
                         &successor,
                         RecoveryCause::AgentCrash,
                         &second_key,
-                        (!first_ambiguous).then_some(&second),
+                        Some(&second),
                     )
                     .await?;
                 // A predecessor's replacement that may run holds the next launch.
@@ -386,23 +439,14 @@ async fn test_session_supervision_instruction_generation_idempotent() -> Result<
                     store.begin_recovery_launch(&crash_session, &successor, &second_key).await?,
                     RecoveryLaunch::Granted(_)
                 ));
-                if first_ambiguous {
+                for _ in 0..2 {
                     let consumption =
-                        store.consume_recovery_instruction(&crash_session, &successor, &second_key).await;
-                    anyhow::ensure!(
-                        matches!(consumption, Err(ah_local_db::Error::Conflict(_))),
-                        "{context}: a generation without an instruction sends nothing: {consumption:?}"
-                    );
-                } else {
-                    for _ in 0..2 {
-                        let consumption =
-                            store.consume_recovery_instruction(&crash_session, &successor, &second_key).await?;
-                        channel.send_if_granted(&consumption);
-                    }
+                        store.consume_recovery_instruction(&crash_session, &successor, &second_key).await?;
+                    channel.send_if_granted(&consumption);
+                }
                 }
                 let attempts = store.list_recovery_attempts(&crash_session).await?;
-                let without_instruction = if first_ambiguous { vec![successor.recovery_attempt] } else { Vec::new() };
-                assert_one_instruction_per_generation(&attempts, &channel, &without_instruction, &context)?;
+                assert_one_instruction_per_generation(&attempts, &channel, &[], &context)?;
                 let first_attempt = attempt_of(&attempts, &first_key);
                 let expected_first = match point {
                     CrashPoint::BeforeSpawn => InstructionDeliveryState::Persisted,
@@ -451,17 +495,19 @@ async fn test_session_supervision_instruction_generation_idempotent() -> Result<
                         .await
                         .is_err());
                 }
-                let second_attempt = attempt_of(&attempts, &second_key);
+                let second_attempt =
+                    attempts.iter().find(|attempt| attempt.effect_idempotency_key == second_key);
                 let (expected_second, expected_second_sends) = if first_ambiguous {
                     (None, 0)
                 } else {
                     (Some(InstructionDeliveryState::Consumed), 1)
                 };
                 anyhow::ensure!(
-                    second_attempt.instruction_delivery == expected_second
+                    second_attempt.and_then(|attempt| attempt.instruction_delivery) == expected_second
+                        && second_attempt.is_some() != first_ambiguous
                         && channel.sends_of(&second.identity().instruction_id()) == expected_second_sends,
                     "{context}: the successor's generation sends its own instruction once, and \
-                     none after an ambiguous one: {second_attempt:?}"
+                     records nothing after an ambiguous one: {second_attempt:?}"
                 );
                 let first_sends = channel.sends_of(&crash_instruction(&crash_session, first.recovery_attempt, None).identity().instruction_id());
                 let expected_first_sends = usize::from(matches!(
@@ -612,8 +658,8 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
                     let store = store.clone();
                     async move { store.commit_terminal(&state, 0).await }
                 };
-                // A native final result: the ACP entry does not accept it,
-                // although the acceptance says it does.
+                // A native final result: the recorded (Cloud Codex) entry
+                // does not accept it, although the acceptance says it does.
                 let native = CompletionProof::NativeFinalResult {
                     proof_id: unique("native-proof"),
                     native_identity: format!("native:{session}"),
@@ -625,9 +671,9 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
                 }))?;
                 anyhow::ensure!(matches!(refuse(state).await, Err(ah_local_db::Error::Conflict(_))), "{backend}: unaccepted kind");
                 // A proof naming another session's identity.
-                let foreign = CompletionProof::ProtocolTerminal {
+                let foreign = CompletionProof::ProviderTerminalJob {
                     proof_id: unique("foreign-proof"),
-                    session_identity: "native:another-session".to_string(),
+                    job_identity: provider_job("another-session"),
                     execution_epoch: 0,
                 };
                 let mut state = nonterminal_state(&session, 0, DesiredProgress::Progressing, ObservedExecution::Absent);
@@ -643,9 +689,44 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
                 state.transition_desired_progress(DesiredProgress::Terminal, Some(TerminalTransitionEvidence::Completion { acceptance }))?;
                 anyhow::ensure!(matches!(refuse(state).await, Err(ah_local_db::Error::Conflict(_))), "{backend}: other revision");
                 anyhow::ensure!(store.get(&session).await?.context("row")?.desired_progress() == DesiredProgress::Progressing);
-                // The accepted protocol proof of the recorded identity commits.
+                // The accepted provider job proof of the recorded identity
+                // commits.
                 anyhow::ensure!(store.commit_terminal(&terminal_state(&session, 0, ObservedExecution::Absent), 0).await?);
                 checks += 5;
+
+                // SS-16 (operator decision 2026-11-23): an ACP session has no
+                // self-completion path. An obligation that recorded the Claude
+                // ACP revision refuses a protocol terminal proof naming its own
+                // ACP session, although the acceptance claims the revision
+                // accepts it; an authorized cancellation still closes it.
+                let acp_session = unique(&format!("rejudge-acp-{backend}"));
+                let acp_revision = ah_recovery_capability::registry()
+                    .classification(AgentSoftware::Claude, ah_recovery_capability::Backend::AcpAdapter)
+                    .context("the registry classifies the Claude ACP adapter")?
+                    .revision_id();
+                let mut acp_admission = admission(&acp_session, nonterminal_state(&acp_session, 0, DesiredProgress::Progressing, ObservedExecution::Absent));
+                acp_admission.agent_software = AgentSoftware::Claude;
+                acp_admission.integration_kind = "acp".to_string();
+                acp_admission.capability_revision = acp_revision.clone();
+                acp_admission.native_identities.acp_session_id = Some(format!("acp:{acp_session}"));
+                store.admit_start(&acp_admission).await?;
+                let mut acceptance = completion_acceptance_with_proof(&acp_session, 0, CompletionProof::ProtocolTerminal {
+                    proof_id: unique("acp-proof"),
+                    session_identity: format!("acp:{acp_session}"),
+                    execution_epoch: 0,
+                });
+                acceptance.capability_revision = acp_revision.clone();
+                acceptance.accepted_capability_revision = acp_revision;
+                let mut state = nonterminal_state(&acp_session, 0, DesiredProgress::Progressing, ObservedExecution::Absent);
+                state.transition_desired_progress(DesiredProgress::Terminal, Some(TerminalTransitionEvidence::Completion { acceptance }))?;
+                let refused = refuse(state).await;
+                anyhow::ensure!(
+                    matches!(&refused, Err(ah_local_db::Error::Conflict(_))),
+                    "{backend}: an ACP protocol terminal proof is refused at the store: {refused:?}"
+                );
+                anyhow::ensure!(store.get(&acp_session).await?.context("row")?.desired_progress() == DesiredProgress::Progressing);
+                anyhow::ensure!(store.commit_terminal(&authorized_terminal_state(&acp_session, 0, ObservedExecution::Absent, TerminalActionKind::Cancel), 0).await?);
+                checks += 2;
             }
 
             // 5. Transitions: a terminal commit cancels an in-place operation
@@ -710,9 +791,9 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
             store.admit_continuation(&fork_admission(&fork_root, &fork_effects, fork_operation, child, "executor-a")?).await?;
             let child_id = fork_effects.child_session_id.clone();
             let child_proof = |identity: String| {
-                let mut acceptance = completion_acceptance_with_proof(&child_id, 0, CompletionProof::ProtocolTerminal {
+                let mut acceptance = completion_acceptance_with_proof(&child_id, 0, CompletionProof::ProviderTerminalJob {
                     proof_id: unique("child-proof"),
-                    session_identity: identity,
+                    job_identity: identity,
                     execution_epoch: 0,
                 });
                 acceptance.capability_revision = child_revision.clone();
@@ -721,7 +802,7 @@ async fn test_session_supervision_terminal_race_cancels_recovery_before_launch()
                 state.transition_desired_progress(DesiredProgress::Terminal, Some(TerminalTransitionEvidence::Completion { acceptance })).expect("terminal");
                 state
             };
-            let source_proof = store.commit_terminal(&child_proof(format!("native:{fork_parent}")), 0).await;
+            let source_proof = store.commit_terminal(&child_proof(provider_job(&fork_parent)), 0).await;
             anyhow::ensure!(
                 matches!(&source_proof, Err(ah_local_db::Error::Conflict(message)) if message.contains("names no identity")),
                 "{backend}: the source's proof does not close the fork child: {source_proof:?}"

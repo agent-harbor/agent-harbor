@@ -12,7 +12,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Brand accent: the brand-primary token
  * - Dark surface backgrounds
  * - Source colors: gray (default), red (system), blue (user), green (repo), amber (env)
  */
@@ -137,7 +137,7 @@ function ConfigRow(props: {
 
   return (
     <div
-      class="flex items-center gap-3 py-2 px-3 border-b border-bdr/50 last:border-b-0 group hover:bg-white/[0.02]"
+      class="flex items-center gap-3 py-2 px-3 border-b border-bdr/50 last:border-b-0 group hover:bg-surface-hover/30"
       data-testid={`config-row-${props.entry.key}`}
     >
       {/* Key */}
@@ -218,45 +218,45 @@ function ConfigRow(props: {
       {/* Source badge */}
       <SourceBadge source={props.entry.source} />
 
-      {/* Read-only indicator */}
-      <Show when={!props.entry.editable}>
-        <span
-          class="flex w-4 flex-none justify-center text-secondary"
-          title="Admin-enforced value"
-          role="img"
-          aria-label="Admin-enforced value"
-        >
-          <svg
-            class="w-3.5 h-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-          >
-            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" stroke-width="2" />
-            <path d="M7 11V7a5 5 0 0110 0v4" stroke-width="2" />
-          </svg>
-        </span>
-      </Show>
+      {/* Read-only indicator: its 16 px slot is kept on every row, so the
+          value and badge columns line up whether a row is locked or not. */}
+      <span class="flex w-4 flex-none justify-center text-secondary">
+        <Show when={!props.entry.editable}>
+          <span title="Admin-enforced value" role="img" aria-label="Admin-enforced value">
+            <svg
+              class="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" stroke-width="2" />
+              <path d="M7 11V7a5 5 0 0110 0v4" stroke-width="2" />
+            </svg>
+          </span>
+        </Show>
+      </span>
 
       {/* Reset button */}
-      <Show when={props.entry.editable && props.entry.source !== 'default' && props.onReset}>
-        <button
-          onClick={() => props.onReset?.(props.entry.key)}
-          class="text-xs text-secondary hover:text-status-error-text transition-colors opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          title="Reset to default"
-          data-testid="reset-button"
-        >
-          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-            />
-          </svg>
-        </button>
-      </Show>
+      <span class="flex w-4 flex-none justify-center">
+        <Show when={props.entry.editable && props.entry.source !== 'default' && props.onReset}>
+          <button
+            onClick={() => props.onReset?.(props.entry.key)}
+            class="text-xs text-secondary hover:text-status-error-text transition-colors opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+            title="Reset to default"
+            data-testid="reset-button"
+          >
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+          </button>
+        </Show>
+      </span>
     </div>
   );
 }

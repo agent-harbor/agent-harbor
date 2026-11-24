@@ -2,20 +2,17 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  */
-import { useLocation, type RouteSectionProps } from '@solidjs/router';
+import { useLocation, useNavigate, type RouteSectionProps } from '@solidjs/router';
 import { Show } from 'solid-js';
 
 import { Navbar } from '../components/layout/Navbar';
-import { InboxNavigation } from '../components/common/InboxNavigation';
 import { AppFrame } from '../components/layout/AppFrame';
 import { HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
-import {
-  loadWorkspaceTemplates as loadTemplates,
-  loadWorkspaceIndexSummary,
-  submitWorkspaceTemplate as submitTemplate,
-} from '../lib/workspace-switcher-live';
+import { createLiveWorkspaceSwitcherServices } from '../lib/workspace-switcher-live';
+import { sharedHomeApi } from '../components/sidebar/live-services';
+import { treeSearchCompletions } from '../components/sidebar/tree-search';
 
 /**
  * The task details page carries its own top bar (the menu, the priority light,
@@ -33,17 +30,20 @@ const hasOwnTopBar = (pathname: string) =>
 
 export default function AppLayout(props: RouteSectionProps) {
   const location = useLocation();
+  const navigate = useNavigate();
+  const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
+  // The shell bar's search, as on the home page: conversations and sessions.
+  const search = {
+    complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
+    onSelect: (completion: { id: string }) => navigate(completion.id),
+  };
   return (
     <HostedAuthGate>
       <InboxProvider>
         <AppFrame
           navbar={
             <Show when={!hasOwnTopBar(location.pathname)}>
-              <Navbar
-                inputRequired={<InboxNavigation />}
-                templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-                loadIndexSummary={loadWorkspaceIndexSummary}
-              />
+              <Navbar workspaceSwitcher={workspaceSwitcher} search={search} />
             </Show>
           }
         >

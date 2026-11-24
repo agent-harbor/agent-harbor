@@ -9,18 +9,18 @@ import type { SessionRole } from '../../viewmodel/session-breadcrumbs-vm.js';
 
 /** Background tint and border colour for a role's avatar. */
 export const ROLE_COLOR: Record<SessionRole, string> = {
-  // The palette's 400 tones: light in dark, and in light (app.css "Light
-  // theme: the dark-first Tailwind palette") their 700 tone, so the avatar's
-  // letter in --text-inverse is AA on the disc in both themes.
-  manager: 'var(--color-purple-400)',
-  startup: 'var(--color-blue-400)',
-  implementation: 'var(--color-cyan-400)',
-  coordinator: 'var(--color-orange-400)',
-  reviewer: 'var(--color-green-400)',
-  supervisor: 'var(--color-yellow-400)',
-  synthesizer: 'var(--color-sky-400)',
-  research: 'var(--color-pink-400)',
-  planning: 'var(--color-indigo-400)',
+  // The categorical identity hues (app.css --lane-*): light in dark, deep in
+  // light, so the avatar's letter in --text-inverse is AA on the disc in both
+  // themes.
+  manager: 'var(--lane-7)',
+  startup: 'var(--lane-5)',
+  implementation: 'var(--lane-1)',
+  coordinator: 'var(--lane-8)',
+  reviewer: 'var(--lane-4)',
+  supervisor: 'var(--lane-3)',
+  synthesizer: 'var(--lane-11)',
+  research: 'var(--lane-12)',
+  planning: 'var(--lane-10)',
 };
 
 /** Short 2-3 character glyph rendered inside the avatar. */

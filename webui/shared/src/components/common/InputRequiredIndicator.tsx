@@ -30,7 +30,7 @@ export interface InputRequiredIndicatorProps {
   feedbackCount: number;
   /** The bell was clicked (the app lists the waiting items). */
   onActivate: () => void;
-  /** The status bar's size: a 24 x 20 px button instead of 32 px. */
+  /** The status bar's size: a 20 px tall button instead of the top bar's 28 px. */
   compact?: boolean;
   /** Its list is open: the button shows pressed. */
   open?: boolean;
@@ -76,54 +76,34 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   // ambers). Its numeral: dark on the amber in both themes, the inverse text
   // on the brand fill.
   const countClass = () =>
-    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting text-on-waiting' : 'bg-brand text-on-brand'}`;
+    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting-fill text-on-waiting' : 'bg-brand text-on-brand'}`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
-      <Show
-        when={props.compact}
-        fallback={
-          <button
-            onClick={props.onActivate}
-            class={`relative flex items-center justify-center w-8 h-8 rounded-md cursor-pointer ${tone()}`}
-            title={title()}
-            aria-expanded={props.open ?? false}
-            data-testid="input-required-trigger"
-          >
-            {bell()}
-            <Show when={totalCount() > 0}>
-              <span
-                class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-4 h-4 px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
-              >
-                {totalCount()}
-              </span>
-            </Show>
-          </button>
-        }
+      {/* One bell in both bars: its number inside the button, after the bell,
+          so it never runs over a neighbour or the button's edge (the
+          operator, 2026-11-19; TOP-35); one width for no, one or two
+          digits, so what follows never shifts as items arrive (STAT-8).
+          28 px tall in the top bar, 20 px in the status bar. */}
+      <button
+        type="button"
+        onClick={props.onActivate}
+        class={`flex flex-none items-center gap-1 rounded-md cursor-pointer ${props.compact ? 'h-5 min-w-12 px-1' : 'h-7 min-w-7 justify-center px-1.5'} ${tone()}`}
+        title={title()}
+        aria-label={title()}
+        aria-expanded={props.open ?? false}
+        data-testid="input-required-trigger"
       >
-        {/* The status bar's bell: its number inside the button, after the
-            bell, so it never runs over a neighbour (the operator, 2026-11-19);
-            one width for no, one or two digits, so the hints after it never
-            shift as items arrive (STAT-8). */}
-        <button
-          onClick={props.onActivate}
-          class={`flex h-5 min-w-12 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
-          title={title()}
-          aria-label={title()}
-          aria-expanded={props.open ?? false}
-          data-testid="input-required-trigger"
-        >
-          {bell()}
-          <Show when={totalCount() > 0}>
-            <span
-              class={`inline-flex h-4 min-w-4 items-center justify-center px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
-              data-testid="input-required-count"
-            >
-              {totalCount()}
-            </span>
-          </Show>
-        </button>
-      </Show>
+        {bell()}
+        <Show when={totalCount() > 0}>
+          <span
+            class={`inline-flex h-4 min-w-4 items-center justify-center px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
+            data-testid="input-required-count"
+          >
+            {totalCount()}
+          </span>
+        </Show>
+      </button>
     </div>
   );
 }

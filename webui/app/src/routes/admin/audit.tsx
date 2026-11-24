@@ -21,18 +21,8 @@ export default function AuditLogsPage() {
     <>
       <Title>Audit Logs - Agent Harbor Admin</Title>
 
-      <div class="space-y-6">
-        {/* Page Header */}
-        <div>
-          <h1 class="text-2xl font-bold text-heading">Audit Logs</h1>
-          <p class="mt-1 text-sm text-secondary">
-            Review security events, access decisions, and administrative actions across all tenants.
-          </p>
-        </div>
-
-        {/* Audit Log Viewer */}
-        <AuditLogViewer />
-      </div>
+      {/* The viewer carries the page's one heading, beside its Export action. */}
+      <AuditLogViewer />
     </>
   );
 }

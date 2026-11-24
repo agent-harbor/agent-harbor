@@ -113,7 +113,7 @@ export function PortalDocs(props: PortalDocsProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-2xl font-bold text-heading">API Documentation</h1>
+        <h1 class="text-xl font-semibold text-heading">API Documentation</h1>
         <p class="mt-1 text-sm text-secondary">
           Learn how to integrate with Agent Harbor using our APIs.
         </p>
@@ -259,7 +259,7 @@ export function PortalDocs(props: PortalDocsProps) {
             <tbody class="divide-y divide-bdr-subtle bg-surface-overlay">
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-green-900/30 px-2 py-1 text-xs font-medium text-green-400">
+                  <span class="rounded bg-status-success-bg px-2 py-1 text-xs font-medium text-status-success-text">
                     GET
                   </span>
                 </td>
@@ -268,7 +268,7 @@ export function PortalDocs(props: PortalDocsProps) {
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-cyan-900/30 px-2 py-1 text-xs font-medium text-cyan-400">
+                  <span class="rounded bg-brand-light px-2 py-1 text-xs font-medium text-brand">
                     POST
                   </span>
                 </td>
@@ -277,7 +277,7 @@ export function PortalDocs(props: PortalDocsProps) {
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-green-900/30 px-2 py-1 text-xs font-medium text-green-400">
+                  <span class="rounded bg-status-success-bg px-2 py-1 text-xs font-medium text-status-success-text">
                     GET
                   </span>
                 </td>
@@ -286,7 +286,7 @@ export function PortalDocs(props: PortalDocsProps) {
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-cyan-900/30 px-2 py-1 text-xs font-medium text-cyan-400">
+                  <span class="rounded bg-brand-light px-2 py-1 text-xs font-medium text-brand">
                     POST
                   </span>
                 </td>
@@ -295,7 +295,7 @@ export function PortalDocs(props: PortalDocsProps) {
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-red-900/30 px-2 py-1 text-xs font-medium text-red-400">
+                  <span class="rounded bg-status-error-bg px-2 py-1 text-xs font-medium text-status-error-text">
                     DELETE
                   </span>
                 </td>
@@ -315,8 +315,8 @@ export function PortalDocs(props: PortalDocsProps) {
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-yellow-900/30">
-                <span class="text-lg font-bold text-yellow-400">JS</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-waiting-bg">
+                <span class="text-lg font-bold text-status-waiting-text">JS</span>
               </div>
               <div>
                 <h3 class="text-sm font-medium text-heading">JavaScript/TypeScript</h3>
@@ -327,8 +327,8 @@ export function PortalDocs(props: PortalDocsProps) {
 
           <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-900/30">
-                <span class="text-lg font-bold text-cyan-400">Py</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand-light">
+                <span class="text-lg font-bold text-brand">Py</span>
               </div>
               <div>
                 <h3 class="text-sm font-medium text-heading">Python</h3>
@@ -339,8 +339,8 @@ export function PortalDocs(props: PortalDocsProps) {
 
           <div class="rounded-lg border border-bdr p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-900/30">
-                <span class="text-lg font-bold text-orange-400">Rs</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-status-warning-bg">
+                <span class="text-lg font-bold text-status-warning-text">Rs</span>
               </div>
               <div>
                 <h3 class="text-sm font-medium text-heading">Rust</h3>

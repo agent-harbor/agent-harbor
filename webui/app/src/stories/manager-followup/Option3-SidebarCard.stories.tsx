@@ -42,27 +42,25 @@ function SidebarManagerCard(props: SidebarManagerCardProps): JSX.Element {
 
   return (
     <div
-      class="rounded-lg border border-purple-400/25 bg-purple-400/[0.04]"
+      class="rounded-lg border border-manager/25 bg-manager/[0.04]"
       data-testid="sidebar-manager-card"
       style={{
         'background-image':
-          'linear-gradient(135deg, rgba(192,132,252,0.08), rgba(192,132,252,0) 60%)',
+          'linear-gradient(135deg, color-mix(in oklab, var(--manager-accent) 8%, transparent), transparent 60%)',
       }}
     >
-      <div class="flex items-center gap-2 border-b border-purple-400/15 px-2 py-1.5">
+      <div class="flex items-center gap-2 border-b border-manager/15 px-2 py-1.5">
         <AgentAvatar agent={managerAgent} size="sm" hideStatus />
-        <span class="text-[10px] font-bold uppercase tracking-wider text-purple-200/80">
-          Manager
-        </span>
+        <span class="text-[10px] font-bold uppercase tracking-wider text-manager">Manager</span>
         <span class="ml-auto text-[9px] text-muted/80">workspace-scoped</span>
       </div>
 
       <Show
         when={!props.compact}
         fallback={
-          <button class="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] text-secondary hover:bg-purple-400/10 transition-colors cursor-pointer">
+          <button class="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] text-secondary hover:bg-manager/10 transition-colors cursor-pointer">
             <svg
-              class="h-3.5 w-3.5 text-purple-300"
+              class="h-3.5 w-3.5 text-manager"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -113,7 +111,7 @@ function PlainBreadcrumb(): JSX.Element {
       <svg class="h-3 w-3 text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
       </svg>
-      <span class="text-cyan-300/70 font-medium">Claude Opus 4.6</span>
+      <span class="text-brand/70 font-medium">Claude Opus 4.6</span>
     </nav>
   );
 }

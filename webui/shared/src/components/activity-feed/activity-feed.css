@@ -858,13 +858,23 @@
   background: var(--af-dot-ok);
 }
 
+/*
+ * A failure is a cross, not only a red dot (colour is never the only cue,
+ * WUI-HF-6): the same glyph on a call's line and on a group's, beside the
+ * `exit N` / `N failed` word in --status-error-text.
+ */
 .af-dot[data-state='failed'] {
+  width: 10px;
+  height: 10px;
+  border-radius: 0;
   background: var(--status-error);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M2 2l6 6M8 2 2 8'/%3E%3C/svg%3E")
+    center / contain no-repeat;
 }
 
 .af-dot[data-state='running'] {
-  background: var(--brand-primary);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand-primary) 22%, transparent);
+  background: var(--status-active);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--status-active) 22%, transparent);
   animation: af-pulse 1.4s ease-in-out infinite;
 }
 
@@ -952,7 +962,7 @@
   color: var(--af-diff-del-fg);
 }
 .af-fail {
-  color: var(--status-error);
+  color: var(--status-error-text);
   font-weight: 600;
 }
 
@@ -1455,8 +1465,9 @@ button.af-divider-label:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Header and body cells share one padding: nothing sits flush on the table's edge. */
 .af-prose--exec .ah-markdown :is(th, td) {
-  padding: 4px 12px 4px 0;
+  padding: 4px 10px;
   border-bottom: 1px solid var(--af-edge);
   text-align: left;
   vertical-align: top;
@@ -1496,9 +1507,16 @@ button.af-divider-label:hover {
   }
 }
 
-.af-prose--exec .ah-markdown td:last-child {
+/* The result column: right-aligned under a right-aligned header. */
+.af-prose--exec .ah-markdown :is(th, td):last-child {
   text-align: right;
   white-space: nowrap;
+}
+
+/* A failed step's result (the summary writes it bold): the error tone (FST-B-18). */
+.af-prose--exec .ah-markdown td:last-child strong {
+  font-weight: 600;
+  color: var(--status-error-text);
 }
 
 /* A nested open row inside an open group: a tint, not a second frame. */
@@ -1666,7 +1684,7 @@ button.af-divider-label:hover {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--status-running, var(--brand-primary));
+  background: var(--status-active);
   animation: af-pulse 1.6s ease-in-out infinite;
 }
 
@@ -1715,7 +1733,7 @@ button.af-divider-label:hover {
   background: var(--surface-popup);
   color: var(--text-primary);
   font-size: 12px;
-  box-shadow: var(--shadow-popup, 0 4px 12px rgb(0 0 0 / 0.25));
+  box-shadow: var(--shadow-popup);
 }
 
 /* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */

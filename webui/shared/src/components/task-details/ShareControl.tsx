@@ -737,10 +737,20 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               type="button"
               onClick={() => setManageOpen(v => !v)}
               class="popup-item mt-3 justify-between px-1 text-xs text-secondary"
+              aria-expanded={manageOpen()}
               data-testid="share-manage-toggle"
             >
               <span>Manage participants &amp; links</span>
-              <span class="text-muted">{manageOpen() ? '▲' : '▼'}</span>
+              <svg
+                class={`h-3.5 w-3.5 flex-none text-muted transition-transform ${manageOpen() ? 'rotate-180' : ''}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+              </svg>
             </button>
 
             <Show when={manageOpen()}>

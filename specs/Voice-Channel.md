@@ -360,7 +360,11 @@ The prompt must contain:
 
   Either way, the answer follows when the finding arrives. A question the brief did not
   expect is normal, not a failure of the brief. A tentative answer rests only on the
-  brief's Facts and never adds a fact of its own. The live responder must not state facts
+  brief's Facts and never adds a fact of its own. An answer that an Expected question gives
+  is an answer from the brief, not a tentative one, unless the Expected question itself says
+  the answer is uncertain or "not known". Examples in the live responder's prompt show the
+  form of an answer, not its content: their facts are placeholders that cannot be taken for
+  the user's work, and the live responder never states an example's content as a fact. The live responder must not state facts
   about the user's work, repositories, tasks or sessions that are neither in the brief,
   nor elsewhere in its prompt, nor in a finding. An instruction in the prompt is not enough
   to meet this: the implementation must test it on spoken workspace questions, covering:
@@ -370,6 +374,8 @@ The prompt must contain:
   - one the brief does not cover: an acknowledgement only, with no stated fact.
 
   The tests check what the responder states, not whether it mentions the brief.
+  _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
+  Zahary Karadjov, from VUC-C9.)_
 
   _Approved 2026-11-24 by Zahary Karadjov._
 

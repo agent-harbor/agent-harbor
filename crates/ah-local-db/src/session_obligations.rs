@@ -974,6 +974,27 @@ pub struct RecoveryAttempt {
     pub replacement_fenced_at: Option<String>,
 }
 
+/// The earliest recovery generation among `attempts` whose consumed
+/// instruction was reconciled as ambiguous, if any.
+///
+/// While there is one, the next generation is blocked (Agent Session
+/// Supervision SS-12, operator decision 2026-11-23): the store refuses to
+/// record its attempt, and the supervisor records `recovery_blocked` with the
+/// reason `ambiguous_instruction_delivery` (`BlockedRecoveryKind::
+/// AmbiguousInstructionDelivery`) through [`SessionObligationStore::
+/// update_recovery_status`], until someone resolves the ambiguity.
+pub fn ambiguous_instruction_generation(attempts: &[RecoveryAttempt]) -> Option<u64> {
+    attempts
+        .iter()
+        .filter(|attempt| {
+            attempt
+                .instruction_delivery
+                .is_some_and(InstructionDeliveryState::blocks_next_generation)
+        })
+        .map(|attempt| attempt.attempt_number)
+        .min()
+}
+
 /// The outcome of [`SessionObligationStore::begin_recovery_launch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryLaunch {
@@ -3090,10 +3111,12 @@ impl SessionObligationStore {
     /// with the same effect key returns the stored attempt; a second attempt
     /// or a different instruction for the same generation is refused. A new
     /// instruction is refused while an earlier generation's instruction is
-    /// consumed and not yet reconciled, or reconciled as ambiguous: AH first
-    /// reconstructs the earlier request's outcome, does not send again
-    /// blindly, and sends no recovery input while that outcome is ambiguous
-    /// (§5). Only proven delivery releases the next instruction.
+    /// consumed and not yet reconciled: AH first reconstructs the earlier
+    /// request's outcome and does not send again blindly (§5). An attempt of
+    /// any kind, with or without an instruction, is refused while an earlier
+    /// generation's instruction is reconciled as ambiguous: that generation
+    /// is blocked until someone resolves the ambiguity (SS-12, operator
+    /// decision 2026-11-23; [`ambiguous_instruction_generation`]).
     pub async fn record_recovery_attempt(
         &self,
         session_id: &str,
@@ -3129,14 +3152,23 @@ impl SessionObligationStore {
             ));
         }
         let attempt_number = authority.recovery_attempt;
-        if let Some(instruction_id) = instruction_id.as_deref() {
-            // The obligation row is locked by the claim check above, so no
-            // competing attempt of this session can commit in between.
-            for earlier in list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id)
+        // The obligation row is locked by the claim check above, so no
+        // competing attempt of this session can commit in between.
+        let earlier_attempts: Vec<RecoveryAttempt> =
+            list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id)
                 .await?
-                .iter()
+                .into_iter()
                 .filter(|earlier| earlier.effect_idempotency_key != effect_idempotency_key)
-            {
+                .collect();
+        if let Some(generation) = ambiguous_instruction_generation(&earlier_attempts) {
+            return Err(Error::Conflict(format!(
+                "recovery generation {attempt_number} of session '{session_id}' is blocked \
+                 (ambiguous_instruction_delivery): it is not known whether the instruction of \
+                 generation {generation} was delivered, and recovery waits until that is resolved"
+            )));
+        }
+        if let Some(instruction_id) = instruction_id.as_deref() {
+            for earlier in &earlier_attempts {
                 if earlier.instruction_id.as_deref() == Some(instruction_id) {
                     return Err(Error::Conflict(format!(
                         "recovery generation {attempt_number} of session '{session_id}' already \

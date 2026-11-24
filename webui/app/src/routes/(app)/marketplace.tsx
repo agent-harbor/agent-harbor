@@ -60,9 +60,9 @@ export default function MarketplaceRoute() {
                 tabIndex={tab() === entry.id ? 0 : -1}
                 onClick={() => setTab(entry.id)}
                 onKeyDown={onTabKeyDown}
-                class={`cursor-pointer rounded-t border-b-2 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                class={`cursor-pointer rounded-t border-b-2 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-brand-primary ${
                   tab() === entry.id
-                    ? 'border-cyan-400 text-heading'
+                    ? 'border-brand-primary text-heading'
                     : 'border-transparent text-secondary hover:text-heading'
                 }`}
               >
@@ -89,7 +89,7 @@ export default function MarketplaceRoute() {
             aria-labelledby="marketplace-tab-department-connectors"
             class="mx-auto max-w-5xl px-4 py-6"
           >
-            <h1 class="mb-3 text-2xl font-bold text-heading">Department Connectors</h1>
+            <h1 class="mb-3 text-xl font-semibold text-heading">Department Connectors</h1>
             <DepartmentConnectors />
           </div>
         </Match>

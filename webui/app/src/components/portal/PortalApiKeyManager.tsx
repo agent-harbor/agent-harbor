@@ -203,7 +203,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Your API Keys</h2>
+          <h1 class="text-xl font-semibold text-heading">API Keys</h1>
           <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.

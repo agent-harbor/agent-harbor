@@ -108,7 +108,7 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
         </code>
         <button
           type="button"
-          class="rounded border border-bdr-subtle px-2 py-1 text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+          class="rounded border border-bdr-subtle px-2 py-1 text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
           aria-label={`Copy the command for ${step().name}`}
           onClick={() => void onCopy()}
         >
@@ -148,7 +148,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
   const titleId = () => `configure-credentials-${props.card.name}-title`;
   return (
     <section
-      class="mt-3 space-y-2 rounded-lg border border-cyan-400/40 bg-surface-overlay p-3"
+      class="mt-3 space-y-2 rounded-lg border border-brand-primary/40 bg-surface-overlay p-3"
       aria-labelledby={titleId()}
       id={`configure-credentials-${props.card.name}`}
       data-testid={`configure-credentials-${props.card.name}`}
@@ -161,7 +161,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
           {close => (
             <button
               type="button"
-              class="text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+              class="text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
               onClick={() => close()()}
             >
               Close
@@ -191,7 +191,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="rounded bg-cyan-500/20 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-secondary btn-sm"
             disabled={props.rechecking}
             onClick={() => props.onRecheck()}
             data-testid={`configure-credentials-recheck-${props.card.name}`}
