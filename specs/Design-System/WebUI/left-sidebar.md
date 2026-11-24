@@ -69,7 +69,9 @@ since 2026-11-24, on every other page of the shell (LSB-58).
   with its own close button (WUI-SH-12; the operator, 2026-11-24: "When the
   screen becomes narrow enough, the sidebars should autohide as they do now,
   but then the their buttons should start switching to their full screen
-  version (so they hide the content below them when toggled)"). Exceptions,
+  version (so they hide the content below them when toggled)"). The width
+  hides it without changing `ui.sidebar.left`: widening the window shows it
+  again if the user had it open (WUI-SH-12). Exceptions,
   pages with no shell where the tree makes no sense: `/auth/*` (signed out: no
   workspace to show), onboarding (no workspace yet) and the not-found page. The
   operator likes its current row spacing and size ("I like the spacing and size

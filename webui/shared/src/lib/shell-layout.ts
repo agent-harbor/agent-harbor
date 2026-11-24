@@ -44,19 +44,12 @@ export function sidebarPresentation(width: number): SidebarPresentation {
 /**
  * Whether a page opening in this window starts with its sidebars hidden (the
  * page alone): a window narrower than {@link SIDEBARS_SIDE_BY_SIDE_MIN_PX}.
- * The user's saved choice is not changed; a toggle then shows a sidebar.
+ * The user's saved choice is not changed (`createShownSidebars`): a toggle
+ * shows a sidebar, and widening the window shows the user's sidebars.
  */
 export function sidebarsStartHidden(): boolean {
   return (
     typeof window !== 'undefined' &&
     !!window.matchMedia?.(`(max-width: ${SIDEBARS_SIDE_BY_SIDE_MIN_PX - 1}px)`).matches
   );
-}
-
-/**
- * A page's start for a sidebar, over the user's saved choice: `false` (hidden)
- * where {@link sidebarsStartHidden}, else `undefined` (the saved choice).
- */
-export function sidebarStartOverride(): false | undefined {
-  return sidebarsStartHidden() ? false : undefined;
 }

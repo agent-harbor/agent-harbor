@@ -13,7 +13,10 @@
  */
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
-import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import type {
   WorkspaceAreq,
@@ -86,18 +89,19 @@ export function createWorkspaceIndexPageVM(
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents.
-  // A window too narrow for both sidebars beside the centre starts with both
-  // hidden: the cards alone; opening one shows the sidebar (shell-layout.ts).
-  const narrow = sidebarsStartHidden();
-  // Otherwise as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
-  const [treeVisible, setTreeVisible] = createSidebarPreference(
-    'left',
-    opts.sidebars?.left ?? (narrow ? false : undefined),
+  // As the user keeps them on every page (TOP-66, `ui.sidebar.*`). A window
+  // too narrow for both sidebars beside the centre starts with both hidden
+  // (the cards alone), and the width hides them without changing the choice;
+  // widening shows them again (shell-layout.ts, WUI-SH-12).
+  const sidebars = createShownSidebars(
+    createSidebarPreference('left', opts.sidebars?.left),
+    createSidebarPreference('right', opts.sidebars?.right),
+    !opts.sidebars && sidebarsStartHidden(),
   );
-  const [detailVisible, setDetailVisible] = createSidebarPreference(
-    'right',
-    opts.sidebars?.right ?? (narrow ? false : undefined),
-  );
+  const treeVisible = sidebars.left.shown;
+  const setTreeVisible = sidebars.left.set;
+  const detailVisible = sidebars.right.shown;
+  const setDetailVisible = sidebars.right.set;
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
   const layout = () =>
     new TaskDetailsLayoutVM({
@@ -261,9 +265,10 @@ export function createWorkspaceIndexPageVM(
     sidebar,
     toggleTree: () => setTreeVisible(v => !v),
     toggleDetail: () => setDetailVisible(v => !v),
-    /** The shell closed a sidebar (an overlay's close, only one fitting). */
-    hideSidebar: (side: 'left' | 'right') =>
-      (side === 'left' ? setTreeVisible : setDetailVisible)(false),
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: sidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: sidebars.onSidebarsFit,
     fullWidth,
     setFullWidth,
 

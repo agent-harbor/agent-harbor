@@ -14,6 +14,7 @@ import {
   fitSidebarWidths,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {
@@ -390,7 +391,7 @@ describe('TaskDetailsShell', () => {
         shellWidth(px);
         const [left, setLeft] = createSignal(initial.left);
         const [right, setRight] = createSignal(initial.right);
-        const onSidebarHide = vi.fn((side: 'left' | 'right') =>
+        const onSidebarHide = vi.fn((side: 'left' | 'right', _cause: 'layout') =>
           (side === 'left' ? setLeft : setRight)(false),
         );
         render(() => (
@@ -439,7 +440,7 @@ describe('TaskDetailsShell', () => {
         expect(files.getAttribute('role')).toBeNull();
         expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
         setLeft(true);
-        expect(onSidebarHide).toHaveBeenLastCalledWith('right');
+        expect(onSidebarHide).toHaveBeenLastCalledWith('right', 'layout');
         expect(left()).toBe(true);
         expect(right()).toBe(false);
       });
@@ -475,7 +476,7 @@ describe('TaskDetailsShell', () => {
 
         // An Escape typed in a field is the field's.
         fireEvent.keyDown(screen.getByTestId('files-first'), { key: 'Escape' });
-        expect(onSidebarHide).toHaveBeenLastCalledWith('right');
+        expect(onSidebarHide).toHaveBeenLastCalledWith('right', 'layout');
         expect(right()).toBe(false);
         expect(document.documentElement.style.overflow).toBe('');
         // The focus returns to the toggle that opened it.
@@ -485,6 +486,128 @@ describe('TaskDetailsShell', () => {
         setRight(true);
         fireEvent.click(screen.getByTestId('task-details-right-overlay-close'));
         expect(right()).toBe(false);
+      });
+
+      describe("the width hides sidebars, the user's choice stays (createShownSidebars)", () => {
+        /** A ResizeObserver the test drives: `resize(px)` is the window narrowing or widening. */
+        function drivenWidth(px: number) {
+          shellWidth(px);
+          const observers: (() => void)[] = [];
+          vi.stubGlobal(
+            'ResizeObserver',
+            class {
+              constructor(callback: () => void) {
+                observers.push(callback);
+              }
+              observe() {}
+              disconnect() {}
+            },
+          );
+          return (next: number) => {
+            shellWidth(next);
+            for (const notify of observers) notify();
+          };
+        }
+        afterEach(() => vi.unstubAllGlobals());
+
+        function renderChosen(px: number, chosen: { left: boolean; right: boolean }) {
+          const resize = drivenWidth(px);
+          const [leftWant, setLeftWant] = createSignal(chosen.left);
+          const [rightWant, setRightWant] = createSignal(chosen.right);
+          const saved: string[] = [];
+          const sidebars = createShownSidebars(
+            [
+              leftWant,
+              v => {
+                setLeftWant(v);
+                saved.push(`left:${v}`);
+              },
+            ],
+            [
+              rightWant,
+              v => {
+                setRightWant(v);
+                saved.push(`right:${v}`);
+              },
+            ],
+          );
+          render(() => (
+            <>
+              <TaskDetailsSidebarToggleButton
+                side="left"
+                active={sidebars.left.shown()}
+                onClick={() => sidebars.left.set(v => !v)}
+              />
+              <TaskDetailsShell
+                resizable
+                layout={
+                  new TaskDetailsLayoutVM({
+                    initialTaskListVisible: sidebars.left.shown(),
+                    initialFilesVisible: sidebars.right.shown(),
+                  })
+                }
+                onSidebarHide={sidebars.onSidebarHide}
+                onSidebarsFit={sidebars.onSidebarsFit}
+                taskList={<div />}
+                center={<div />}
+                files={<div />}
+              />
+            </>
+          ));
+          return { resize, sidebars, saved, leftWant, rightWant };
+        }
+
+        it('narrowing into the overlay width hides both, widening shows them again, nothing saved', () => {
+          const { resize, sidebars, saved, leftWant, rightWant } = renderChosen(1600, {
+            left: true,
+            right: true,
+          });
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          resize(500);
+          expect(sidebars.left.shown()).toBe(false);
+          expect(sidebars.right.shown()).toBe(false);
+          expect([leftWant(), rightWant()]).toEqual([true, true]);
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved).toEqual([]);
+        });
+
+        it('at a medium width shows one at a time, and widening shows both, nothing saved', () => {
+          const { resize, sidebars, saved } = renderChosen(1600, { left: true, right: true });
+          resize(700);
+          expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe(
+            'one-at-a-time',
+          );
+          // The one shown last (the right one) stays.
+          expect(sidebars.left.shown()).toBe(false);
+          expect(sidebars.right.shown()).toBe(true);
+          // Showing the left one with its toggle hides the right one, for the width.
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(false);
+          expect(
+            screen.getByTestId('task-details-left-sidebar-toggle').getAttribute('aria-pressed'),
+          ).toBe('true');
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved.filter(entry => entry.endsWith(':false'))).toEqual([]);
+        });
+
+        it("a toggle while the width hides a sidebar shows it, and the user's close is saved", () => {
+          const { resize, sidebars, saved } = renderChosen(1600, { left: true, right: false });
+          resize(500);
+          expect(sidebars.left.shown()).toBe(false);
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(true);
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(false);
+          expect(saved).toEqual(['left:true', 'left:false']);
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(false);
+        });
       });
 
       it('keeps the focus inside the overlay (Tab and Shift+Tab wrap)', () => {

@@ -214,6 +214,17 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
     Shift+Tab stay inside the overlay, and on close it returns to the toggle;
     the page behind is inert and does not scroll. Narrowing the window into
     this range hides the sidebars that were beside the centre.
+  - **The width never changes the user's choice.** What the width hides —
+    the start of a page in a narrow window, the other sidebar where only one
+    fits, the sidebars beside the centre on narrowing into the overlay range,
+    an overlay closed with × or Escape — is hidden for now, and the saved
+    choice (`ui.sidebar.left`, `ui.sidebar.right`, the task page's per-session
+    right sidebar) stays as the user left it: widening the window back to
+    ≥ 808 px shows the sidebars the user had open. Only a toggle changes the
+    choice (a toggle of a sidebar the width hid shows it). One place
+    implements it: `createShownSidebars` (`webui/shared/src/lib/sidebar-preference.ts`),
+    which the shell drives with `onSidebarHide(side, 'layout')` and
+    `onSidebarsFit()`.
 
 ### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
 

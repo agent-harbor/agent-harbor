@@ -699,6 +699,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
         onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
         sidebarLabels={{ right: 'Contents' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={listing}
