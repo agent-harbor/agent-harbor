@@ -317,7 +317,11 @@ forms (sign-in, sign-up, password reset) are one page View,
 `AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
 behind the `@agent-harbor/platform-contract/auth` seam, given the account
 calls through the auth page services (`api`, `stand-ins/auth.ts` in
-stories).
+stories). The hub's own sign-in pages (`/auth/password`, `/auth/passkey`)
+are `PasswordSignInPageView` and `PasskeySignInPageView` over their page
+ViewModels, given the hub's sign-in endpoints, WebAuthn and the page's
+address through `useSignInPageServices` (`stand-ins/sign-in.ts` in the
+`Pages/Sign In` stories).
 
 ### Components Needing ViewModel Extraction
 

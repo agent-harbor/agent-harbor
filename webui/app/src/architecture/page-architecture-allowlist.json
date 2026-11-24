@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/auth/passkey.tsx",
     "routes/portal/account-limits.tsx",
     "routes/portal/billing.tsx",
     "routes/portal/credentials.tsx",

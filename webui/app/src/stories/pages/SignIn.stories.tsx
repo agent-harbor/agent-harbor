@@ -12,6 +12,8 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
+import { PasskeySignInPageView } from '../../pages/sign-in/PasskeySignInPageView';
+import { createPasskeySignInPageVM } from '../../pages/sign-in/passkey-sign-in-page-vm';
 import { PasswordSignInPageView } from '../../pages/sign-in/PasswordSignInPageView';
 import { createPasswordSignInPageVM } from '../../pages/sign-in/password-sign-in-page-vm';
 import { standInServices } from '../../stand-ins';
@@ -25,6 +27,29 @@ function passwordPage(options: StandInSignInOptions = {}) {
   return (
     <StorybookProviders>
       <PasswordSignInPageView vm={vm} />
+    </StorybookProviders>
+  );
+}
+
+function passkeyPage(options: StandInSignInOptions = {}) {
+  const vm = createPasskeySignInPageVM(
+    standInServices(
+      createStandInSignInServices({
+        url: 'https://hub.example.test/auth/passkey',
+        ...options,
+        methods: {
+          mode: 'passkey',
+          password: false,
+          passkey: true,
+          ...(options.methods as object),
+        },
+      }),
+    ),
+    { onSignedIn: () => undefined },
+  );
+  return (
+    <StorybookProviders>
+      <PasskeySignInPageView vm={vm} />
     </StorybookProviders>
   );
 }
@@ -77,4 +102,25 @@ export const PasswordOrPasskey: Story = {
 /** A plain-HTTP address that is not this computer: the page warns. */
 export const PasswordInsecureOrigin: Story = {
   render: () => passwordPage({ url: 'http://hub.example.test/auth/password' }),
+};
+
+/** The passkey page of a passkey-only hub. */
+export const Passkey: Story = { render: () => passkeyPage() };
+
+/** The passkey page where passkeys can be added (a relying party is configured). */
+export const PasskeyEnrol: Story = { render: () => passkeyPage({ methods: { enrol: true } }) };
+
+/** The browser has no passkey or the prompt was dismissed. */
+export const PasskeyCancelled: Story = {
+  render: () => passkeyPage({ passkey: { kind: 'cancelled' } }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: 'Sign in with a passkey' }));
+    await expect(await canvas.findByTestId('sign-in-message')).toHaveAttribute('data-tone', 'info');
+  },
+};
+
+/** A plain-HTTP address that is not this computer: passkeys cannot be used. */
+export const PasskeyInsecureOrigin: Story = {
+  render: () => passkeyPage({ url: 'http://hub.example.test/auth/passkey' }),
 };
