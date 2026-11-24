@@ -53,7 +53,8 @@ toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
 10 px uppercase), a `live: fork-b7` link (10 px mono), and a **Settle** /
 **Reopen** text button (28 px, 11 px).
 
-- **HOME-1** The title reads "New conversation" on `/home`, the
+- **HOME-1** The title reads "New conversation" on `/` (the page the app
+  opens on, WHOME-AREQ1; `/home` redirects there), the
   conversation's title on `/c/<id>`; while loading a title placeholder
   (skeleton ≥ 120 px wide), never a bare "…" (current
   `conversation-not-found` shows "…" — fails: it must read "Conversation not

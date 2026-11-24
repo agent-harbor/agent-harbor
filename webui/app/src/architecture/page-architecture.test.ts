@@ -167,7 +167,7 @@ describe('page architecture (repository scan)', () => {
 
   it('wta_areq6_the_scan_sees_the_pages_it_governs', () => {
     expect(routes).toContain('routes/(app)/tasks/[id].tsx');
-    expect(routes).toContain('routes/(app)/index.tsx');
+    expect(routes).toContain('routes/(app)/dashboard.tsx');
     expect(stories).toContain('stories/Pages.stories.tsx');
   });
 });

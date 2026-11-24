@@ -65,6 +65,14 @@ function renderAt(pathname: string) {
 
 describe('app layout and the task details top bar', () => {
   it('tdp_areq2_no_global_navbar_on_the_task_details_route', () => {
+    for (const path of ['/', '/c/conv-1']) {
+      // The new-conversation page (`/`, WHOME-AREQ1) and a conversation share
+      // the task page's own bar.
+      cleanup();
+      renderAt(path);
+      expect(screen.queryByTestId('app-navbar'), path).toBeNull();
+    }
+    cleanup();
     renderAt('/tasks/session-1');
     expect(screen.queryByTestId('app-navbar')).toBeNull();
     // The task page draws its own sidebars: the shell adds none.
@@ -74,7 +82,13 @@ describe('app layout and the task details top bar', () => {
   });
 
   it('tdp_areq2_every_other_route_keeps_the_navbar', () => {
-    for (const path of ['/', '/analytics', '/settings', '/portal/credentials', '/traffic/s-1']) {
+    for (const path of [
+      '/dashboard',
+      '/analytics',
+      '/settings',
+      '/portal/credentials',
+      '/traffic/s-1',
+    ]) {
       cleanup();
       renderAt(path);
       expect(screen.getByTestId('app-navbar'), path).toBeTruthy();

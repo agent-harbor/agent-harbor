@@ -2,7 +2,7 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The server-rendered dashboard route. The page itself is `DashboardPageView`
+ * The server-rendered `/dashboard` route. The page itself is `DashboardPageView`
  * driven by `createDashboardPageVM` (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ3, WTA-AREQ4 and WTA-AREQ9); this module preloads the page's data on
  * the server and renders the View over the services of its variant, so Storybook

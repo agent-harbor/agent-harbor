@@ -104,7 +104,7 @@ function renderAdmin(pathname = '/admin') {
 }
 
 function renderApp() {
-  routerState.pathname = '/';
+  routerState.pathname = '/dashboard';
   const App = AppLayout as unknown as Component<{ children: JSX.Element }>;
 
   return render(() => (
