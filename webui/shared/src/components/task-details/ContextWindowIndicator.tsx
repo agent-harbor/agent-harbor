@@ -114,7 +114,7 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
             cy="18"
             r="16"
             fill="none"
-            class="stroke-current text-primary dark:text-muted"
+            class="stroke-current text-bdr-interactive/50"
             stroke-width="2"
           />
           {/* Progress circle */}
