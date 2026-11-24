@@ -255,6 +255,12 @@ async fn append_live(
         .await
         .map_err(IntoResponse::into_response)?;
     let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
+    if !batch.records.is_empty() {
+        registry
+            .prepare_writer(session_id)
+            .await
+            .map_err(|e| writer_open_failed(session_id, &e))?;
+    }
     let persisted = persist_frames(
         state,
         session_id,
@@ -319,6 +325,9 @@ async fn append_under_generation(
             ServerError::Internal("recordings_index row vanished".to_string()).into_response()
         })?;
     let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
+    if !batch.records.is_empty() {
+        guard.prepare_writer().await.map_err(|e| writer_open_failed(session_id, &e))?;
+    }
     let persisted = persist_frames(
         state,
         session_id,
@@ -338,6 +347,17 @@ async fn append_under_generation(
     let response = response?;
     record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution).await?;
     Ok(response)
+}
+
+/// The `500` for a writer that could not be opened ahead of an append; the
+/// client sends the batch again.
+fn writer_open_failed(session_id: &str, error: &anyhow::Error) -> Response {
+    warn!(
+        session_id = %session_id,
+        error = %format_args!("{error:#}"),
+        "recording append: failed to open the events writer"
+    );
+    ServerError::Internal(format!("persisting AHR frame failed: {error:#}")).into_response()
 }
 
 /// Write the badge ledger for `session_id`'s attribution `events`
