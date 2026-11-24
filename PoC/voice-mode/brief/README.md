@@ -28,8 +28,9 @@ conductor has.
   `check_markdown()` checks a Markdown brief without its `Brief`. The
   sections are Situation; Why now, for urgent calls only, with a reason from
   the spec's closed list and the cost of waiting; Questions, each with
-  options and a recommendation; Facts, grouped as the spec lists them; and
-  Not known.
+  options and a recommendation; Expected questions (optional, VUC-C9), each
+  with a short answer from the Facts or "Not known."; Facts, grouped as the
+  spec lists them; and Not known.
 - `writer.py`: the writer. The model fills the template's fields as JSON
   (constrained by a JSON schema), and `render()` writes the Markdown, so
   every brief has the template's sections. Why now is requested and kept only
