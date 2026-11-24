@@ -11,7 +11,9 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { AppFrame } from '../../components/layout/AppFrame';
+import { Navbar } from '../../components/layout/Navbar';
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
 import { StorybookProviders } from '../MockProviders';
@@ -36,7 +38,10 @@ function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
       <FakeInboxProvider>
-        <AppFrame>
+        {/* The dashboard routes render the app's Navbar above the page, as
+            `routes/(app).tsx` does (DASH-1; it carries the window-controls
+            safe area, WUI-SH-9). */}
+        <AppFrame navbar={<Navbar inputRequired={<InboxNavigation />} />}>
           <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
         </AppFrame>
       </FakeInboxProvider>

@@ -31,6 +31,7 @@ from brain_client import BrainClient
 from notes import NOTE_TEMPLATE
 from scheduler import Conditions, NoteScheduler
 from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
+from talker_prompts import TALKER_INSTRUCTIONS
 from timeline import Timeline, short
 from transcripts import SAME, change as transcript_change, normalize, stable
 from turns import PROVISIONAL
@@ -38,12 +39,8 @@ from turns import PROVISIONAL
 STARTED = time.time()
 CACHE = Path(os.environ.get("CONDUCTOR_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/conductor"))
 
-TALKER_INSTRUCTIONS = """You are {name}, the voice of the user's Agent Harbor manager, in a live spoken conversation. Everything you say is heard, so keep every reply short and natural: one or two spoken sentences, no lists, no Markdown.
-
-A silent assistant, the agent, follows the same conversation. It can read the user's workspace, code and repositories, look things up and do real work. You cannot. Never guess facts about the user's work, files, repositories, code, builds, tasks or schedule, or anything you are not sure of: for those, say briefly that you will check ("Let me check.", "One moment, I'll look.") and stop there; the agent's finding will reach you. Handle greetings, small talk and the conversation itself on your own.
-
-Messages that begin with "[from the agent]" are the agent's findings, not the user's words. When one arrives, tell the user the finding right away, briefly and in your own words, as if you had found it yourself. Do not add facts it does not contain.{persona}"""
-
+# TALKER_INSTRUCTIONS lives in talker_prompts.py (standard library only), with
+# the call-brief variant; conductor.TALKER_INSTRUCTIONS still names it.
 
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")

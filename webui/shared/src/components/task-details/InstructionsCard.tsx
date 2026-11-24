@@ -24,7 +24,8 @@ import { children, createSignal, Show, For, type JSX } from 'solid-js';
 
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { Icon } from '../common/Icon/index.js';
-import type { SaveStatusType } from '../task-feed/draft/SaveStatus.js';
+import { barIconButtonClass } from './bar-icon-button.js';
+import { SaveStatus, type SaveStatusType } from '../task-feed/draft/SaveStatus.js';
 import {
   SpecSuggestionsPanel,
   type SpecSuggestionsPanelProps,
@@ -70,6 +71,8 @@ export interface InstructionsCardProps {
   // -- Auto-save --
   /** Save status for auto-save indicator */
   saveStatus?: SaveStatusType;
+  /** Retry a failed save (offered by the save status). */
+  onSaveRetry?: () => void;
 
   // -- Validation --
   /** Validation error messages */
@@ -145,9 +148,9 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
   const strokeDashoffset = () => circumference - (props.percent / 100) * circumference;
 
   const getColor = () => {
-    if (props.percent >= 90) return 'text-red-400';
-    if (props.percent >= 70) return 'text-yellow-400';
-    return 'text-cyan-400';
+    if (props.percent >= 90) return 'text-status-error';
+    if (props.percent >= 70) return 'text-status-warning';
+    return 'text-brand';
   };
 
   return (
@@ -165,7 +168,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           fill="none"
           stroke="currentColor"
           stroke-width="2.5"
-          class="text-gray-700"
+          class="text-bdr-interactive"
         />
         <circle
           cx="12"
@@ -180,7 +183,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           class={`${getColor()} transition-all duration-300`}
         />
       </svg>
-      <span class={`text-[9px] font-mono ${getColor()}`}>{props.percent}%</span>
+      <span class="font-mono text-[11px] tabular-nums text-secondary">{props.percent}%</span>
     </div>
   );
 }
@@ -199,7 +202,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const composerControls = children(() => props.composerControls);
   const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
-  const [isFocused, setIsFocused] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
   const isDisabled = () =>
@@ -230,21 +232,26 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     props.onPromptInput?.(value);
   };
 
-  const getButtonLabel = () => {
-    if (props.isProcessing) return 'STOP';
-    if (props.submissionState === 'submitting') return '...';
-    if (props.submissionState === 'unconfirmed') return '...';
-    return 'Go';
+  const isSending = () =>
+    props.submissionState === 'submitting' || props.submissionState === 'unconfirmed';
+
+  /**
+   * Go is the shared primary button (CARD-23); empty, it is the bordered
+   * button, faded (CARD-24: visibly disabled, label >= 3:1); while the agent
+   * works it is Stop in the danger style. One fixed width, so the swap and
+   * the sending spinner never move the row.
+   */
+  const submitButtonClass = () => {
+    if (props.isProcessing) return 'btn-danger';
+    if (!canSubmit()) return 'btn-secondary';
+    return 'btn-primary';
   };
 
-  const getButtonClasses = () => {
-    if (props.isProcessing) {
-      return 'bg-red-500/20 border-red-500/50 text-red-400 hover:bg-red-500/30';
-    }
-    if (!canSubmit()) {
-      return 'bg-surface-hover border-bdr text-muted cursor-not-allowed';
-    }
-    return 'bg-green-900/10 border-green-900/50 text-green-400 hover:bg-green-900/20';
+  const submitButtonTitle = () => {
+    if (props.isProcessing) return 'Stop the agent';
+    if (isSending()) return 'Sending…';
+    if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
+    return 'Send (Ctrl+Enter)';
   };
 
   return (
@@ -252,7 +259,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       class={`
         @container relative
         ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
-        font-mono text-[10px] leading-relaxed
+        text-xs leading-relaxed
         transition-all duration-200
         ${
           props.isForkMode
@@ -261,9 +268,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : props.flush
               ? ''
-              : isFocused()
-                ? 'border-cyan-500/30'
-                : 'border-white/[0.08] hover:border-white/[0.12]'
+              : 'border-bdr'
         }
       `}
       data-testid="instructions-card"
@@ -301,30 +306,35 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       <Show when={!props.collapsed}>
-        {/* Text input area */}
-        <div class="relative px-3 pt-2 pb-3">
-          <textarea
-            ref={props.registerPromptTextarea}
-            value={text()}
-            onInput={e => handleInput(e.currentTarget.value)}
-            onFocus={() => {
-              setIsFocused(true);
-              props.onPromptFocus?.();
-            }}
-            onBlur={() => setIsFocused(false)}
-            onKeyDown={handleKeyDown}
-            placeholder={props.placeholder ?? 'Enter your instructions...'}
-            disabled={isDisabled()}
-            rows={3}
-            class={`
-            w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
-            placeholder-muted resize-none outline-none
-            ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
+        {/* The text area is visibly an input in both themes (CARD-2, HOME-37):
+            the input fill, a >= 3:1 boundary and a focus ring; it grows with
+            its content up to 40 % of the viewport, then scrolls (CARD-3). */}
+        <div class="relative px-3 pt-2 pb-2">
+          <div
+            class={`rounded-md border border-bdr-interactive bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+              isDisabled() ? 'cursor-not-allowed opacity-60' : ''
+            }`}
+            data-testid="instructions-field"
+          >
+            <textarea
+              ref={props.registerPromptTextarea}
+              value={text()}
+              onInput={e => handleInput(e.currentTarget.value)}
+              onFocus={() => props.onPromptFocus?.()}
+              onKeyDown={handleKeyDown}
+              placeholder={props.placeholder ?? 'Enter your instructions...'}
+              disabled={isDisabled()}
+              rows={2}
+              class={`
+            block w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
+            placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
+            ${isDisabled() ? 'cursor-not-allowed' : ''}
             ${props.onRemove ? 'pr-8' : ''}
           `}
-            data-testid="instructions-input"
-            aria-label="Instructions input"
-          />
+              data-testid="instructions-input"
+              aria-label="Instructions input"
+            />
+          </div>
         </div>
 
         {/* Spec suggestions panel */}
@@ -352,14 +362,49 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
       </Show>
 
+      {/* The submission's state, inline above the bottom row (CARD-32): never
+          floating over the feed; the glyph carries the hue, the words stay
+          the secondary text (AA in both themes). */}
+      <Show when={props.submissionState === 'unconfirmed' || props.submissionState === 'confirmed'}>
+        <div
+          class="flex items-center gap-1.5 px-3 pb-1.5 text-xs text-secondary"
+          role="status"
+          data-testid={
+            props.submissionState === 'unconfirmed'
+              ? 'unconfirmed-indicator'
+              : 'confirmed-indicator'
+          }
+        >
+          <Show
+            when={props.submissionState === 'unconfirmed'}
+            fallback={
+              <span class="text-status-success" aria-hidden="true">
+                ✓
+              </span>
+            }
+          >
+            <span
+              class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-status-warning border-t-transparent motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+          </Show>
+          <span>
+            {props.submissionState === 'unconfirmed'
+              ? 'Waiting for server confirmation…'
+              : 'Submitted successfully'}
+          </span>
+        </div>
+      </Show>
+
       {/* Action bar — one row that never wraps: [leading] [centre] [right controls]. The
           centre (the usage group) gives up, as the card narrows, its changes chip
           below 960 px, its halts chip below 740 px, its spending rate below
-          600 px and itself below 540 px (container queries), so the view
+          600 px and itself below 440 px (container queries; CARD-10: shown at 1280
+          with both sidebars open), so the view
           switch, the composer's buttons and Go keep their room at every width
           and the group is never clipped (the operator, 2026-11-19). */}
       <div
-        class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
+        class={`flex flex-nowrap items-center gap-1.5 px-3 overflow-visible ${props.collapsed ? 'py-1.5' : 'pb-1.5'}`}
         data-testid="instructions-bottom-row"
       >
         <Show when={leading()}>
@@ -372,7 +417,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
         <Show when={center()}>
           <div
-            class="hidden min-w-0 flex-1 items-center justify-center @min-[540px]:flex"
+            class="hidden min-w-0 flex-1 items-center justify-center @min-[440px]:flex"
             data-testid="instructions-center"
           >
             {center()}
@@ -393,27 +438,15 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div
-          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
+          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[440px]:ml-0' : 'ml-auto'}`}
         >
-          <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
-            <span
-              class={`text-[9px] font-mono flex items-center gap-0.5 ${
-                props.saveStatus === 'error'
-                  ? 'text-red-400'
-                  : props.saveStatus === 'saving'
-                    ? 'text-yellow-400 animate-pulse'
-                    : 'text-muted'
-              }`}
-              title={`Save: ${props.saveStatus}`}
-            >
-              {props.saveStatus === 'saving'
-                ? '● saving'
-                : props.saveStatus === 'error'
-                  ? '✗ error'
-                  : props.saveStatus === 'unsaved'
-                    ? '○ draft'
-                    : ''}
-            </span>
+          <Show when={props.saveStatus}>
+            {status => (
+              <SaveStatus
+                status={status()}
+                {...(props.onSaveRetry ? { onRetry: props.onSaveRetry } : {})}
+              />
+            )}
           </Show>
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
@@ -454,14 +487,29 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     setShowOptions(true);
                   }
                 }}
-                class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+                class={barIconButtonClass({ on: showOptions() })}
                 title="Advanced launch options"
                 aria-label="Launch options"
                 data-testid="options-button"
               >
-                ≡
+                {/* Sliders: the launch options (CARD-22), the stroke icons of Attach and Record. */}
+                <svg
+                  class="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M4 7h9m4 0h3M4 17h3m4 0h9M15 5v4M9 15v4"
+                  />
+                </svg>
               </button>
               <button
+                type="button"
                 onClick={e => {
                   e.stopPropagation();
                   if (props.isProcessing) {
@@ -471,34 +519,30 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   }
                 }}
                 disabled={!props.isProcessing && !canSubmit()}
-                class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
-                title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                class={`btn btn-sm h-7 w-16 px-2 ${submitButtonClass()}`}
+                title={submitButtonTitle()}
                 aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-busy={isSending() ? 'true' : undefined}
                 data-testid="submit-button"
               >
-                <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
-                  <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                <Show when={props.isProcessing}>
+                  <svg
+                    class="h-3 w-3 flex-none"
+                    fill="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
                     <rect x="6" y="6" width="12" height="12" rx="1" />
                   </svg>
                 </Show>
-                <Show
-                  when={
-                    props.submissionState === 'submitting' ||
-                    props.submissionState === 'unconfirmed'
-                  }
-                >
-                  <span class="animate-pulse">...</span>
+                <Show when={!props.isProcessing && isSending()}>
+                  <span
+                    class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+                    aria-hidden="true"
+                    data-testid="submit-spinner"
+                  />
                 </Show>
-                <Show
-                  when={
-                    !props.isProcessing &&
-                    props.submissionState !== 'submitting' &&
-                    props.submissionState !== 'unconfirmed'
-                  }
-                >
-                  <span>⏎</span>
-                </Show>
-                <span>{getButtonLabel()}</span>
+                <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
               </button>
             </div>
             <Show when={props.collapsed && collapsedControls()}>
@@ -520,25 +564,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           onClose={() => setShowOptions(false)}
           onApply={options => console.log('Launch options:', options)}
         />
-      </Show>
-
-      {/* Submission state feedback */}
-      <Show when={props.submissionState === 'unconfirmed'}>
-        <div
-          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-yellow-500/20 border border-yellow-500/30 text-xs text-yellow-400"
-          data-testid="unconfirmed-indicator"
-        >
-          Waiting for server confirmation...
-        </div>
-      </Show>
-
-      <Show when={props.submissionState === 'confirmed'}>
-        <div
-          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-green-500/20 border border-green-500/30 text-xs text-green-400"
-          data-testid="confirmed-indicator"
-        >
-          Submitted successfully
-        </div>
       </Show>
     </div>
   );

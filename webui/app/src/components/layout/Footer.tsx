@@ -26,7 +26,13 @@
  * - Red (text-red-400): 95-100% (near/at limit)
  * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
 
 import { useDrafts } from '../../contexts/DraftContext';
@@ -104,6 +110,22 @@ export const Footer = (props: FooterProps = {}) => {
       console.log('[Footer] Draft creation result:', created);
     }
   };
+
+  // The panel opens above its trigger (or the bar, when the trigger is
+  // hidden at this width), 448 px wide (POP-7, POP-11).
+  const [helpPosition, setHelpPosition] = createSignal<AnchoredPopupPosition>();
+  const helpAnchor = () =>
+    helpButton && helpButton.getClientRects().length > 0 ? helpButton : footer;
+  createEffect(() => {
+    if (!helpOpen()) return;
+    const placeHelp = () => {
+      const anchor = helpAnchor();
+      if (anchor)
+        setHelpPosition(anchoredPopupPosition(anchor, 448, { side: 'above', bar: footer }));
+    };
+    placeHelp();
+    onCleanup(followAnchor(helpAnchor, placeHelp));
+  });
 
   const closeHelp = (restoreFocus: boolean) => {
     setHelpOpen(false);
@@ -397,6 +419,7 @@ export const Footer = (props: FooterProps = {}) => {
         <ShortcutButton
           shortcut={allShortcuts}
           display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}
+          on={helpOpen()}
           ref={element => (helpButton = element)}
         />
         <div
@@ -444,23 +467,26 @@ export const Footer = (props: FooterProps = {}) => {
       <Show when={helpOpen()}>
         <div
           ref={helpPanel}
-          class="popup-surface fixed bottom-9 left-2 z-50 max-h-[calc(100vh-3rem)] w-[22rem] max-w-[calc(100vw-1rem)] overflow-auto p-2 font-sans"
+          class="popup-surface popup-list fixed z-50 overflow-auto"
+          style={helpPosition() ? anchoredPopupStyle(helpPosition()!) : undefined}
           role="dialog"
           aria-label="All shortcuts"
           data-testid="shortcut-help"
         >
           <For each={helpGroups()}>
             {group => (
-              <section class="py-1">
-                <h3 class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                  {group.title}
-                </h3>
-                <dl class="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 px-2 text-xs">
+              <section>
+                <h3 class="popup-section-label">{group.title}</h3>
+                <dl class="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-x-3 px-2.5 pb-1">
                   <For each={group.rows}>
                     {row => (
                       <>
-                        <dt class="font-mono font-bold text-secondary">{row.keys}</dt>
-                        <dd class="text-primary">{row.label}</dd>
+                        <dt class="py-1">
+                          <kbd class="kbd">{row.keys}</kbd>
+                        </dt>
+                        <dd class="min-w-0 py-1 text-[13px] leading-[1.35] text-primary">
+                          {row.label}
+                        </dd>
                       </>
                     )}
                   </For>

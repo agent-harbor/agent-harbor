@@ -97,6 +97,10 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
   );
 }
 
+/** A link in the sign-in card: the other sign-in method, the next step after a message. */
+export const SIGN_IN_LINK_CLASS =
+  'font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60';
+
 /** The draft card's input style, at the sign-in card's 40 px height. */
 export const SIGN_IN_INPUT_CLASS =
   'h-10 w-full rounded-lg border border-bdr bg-surface-hover px-3 text-sm text-text-primary placeholder-text-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none disabled:opacity-60';

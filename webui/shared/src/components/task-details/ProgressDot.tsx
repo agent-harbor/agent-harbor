@@ -166,14 +166,14 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
             />
           }
         >
-          {/* The track: the whole ring, a faint shade of the state's colour. */}
+          {/* The track: the whole ring, in the interactive boundary colour so
+              a pie with little or nothing done still reads (>= 3:1, LSB-44). */}
           <circle
             cx={c()}
             cy={c()}
             r={r()}
             fill="none"
-            stroke="currentColor"
-            stroke-opacity="0.25"
+            stroke="var(--border-interactive)"
             stroke-width={stroke()}
             data-testid="progress-dot-track"
           />

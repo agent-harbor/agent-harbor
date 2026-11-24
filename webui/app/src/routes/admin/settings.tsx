@@ -61,7 +61,7 @@ export default function AdminSettingsPage() {
         {/* Success Message */}
         <Show when={success()}>
           <div
-            class="rounded-lg border border-green-500/30 bg-green-900/20 p-4 text-sm text-green-400"
+            class="rounded-lg border border-status-success/40 bg-status-success/10 p-4 text-sm text-primary"
             role="status"
           >
             Settings saved successfully!
@@ -190,14 +190,14 @@ export default function AdminSettingsPage() {
           </div>
 
           {/* Danger Zone */}
-          <div class="rounded-lg border border-red-500/30 bg-red-900/20 p-6">
-            <h2 class="text-lg font-medium text-red-400">Danger Zone</h2>
-            <p class="mt-1 text-sm text-red-400">
+          <div class="rounded-lg border border-status-error/40 bg-status-error/10 p-6">
+            <h2 class="text-lg font-medium text-status-error-text">Danger Zone</h2>
+            <p class="mt-1 text-sm text-secondary">
               These actions are destructive and cannot be undone.
             </p>
 
             <div class="mt-6 space-y-4">
-              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-surface-overlay p-4">
+              <div class="flex items-center justify-between rounded-lg border border-status-error/40 bg-surface-overlay p-4">
                 <div>
                   <h3 class="text-sm font-medium text-heading">Purge Deleted Tenants</h3>
                   <p class="text-sm text-secondary">
@@ -206,7 +206,7 @@ export default function AdminSettingsPage() {
                 </div>
                 <button
                   type="button"
-                  class="rounded-md border border-red-500/30 bg-surface-overlay px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
+                  class="btn btn-danger"
                   onClick={() =>
                     window.alert('This feature would permanently delete soft-deleted tenant data.')
                   }
@@ -215,7 +215,7 @@ export default function AdminSettingsPage() {
                 </button>
               </div>
 
-              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-surface-overlay p-4">
+              <div class="flex items-center justify-between rounded-lg border border-status-error/40 bg-surface-overlay p-4">
                 <div>
                   <h3 class="text-sm font-medium text-heading">Reset All API Keys</h3>
                   <p class="text-sm text-secondary">
@@ -224,7 +224,7 @@ export default function AdminSettingsPage() {
                 </div>
                 <button
                   type="button"
-                  class="rounded-md border border-red-500/30 bg-surface-overlay px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
+                  class="btn btn-danger"
                   onClick={() =>
                     window.alert('This feature would revoke all API keys across all tenants.')
                   }
@@ -237,11 +237,7 @@ export default function AdminSettingsPage() {
 
           {/* Save Button */}
           <div class="flex justify-end">
-            <button
-              type="submit"
-              disabled={saving()}
-              class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
               </Show>
