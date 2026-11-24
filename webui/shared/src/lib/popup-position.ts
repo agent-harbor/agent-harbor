@@ -38,6 +38,11 @@ export interface AnchoredPopupOptions {
   side?: 'below' | 'above';
   /** The bar the trigger sits in (the status bar): the popup clears it, not only the trigger. */
   bar?: HTMLElement | undefined;
+  /**
+   * Centre the popup on this viewport x instead of lining it up with an edge
+   * (a point on a wide trigger: the activity strip's moment under the pointer).
+   */
+  centerX?: number;
 }
 
 /** The position of a `width`-wide popup anchored to `anchor`. */
@@ -53,7 +58,12 @@ export function anchoredPopupPosition(
   const viewportWidth = typeof window === 'undefined' ? width : window.innerWidth;
   const viewportHeight = typeof window === 'undefined' ? 0 : window.innerHeight;
   const clampedWidth = Math.min(width, Math.max(0, viewportWidth - 2 * POPUP_EDGE_PX));
-  const preferred = options.align === 'end' ? rect.right - clampedWidth : rect.left;
+  const preferred =
+    options.centerX !== undefined
+      ? options.centerX - clampedWidth / 2
+      : options.align === 'end'
+        ? rect.right - clampedWidth
+        : rect.left;
   const boundary = anchor.closest?.('[data-popup-boundary]')?.getBoundingClientRect();
   const fitsBoundary = boundary !== undefined && boundary.width >= clampedWidth;
   const minLeft = fitsBoundary ? Math.max(POPUP_EDGE_PX, boundary.left) : POPUP_EDGE_PX;
