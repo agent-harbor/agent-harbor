@@ -10,7 +10,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionCardView } from './SessionCardView';
+import { SessionCardView } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import type { SessionCardViewProps } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import {
   formatSessionDate,

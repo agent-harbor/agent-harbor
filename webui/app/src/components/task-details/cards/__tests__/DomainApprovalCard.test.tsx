@@ -21,7 +21,7 @@ import type {
   ResolveDomainApprovalRequest,
   ResolveDomainApprovalResponse,
 } from '@agent-harbor/rest-client';
-import { DomainApprovalCard } from '../DomainApprovalCard';
+import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
 import { DomainApprovalVM } from '@agent-harbor/webui-shared/viewmodel/domain-approval-vm';
 
 interface RecordedDecision {

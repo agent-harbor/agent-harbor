@@ -16,7 +16,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FileContextSelectorPanel } from './FileContextSelectorPanel';
+import { FileContextSelectorPanel } from '@agent-harbor/webui-shared/components/task-details/FileContextSelectorPanel';
 import type {
   FileEntry,
   MarkdownSection,

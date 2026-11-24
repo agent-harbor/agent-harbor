@@ -24,7 +24,7 @@ import type {
   ResolveSudoApprovalResponse,
   SudoApproval,
 } from '@agent-harbor/rest-client';
-import { SudoApprovalCard } from '../SudoApprovalCard';
+import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
 import { SudoApprovalVM } from '@agent-harbor/webui-shared/viewmodel/sudo-approval-vm';
 
 // A minimal stand-in for the rest-client's resolve endpoint that records each

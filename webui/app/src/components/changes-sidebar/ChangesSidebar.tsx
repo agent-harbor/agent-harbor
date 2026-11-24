@@ -65,7 +65,7 @@ import {
   changesFilterValues,
   parseChangesQuery,
 } from './changes-query';
-import { HistorySearch } from '../task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   ADVANCED_PANEL_FRAME,
   AdvancedPanelClear,

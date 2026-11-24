@@ -10,7 +10,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ContextFilesPanel } from './ContextFilesPanel';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
 import type {
   ContextFilesGrouped,
   ContextFileInfo,

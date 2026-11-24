@@ -10,7 +10,10 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { ActivityStrip, type ActivityStripProps } from './ActivityStrip';
+import {
+  ActivityStrip,
+  type ActivityStripProps,
+} from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import type {
   ActivityEvent,
   IdleSpan,

@@ -14,7 +14,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
-import { CARD_GRID, SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import {
+  CARD_GRID,
+  SESSION_CARD_FRAME,
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,

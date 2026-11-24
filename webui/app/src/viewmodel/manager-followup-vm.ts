@@ -19,7 +19,7 @@
  *   inbox name `"instructions"` matches the example in that spec.
  */
 
-import type { ActiveAgent } from '~/components/task-details/agent-roles';
+import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import type { SessionRole } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import type { TaskSessionInfo } from '@agent-harbor/rest-client';
 

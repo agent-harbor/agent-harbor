@@ -9,7 +9,7 @@
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { StartingPointCard } from '../cards/StartingPointCard';
+import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
 import type { StartingPointEventVM } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-event-vm';
 
 afterEach(() => cleanup());

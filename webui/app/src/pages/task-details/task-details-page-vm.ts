@@ -51,7 +51,7 @@ import type {
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
-import type { ModifiedFile } from '../../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
 import { terminalLinkLookups } from '../../lib/terminal-link-rest';
 import { TerminalLinkResolver } from '../../lib/terminal-smart-links';
@@ -66,8 +66,8 @@ import {
   type SidebarStateStore,
   type SidebarStateStorage,
 } from '../../lib/sidebar-state';
-import { type FilePreviewState } from '../../components/task-details/FileDiff';
-import { sharingPolicyFromCapabilities } from '../../components/task-details/ShareControl';
+import { type FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import { sharingPolicyFromCapabilities } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import {
   countPreventedHaltEvents,
   deriveTaskHealthChips,

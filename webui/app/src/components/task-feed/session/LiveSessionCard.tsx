@@ -19,7 +19,7 @@ import { type Session } from '../../../lib/api.js';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
 import { useSessionCardWatch } from './useSessionCardWatch';
-import { SessionCardView } from './SessionCardView';
+import { SessionCardView } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import { formatDiffSummary } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 

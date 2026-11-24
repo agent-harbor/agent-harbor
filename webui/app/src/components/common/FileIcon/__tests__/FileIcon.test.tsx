@@ -15,7 +15,11 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
 
-import { FileIcon, getFileType, getFileTypeColor } from '../FileIcon';
+import {
+  FileIcon,
+  getFileType,
+  getFileTypeColor,
+} from '@agent-harbor/webui-shared/components/common/FileIcon/FileIcon';
 
 describe('M14: FileIcon Component Tests', () => {
   afterEach(() => {

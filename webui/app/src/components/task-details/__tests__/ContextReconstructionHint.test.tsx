@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 
-import { ContextReconstructionHint } from '../ContextReconstructionHint';
+import { ContextReconstructionHint } from '@agent-harbor/webui-shared/components/task-details/ContextReconstructionHint';
 import { buildTaskDetailsContextReconstructionHint } from '@agent-harbor/webui-shared/viewmodel/task-details-context-reconstruction-vm';
 
 describe('ContextReconstructionHint', () => {

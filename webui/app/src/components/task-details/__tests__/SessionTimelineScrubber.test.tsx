@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { SessionTimelineScrubber } from '../SessionTimelineScrubber';
+import { SessionTimelineScrubber } from '@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber';
 import type { SessionTimeline } from '@agent-harbor/webui-shared/viewmodel/timeline-vm';
 
 const timeline: SessionTimeline = {

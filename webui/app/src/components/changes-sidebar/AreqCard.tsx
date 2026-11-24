@@ -29,7 +29,7 @@ import {
   reflowText,
   stageLabel,
 } from './changes-vm';
-import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { CommentComposer, SelectionComment, type SelectedRange } from './SelectionComment';
 
 /**
