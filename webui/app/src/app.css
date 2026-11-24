@@ -282,7 +282,9 @@
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
   --surface-inset: #f1f5f9;
-  --surface-input: #f8fafc;
+  /* White, so a field reads on the grey card as on the page (it was #f8fafc,
+     the card's own grey). */
+  --surface-input: #ffffff;
   --surface-popup: #ffffff;
   --border-popup: #8b95a5;
   /* The terminal stays dark in light (the agents' TUIs pick colours for a
@@ -1088,6 +1090,55 @@ select option {
   }
   .btn-danger:not(:disabled):hover {
     background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
+  }
+}
+
+/* =============================================================================
+ * Text inputs
+ * =============================================================================
+ * The one text field (text, email, password, number, date, search inputs and
+ * textareas), the twin of the styled native select: the input fill, the
+ * >= 3:1 interactive boundary, the muted placeholder, a 2 px brand edge on
+ * focus (>= 3:1 in both themes) and the error edge when `aria-invalid`. 32 px
+ * by default; a call site's height, width and padding utilities still apply.
+ */
+@layer components {
+  .input {
+    min-width: 0;
+    height: 2rem;
+    padding: 0 0.625rem;
+    border: 1px solid var(--border-interactive);
+    border-radius: 0.375rem;
+    background-color: var(--surface-input);
+    color: var(--text-primary);
+    font-size: 0.8125rem;
+    transition: border-color 120ms;
+  }
+  textarea.input {
+    height: auto;
+    padding: 0.5rem 0.625rem;
+  }
+  .input::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  .input:hover:not(:disabled, :focus) {
+    border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
+  }
+  .input:focus {
+    border-color: var(--brand-primary);
+    outline: 1px solid var(--brand-primary);
+    outline-offset: 0;
+  }
+  .input[aria-invalid='true'] {
+    border-color: var(--status-error);
+  }
+  .input[aria-invalid='true']:focus {
+    outline-color: var(--status-error);
+  }
+  .input:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
   }
 }
 
