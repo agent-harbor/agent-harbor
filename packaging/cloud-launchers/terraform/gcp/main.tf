@@ -122,6 +122,7 @@ resource "google_compute_instance" "hub" {
       acme_email              = var.acme_email
       custom_certificate_file = var.custom_certificate_file
       custom_key_file         = var.custom_key_file
+      database_backend        = var.database_backend
     })
   }
 

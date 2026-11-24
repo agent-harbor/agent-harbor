@@ -377,15 +377,15 @@ The selection inputs are the launcher document's two environment files, written 
   reads it only to check its characters and refuses a malformed value in the same way as §6.
 
 What the launcher document guarantees: it writes `hub-launcher.env` in every launch, with the five
-TLS keys always present (a parameter the user did not give is written as an empty value, and
-`AH_TLS_MODE` as `auto` when no mode was forced), one `KEY=value` per line, each value restricted to
+TLS keys and `AH_DATABASE_BACKEND` always present (a parameter the user did not give is written as
+an empty value, `AH_TLS_MODE` as `auto` when no mode was forced and `AH_DATABASE_BACKEND` as
+`sqlite` when no database was chosen), one `KEY=value` per line, each value restricted to
 the characters above so that no value can inject a line or a variable. It refuses, before any
 instance exists, what the selector refuses: ACME without both a domain and an email, a certificate
 without a key or the reverse, a relative path. `AH_DATABASE_BACKEND` is a new key of this contract.
-The launcher of this repository does not write it yet (the launcher gains a database parameter,
-written as one of the two values; this is implementation work recorded in the milestone),
-so the selector MUST treat its absence as `sqlite`, which is what every launcher document written
-before the key existed means. The file format the selector accepts is strict: blank lines and
+The launcher of this repository writes it in every document (the launcher's database parameter,
+written as one of the two values), but the selector MUST still treat its absence as `sqlite`, which
+is what every launcher document written before the key existed means. The file format the selector accepts is strict: blank lines and
 lines starting with `#` are ignored; every other line is `KEY=value` with no quoting, no `export`
 and no whitespace around `=`; a malformed line, a duplicate key or a key not listed above is a
 refusal (§6), because a newer launcher's key that this image does not understand must not be
@@ -541,7 +541,7 @@ the unit or reboots.
 ### 7. Launchers and the release pipeline
 
 A launcher passes the document it already renders (the payload and the two environment files, §
-First-boot UserData) plus `AH_DATABASE_BACKEND` once the launcher gains the parameter. It chooses no
+First-boot UserData; it includes `AH_DATABASE_BACKEND`). It chooses no
 image by TLS mode or database: **one image per architecture** serves every launch, so the release
 manifest has one row per provider and architecture (as `image-manifest.json` already has) and the
 release job builds exactly one NixOS configuration per architecture, the `x86_64-linux` and `aarch64-linux` UEFI images and their plain file conversions to the provider formats (§ Release Pipeline & Documentation). The
