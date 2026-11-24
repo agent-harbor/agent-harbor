@@ -825,14 +825,17 @@ Storybook mocks only the services the ViewModel uses.
 
 #### WTA-AREQ6: An enforcement check fails on a route or a story that diverges
 
-☐ Planned.
+✓ Implemented (`webui/app/src/architecture/page-architecture.test.ts`, with
+its rules in `page-architecture-rules.ts` and the allowlist in
+`page-architecture-allowlist.json`; a fourth rule checks page ViewModels, and
+`stand-in-imports.test.ts` checks that no route reaches a stand-in, WTA-AREQ10).
 
 A check in the unit-test suite fails when a route builds layout or reaches
 services, when a page View reaches services, or when a page story defines its
 own page or layout components.
 
 - _Rationale:_ the discrepancy went unnoticed because nothing checked it.
-- _Design:_ `webui/app/src/__tests__/page-architecture.test.ts` parses
+- _Design:_ `webui/app/src/architecture/page-architecture.test.ts` parses
   `routes/**/*.tsx`, `pages/**/*View.tsx` and `stories/**/*.stories.tsx` with
   the TypeScript compiler API (already a dependency; no new tool) and applies
   three rules. (1) A route module imports no `apiClient`, `lib/api`, `state/*`
@@ -844,7 +847,8 @@ own page or layout components.
   arrow component that returns JSX, except a `render` that only wraps the page
   View in providers. The three rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
-  task details page and the dashboard among them); a second test fails when the allowlist grows
+  task details page and the dashboard among them; 50 routes and 6 page
+  stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
   or names a file that no longer violates, so it only shrinks. Each page's
   extraction removes its own entry; pages outside the task details page and the
   dashboard migrate under their owners. A deliberately violating fixture proves
@@ -970,6 +974,29 @@ the stories.
       box has none of them, and dropping them would remove features nobody
       asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
+
+#### WTA-AREQ14: A component no production screen reaches is deleted
+
+☐ Planned, not built yet (operator, 2026-11-24, verbatim: "It's time to also
+reduce code duplication and alternative implementations in StoryBook and end
+up with consistent use of the production viewmodels and views on all pages.
+Components that are not referenced in the production screens.").
+
+Every component in `webui/app/src` and `webui/shared/src` is reached from a
+production route (directly or through the modules it imports). A component
+that only stories or tests import is either deleted with its stories or
+promoted into a production screen; Storybook shows no component the product
+does not draw.
+
+- _Rationale:_ alternative implementations kept alive by their stories are
+  how the stories drifted from the product (WTA-AREQ5, FST-B-56).
+- _Design:_ a check beside `stand-in-imports.test.ts` walks the imports of
+  every route the same way, lists the component modules (`*.tsx` exporting a
+  component) reached only from `*.stories.tsx` or tests, and fails when the
+  list grows or names a file that is now reached (an allowlist that only
+  shrinks, as WTA-AREQ6's).
+- _Observed:_ the check itself, with a fixture of a story-only component that
+  it must flag.
 
 ## Programmable Mock Server
 

@@ -2,7 +2,15 @@
 
 <!-- cspell:words definiton diffstat -->
 
-> **Status:** ☐ Proposed (operator, 2026-11-23). Amends the verbosity knob of
+> **Status:** ◐ Partly implemented (requested by the operator, 2026-11-23).
+> Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[GUI [E]]` control
+> (`GuiStyleControl`, ETS-AREQ2), Save as default (ETS-AREQ3) and the
+> Executive display in the feed (ETS-AREQ9) — with a placeholder: the turn's
+> own closing prose stands for the summary (FST-B-19). ☐ Not built yet: the
+> Manager invocation and its HTML contract, storage and fallbacks (ETS-AREQ4..8,
+> 10..12), the TUI Executive style (ETS-AREQ13), style rules and their
+> personal settings (ETS-AREQ14..16; no Settings section exists for them) and
+> the TUI style picker (ETS-AREQ17, 18). Amends the verbosity knob of
 > [Activity-Feed-Presentation.md → AFP-AREQ4](Activity-Feed-Presentation.md#afp-areq4-gui-styles-executive-compact-detailed-full)
 > (its levels become the four **GUI styles**) and the view switch of
 > [WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).

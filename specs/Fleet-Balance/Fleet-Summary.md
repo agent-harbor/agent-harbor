@@ -7,7 +7,9 @@ last_updated: 2026-11-24
 
 # Fleet Summary
 
-> **Status:** ☐ Proposed, 2026-11-24. Serves
+> **Status:** ◐ The WebUI fleet pulse and its dialog are implemented
+> (`webui/app/src/components/fleet-pulse/`, 2026-11-24); the tray popup's
+> presentation of this document is ☐ planned. Serves
 > [FBAL-AREQ11](Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui),
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown)
 > and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup).
