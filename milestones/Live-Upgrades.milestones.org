@@ -1562,6 +1562,64 @@
       description: The real session page over fake services shows the upgrade and reconnecting badges in its header, reads the session again while it shows reconnecting until the recorder is back, and drops the badges when its stream reports the end.
       status: passing (failed before the change, and the last two with the re-read or the end check disabled, 2026-11-07)
 
+*** Hand-off (written 2026-11-24 by lu-m7, high-mem-server)
+    Landed today:
+    - Issue =2026-11-24-a-cold-restart-of-the-fleet-hub-fails-every-placed-session-whatever-the-downtime=
+      (provisional, high). On agents as 69ef108094.
+    - The two § Live-Upgrades amendments, proposed and awaiting approval by
+      agent-upgrades, and the deliverables above. On agents as da3c88c139.
+      - § Viewer Upgrades: =ViewerUpgradeRequested= is a request file, not a
+        frame.
+      - § Fleet Procedure: a NixOS activation runs =apply= after
+        =activate-installed-version=.
+    - The dotfiles fleet procedure, =docs/agent-harbor-deployment.md= § The
+      fleet procedure for a pin rollout. On zah/dotfiles main as 3442e5d.
+    - Infra issue
+      =2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply=.
+      On infra live as 58f3f4eabe (PR #2491).
+
+    Agreed with lu-m6 (it owns =upgrade_eager.rs=, the runner side and the
+    =--now= spec text):
+    - =EagerUpgrades::request_now(sessions)= returns a per-session outcome.
+      - It sends through =EagerHost::send_prepare_upgrade=, so
+        =note_requested= and =note_request_undelivered= apply.
+      - An explicit request is not held back by the once-per-change rule, and
+        is recorded as asked afterwards.
+    - =--now= is =TaskManagerMessage::PrepareUpgradeNow(PrepareUpgradeNowPayload
+      { prepare, notify_wait_secs, fallback_wait_secs })=, appended last.
+      - It is sent only to runners whose =runner_behind= is false. A behind
+        runner gets the asap request and the CLI line
+        =runner behind: --now not available, waiting for checkpoint=.
+      - The bounds come from =UPGRADE_NOW_NOTIFY_WAIT= (120 s) and
+        =UPGRADE_NOW_FALLBACK_WAIT= (30 s).
+      - Print a stop deadline of 180 s and an outcome deadline of 300 s.
+    - lu-m6 lands =agent_upgrade_state= (=waiting_for_checkpoint= |
+      =upgrading=, absent when idle; =agent_upgrade_failed= wins) on the list
+      and detail responses and in the hub registration. The column reads
+      =upgrading <from>→<to>=, by lu-m6's amendment of § Display.
+
+    Next, tests first:
+    1. A daemon request for =request_now=: REST, with an amendment to
+       REST-Service/API.md and § CLI, proposed.
+    2. =apply= step (3) and =--policy=.
+    3. =ah upgrade <agent>… | --all | --session … [--asap]=; =--now= after
+       lu-m6's frame.
+    4. =upgrade_apply_end_to_end=, then =upgrade_asap_waits_and_now_interrupts=.
+
+    Not before approval: the =ViewerUpgradeRequested= sender, whose viewer side
+    is lu-m3's (no reply from it yet), and the =ah-user-daemon.nix= change.
+
+    Workspace: =~/ah/lu-m7b= on high-mem-server, a half-finished =repro
+    branch= fork made usable by hand.
+    - =agent-harbor= is on =lu-m7=, registered with the landing queue
+      (=scripts/land_queue.py=; push =HEAD:refs/heads/lu-m7=).
+    - The siblings are on =agents=, except =reprobuild-packages= at the lock's
+      pin =d3f0c04= and =reprobuild= at =v0.2.31=, the release of the =repro=
+      installed there. Other revisions fail the pre-push gate.
+    - After a merge, the post-merge hook rewrites =repro.lock='s =self= pin.
+      Discard it (=git checkout -- repro.lock=) before pushing.
+    - =~/ah/lu-m7= is a dead fork for a person to remove.
+
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:
    :status: planned

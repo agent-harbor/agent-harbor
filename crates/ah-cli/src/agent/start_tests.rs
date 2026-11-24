@@ -7592,6 +7592,43 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// MiniMax Code campaign M5: a supervised run's session histories go
+/// together with the SQLite index that lists them; the login, the config
+/// (custom providers) and the MCP list stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_minimax_code_sessions_with_their_index_without_removing_auth() {
+    let _log = create_test_log("minimax-code-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".minimax/auth/prod/global/client/auth.json"),
+        home.path().join(".minimax/config.yaml"),
+        home.path().join(".minimax/mcp.json"),
+    ];
+    let pruned = [
+        home.path()
+            .join(".minimax/v2/sessions/2026/11/24/05-53-53-951-session_bXZz/messages.jsonl"),
+        home.path().join(".minimax/v2/sqlite/session-index.sqlite"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::MinimaxCode, home.path())
+            .await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(report.removed_paths, 2, "v2/sessions/ and v2/sqlite/");
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+}
+
 /// Muse campaign M5: a supervised Muse run's session logs go together with
 /// the index that lists them; the credential, settings and installed
 /// plugins stay.
@@ -8275,6 +8312,7 @@ async fn test_mcp_config_tilde_expansion() {
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8430,6 +8468,7 @@ async fn test_mcp_config_absolute_path() {
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11799,6 +11838,7 @@ fn vm_orch_test_args(
         grok_model: None,
         muse_model: None,
         zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),

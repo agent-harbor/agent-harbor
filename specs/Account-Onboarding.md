@@ -154,6 +154,13 @@ membership, which models.dev does not list, by the member `kimi-code` — the sh
 Companion fields sit beside the key in the same member. A projection into a consuming agent's own
 configuration writes only the members that agent reads.
 
+The **MiniMax provider** stays a provider. MiniMax _also_ ships a first-party coding agent, MiniMax
+Code (`mcode`), and that agent **is** an `AgentSoftware` variant (`MinimaxCode`, CLI name
+`minimax-code`), because it has its own TUI, ACP server, session store and account login
+([3rd-Party-Agents/MiniMax-Code.md](3rd-Party-Agents/MiniMax-Code.md) § Integration Path
+Decision). A MiniMax Token Plan key account may therefore be projected into MiniMax Code as well as
+into OpenCode; the account payload above does not change.
+
 **Defect (filed with this spec).** A provider is declared across `AgentSoftware`, `ProviderKind`,
 `LimitProvider` with its collectors, and the `canonical_provider` / `login_capabilities_for` matrix.
 Adding MiniMax touches every one of them. These should collapse into one provider registry that the

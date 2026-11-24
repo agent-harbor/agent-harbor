@@ -3307,6 +3307,11 @@ impl NativeTuiHarness {
                      agy has no endpoint-override environment or flag"
                 );
             }
+            AgentType::MinimaxCode => {
+                // The native TUI path arrives with the output matcher (M9) and
+                // the session watcher (M8) of the MiniMax Code campaign.
+                anyhow::bail!("MiniMax Code has no native TUI harness path yet (campaign M9/M12)");
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -3815,6 +3820,9 @@ impl NativeTuiHarness {
                     esc(ah_bin.to_string_lossy().into_owned()),
                     esc(backend),
                 ))
+            }
+            AgentType::MinimaxCode => {
+                anyhow::bail!("MiniMax Code has no native TUI harness path yet (campaign M9/M12)");
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
@@ -5621,6 +5629,8 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 ah_agents::agy_session::source::is_transcript_file_name(&file_name)
             }
+            // No MiniMax Code session watcher until its campaign's M8.
+            AgentType::MinimaxCode => false,
             AgentType::MockAgent => false,
         }
     }
@@ -5749,6 +5759,9 @@ impl NativeTuiHarness {
             }
             AgentType::AntiGravity => {
                 self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
+            }
+            AgentType::MinimaxCode => {
+                anyhow::bail!("MiniMax Code session discovery arrives with its watcher (campaign M8)");
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");

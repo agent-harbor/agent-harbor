@@ -178,6 +178,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
+        AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -3769,6 +3770,11 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub zcode_model: Option<String>,
 
+    /// Model to use specifically for MiniMax Code agent, as `provider/model`
+    /// or a bare MiniMax model id (overrides --model)
+    #[arg(long)]
+    pub minimax_code_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -5100,6 +5106,7 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::Opencode
             | AgentSoftware::Grok
             | AgentSoftware::Muse
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Copilot
             | AgentSoftware::CursorCli
@@ -7048,6 +7055,9 @@ impl AgentStartArgs {
             // Muse's endpoint is an argument (`--base-url`), not a variable;
             // its synthetic HOME is rebuilt by the adapter in the guest.
             AgentSoftware::Muse => &["META_API_KEY"],
+            // MiniMax Code's endpoint lives in config.yaml, which the adapter
+            // writes in the guest; only the Token Plan key is a variable.
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -7075,6 +7085,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::Muse => Some("META_API_KEY"),
+            AgentSoftware::MinimaxCode => Some("MCODE_PROVIDER_API_KEY"),
             AgentSoftware::AntiGravity => None,
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
@@ -7113,6 +7124,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             AgentSoftware::Copilot => &[
                 "GITHUB_TOKEN",
                 "GITHUB_COPILOT_TOKEN",
@@ -7660,6 +7672,7 @@ impl AgentStartArgs {
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
             AgentSoftware::Muse => &["META_API_KEY"],
+            AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -8441,6 +8454,9 @@ impl AgentStartArgs {
             AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Muse => self.muse_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Zcode => self.zcode_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::MinimaxCode => {
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
@@ -14654,6 +14670,10 @@ impl AgentStartArgs {
                 // zcode-model takes precedence over model
                 self.zcode_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::MinimaxCode => {
+                // minimax-code-model takes precedence over model
+                self.minimax_code_model.clone().or_else(|| self.model.clone())
+            }
             AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -16114,6 +16134,7 @@ impl AgentStartArgs {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -17455,6 +17476,15 @@ impl AgentStartArgs {
                     db.join("db.sqlite-shm"),
                 ]
             }
+            AgentSoftware::MinimaxCode => {
+                // MiniMax Code keeps each session's history in
+                // `v2/sessions/<dated>/<id>/` and indexes it in SQLite
+                // (specs/3rd-Party-Agents/MiniMax-Code.md § Where are chat
+                // sessions stored?); the directory tree and the index travel
+                // together.
+                let v2 = PathBuf::from(".minimax/v2");
+                vec![v2.join("sessions"), v2.join("sqlite")]
+            }
             _ => Vec::new(),
         }
     }
@@ -17779,6 +17809,7 @@ impl AgentStartArgs {
                 &self.grok_model,
                 &self.muse_model,
                 &self.zcode_model,
+                &self.minimax_code_model,
                 &self.copilot_model,
             ]
             .iter()

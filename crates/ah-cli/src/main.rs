@@ -625,6 +625,7 @@ async fn run() -> Result<()> {
         | Some(Commands::GrokAgent(_))
         | Some(Commands::MuseAgent(_))
         | Some(Commands::ZcodeAgent(_))
+        | Some(Commands::MinimaxCodeAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -1548,6 +1549,7 @@ async fn run() -> Result<()> {
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
         Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
         Some(Commands::ZcodeAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MinimaxCodeAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,
