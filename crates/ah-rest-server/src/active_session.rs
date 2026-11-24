@@ -28,10 +28,10 @@
 //! | Part                         | Owner (milestone)                         | How                                                                                       |
 //! |------------------------------|-------------------------------------------|-------------------------------------------------------------------------------------------|
 //! | The map                      | `DatabaseSessionStore` (one per process, shared with its background store) | reached through `SessionStore::active_sessions()`                                         |
-//! | Entering a topic             | whoever first sees the session active: its first appended event (ingest, HHP-M5) or its creation/registration (roster, HHP-M3) | [`ActiveSessions::get_or_enter`] only, never an insert of one's own, so a topic exists once |
+//! | Entering a topic             | whoever first sees the session active: its first appended event (ingest, HHP-M5) or its creation/registration (roster, HHP-M3) | [`ActiveSessions::get_or_enter`] only, never an insert of one's own, so a topic exists once; `next_seq` is [`SEQ_UNKNOWN`] when the stored event count is not at hand (never a guess such as 1) |
 //! | Evicting a topic             | the fan-out (HHP-M4): a periodic task      | [`ActiveSessions::evict_ended`]; [`ActiveSessions::remove`] only when the session is deleted |
 //! | Metadata                     | the store's session update path (HHP-M3)   | [`ActiveSession::set_session`] / [`ActiveSession::update_meta`]                            |
-//! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::publish`]; one publisher order per session, nothing else publishes        |
+//! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::sequence_from`] (once, from the durable log) then [`ActiveSession::publish`]; one publisher order per session, nothing else publishes |
 //! | Subscribing                  | followers: SSE, watch cards (HHP-M4)       | [`ActiveSession::subscribe`], [`ActiveSession::watch_meta`]                                |
 //! | Writer slot, durable offset  | ingest (HHP-M5)                            | [`ActiveSession::set_writer`], [`ActiveSession::advance_durable_offset`]                   |
 //!
@@ -82,6 +82,14 @@ use ah_rest_api_contract::SessionEvent;
 /// A session's event sequence number: 1 for its first event, then +1 per
 /// event, never reused. It is the SSE `id` a follower resumes from.
 pub type EventSeq = u64;
+
+/// The `next_seq` of a topic entered without knowing how many events the
+/// session already has (restored at startup, or first seen after a restart,
+/// where counting would need a query). Such a topic is *unsequenced*: its
+/// subscribers read all their history from the log, and the publish path
+/// sets the real next sequence number once, from the durable log, before
+/// the topic's first publish ([`ActiveSession::sequence_from`]).
+pub const SEQ_UNKNOWN: EventSeq = 0;
 
 /// Events dropped from a lagging subscriber's channel, over the process'
 /// life (HHP-M4 F6: slow consumers are counted, never silently dropped).
@@ -228,11 +236,15 @@ pub enum Delivery {
 
 /// Events a new subscription must read from history before its backlog:
 /// those with `after < seq < before` (`after = None`: from the session's
-/// first event). Empty ranges are never returned.
+/// first event; `before = None`: open-ended, every event the log holds,
+/// which is what an unsequenced topic answers). Empty ranges are never
+/// returned. After reading it, the subscriber calls
+/// [`Subscription::mark_delivered`] with the last sequence number it read,
+/// so live events the read already covered are dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryGap {
     pub after: Option<EventSeq>,
-    pub before: EventSeq,
+    pub before: Option<EventSeq>,
 }
 
 /// A subscription to a topic, taken atomically with the ring snapshot: the
@@ -284,10 +296,17 @@ impl Subscription {
     pub fn last_seq(&self) -> Option<EventSeq> {
         self.last
     }
+
+    /// Record that the subscriber has had every event up to `seq` (from a
+    /// history read), so live deliveries at or below it are dropped.
+    pub fn mark_delivered(&mut self, seq: EventSeq) {
+        self.last = Some(self.last.map_or(seq, |last| last.max(seq)));
+    }
 }
 
 struct Fanout {
-    /// The sequence number the next published event gets.
+    /// The sequence number the next published event gets;
+    /// [`SEQ_UNKNOWN`] while the topic is unsequenced.
     next_seq: EventSeq,
     ring: VecDeque<Arc<EncodedEvent>>,
     ring_bytes: usize,
@@ -321,9 +340,9 @@ impl std::fmt::Debug for ActiveSession {
 
 impl ActiveSession {
     /// A topic whose next event gets `next_seq` (1 for a new session; the
-    /// count of stored events plus one for a session already under way).
+    /// count of stored events plus one for a session already under way;
+    /// [`SEQ_UNKNOWN`] when that count is not at hand).
     pub fn new(meta: ActiveSessionMeta, next_seq: EventSeq, config: ActiveSessionConfig) -> Self {
-        let next_seq = next_seq.max(1);
         let (tx, _) = broadcast::channel(config.channel_capacity.max(1));
         let (meta, _) = watch::channel(Arc::new(meta));
         Self {
@@ -378,9 +397,20 @@ impl ActiveSession {
     /// and broadcast it, without waiting for any subscriber. `size_hint` is
     /// the bytes it is accounted for in the ring (the appended record's
     /// length, or an estimate).
+    ///
+    /// The topic must be sequenced ([`ActiveSession::sequence_from`]) first.
+    /// Publishing to an unsequenced topic is a bug in the publish path: it is
+    /// logged, and numbering starts at 1.
     pub fn publish(&self, event: SessionEvent, size_hint: usize) -> Arc<EncodedEvent> {
         let encoded = {
             let mut fanout = lock(&self.fanout);
+            if fanout.next_seq == SEQ_UNKNOWN {
+                tracing::error!(
+                    session_id = %self.id,
+                    "published to an unsequenced active session; numbering from 1"
+                );
+                fanout.next_seq = 1;
+            }
             let encoded = Arc::new(EncodedEvent::new(fanout.next_seq, event, size_hint));
             fanout.next_seq += 1;
             fanout.ring_bytes += size_hint;
@@ -416,6 +446,19 @@ impl ActiveSession {
     pub fn subscribe(&self, after: Option<EventSeq>) -> Subscription {
         let fanout = lock(&self.fanout);
         let rx = self.tx.subscribe();
+        if fanout.next_seq == SEQ_UNKNOWN {
+            // Nothing published, and the log's length unknown: everything
+            // after the cursor is history. The ring is empty, and live events
+            // the history read also returns are dropped by sequence number
+            // once the subscriber marks what it read.
+            return Subscription {
+                history: Some(HistoryGap { after, before: None }),
+                backlog: Vec::new(),
+                cursor_ahead: false,
+                rx,
+                last: after,
+            };
+        }
         // A cursor past the latest published event would otherwise make the
         // subscription drop every live event up to it: clamp it, and say so.
         let latest = fanout.next_seq - 1;
@@ -426,7 +469,7 @@ impl ActiveSession {
         let oldest_in_memory = fanout.ring.front().map_or(fanout.next_seq, |e| e.seq);
         let wants_from = after.map_or(1, |a| a + 1);
         let history = (wants_from < oldest_in_memory)
-            .then_some(HistoryGap { after, before: oldest_in_memory });
+            .then_some(HistoryGap { after, before: Some(oldest_in_memory) });
         let backlog: Vec<_> = fanout
             .ring
             .iter()
@@ -437,11 +480,29 @@ impl ActiveSession {
             // Nothing in the ring after the cursor: the subscriber is caught up
             // to the cursor, or (gap) will be after reading history.
             match history {
-                Some(gap) => Some(gap.before - 1).filter(|&s| s > 0),
+                Some(gap) => gap.before.map(|b| b - 1).filter(|&s| s > 0),
                 None => after,
             }
         });
         Subscription { history, backlog, cursor_ahead, rx, last }
+    }
+
+    /// Set the next sequence number of an unsequenced topic (from the
+    /// durable log: its stored event count plus one). Returns whether it was
+    /// set; a sequenced topic is left as it is. The publish path calls this,
+    /// outside every lock but the topic's own, before its first publish.
+    pub fn sequence_from(&self, next_seq: EventSeq) -> bool {
+        let mut fanout = lock(&self.fanout);
+        if fanout.next_seq != SEQ_UNKNOWN {
+            return false;
+        }
+        fanout.next_seq = next_seq.max(1);
+        true
+    }
+
+    /// Whether the topic knows its next sequence number.
+    pub fn is_sequenced(&self) -> bool {
+        lock(&self.fanout).next_seq != SEQ_UNKNOWN
     }
 
     /// The sequence number of the latest published event, if any.

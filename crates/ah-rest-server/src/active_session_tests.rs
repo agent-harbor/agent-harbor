@@ -146,12 +146,12 @@ fn subscribe_serves_the_ring_after_the_cursor_and_names_the_history_gap() {
 
     // Older than the ring: the gap (after 1, before 3), then the ring.
     let sub = t.subscribe(Some(1));
-    assert_eq!(sub.history, Some(HistoryGap { after: Some(1), before: 3 }));
+    assert_eq!(sub.history, Some(HistoryGap { after: Some(1), before: Some(3) }));
     assert_eq!(seqs(&sub.backlog), vec![3, 4, 5]);
 
     // From the beginning.
     let sub = t.subscribe(None);
-    assert_eq!(sub.history, Some(HistoryGap { after: None, before: 3 }));
+    assert_eq!(sub.history, Some(HistoryGap { after: None, before: Some(3) }));
 }
 
 #[test]
@@ -162,12 +162,50 @@ fn topic_entered_mid_session_names_its_earlier_events_as_history() {
         ActiveSessionConfig::default(),
     );
     let sub = t.subscribe(None);
-    assert_eq!(sub.history, Some(HistoryGap { after: None, before: 100 }));
+    assert_eq!(sub.history, Some(HistoryGap { after: None, before: Some(100) }));
     assert!(sub.backlog.is_empty());
     assert_eq!(sub.last_seq(), Some(99));
     assert_eq!(t.publish(event(100), 1).seq(), 100);
     // A cursor already past the ring start needs no history.
     assert_eq!(t.subscribe(Some(99)).history, None);
+}
+
+#[tokio::test]
+async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
+    let map = ActiveSessions::default();
+    let t = map.get_or_enter("s1", || {
+        (ActiveSessionMeta::new(session("s1", SessionStatus::Running)), SEQ_UNKNOWN)
+    });
+    assert!(!t.is_sequenced());
+    assert_eq!(t.last_seq(), None);
+
+    // Before the first publish: everything after the cursor is history,
+    // open-ended.
+    let mut early = t.subscribe(Some(10));
+    assert_eq!(early.history, Some(HistoryGap { after: Some(10), before: None }));
+    assert!(early.backlog.is_empty());
+    assert!(!early.cursor_ahead);
+
+    // The publish path sequences the topic from the durable log (40 stored
+    // events), once.
+    assert!(t.sequence_from(41));
+    assert!(!t.sequence_from(7), "a sequenced topic keeps its numbering");
+    assert!(t.is_sequenced());
+    assert_eq!(t.publish(event(41), 1).seq(), 41);
+    assert_eq!(t.publish(event(42), 1).seq(), 42);
+
+    // The early subscriber's history read happened to return up to 41: the
+    // live 41 is dropped as a duplicate, 42 is delivered.
+    early.mark_delivered(41);
+    let Some(Delivery::Event(e)) = early.recv().await else {
+        panic!("the live event after the history read arrives");
+    };
+    assert_eq!(e.seq(), 42);
+
+    // A later subscriber sees the usual gap before the ring.
+    let late = t.subscribe(None);
+    assert_eq!(late.history, Some(HistoryGap { after: None, before: Some(41) }));
+    assert_eq!(seqs(&late.backlog), vec![41, 42]);
 }
 
 #[tokio::test]
