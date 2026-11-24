@@ -127,7 +127,9 @@ conversation and the new-conversation page show only the "every page" slots
   truncated with a tooltip; a ▾ glyph that reads as a dropdown; a
   single-workspace deployment shows the name without the ▾ and without
   hover.
-- **TOP-11** Dropdown: shared popup, 256 px wide, anchored below; each entry
+- **TOP-11** Dropdown: shared popup, 320 px wide (with the issue and AREQ
+  counters beside each name, 256 px left the name about 76 px; design
+  campaign, 2026-11-24), anchored below; each entry
   a two-letter initials avatar (20 px), the name, the repository count as
   metadata (11 px), the default workspace first then alphabetical, the
   current one checked; "Create Workspace" last, separated by a divider; with
