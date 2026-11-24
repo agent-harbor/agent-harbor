@@ -232,15 +232,20 @@ mod tests {
         assert!(starts.iter().any(|s| s == "print a marker"));
         let ends = lines().filter(|l| l.contains("└ • Ran")).count();
         assert_eq!(ends, 1, "one finished call");
-        assert!(lines()
-            .filter(|l| l.contains("└ • Ran"))
-            .all(|l| matcher.is_tool_end(l, "print a marker")));
+        assert!(
+            lines()
+                .filter(|l| l.contains("└ • Ran"))
+                .all(|l| matcher.is_tool_end(l, "print a marker"))
+        );
         let messages: Vec<String> =
             lines().filter_map(|l| matcher.extract_message_content(l)).collect();
         assert_eq!(messages, vec!["done after tool".to_string()]);
         let prompts: Vec<String> =
             lines().filter_map(MinimaxCodeOutputMatcher::extract_prompt).collect();
-        assert!(prompts.iter().all(|p| p == "run the marker command"), "{prompts:?}");
+        assert!(
+            prompts.iter().all(|p| p == "run the marker command"),
+            "{prompts:?}"
+        );
         assert!(lines().any(MinimaxCodeOutputMatcher::is_ready_hint));
         assert!(lines().any(MinimaxCodeOutputMatcher::is_turn_completed));
         assert_eq!(matcher.agent_type(), AgentType::MinimaxCode);

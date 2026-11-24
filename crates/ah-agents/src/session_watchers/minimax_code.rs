@@ -561,7 +561,8 @@ mod tests {
     use super::*;
     use tokio::time::{Duration, timeout};
 
-    const FIXTURE: &str = include_str!("../../tests/fixtures/minimax-code/0.7.6/tools/messages.jsonl");
+    const FIXTURE: &str =
+        include_str!("../../tests/fixtures/minimax-code/0.7.6/tools/messages.jsonl");
     const MANIFEST: &str =
         include_str!("../../tests/fixtures/minimax-code/0.7.6/tools/manifest.json");
     const SESSION_DIR: &str =
@@ -696,13 +697,22 @@ mod tests {
             "{:?}",
             header.entry_type
         );
-        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::UserMessage { .. }));
+        assert!(matches!(
+            next_event(&mut rx).await.entry_type,
+            SessionEntryType::UserMessage { .. }
+        ));
 
         let rest: String = lines.map(|line| format!("{line}\n")).collect();
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut file, rest.as_bytes()).unwrap();
-        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::ToolUse { .. }));
-        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::ToolResult { .. }));
+        assert!(matches!(
+            next_event(&mut rx).await.entry_type,
+            SessionEntryType::ToolUse { .. }
+        ));
+        assert!(matches!(
+            next_event(&mut rx).await.entry_type,
+            SessionEntryType::ToolResult { .. }
+        ));
         assert!(matches!(
             next_event(&mut rx).await.entry_type,
             SessionEntryType::AgentMessage { .. }
@@ -713,9 +723,8 @@ mod tests {
     #[test]
     fn minimax_code_unknown_shapes_stay_visible() {
         let watcher = MinimaxCodeSessionWatcher::new(PathBuf::from("messages.jsonl"));
-        let events = watcher
-            .parse_entry(0, r#"{"message":{"role":"system","content":[]}}"#)
-            .unwrap();
+        let events =
+            watcher.parse_entry(0, r#"{"message":{"role":"system","content":[]}}"#).unwrap();
         assert!(matches!(
             entries(&events).as_slice(),
             [SessionEntryType::Unknown { .. }]

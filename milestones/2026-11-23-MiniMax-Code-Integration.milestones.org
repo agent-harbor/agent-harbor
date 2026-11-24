@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M5-M7 land; next M4/M8 (session file format and watcher), M9 (output matcher), then M10-M12.
   :last_updated: 2026-11-24
-  :current_milestone: M9
+  :current_milestone: M10
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -258,7 +258,7 @@
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M1
    :END:
 
@@ -268,7 +268,7 @@
     - [X] Matcher plus =message_detector= wiring (=MinimaxCodeOutputMatcher= from a 0.7.6 PTY capture, =tests/fixtures/minimax-code/0.7.6/tui_lines.txt=)
 
 *** Verification
-    - Matcher unit tests over captured TUI output
+    - Matcher unit tests over captured TUI output: =test_minimax_code_matcher_reads_the_captured_turn=, chrome rejection (ah-agents matcher/detector selection 128/128)
 
 ** M10: Session Writer, Forking and Time Travel
    :PROPERTIES:
