@@ -229,7 +229,9 @@ pub struct AreqEntry {
     pub branches: Vec<String>,
     pub milestones: Vec<AreqMilestoneRef>,
     pub sessions: Vec<String>,
-    pub initiative: Option<String>,
+    /// Its milestones files' landing target, or the active branch its card
+    /// was proposed on; `None` on the agentic mainline.
+    pub active_branch: Option<String>,
     pub conversation_id: Option<String>,
     pub origin: Option<String>,
     /// `None` while proposed.
@@ -466,7 +468,8 @@ pub struct RenameConversationRequest {
 }
 
 // ---------------------------------------------------------------------------
-// Initiatives and their campaigns (WebUI-PRD.md WHOME-AREQ2 item 2)
+// Active branches and their campaigns (Manager-Agent.md FM-AREQ43;
+// REST-Service/API.md § Active branches)
 // ---------------------------------------------------------------------------
 
 /// A campaign's state, computed from its milestones.
@@ -493,7 +496,8 @@ pub struct Campaign {
     pub repo: String,
     /// The milestones file, relative to its repository.
     pub plan_path: String,
-    /// The branch it was read at (the repository's unstable branch, or mainline).
+    /// The branch it was read at: its landing branch where the repository
+    /// has it, else the repository's agentic mainline.
     pub branch: String,
     pub state: CampaignState,
     pub milestones_completed: u64,
@@ -506,28 +510,33 @@ pub struct Campaign {
     pub session_ids: Vec<String>,
 }
 
-/// An initiative: the campaigns of one `:initiative:`, or one plan alone.
+/// An active branch: a landing target shared by milestones files
+/// (`:landing_branch:`), or a repository's agentic mainline for the plans
+/// that declare none. The same name across repositories is one branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct Initiative {
-    /// `initiative:<name>`, or the campaign id for a plan with no initiative.
+pub struct ActiveBranch {
+    /// `branch:<name>`.
     pub id: String,
+    /// The branch name.
     pub title: String,
-    /// `running` when any campaign runs, `completed` when all completed.
+    /// `running` when any campaign runs or a live session works on it,
+    /// `completed` when every campaign completed.
     pub state: CampaignState,
     pub campaigns: Vec<Campaign>,
-    /// Undelivered AREQs whose record names this initiative.
+    /// Undelivered AREQs whose `activeBranch` is this branch.
     pub undelivered_areqs: u64,
 }
 
-/// `GET /api/v1/initiatives`.
+/// `GET /api/v1/active-branches` (and its deprecated alias
+/// `GET /api/v1/initiatives`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct InitiativeListResponse {
+pub struct ActiveBranchListResponse {
     pub computed_at: DateTime<Utc>,
-    pub items: Vec<Initiative>,
+    pub items: Vec<ActiveBranch>,
 }
 
 #[cfg(test)]

@@ -318,7 +318,7 @@ mod tests {
             branches: vec![],
             milestones: vec![],
             sessions: vec![],
-            initiative: None,
+            active_branch: None,
             conversation_id: Some("conv_1".into()),
             origin: None,
             provenance: None,

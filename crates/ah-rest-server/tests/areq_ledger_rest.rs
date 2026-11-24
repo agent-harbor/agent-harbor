@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The AREQ ledger, initiatives and Manager conversations over REST
+//! The AREQ ledger, active branches and Manager conversations over REST
 //! (`specs/REST-Service/API.md` § AREQ Ledger and Manager Conversations;
 //! FM15, FM17 of `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`).
 //!
@@ -66,7 +66,7 @@ fn workspace() -> tempfile::TempDir {
     .unwrap();
     std::fs::write(
         repo.join("milestones/Plan.milestones.org"),
-        "#+TITLE: Ledger Plan Milestones\n* Document\n  :PROPERTIES:\n  :initiative: Manager UX\n  :END:\n* Milestones\n** M1: Build it\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Delivers =P-AREQ1=.\n** M2: Ship it\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
+        "#+TITLE: Ledger Plan Milestones\n* Document\n  :PROPERTIES:\n  :landing_branch: manager-ux\n  :END:\n* Milestones\n** M1: Build it\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Delivers =P-AREQ1=.\n** M2: Ship it\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
     )
     .unwrap();
     git(&repo, &["add", "."]);
@@ -222,12 +222,21 @@ async fn ledger_lists_filters_and_approves_over_rest() {
     let missing = client.get(format!("{base}/areqs/proposal:nope")).send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-    // Initiatives: the plan's `:initiative:` groups it, with its progress.
-    let initiatives = get(&client, format!("{base}/initiatives")).await;
-    let initiative = &initiatives["items"][0];
-    assert_eq!(initiative["id"], "initiative:Manager UX");
-    assert_eq!(initiative["state"], "running");
-    let campaign = &initiative["campaigns"][0];
+    // Active branches: the plan's `:landing_branch:` groups it, with its
+    // progress; the repository has no such branch yet, so the plan is read
+    // on its agentic mainline. `/initiatives` is the deprecated alias.
+    let branches = get(&client, format!("{base}/active-branches")).await;
+    let alias = get(&client, format!("{base}/initiatives")).await;
+    assert_eq!(branches["items"], alias["items"]);
+    let branch = &branches["items"][0];
+    assert_eq!(branch["id"], "branch:manager-ux");
+    assert_eq!(branch["title"], "manager-ux");
+    assert_eq!(branch["state"], "running");
+    assert_eq!(
+        branch["undeliveredAreqs"], 1,
+        "P-AREQ1 is planned for manager-ux"
+    );
+    let campaign = &branch["campaigns"][0];
     assert_eq!(campaign["title"], "Ledger Plan");
     assert_eq!(campaign["milestonesCompleted"], 1);
     assert_eq!(campaign["milestonesTotal"], 2);

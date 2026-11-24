@@ -27,7 +27,9 @@
 //!   naming the commits. A repository with no unstable branch skips
 //!   `merged_into_agents`; with no release tag, it ends at
 //!   `landed_on_mainline`.
-//! - `reviewed` is not derived yet: no review records exist on disk.
+//! - `reviewed`: every citing milestone is completed and carries
+//!   `:review: passed <date> by <who>` (operator, 2026-11-24), where its
+//!   work has not yet reached a branch the later stages read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -40,6 +42,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::active_branches::plans_of;
 use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag};
 use crate::milestones::Milestone;
 use crate::record::{AreqRecord, RecordKey, RecordLanding, RecordState};
@@ -97,16 +100,33 @@ pub struct RepoInput {
     pub unstable: Option<RefTree>,
     pub mainline: Option<RefTree>,
     pub release: Option<RefTree>,
+    /// The active branches this repository has (`FM-AREQ41` item 2), in
+    /// name order, the agentic mainline and mainline excluded.
+    pub active: Vec<RefTree>,
 }
 
 impl RepoInput {
-    /// Where work integrates: the unstable branch, or the mainline.
-    fn working(&self) -> Option<&RefTree> {
+    /// Where work integrates, its agentic mainline: the unstable branch, or
+    /// the mainline.
+    pub fn working(&self) -> Option<&RefTree> {
         self.unstable.as_ref().or(self.mainline.as_ref())
     }
 
+    /// Every tree whose cards the ledger reads: the agentic mainline, the
+    /// mainline, then the active branches.
     fn trees(&self) -> impl Iterator<Item = &RefTree> {
-        [self.unstable.as_ref(), self.mainline.as_ref()].into_iter().flatten()
+        [self.unstable.as_ref(), self.mainline.as_ref()]
+            .into_iter()
+            .flatten()
+            .chain(self.active.iter())
+    }
+
+    /// Whether `branch` is one of this repository's role branches.
+    fn is_role_branch(&self, branch: &str) -> bool {
+        [self.unstable.as_ref(), self.mainline.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|t| t.branch == branch)
     }
 }
 
@@ -121,6 +141,8 @@ pub struct LedgerInput {
     /// Declared repositories not checked out here; the ledger is incomplete
     /// but approvals proceed (their AREQs are not in it).
     pub missing: Vec<AreqLedgerError>,
+    /// Branches live sessions work on: active whatever the plans say.
+    pub session_branches: Vec<String>,
 }
 
 /// When each AREQ was first seen in its current stage.
@@ -155,6 +177,8 @@ struct Citation<'a> {
     repo: &'a RepoInput,
     file: &'a str,
     milestone: &'a Milestone,
+    /// Its plan's landing branch.
+    landing: String,
 }
 
 /// Compute the ledger. `clock` is updated; everything else is read only.
@@ -164,19 +188,23 @@ pub fn compute(
     clock: &mut StageClock,
     now: DateTime<Utc>,
 ) -> AreqListResponse {
-    // Every milestone of every repository at its working ref, by cited id.
+    // Every milestone of every plan, read on the plan's own branch
+    // (`crate::active_branches::plans_of`), by cited id.
     let mut citations: HashMap<&str, Vec<Citation<'_>>> = HashMap::new();
     for repo in &input.repos {
-        let Some(working) = repo.working() else {
-            continue;
-        };
-        for (file, milestone) in &working.tree.milestones {
-            for id in &milestone.cites {
-                citations.entry(id.as_str()).or_default().push(Citation {
-                    repo,
-                    file,
-                    milestone,
-                });
+        for plan in plans_of(repo) {
+            for (file, milestone) in &plan.tree.tree.milestones {
+                if file != plan.path {
+                    continue;
+                }
+                for id in &milestone.cites {
+                    citations.entry(id.as_str()).or_default().push(Citation {
+                        repo,
+                        file,
+                        milestone,
+                        landing: plan.landing.clone(),
+                    });
+                }
             }
         }
     }
@@ -229,7 +257,19 @@ pub fn compute(
             let cited = citations.get(card.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
 
             let (stage, superseded_by) = committed_stage(card, cited, policy);
-            let key = format!("{name}:{}", card.id);
+            // On no role branch: an active branch's card, keyed by it.
+            let only_on =
+                branches.iter().all(|b| !repo.is_role_branch(b)).then(|| branches[0].clone());
+            let key = match &only_on {
+                Some(branch) => format!("{name}:{}@{branch}", card.id),
+                None => format!("{name}:{}", card.id),
+            };
+            let active_branch = cited
+                .iter()
+                .map(|c| c.landing.as_str())
+                .find(|landing| !repo.is_role_branch(landing))
+                .map(str::to_string)
+                .or(only_on);
             let known_since = match stage {
                 AreqStage::Approved => proposal.and_then(|p| p.approved_at),
                 _ => None,
@@ -252,7 +292,7 @@ pub fn compute(
                 branches,
                 milestones: milestone_refs(cited),
                 sessions: meta.map(|r| r.sessions.clone()).unwrap_or_default(),
-                initiative: meta.and_then(|r| r.initiative.clone()),
+                active_branch,
                 conversation_id: card
                     .marks
                     .conversation
@@ -327,7 +367,7 @@ pub fn compute(
             branches: Vec::new(),
             milestones: milestone_refs(cited),
             sessions: record.sessions.clone(),
-            initiative: record.initiative.clone(),
+            active_branch: None,
             conversation_id: record.conversation.clone(),
             origin: record.origin.clone(),
             provenance: None,
@@ -403,6 +443,17 @@ fn delivery_stage(cited: &[Citation<'_>]) -> AreqStage {
     cited.iter().map(reached).min().unwrap_or(AreqStage::Implemented)
 }
 
+/// Where a completed milestone stands before its work reaches a branch
+/// the later stages read: `reviewed` once its review passed (the
+/// `:review: passed` property), else `implemented`.
+fn completed_floor(milestone: &Milestone) -> AreqStage {
+    if milestone.review_passed {
+        AreqStage::Reviewed
+    } else {
+        AreqStage::Implemented
+    }
+}
+
 /// How far one completed citing milestone has travelled.
 fn reached(citation: &Citation<'_>) -> AreqStage {
     let completed_at = |tree: Option<&RefTree>| {
@@ -420,7 +471,7 @@ fn reached(citation: &Citation<'_>) -> AreqStage {
     } else if repo.unstable.is_some() && completed_at(repo.unstable.as_ref()) {
         AreqStage::MergedIntoAgents
     } else {
-        AreqStage::Implemented
+        completed_floor(citation.milestone)
     }
 }
 
@@ -568,8 +619,12 @@ pub fn next_number(input: &LedgerInput, namespace: &str) -> u64 {
     let from_cards = input
         .repos
         .iter()
-        .flat_map(|r| [r.unstable.as_ref(), r.mainline.as_ref(), r.release.as_ref()])
-        .flatten()
+        .flat_map(|r| {
+            [r.unstable.as_ref(), r.mainline.as_ref(), r.release.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(r.active.iter())
+        })
         .flat_map(|t| t.tree.cards.iter())
         .filter(|(_, c)| c.namespace == namespace)
         .map(|(_, c)| c.number);
