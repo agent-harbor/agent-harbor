@@ -910,8 +910,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(pill.getAttribute('title')).toBe(pill.getAttribute('aria-label'));
       for (const id of ['mgr-1', 'rev-sec', 'rev-test']) {
         const avatar = screen.getByTestId(`agent-avatar-${id}`);
-        expect(avatar.style.width).toBe('16px');
-        expect(avatar.style.height).toBe('16px');
+        expect(avatar.style.width).toBe('20px');
+        expect(avatar.style.height).toBe('20px');
         // No double outline: no border, no offset ring.
         expect(avatar.style.border).toBe('');
         expect(avatar.className).not.toContain('ring-offset');
@@ -920,7 +920,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(
         within(screen.getByTestId('agent-avatar-rev-sec')).getByTestId('agent-avatar-status').style
           .width,
-      ).toBe('5px');
+      ).toBe('6px');
       expect(pill.textContent).not.toContain('live');
     });
 
