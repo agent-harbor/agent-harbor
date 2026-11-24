@@ -227,11 +227,11 @@ export default function Settings(props: { initialTab?: TabId }) {
       <div class="flex h-full flex-col">
         {/* The page title above its tabs, as on Arena and Leaderboard: one
             header pattern for the secondary pages in the app frame. */}
-        <div class="border-b border-bdr px-6">
+        <div class="border-b border-bdr px-gutter-page">
           <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
             Settings
           </h2>
-          <nav class="-ml-2 flex gap-1" aria-label="Settings tabs" role="tablist">
+          <nav class="flex gap-1" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
@@ -247,7 +247,7 @@ export default function Settings(props: { initialTab?: TabId }) {
           </nav>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-6">
+        <div class="flex-1 overflow-y-auto p-gutter-page">
           <Show when={activeTab() === 'general'}>
             <GeneralSettings />
           </Show>
@@ -895,9 +895,17 @@ function VoiceSettings() {
   );
 }
 
+/**
+ * The settings of one tab as one grouped list: one card (the hairline card
+ * surface) with hairline dividers between its rows, so the rows' bordered
+ * selects are the only strong edges (Design-System.md, "Borders"); a card per
+ * row drew a frame around every control.
+ */
+const SETTING_GROUP = `divide-y divide-bdr rounded-lg border ${SESSION_CARD_SURFACE}`;
+
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
+    <div class="flex items-center justify-between gap-4 p-4">
       <div>
         <p class="text-sm font-medium text-heading">{props.label}</p>
         <p class="text-xs text-secondary">{props.description}</p>
@@ -915,7 +923,7 @@ function GeneralSettings() {
         <h2 class="text-base font-semibold text-heading">General Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
-      <div class="space-y-4">
+      <div class={SETTING_GROUP}>
         <SettingRow label="Theme" description="Choose your preferred color theme">
           <select
             value={selection()}
@@ -1009,7 +1017,7 @@ function AgentSettings() {
         <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
-      <div class="space-y-4">
+      <div class={SETTING_GROUP}>
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
           <select>
             <option>Claude Code</option>

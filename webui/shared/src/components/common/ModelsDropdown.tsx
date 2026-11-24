@@ -97,15 +97,16 @@ const fewerLabel = (name: string) => `Fewer ${name} agents`;
 const moreLabel = (name: string) => `More ${name} agents`;
 
 /**
- * A selected agent: [− count +] name [×] in one chip with the >= 3:1
- * interactive edge (an arena pair in the warning hue).
+ * A selected agent: [− count +] name [×] in one tonal chip, no edge: it sits
+ * inside the picker's bordered field, where a second frame 2 px inside the
+ * first only added a line (an arena pair in the warning hue).
  */
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
   const isArena = () => isArenaMode(props.model.model);
   const name = () => modelChoiceLabel(props.model.model);
   return (
     <li
-      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-bdr-interactive bg-surface-input'}`}
+      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-transparent bg-surface-hover'}`}
     >
       <button
         type="button"

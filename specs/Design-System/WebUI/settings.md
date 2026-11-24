@@ -75,6 +75,10 @@ Top workflows the surfaces must make fast:
   600 with 8–12 px to its content; rows inside a section 8–12 px apart. No
   section is a card inside a card inside a card: at most one bordered
   container level per section.
+- **SET-5a Grouped list.** A tab's setting rows are one grouped list: one
+  card (the structural hairline card surface) with hairline dividers between
+  rows, not a card per row, so each row's select or input is the only strong
+  edge in it (Design-System.md, "Borders").
 - **SET-5 Setting row.** Label (14 px, 500, `--text-heading`) and description
   (12–13 px, `--text-secondary`, never `--text-muted`) on the left, the
   control right-aligned and vertically centred; row min-height 56 px; label

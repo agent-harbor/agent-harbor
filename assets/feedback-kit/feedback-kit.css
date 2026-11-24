@@ -324,14 +324,17 @@ th.num {
 
 /* Forms ----------------------------------------------------------------- */
 
+/* A fieldset groups by its legend and spacing, without a box: the form sits
+   in the host's popover, whose edge already frames it (one boundary per
+   separation). */
 fieldset {
   margin: 0 0 var(--ah-gap);
-  padding: 10px 12px;
-  border: 1px solid var(--ah-border-subtle);
-  border-radius: var(--ah-radius);
+  padding: 0;
+  border: 0;
 }
 legend {
-  padding: 0 4px;
+  margin-bottom: 6px;
+  padding: 0;
   color: var(--ah-text-secondary);
   font-weight: 600;
   font-size: 13px;

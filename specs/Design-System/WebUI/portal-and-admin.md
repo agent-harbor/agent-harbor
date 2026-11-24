@@ -86,9 +86,9 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   12 px uppercase `--text-secondary` `h2`, then a row of the app's underline
   tabs (`.tab`), one link per nav-registry item filtered by capability, the
   current one with `aria-current="page"` (brand underline, heading text). A
-  titled section (Organization, Billing, Compute, Platform) follows a 1 px
-  × 16 px `--border-interactive` divider with 12 px on both sides and its
-  title as an eyebrow: 11 px semibold uppercase `--text-muted` with letter
+  titled section (Organization, Billing, Compute, Platform) follows a 16 px
+  gap (no divider bar: the title separates the groups) and its title as an
+  eyebrow: 11 px semibold uppercase `--text-muted` with letter
   spacing, not selectable, never underlined, so it cannot read as a tab. No
   label repeats in the row: the invoices page is the Billing group's
   "Invoices" tab, and the org roster is "Members" next to "Teams". One component,

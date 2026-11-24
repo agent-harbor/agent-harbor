@@ -94,8 +94,9 @@ Users: power users comparing models blind, and anyone reading the rankings.
   (a model mark + friendly name, the same avatar-like mark the feed uses), the
   provider, and the ELO delta with sign and arrow (▲ +12 green, ▼ −12 red, –
   0 neutral; SET-32 contrast in both themes); the result line ("Result: B is
-  better") and a secondary "New battle" button. The winner's pane gets a 2 px
-  brand or success outline so the outcome is visible at a glance.
+  better") and a secondary "New battle" button. The winner's pane's edge is
+  the success colour (one edge, no second outline around it) so the outcome
+  is visible at a glance; the revealed model's name is a tonal tag.
 - **ARENA-9 Battle history** (spec: collapsible list below; not built: audit
   only, no requirement on the capture).
 - **ARENA-10 Empty state.** Before the first battle, the area under the
@@ -114,7 +115,10 @@ Users: power users comparing models blind, and anyone reading the rankings.
   Trend; headers per SET-30 and sortable (spec: "clickable column headers",
   `aria-sort`, ELO descending by default; not sortable today); rows per
   SET-31 at 40–44 px with 12–16 px cell padding; numbers right-aligned,
-  tabular.
+  tabular. No rule between the filter row and the table (the space
+  separates them); the footer's rule is as wide as the table, so the rules'
+  ends line up. The podium ranks (1–3) are a brand-tinted circle without a
+  ring.
 - **ARENA-23 Rank.** Top three marked by a shape and a word, not emoji only:
   a 20 px medal glyph (SVG, gold / silver / bronze tones with ≥ 3:1) plus the
   digit, `aria-label="Rank 1"`. Today the ranks are Unicode emoji medals

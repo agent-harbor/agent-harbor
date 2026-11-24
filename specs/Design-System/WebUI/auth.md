@@ -262,9 +262,10 @@ them go to the platform owner.
 - **AUTH-103** The card is the shared card surface (`SESSION_CARD_SURFACE`:
   the structural hairline `border-bdr` on `bg-surface-elevated`) plus
   `shadow-md` in light, as `SignInShell` does; the fields inside it carry the
-  only strong (≥ 3:1) edges. A read-only value on the card (the device code)
-  is a tonal inset without an edge, so it does not read as a field; an
-  info box is a fill only (Design-System.md, "Borders").
+  only strong (≥ 3:1) edges (the device code is an editable field, so it
+  keeps its edge). An info box on the card (the requesting device and its
+  key fingerprint) is a tonal inset without an edge (Design-System.md,
+  "Borders").
 
 ## 6. Interaction states
 

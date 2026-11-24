@@ -1665,8 +1665,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
+                {/* No rule over the composer: its frame is the boundary. Collapsed
+                    to its bottom row (no frame), the rule separates it. */}
                 <div
-                  class="center-column border-t border-bdr-subtle"
+                  class="center-column"
+                  classList={{ 'border-t border-bdr-subtle': centerView() !== 'activity' }}
                   data-testid="instructions-card-host"
                   data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >

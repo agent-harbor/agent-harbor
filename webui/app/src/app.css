@@ -2401,7 +2401,7 @@ select option {
 @layer components {
   .prose-card-grid {
     display: grid;
-    gap: 0.5rem;
+    gap: var(--spacing-gutter-grid);
     font-size: 0.75rem;
     /* auto-fit, not auto-fill: a tab with fewer cards than columns stretches
        them instead of leaving empty columns at the right (the operator,

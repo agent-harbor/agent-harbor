@@ -120,8 +120,9 @@ Top workflows:
 
 - **LSB-10** A tree row shows exactly three items, left to right: the pie,
   the title, and at the row's end the sub-session count when more than one
-  active session is under the row. No numeric progress, no progress bar,
-  no badge, tag or unread marker. History rows add only their relative
+  active session is under the row (a filled pill, no ring: the interactive
+  grey filled while collapsed, the hover tint while expanded). No numeric
+  progress, no progress bar, no badge, tag or unread marker. History rows add only their relative
   date at the end (operator, 2026-11-21).
 - **LSB-11** **Row box:** 32 px tall for a one-line row (12 px text,
   16 px line height, 8 px vertical padding), 8 px radius, 12 px left
@@ -381,8 +382,11 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 - **LSB-52** **Header heights:** the left header block (New Conversation +
   filter) and the right sidebar's tab bar + filter row end on the same y;
-  both header blocks' bottom rules are one continuous line across the page
-  where the centre's own header allows.
+  neither header block has a rule under it: each ends at its filter box's
+  bottom edge (one boundary per separation, Design-System.md "Borders"), and
+  the two filter boxes' bottom edges are on one y. Both sidebars inset their
+  top row, filter box, tab bar and lists by the one `inset-panel` token
+  (8 px).
 - **LSB-53** **Filter boxes aligned:** the two filter boxes' top edges are
   equal (±0 px at 1280 and 1920, ±1 px at 900 and 1600) and their heights,
   radii, fills, borders, placeholder colours and advanced toggles are
