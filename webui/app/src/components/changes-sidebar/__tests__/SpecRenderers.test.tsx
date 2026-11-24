@@ -17,11 +17,7 @@ import {
   createMockChangesApi,
 } from '../../../stand-ins/changes';
 import { ChangesSidebar } from '../ChangesSidebar';
-import {
-  CATALOG_DIR,
-  MILESTONES_PATH,
-  OVERVIEW_PATH,
-} from '../spec-renderers/fixtures/whiteboard-session';
+import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from '../../../stand-ins/whiteboard-session';
 
 function renderSession(props: Partial<Parameters<typeof ChangesSidebar>[0]> = {}) {
   const api = createMockChangesApi({

@@ -19,7 +19,7 @@ import {
   createFeatureCatalogSessionFixture,
   createMockChangesApi,
 } from '../../../stand-ins/changes';
-import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from './fixtures/whiteboard-session';
+import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from '../../../stand-ins/whiteboard-session';
 
 const meta = {
   title: 'Changes/Spec Renderers',

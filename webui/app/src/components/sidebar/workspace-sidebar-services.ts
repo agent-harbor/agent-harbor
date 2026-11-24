@@ -8,7 +8,7 @@
  * draws, what the dashboard's session cards reach once the sidebar is wide
  * enough to show them (WHOME-AREQ3), and navigation. The home page and the task page give their sidebar
  * the same services: production builds them in `live-services.ts`, Storybook
- * and tests in `stand-in.ts`.
+ * and tests in `stand-ins/sidebar.ts`.
  *
  * Types only.
  */
