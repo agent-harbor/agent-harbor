@@ -3931,7 +3931,10 @@ pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>
 }
 
 /// The time each event of one session's history (the events of one store,
-/// in that store's order) is ordered by: its `timestamp`, except for the
+/// in that store's order) is ordered by, in milliseconds: its `timestamp`
+/// read as [`event_timestamp_to_ms`] reads it (whole seconds below
+/// [`SECONDS_TIMESTAMP_BOUND`]), which is the `timestamp` the history serves
+/// ([`public_session_event_json`]), except for the
 /// spend circuit-breaker events (a trip, an approval, a soft warning)
 /// recorded before M5 round E, which carried whole seconds while every other
 /// lifecycle event carries milliseconds (`specs/Spend-Circuit-Breakers.md`
@@ -3984,7 +3987,14 @@ pub(crate) fn chronological_keys(events: &[SessionEvent]) -> Vec<u64> {
                 let last = second.saturating_add(999);
                 next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last)
             }
-            other => other.timestamp(),
+            // Any other event is ordered at the millisecond time the history
+            // serves it at ([`public_session_event_json`]): an event whose
+            // contract carries whole seconds (the badge attribution events,
+            // `SessionRepoInventorySample` among them) is served at the start
+            // of its second. Keyed by its raw seconds instead, it sorted
+            // before every millisecond event of the session, and the served
+            // history went backwards in time after it.
+            other => event_timestamp_to_ms(other.timestamp()),
         };
         keys[index] = key;
         next_key = Some(key);
@@ -19515,7 +19525,8 @@ mod tests {
     }
 
     /// Events other than the two budget events are ordered by their own
-    /// `timestamp`, unchanged, and a millisecond trip by its timestamp.
+    /// `timestamp` read as milliseconds (whole seconds below the bound, as
+    /// the history serves them), and a millisecond trip by its timestamp.
     #[test]
     fn chronological_keys_leave_other_events_and_millisecond_trips_alone() {
         let status = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
@@ -19523,7 +19534,7 @@ mod tests {
         let approval = budget_approval_event(1_794_968_486_500);
         assert_eq!(
             chronological_keys(&[status, trip, approval]),
-            vec![1_700_000_000, 1_794_968_486_400, 1_794_968_486_500]
+            vec![1_700_000_000_000, 1_794_968_486_400, 1_794_968_486_500]
         );
     }
 
