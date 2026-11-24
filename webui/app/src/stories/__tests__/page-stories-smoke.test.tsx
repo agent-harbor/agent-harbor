@@ -15,6 +15,7 @@ import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
@@ -33,6 +34,11 @@ interface StoryLike {
 
 /** Each story file and a test id its page always draws. */
 const files: [string, Record<string, unknown>, string][] = [
+  [
+    'data-source audit',
+    dataSourceAudit,
+    '[data-testid="data-source-audit-chain"], [data-testid="data-source-audit-unavailable"]',
+  ],
   ['marketplace', marketplace, '[role="tablist"]'],
   ['plan', plan, '[data-testid="plan-page"]'],
   [
