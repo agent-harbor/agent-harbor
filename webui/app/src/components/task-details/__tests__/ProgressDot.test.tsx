@@ -27,11 +27,13 @@ describe('ProgressDot as a ring', () => {
     expect(dot.style.width).toBe('10px');
     for (const circle of circles(dot)) {
       expect(circle.getAttribute('fill')).toBe('none');
-      expect(circle.getAttribute('stroke')).toBe('currentColor');
+      if (circle.getAttribute('data-testid') !== 'progress-dot-track') {
+        expect(circle.getAttribute('stroke')).toBe('currentColor');
+      }
       expect(circle.getAttribute('stroke-width')).toBe('1.5');
     }
     const track = dot.querySelector('[data-testid="progress-dot-track"]')!;
-    expect(track.getAttribute('stroke-opacity')).toBe('0.25');
+    expect(track.getAttribute('stroke')).toBe('var(--border-interactive)');
     const arc = dot.querySelector('[data-testid="progress-dot-wedge"]')!;
     // Radius 4.25 (10 px less the 1.5 px stroke, halved): a quarter of 8.5π.
     expect(arc.getAttribute('stroke-dasharray')).toBe(ringDashArray(0.25, 4.25));

@@ -408,10 +408,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
           {/* Filter Actions */}
           <div class="flex items-end space-x-2">
-            <button
-              onClick={applyFilters}
-              class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
-            >
+            <button onClick={applyFilters} class="btn btn-primary">
               Apply
             </button>
             <button

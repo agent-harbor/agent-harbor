@@ -6,6 +6,7 @@ Write the brief from the situation record below. Rules:
 - Keep every figure with its unit and its comparison (before and after, of how many, per what).
 - situation: what happened and what is at stake, in 3 to 6 plain sentences, with the key identifiers and figures. Say who asked for the call and why.
 - questions: the decisions the user must make on this call. For each: the question, the options (labels A, B, C, ...) with what each one costs or risks, the recommended option's label, and the reason for the recommendation.
+- expected_questions: 5 to 10 questions the user is likely to ask on this call that the decisions above do not already ask, each with a short answer (one or two sentences) drawn only from the facts, with the exact identifiers and figures. When the record says the answer is not known, the answer is "Not known." followed by what the record says about it. These prepare quick answers; the user may still ask anything else.
 - facts: everything else in the record that the user might ask about, grouped: repositories (with branch, head commit and note), sessions (id, agent, state, task), files, identifiers (ids, numbers, commands, keys not listed elsewhere), figures (every number in the record with what it measures), links, other (constraints, policies, timings, people). Prefer one fact per item. Repeating a fact from the situation here is good.
 - not_known: each thing the record says is not known, unchecked or not measured, in its own item.
 {why_now_rule}

@@ -73,16 +73,13 @@ function FilterDropdown(props: {
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} />
         <div
-          class={`absolute top-full left-0 mt-1 z-50 popup-surface py-1 ${props.width ?? 'w-48'}`}
+          class={`absolute top-full left-0 mt-1 z-50 popup-surface popup-list ${props.width ?? 'w-48'}`}
         >
           <For each={props.options}>
             {option => (
               <button
-                class={`w-full text-left px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${
-                  props.selected === option.value
-                    ? 'text-brand bg-brand/5'
-                    : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'
-                }`}
+                class={`popup-item cursor-pointer ${props.selected === option.value ? 'font-semibold text-heading' : ''}`}
+                aria-current={props.selected === option.value ? 'true' : undefined}
                 onClick={() => {
                   props.onChange(option.value);
                   setIsOpen(false);
@@ -93,7 +90,7 @@ function FilterDropdown(props: {
                     <span class={`w-1.5 h-1.5 rounded-full ${option.color}`} />
                   </Show>
                   <Show when={option.icon}>
-                    <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+                    <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[11px] font-bold text-brand">
                       {option.icon}
                     </span>
                   </Show>
@@ -130,7 +127,7 @@ export function FilterBar(props: FilterBarProps) {
         onChange={props.onRepoChange}
         renderTrigger={() => (
           <>
-            <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+            <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[11px] font-bold text-brand">
               {selectedRepo()?.icon ?? '✱'}
             </span>
             <span>{selectedRepo()?.label ?? 'All repos'}</span>

@@ -52,7 +52,7 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class="block rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+          class="block rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30"
         >
           {content}
           <div class="mt-3 flex items-center text-sm text-brand">
@@ -72,7 +72,7 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class="block rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+        class="block rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30"
       >
         {content}
       </A>
@@ -80,7 +80,7 @@ function DocSection(props: {
   }
 
   return (
-    <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
+    <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30">
       {content}
     </div>
   );

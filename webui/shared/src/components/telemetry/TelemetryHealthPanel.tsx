@@ -307,7 +307,7 @@ export const TelemetryHealthPanel = (props: TelemetryHealthPanelProps) => {
           </div>
           <button
             type="button"
-            class="shrink-0 rounded-lg bg-brand-primary px-4 py-2 text-sm font-medium text-black transition-colors hover:bg-brand-primary/80 disabled:cursor-not-allowed disabled:opacity-50"
+            class="btn btn-primary shrink-0"
             disabled={running()}
             aria-busy={running()}
             data-testid="telemetry-test-export-button"

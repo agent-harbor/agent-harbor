@@ -60,6 +60,7 @@ import { LlmTrafficTab } from './LlmTrafficTab';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
@@ -994,14 +995,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       />
       <button
         type="button"
-        class="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.1] text-muted transition-colors hover:border-white/[0.18] hover:text-primary focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class={barIconButtonClass()}
         title="Attach files (sent by name only: uploading is not supported yet)"
         aria-label="Attach files"
         data-testid="composer-attach"
         onClick={() => filePicker?.click()}
       >
         <svg
-          class="h-3.5 w-3.5"
+          class="h-4 w-4"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -1018,11 +1019,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <Show when={composer.canRecord}>
         <button
           type="button"
-          class={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 ${
-            composer.recording()
-              ? 'border-red-500/60 bg-red-500/15 text-red-400'
-              : 'border-white/[0.1] text-muted hover:border-white/[0.18] hover:text-primary'
-          }`}
+          class={barIconButtonClass({ on: composer.recording() })}
           title={
             composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
           }
@@ -1032,7 +1029,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           onClick={() => void composer.toggleRecording()}
         >
           <svg
-            class="h-3.5 w-3.5"
+            class={`h-4 w-4 ${composer.recording() ? 'text-status-error' : ''}`}
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -1419,7 +1416,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       <>
                         <Show when={feedbackError()?.id === item().id}>
                           <p
-                            class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                            class="m-0 border-b border-l-[3px] border-b-bdr-subtle border-l-status-error px-4 py-2 text-xs text-status-error"
                             role="alert"
                             data-testid="feedback-request-error"
                           >

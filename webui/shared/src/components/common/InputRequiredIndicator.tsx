@@ -28,6 +28,8 @@ export interface InputRequiredIndicatorProps {
   onActivate: () => void;
   /** The status bar's size: a 24 x 20 px button instead of 32 px. */
   compact?: boolean;
+  /** Its list is open: the button shows pressed. */
+  open?: boolean;
 }
 
 // =============================================================================
@@ -39,11 +41,13 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   const hasBlocked = () => props.blockedCount > 0;
 
   const tone = () =>
-    hasBlocked()
-      ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
-      : totalCount() > 0
-        ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
-        : barIconToneClass();
+    props.open
+      ? barIconToneClass(true)
+      : hasBlocked()
+        ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
+        : totalCount() > 0
+          ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
+          : barIconToneClass();
   const title = () =>
     totalCount() > 0
       ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
@@ -76,12 +80,13 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
             onClick={props.onActivate}
             class={`relative flex items-center justify-center w-8 h-8 rounded-md cursor-pointer ${tone()}`}
             title={title()}
+            aria-expanded={props.open ?? false}
             data-testid="input-required-trigger"
           >
             {bell()}
             <Show when={totalCount() > 0}>
               <span
-                class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[14px] h-3.5 px-0.5 text-[8px] ${countClass()}`}
+                class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-4 h-4 px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
               >
                 {totalCount()}
               </span>
@@ -96,12 +101,13 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
           class={`flex h-5 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
           title={title()}
           aria-label={title()}
+          aria-expanded={props.open ?? false}
           data-testid="input-required-trigger"
         >
           {bell()}
           <Show when={totalCount() > 0}>
             <span
-              class={`inline-flex h-3.5 min-w-3.5 items-center justify-center px-1 text-[10px] leading-none ${countClass()}`}
+              class={`inline-flex h-4 min-w-4 items-center justify-center px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
               data-testid="input-required-count"
             >
               {totalCount()}

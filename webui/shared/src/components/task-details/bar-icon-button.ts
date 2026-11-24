@@ -16,8 +16,12 @@ export const BAR_ICON_TONE_CLASS =
 /** At rest (off). */
 const REST =
   'text-secondary hover:bg-surface-hover hover:text-heading active:bg-surface-hover active:text-heading';
-/** Pressed: a toggled panel, an open menu, an active share. */
-const ON = 'text-brand hover:bg-surface-hover active:bg-surface-hover';
+/**
+ * Pressed: a toggled panel, an open menu, an active share. A filled state
+ * (the hover fill, kept) with the primary text, so it never reads as the
+ * focus ring (modals-and-popups.md POP-13, WUI-HF-8).
+ */
+const ON = 'bg-surface-hover text-heading';
 
 const SIZE = {
   /** 28 px, the bar's control height. */

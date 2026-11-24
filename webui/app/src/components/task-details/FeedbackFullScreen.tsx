@@ -303,7 +303,10 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
         data-testid="feedback-fullscreen"
         data-mode={side() ? 'side-by-side' : 'single'}
       >
-        <div class="flex flex-none flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2">
+        {/* The overlay covers the window's top bar, so its toolbar is the
+            title bar: in the macOS app it starts after the window controls,
+            centres its row on them and is the drag area (WUI-SH-9). */}
+        <div class="window-titlebar flex flex-none flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2 window-inset:min-h-[var(--window-titlebar-height)] window-inset:pl-[var(--window-controls-inset-start)]">
           <div class="mr-auto flex min-w-0 items-baseline gap-2 text-sm">
             <Show
               when={!side()}
