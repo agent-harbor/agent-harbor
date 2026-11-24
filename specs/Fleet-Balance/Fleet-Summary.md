@@ -15,8 +15,12 @@ last_updated: 2026-11-24
 > and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup);
 > ☐ amended (proposed 2026-11-24, awaiting the operator) for
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
-> four capacities and the [balance square](#the-balance-square), not
-> implemented: the implemented dialog draws the three factor bars until then.
+> four capacities and the [balance square](#the-balance-square). The WebUI
+> dialog implements them (2026-11-24): the square
+> (`webui/shared/src/components/charts/BalanceSquare.tsx`), the four factor
+> rows and the operator's drill-down; the tray popup's 96 px square is ☐
+> planned. No server computes the balance or the operator supply yet (G2, G3,
+> G7, G8), so production shows their designed unavailable states.
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. The WebUI presentation
 > is implemented against the data the server serves today; every read below
 > marked **gap** shows its designed unavailable state until the server adds it.
@@ -285,7 +289,8 @@ presentation draws it:
 
 #### The balance square
 
-_Proposed 2026-11-24, awaiting the operator._ The operator asked:
+_Proposed 2026-11-24, awaiting the operator; implemented in the WebUI dialog
+(152 px) the same day, the tray's 96 px one planned._ The operator asked:
 
 <!-- cspell:disable -->
 
@@ -362,6 +367,10 @@ example      I 22, C 14, B 6, O 16 → T 6: backlog 1.0 h (on the dashed square,
   are not adjacent) is what the dashed square and the printed values put
   back. The square adds what four bars do not show at a glance: whether the
   fleet is even.
+- **Initials.** Each factor's initial (O, I, C, B) sits outside the box at
+  its corner, in the secondary text colour at 9 px, so the square reads
+  without the rows beside it; the rows and the accessible name carry the
+  full names.
 - **A glance graphic.** No axes, ticks, grid lines or history in it. Its
   sizes: 96 px in the tray popup, 152 px in the WebUI dialog. It is not in the
   sidebar strip (the operator removed the balance cell, 2026-11-24).
@@ -433,7 +442,12 @@ hours is the plot's headline figure.
 
 #### Operator
 
-_Proposed 2026-11-24 ([Operator-Capacity.md](Operator-Capacity.md))._
+_Proposed 2026-11-24 ([Operator-Capacity.md](Operator-Capacity.md));
+implemented in the WebUI dialog: the plots below in this order, each showing
+its unavailable panel while its source is a gap (Attention always, until the
+local daemon's attention store exists). "Waiting for input" draws the last
+hour recorded while the page is open (A4) until the activity history (G1)
+carries `waiting`._
 
 | Plot                           | What it shows                                                                                                                                                   | Source                                                |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
@@ -548,7 +562,13 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
 - **G7 — response-time history** (proposed 2026-11-24). G6's exit records
   gain `responder` (`operator`, `manager`, `auto_answer`) and the present
   seconds of the wait; the history groups them per step. The current
-  statistic of G6 stays the glance's source.
+  statistic of G6 stays the glance's source. Response:
+  `{"from", "to", "step_seconds", "steps": [{"at", "count",
+"median_seconds", "p90_seconds", "present_median_seconds", "by_responder":
+{"operator", "manager", "auto_answer"}}]}` (the latencies `null` in a step
+  with no answered request); the target comes from the snapshot's `operator`
+  block. The WebUI reads it at this path today and shows its unavailable
+  panel while a server answers `404`.
 - **G8 — attention signals** (proposed 2026-11-24). Front-ends report
   per-minute aggregates to the local daemon, which serves them here and on
   its metrics surfaces; the hub never serves another person's
@@ -812,7 +832,10 @@ library), in `webui/shared/src/components/charts/`:
   wait instead of the median), the CPU profile (healthy with one offline,
   under-used, overloaded, 500 machines with a tenth offline, 3 machines none
   offline, all offline, unavailable), the dialog in each scenario and each
-  drill-down (compute also on 500 and on a healthy fleet), in the `dark` and
+  drill-down (compute also on 500 and on a healthy fleet; the operator's), the
+  balance square (`square-balanced`, `-operator-bound`, `-two-binding`,
+  `-unknown-operator`, `-zero`, `-over-edge`, and `square-sizes` at 96 and
+  152 px with the unavailable outline), and `strip-fits`, in the `dark` and
   `light` themes and one further theme of the registry, for the visual review
   ([left-sidebar.md § 9](../Design-System/WebUI/left-sidebar.md#9-review-groups-and-captures)).
 - **Tray**: Fleet-Popup.md's testing strategy, plus a factor bar opening the

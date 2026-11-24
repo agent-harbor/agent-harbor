@@ -25,6 +25,7 @@ import type {
   ExecutorCpuSeries,
   Feed,
   RemedySummary,
+  OperatorHistory,
   ResponseTimes,
   SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
@@ -59,6 +60,8 @@ export interface FleetPulseServices {
   balanceHistory(range: SummaryRange): Promise<Feed<BalanceHistory>>;
   /** Each executor's CPU utilization over the range (`?detail=executors`). */
   executorHistory(range: SummaryRange): Promise<Feed<ExecutorCpuSeries[]>>;
+  /** The operator response latency and who answered over the range (gap G7). */
+  operatorHistory(range: SummaryRange): Promise<Feed<OperatorHistory>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */

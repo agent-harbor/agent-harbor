@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/(app)/analytics/index.tsx",
     "routes/(app)/analytics/sessions/[id].tsx",
     "routes/(app)/audit/data-sources.tsx",
     "routes/(app)/marketplace.tsx",
@@ -40,5 +39,6 @@
   ],
   "view": [],
   "vm": [],
-  "story": []
+  "story": [],
+  "storyLayout": []
 }
