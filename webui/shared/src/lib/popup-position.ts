@@ -33,6 +33,8 @@ export interface AnchoredPopupOptions {
   align?: 'start' | 'end';
   /** Force a side; by default the side with the trigger's far half of the viewport. */
   side?: 'below' | 'above';
+  /** The bar the trigger sits in (the status bar): the popup clears it, not only the trigger. */
+  bar?: HTMLElement | undefined;
 }
 
 /** The position of a `width`-wide popup anchored to `anchor`. */
@@ -42,6 +44,9 @@ export function anchoredPopupPosition(
   options: AnchoredPopupOptions = {},
 ): AnchoredPopupPosition {
   const rect = anchor.getBoundingClientRect();
+  const barRect = options.bar?.getBoundingClientRect();
+  const top = barRect ? Math.min(rect.top, barRect.top) : rect.top;
+  const bottom = barRect ? Math.max(rect.bottom, barRect.bottom) : rect.bottom;
   const viewportWidth = typeof window === 'undefined' ? width : window.innerWidth;
   const viewportHeight = typeof window === 'undefined' ? 0 : window.innerHeight;
   const clampedWidth = Math.min(width, Math.max(0, viewportWidth - 2 * POPUP_EDGE_PX));
@@ -55,20 +60,20 @@ export function anchoredPopupPosition(
     Math.max(MIN_HEIGHT_PX, Math.min(Math.round(viewportHeight * 0.7), space));
   const above =
     options.side === 'above' ||
-    (options.side === undefined && viewportHeight > 0 && rect.top > viewportHeight / 2);
+    (options.side === undefined && viewportHeight > 0 && top > viewportHeight / 2);
   if (above) {
     return {
-      bottom: viewportHeight - rect.top + POPUP_GAP_PX,
+      bottom: viewportHeight - top + POPUP_GAP_PX,
       left,
       width: clampedWidth,
-      maxHeight: room(rect.top - POPUP_GAP_PX - POPUP_EDGE_PX),
+      maxHeight: room(top - POPUP_GAP_PX - POPUP_EDGE_PX),
     };
   }
   return {
-    top: rect.bottom + POPUP_GAP_PX,
+    top: bottom + POPUP_GAP_PX,
     left,
     width: clampedWidth,
-    maxHeight: room(viewportHeight - rect.bottom - POPUP_GAP_PX - POPUP_EDGE_PX),
+    maxHeight: room(viewportHeight - bottom - POPUP_GAP_PX - POPUP_EDGE_PX),
   };
 }
 
@@ -82,4 +87,32 @@ export function anchoredPopupStyle(position: AnchoredPopupPosition): Record<stri
   if (position.bottom !== undefined) style['bottom'] = `${position.bottom}px`;
   style['max-height'] = `${position.maxHeight}px`;
   return style;
+}
+
+/**
+ * Calls `place` whenever `anchor` moves or the viewport changes, while the
+ * popup is open (the trigger's row re-flows as its data arrives, a sidebar
+ * opens, the window resizes): a per-frame check of the anchor's rect, which
+ * re-places only on a change. Returns the stop function.
+ */
+export function followAnchor(anchor: () => HTMLElement | undefined, place: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+    return () => undefined;
+  }
+  let last = '';
+  let frame = 0;
+  const check = () => {
+    const element = anchor();
+    if (element) {
+      const rect = element.getBoundingClientRect();
+      const key = `${rect.left},${rect.top},${rect.right},${rect.bottom},${window.innerWidth},${window.innerHeight}`;
+      if (key !== last) {
+        last = key;
+        place();
+      }
+    }
+    frame = window.requestAnimationFrame(check);
+  };
+  check();
+  return () => window.cancelAnimationFrame(frame);
 }

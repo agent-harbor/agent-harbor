@@ -38,6 +38,7 @@ import { Portal } from 'solid-js/web';
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
+  followAnchor,
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
 
@@ -674,7 +675,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
       const chip = anchor();
       if (chip) setPosition(anchoredPopupPosition(chip, POPUP_WIDTH_PX));
     };
-    place();
+    const stopFollowing = followAnchor(anchor, place);
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (popupRef?.contains(target) || anchor()?.contains(target))) return;
@@ -691,7 +692,6 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', place);
     // The popup is in the document once this effect has run; focus its first control.
     queueMicrotask(() => {
       // A popup closed (or re-rendered) meanwhile is not focused.
@@ -702,7 +702,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', place);
+      stopFollowing();
     });
   });
 

@@ -30,6 +30,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
+  followAnchor,
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
@@ -113,15 +114,17 @@ export const Footer = (props: FooterProps = {}) => {
   // The panel opens above its trigger (or the bar, when the trigger is
   // hidden at this width), 448 px wide (POP-7, POP-11).
   const [helpPosition, setHelpPosition] = createSignal<AnchoredPopupPosition>();
-  const placeHelp = () => {
-    const anchor = helpButton && helpButton.getClientRects().length > 0 ? helpButton : footer;
-    if (anchor) setHelpPosition(anchoredPopupPosition(anchor, 448, { side: 'above' }));
-  };
+  const helpAnchor = () =>
+    helpButton && helpButton.getClientRects().length > 0 ? helpButton : footer;
   createEffect(() => {
     if (!helpOpen()) return;
+    const placeHelp = () => {
+      const anchor = helpAnchor();
+      if (anchor)
+        setHelpPosition(anchoredPopupPosition(anchor, 448, { side: 'above', bar: footer }));
+    };
     placeHelp();
-    window.addEventListener('resize', placeHelp);
-    onCleanup(() => window.removeEventListener('resize', placeHelp));
+    onCleanup(followAnchor(helpAnchor, placeHelp));
   });
 
   const closeHelp = (restoreFocus: boolean) => {
@@ -474,7 +477,7 @@ export const Footer = (props: FooterProps = {}) => {
             {group => (
               <section>
                 <h3 class="popup-section-label">{group.title}</h3>
-                <dl class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 px-2.5 pb-1">
+                <dl class="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-x-3 px-2.5 pb-1">
                   <For each={group.rows}>
                     {row => (
                       <>

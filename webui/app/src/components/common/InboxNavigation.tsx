@@ -32,11 +32,12 @@
  * than the room above the bar.
  */
 
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
+  followAnchor,
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
@@ -129,7 +130,12 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const button = () => (props.compact ? compactButtonClass : buttonClass);
   const place = () => {
     if (!above() || !root) return;
-    setAnchor(anchoredPopupPosition(root, LIST_WIDTH_PX, { side: 'above' }));
+    setAnchor(
+      anchoredPopupPosition(root, LIST_WIDTH_PX, {
+        side: 'above',
+        bar: root.closest<HTMLElement>('footer, [role="contentinfo"]') ?? undefined,
+      }),
+    );
   };
   const toggle = () => {
     if (!open()) place();
@@ -140,6 +146,11 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
     if (!above() || !a) return undefined;
     return anchoredPopupStyle(a);
   };
+
+  // The fixed list follows the controls (the bar re-flows, the window resizes).
+  createEffect(() => {
+    if (open() && above()) onCleanup(followAnchor(() => root, place));
+  });
 
   onMount(() => {
     // A click elsewhere, or Escape, closes the list.
@@ -154,17 +165,11 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
         event.preventDefault();
       }
     };
-    // The fixed list follows the controls when the window resizes.
-    const onResize = () => {
-      if (open()) place();
-    };
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey);
-    window.addEventListener('resize', onResize);
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
       document.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', onResize);
     });
   });
 
