@@ -178,6 +178,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
+        AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -16061,6 +16062,7 @@ impl AgentStartArgs {
             AgentSoftware::Grok => "grok",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -17401,6 +17403,15 @@ impl AgentStartArgs {
                     db.join("db.sqlite-wal"),
                     db.join("db.sqlite-shm"),
                 ]
+            }
+            AgentSoftware::MinimaxCode => {
+                // MiniMax Code keeps each session's history in
+                // `v2/sessions/<dated>/<id>/` and indexes it in SQLite
+                // (specs/3rd-Party-Agents/MiniMax-Code.md § Where are chat
+                // sessions stored?); the directory tree and the index travel
+                // together.
+                let v2 = PathBuf::from(".minimax/v2");
+                vec![v2.join("sessions"), v2.join("sqlite")]
             }
             _ => Vec::new(),
         }

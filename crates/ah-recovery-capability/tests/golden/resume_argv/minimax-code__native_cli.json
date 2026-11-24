@@ -1,0 +1,157 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the mcode TUI has no approval flag (`--permission` is exec-only)",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the mcode TUI has no approval flag (`--permission` is exec-only)",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "mcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--session",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--session",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "mcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "mcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "mcode"
+      }
+    }
+  },
+  "key": "minimax-code/native_cli@undeclared",
+  "program": "mcode",
+  "revision_id": "minimax-code/native_cli@undeclared#r1+sha256:98ab4ebd5443a0652e0c5dddd14ae319fbc1c576387492671e682a83673b8e0e",
+  "version_boundaries": {
+    "any": {
+      "refused": {
+        "key": "minimax-code/native_cli@undeclared",
+        "refusal": "no_tested_version_range"
+      },
+      "version": "1.0.0"
+    }
+  }
+}

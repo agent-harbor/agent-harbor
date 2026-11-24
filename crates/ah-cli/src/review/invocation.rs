@@ -656,6 +656,13 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
                  `ah codex`, …); --agent acp is not supported here"
             );
         }
+        AgentSoftware::MinimaxCode => {
+            anyhow::bail!(
+                "ah review launches each reviewer through an agent's direct launcher, and \
+                 MiniMax Code has none yet (`ah minimax-code` arrives with milestone M6 of \
+                 milestones/2026-11-23-MiniMax-Code-Integration.milestones.org)"
+            );
+        }
         AgentSoftware::Zcode => {
             anyhow::bail!(
                 "ah review launches each reviewer through an agent's direct launcher, and ZCode \

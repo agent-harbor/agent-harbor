@@ -1,12 +1,14 @@
 # MiniMax Code — Integration Notes
 
-> **Status: DRAFT — awaiting human approval (Phase 1, M0).** Nothing in this
-> document is implemented. Facts marked _(source)_ were read from the upstream
+> **Status: APPROVED (operator, 2026-11-24; milestone review waived for the
+> native-adapter path).** Facts marked _(source)_ were read from the upstream
 > repository `MiniMax-AI/minimax-code` at commit `3c21163c85a9` (2026-11-04,
 > root `package.json` version `0.7.2`). Facts marked _(docs)_ come from the
 > official CLI handbook at <https://code.minimax.io/docs/cli/>. Facts marked
-> _(measure in M1)_ are research claims that the PoC must confirm before any
-> code depends on them. Campaign tracker:
+> _(measured)_ were observed running the npm build `0.7.6` (the dev profile's
+> Nix package) in the M1 PoC; § "Measured behaviour" collects them. Facts
+> still marked _(measure in M1)_ are research claims that no code depends on
+> yet. Campaign tracker:
 > [2026-11-23-MiniMax-Code-Integration.milestones.org](../../milestones/2026-11-23-MiniMax-Code-Integration.milestones.org).
 
 ## Overview
@@ -379,6 +381,73 @@ Gaps to close (M22), none of which blocks the native adapter:
 | basic-text    | native        | no              | ~         | exec `text` (single shot) _(measure in M1)_ |
 | json          | native        | yes             | ✓         | -                                           |
 | stream-json   | native        | yes             | ✓         | -                                           |
+
+## Measured behaviour (0.7.6, M1 PoC)
+
+Run on nixos-ci-bare-001, 2026-11-24, against a local Anthropic Messages
+responder, each in a synthetic data dir (`HOME` and `MINIMAX_DATA_DIR`
+pointing into a temporary directory).
+
+- **Version**: `mcode --version` prints `0.7.6` alone on a line.
+- **Custom provider shape**: `mcode provider add --name agent-harbor
+--base-url <url> --api-format anthropic-messages --model <id> --api-key-env
+<VAR> --use` writes into `config.yaml`:
+
+  ```yaml
+  defaultModel: custom_provider:agent-harbor/<id>
+  custom_provider:
+    agent-harbor:
+      name: agent-harbor
+      kind: custom
+      enabled: true
+      api: anthropic-messages
+      options: { baseURL: <url>, authMode: api-key, apiKey: <resolved key> }
+      models: { <id>: { reasoning: true, thinking_config: { … } } }
+  ```
+
+  The key is resolved from the variable and stored **in plain text**. A
+  hand-written file with `models: { <id>: {} }` is accepted as well. The same
+  run writes `dataContribution: { enabled: true }` by default.
+
+- **No onboarding**: a fresh data dir pre-seeded with only that
+  `config.yaml` runs `mcode exec` and `mcode acp` without any login, region
+  or trust prompt. The first start seeds `.builtin-skills/`, `agents/.builtin/`,
+  `shims/`, `bin/`, a v2 layout migration under `v2/migration/` and SQLite
+  files under `v2/sqlite/`.
+- **Wire**: the turn is `POST <baseURL>/v1/messages` (streamed) with
+  `x-api-key`, `anthropic-version: 2023-06-01`, `User-Agent: MiniMaxCode`,
+  preceded by `POST <baseURL>/v1/messages/count_tokens` (non-streamed).
+- **exec output**: `json` prints one `exec.result` object on one line;
+  `stream-json` prints `exec.started`, `session.started`, `turn.started`,
+  `item.started` / `item.completed` (`agent_message`), `turn.completed` and
+  `exec.completed` (whose `result` is the `exec.result`); `text` prints the
+  reply. Session ids are `mvs_<32 hex>`. `--session <id>` continues a session
+  headlessly.
+- **Tools**: a headless `exec` turn declares `read`, `write`, `edit`, `bash`,
+  `grep`, `glob`, `todowrite`, `skill`, `web_fetch`, `web_search`, `task*`,
+  `website_deploy`, `update_goal`, `get_goal`, `tool_search`, `mcp_invoke` —
+  **no `ask_user`**. An ACP session declares the same plus **`ask_user`**
+  (`mode: "questionnaire"`, `async`, `title`, `steps` 1–4) and
+  `request_feature_enable`.
+- **ACP**: `initialize` answers protocol 1, `loadSession: true`, MCP over
+  `http` and `sse`, image prompts, session `list` / `fork` / `resume` /
+  `close`, and the `minimax-code/extensions` methods (`mcode/session/steer`,
+  queue, goal, delegation). `session/new` returns modes `default` and `plan`
+  and config options `permissionMode` (`default` = Ask, `auto`,
+  `bypassPermissions` = Full access; `auto` by default) and `model`. A
+  prompt streams `agent_message_chunk`, `usage_update`, `session_info_update`
+  and `available_commands_update`, and ends with `stopReason: end_turn`.
+- **Sessions on disk**: `v2/sessions/<YYYY>/<MM>/<DD>/<HH-MM-SS-mmm>-session_<base64url(sessionId)>/`
+  with `manifest.json` (`schemaVersion`, `sessionId`, absolute `paths` of
+  `ledger.jsonl`, `display.jsonl`, `snapshot.json`, `reports/`),
+  `messages.jsonl` (one `{message_id, turn_id, message}` record per message;
+  the user message carries injected `<system-reminder>` text) and
+  `llm-call.json`.
+- **Self-update**: the updater rewrites the npm install root it runs from;
+  a Nix-store install is read-only, so it cannot stage an update.
+- **Teardown abort**: about a third of runs die with SIGABRT in
+  better-sqlite3's teardown, in fresh and reused data dirs alike
+  (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`).
 
 ## Known issues and quirks
 

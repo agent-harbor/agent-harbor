@@ -241,7 +241,9 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Acp
             | AgentSoftware::Antigravity
             | AgentSoftware::Muse
-            | AgentSoftware::Zcode => AgentType::OpenCode,
+            | AgentSoftware::Zcode
+            // MiniMax Code gets its own ACP test type in its campaign's M7.
+            | AgentSoftware::MinimaxCode => AgentType::OpenCode,
         }
     }
 }

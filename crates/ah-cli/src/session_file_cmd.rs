@@ -3861,7 +3861,11 @@ impl SessionFileAgent {
             AgentType::Muse => Some(SessionFileAgent::Muse),
             // `ah session import` reads no ZCode store until the ZCode
             // campaign's M8 adds `SessionFileAgent::Zcode` with its watcher.
-            AgentType::Zcode | AgentType::MockAgent | AgentType::Unknown(_) => None,
+            // MiniMax Code joins with its campaign's M8 likewise.
+            AgentType::Zcode
+            | AgentType::MinimaxCode
+            | AgentType::MockAgent
+            | AgentType::Unknown(_) => None,
         }
     }
 }

@@ -91,7 +91,11 @@ pub fn ledger_agent_name(agent: &AgentType) -> Option<&'static str> {
         AgentType::Muse => "muse",
         // `ah session import` reads no ZCode store until the ZCode campaign's
         // M8 (session watcher).
-        AgentType::Zcode | AgentType::MockAgent | AgentType::Unknown(_) => return None,
+        // Nor a MiniMax Code store until its campaign's M8.
+        AgentType::Zcode
+        | AgentType::MinimaxCode
+        | AgentType::MockAgent
+        | AgentType::Unknown(_) => return None,
     })
 }
 

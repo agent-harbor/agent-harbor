@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 draft written (spec + this plan); WAIT for human approval of specs/3rd-Party-Agents/MiniMax-Code.md and the Account-Onboarding.md amendment before M1. No implementation before approval.
-  :last_updated: 2026-11-23
-  :current_milestone: M0
+  :next_steps: M5 (adapter + AgentSoftware::MinimaxCode) lands; next M6 (`ah minimax-code` direct launcher), then M7 (ACP test infra).
+  :last_updated: 2026-11-24
+  :current_milestone: M6
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -95,7 +95,7 @@
 
 ** M0: Research and Agent Specification
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on:
    :END:
 
@@ -108,15 +108,15 @@
     - [X] Create =specs/3rd-Party-Agents/MiniMax-Code.md= with every template section addressed or marked "measure in M1"
     - [X] *Integration path decision*: native adapter, ACP-first; OpenCode mapping complementary
     - [X] Record the guide gap (OpenCode provider-mapping path undocumented; milestone-file location inconsistent) and report it to subs-mgr
-    - [ ] Human approval of the spec and of the Account-Onboarding.md "providers, not agents" amendment (an agent cannot approve)
-    - [ ] Add =vendor/minimax-code= submodule (after approval)
+    - [X] Human approval of the spec and of the Account-Onboarding.md "providers, not agents" amendment (operator, 2026-11-24; milestone review waived; amendment applied)
+    - [-] Add =vendor/minimax-code= submodule — moved to M15, as a third-party workspace repo (how this workspace keeps agent sources, as the ZCode campaign did)
 
 *** Verification
     - Spec reviewed and approved by a human; every "measure in M1" item listed in M1
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
@@ -125,38 +125,39 @@
    proxy, then through =HTTPS_PROXY= for the built-in MiniMax provider.
 
 *** Deliverables
-    - [ ] Run TUI, =mcode exec= (all three output formats) and =mcode acp= against the proxy; capture ANSI output and the ACP transcript
+    - [-] =mcode exec= (all three formats) and =mcode acp= run against a local Anthropic responder through a =custom_provider= (spec § Measured behaviour); TUI ANSI capture moves to M9; the LLM API proxy run is M7's handshake E2E
     - [ ] Confirm Node CA trust (=NODE_EXTRA_CA_CERTS=) and the built-in provider's hosts and paths; list auth/telemetry/update hosts
     - [ ] Capture the =ask_user= questionnaire card, approval prompts and Plan Mode in the TUI; confirm =ask_user= is exposed in the CLI build
     - [ ] Capture =tools.json= for =agent-requests/minimax-code/<version>/=
-    - [ ] Capture a minimal session (=manifest.json=, =messages.jsonl=, =ledger.jsonl=, index rows)
+    - [X] Capture a minimal session (=manifest.json=, =messages.jsonl=, =llm-call.json=; dated directory layout recorded in the spec)
     - [ ] Confirm a local plugin's =PostToolUse= hook runs without a TUI enablement step; confirm =/rewind= file semantics
-    - [ ] Confirm first-run screens and the self-update opt-out
+    - [X] Confirm first-run screens and the self-update opt-out (none with a pre-seeded =config.yaml=; a Nix-store install cannot self-update)
+    - [X] Record the upstream teardown abort (=issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org=)
 
 *** Verification
     - Spec "measure in M1" markers resolved or carried with evidence
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1
    :END:
 
    Clean automated launch under =MINIMAX_DATA_DIR= with a pre-seeded =config.yaml=.
 
 *** Deliverables
-    - [ ] Minimal =config.yaml= template (=defaultModel=, =permissionMode=, =minimaxModelSource=, self-update off)
-    - [ ] Region always explicit; no login screen when credentials are pre-seeded
-    - [ ] Spec § onboarding updated with measured results
+    - [X] Minimal =config.yaml= (=defaultModel= on an AH =custom_provider=, =permissionMode: bypassPermissions= when unrestricted, =dataContribution= off) written by =MinimaxCodeAgent::config_yaml=
+    - [X] No login screen with a pre-seeded custom provider (region applies to the OAuth path, M18)
+    - [X] Spec § Measured behaviour
 
 *** Verification
-    - test_name: test_minimax_code_prepare_launch_noninteractive
-      description: prepare_launch builds a command that runs without prompts in a synthetic data dir with pre-seeded credentials
-      status: pending
+    - test_name: test_minimax_code_real_binary_exec_turn_in_synthetic_home
+      description: the real mcode, launched through prepare_launch, runs a headless turn without prompts in a synthetic data dir routed to an endpoint
+      status: passing
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2
    :END:
 
@@ -164,13 +165,13 @@
 
 *** Deliverables
     - [ ] Document the OAuth =auth.json= schema, refresh and rotation; where the API key persists; whether =group_id= is needed
-    - [ ] =credential_paths()=, =get_user_api_key()= (=MCODE_PROVIDER_API_KEY=)
-    - [ ] =export_session()= / =import_session()= round-trip for the data dir (excluding caches and the plugin cache)
+    - [X] =credential_paths()=, =get_user_api_key()= (=MCODE_PROVIDER_API_KEY=)
+    - [X] =export_session()= / =import_session()= round-trip for the data dir (excluding logs, caches and the plugin cache)
 
 *** Verification
     - test_name: test_minimax_code_credential_paths
       description: credential_paths lists the OAuth namespace files and config.yaml under the synthetic data dir
-      status: pending
+      status: passing
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
@@ -191,21 +192,21 @@
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2, M3
    :END:
 
    =crates/ah-agents/src/minimax_code.rs= implementing =AgentExecutor=.
 
 *** Deliverables
-    - [ ] =name()=, =detect_version()= (=mcode --version=), =config_dir()=
-    - [ ] =prepare_launch()= for TUI, exec and ACP with the output-options mapping
-    - [ ] Unit tests for version parsing and launch arguments
+    - [X] =name()=, =detect_version()= (=mcode --version=), =config_dir()=
+    - [X] =prepare_launch()= for TUI, exec and ACP with the output-options mapping
+    - [X] Unit tests for version parsing and launch arguments; AgentSoftware::MinimaxCode with every exhaustive arm (each later capability refuses and names its milestone)
 
 *** Verification
     - test_name: test_minimax_code_detect_version_parses
       description: detect_version parses real mcode --version output
-      status: pending
+      status: passing
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:

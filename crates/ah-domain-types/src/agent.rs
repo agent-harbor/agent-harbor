@@ -61,6 +61,11 @@ pub enum AgentSoftware {
     /// specs/3rd-Party-Agents/Zai-ZCode.md § Integration Path Decision).
     #[cfg_attr(feature = "clap", value(alias = "z-code", alias = "zai-zcode"))]
     Zcode,
+    /// MiniMax Code CLI agent (`mcode`): native TUI, headless `mcode exec`
+    /// runs and an ACP server over stdio (`mcode acp`)
+    /// (specs/3rd-Party-Agents/MiniMax-Code.md § Integration Path Decision).
+    #[cfg_attr(feature = "clap", value(name = "minimax-code", alias = "mcode"))]
+    MinimaxCode,
     /// AntiGravity CLI agent
     #[cfg_attr(feature = "clap", value(name = "agy", alias = "anti-gravity"))]
     AntiGravity,
@@ -247,6 +252,20 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         software: AgentSoftware::Zcode,
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
+    // `minimax-code` normalizes to `minimaxcode`; `mcode` is the binary.
+    // `minimax` alone is deliberately not an alias: it names the provider
+    // (`ProviderFamily::MiniMax`, `KeyPlan::Minimax`), which OpenCode serves
+    // too (specs/3rd-Party-Agents/MiniMax-Code.md § Integration Path Decision).
+    AgentSoftwareAlias {
+        alias: "minimaxcode",
+        software: AgentSoftware::MinimaxCode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "mcode",
+        software: AgentSoftware::MinimaxCode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
     AgentSoftwareAlias {
         alias: "agy",
         software: AgentSoftware::AntiGravity,
@@ -366,6 +385,7 @@ impl AgentSoftware {
             AgentSoftware::Amp => "amp",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -423,10 +443,11 @@ impl AgentSoftware {
             AgentSoftware::Cursor => "cursor-gui",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
-            AgentSoftware::Amp => "amp",         // Amp CLI binary
-            AgentSoftware::Muse => "muse",       // No ACP mode; see supports_acp().
-            AgentSoftware::Zcode => "zcode",     // No ACP mode; see supports_acp().
-            AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
+            AgentSoftware::Amp => "amp",           // Amp CLI binary
+            AgentSoftware::Muse => "muse",         // No ACP mode; see supports_acp().
+            AgentSoftware::Zcode => "zcode",       // No ACP mode; see supports_acp().
+            AgentSoftware::MinimaxCode => "mcode", // `mcode acp`
+            AgentSoftware::AntiGravity => "agy",   // AntiGravity CLI binary
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp-client", // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
@@ -456,6 +477,8 @@ impl AgentSoftware {
             AgentSoftware::Muse => &[],
             // ZCode removed its `acp` command; `app-server` is its own RPC.
             AgentSoftware::Zcode => &[],
+            // MiniMax Code serves ACP over stdio (`mcode acp`).
+            AgentSoftware::MinimaxCode => &["acp"],
             // agy has no ACP mode; see supports_acp().
             AgentSoftware::AntiGravity => &[],
             AgentSoftware::Antigravity => &[],
@@ -524,6 +547,7 @@ impl AgentSoftware {
                 | AgentSoftware::Opencode
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
+                | AgentSoftware::MinimaxCode
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
@@ -575,6 +599,7 @@ impl AgentSoftware {
             AgentSoftware::Amp => "amp",
             AgentSoftware::Muse => "muse",
             AgentSoftware::Zcode => "zcode",
+            AgentSoftware::MinimaxCode => "minimax-code",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -613,6 +638,7 @@ impl AgentSoftware {
             AgentSoftware::Amp => "Amp Code",
             AgentSoftware::Muse => "Muse Code",
             AgentSoftware::Zcode => "ZCode (Z.ai)",
+            AgentSoftware::MinimaxCode => "MiniMax Code",
             AgentSoftware::AntiGravity => "AntiGravity CLI",
             AgentSoftware::Antigravity => "Antigravity",
             AgentSoftware::Acp => "ACP Client",
@@ -645,6 +671,7 @@ impl AgentSoftware {
             | AgentSoftware::Amp
             | AgentSoftware::Muse
             | AgentSoftware::Zcode
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -740,6 +767,10 @@ impl AgentSoftware {
             // campaign's M18 (credentials parity); until then a ZCode account
             // satisfies no provider restriction.
             AgentSoftware::Zcode => None,
+            // MiniMax is not modelled as an upstream LLM provider until the
+            // MiniMax Code campaign's M18 (credentials parity); until then a
+            // MiniMax Code account satisfies no provider restriction.
+            AgentSoftware::MinimaxCode => None,
         }
     }
 
@@ -759,6 +790,7 @@ impl AgentSoftware {
             AgentSoftware::Amp,
             AgentSoftware::Muse,
             AgentSoftware::Zcode,
+            AgentSoftware::MinimaxCode,
             AgentSoftware::AntiGravity,
             AgentSoftware::Antigravity,
             AgentSoftware::Acp,
@@ -1008,19 +1040,22 @@ impl AgentSoftware {
             // Muse: no credential path is classified until the campaign's M10.
             // ZCode: unmeasured until the ZCode campaign's M18 runs the
             // credential-switch probe (spec § Credential switching).
-            Self::Amp | Self::Muse | Self::Zcode => CredentialSwitchingCapability {
-                preferred_strategy: CredentialSwitchStrategy::FailClosed,
-                subscription_strategy: CredentialSwitchStrategy::FailClosed,
-                fallback_strategy: None,
-                proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
-                billing_model: CredentialBillingModel::Unknown,
-                subscription_protocol: SubscriptionCredentialProtocol::Unknown,
-                reload_behavior: CredentialReloadBehavior::Unknown,
-                source_available: false,
-                requires_fixed_version_impersonation: true,
-                verified_version: "unclassified",
-                last_verified: "2026-05-20",
-            },
+            // MiniMax Code: unmeasured until its campaign's M18 likewise.
+            Self::Amp | Self::Muse | Self::Zcode | Self::MinimaxCode => {
+                CredentialSwitchingCapability {
+                    preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                    subscription_strategy: CredentialSwitchStrategy::FailClosed,
+                    fallback_strategy: None,
+                    proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                    billing_model: CredentialBillingModel::Unknown,
+                    subscription_protocol: SubscriptionCredentialProtocol::Unknown,
+                    reload_behavior: CredentialReloadBehavior::Unknown,
+                    source_available: false,
+                    requires_fixed_version_impersonation: true,
+                    verified_version: "unclassified",
+                    last_verified: "2026-05-20",
+                }
+            }
             Self::AntiGravity | Self::Antigravity => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
                 subscription_strategy: CredentialSwitchStrategy::FailClosed,
@@ -1160,6 +1195,7 @@ impl AgentSoftware {
             | Self::Amp
             | Self::Muse
             | Self::Zcode
+            | Self::MinimaxCode
             | AgentSoftware::AntiGravity => ExtraTranslationCapability {
                 skills: ExtraPieceSupport::Unverified,
                 mcp: ExtraPieceSupport::Unverified,
@@ -1335,6 +1371,16 @@ impl AgentSoftware {
             ProviderHost::new("zcode.z.ai", TestOnly),
             ProviderHost::forward_only("chat.z.ai", TestOnly),
         ];
+        // MiniMax Code's model endpoints (specs/3rd-Party-Agents/MiniMax-Code.md
+        // § Credential switching): the global and China MiniMax APIs, which
+        // serve Anthropic-compatible (`/anthropic`) and OpenAI (`/v1`) paths.
+        // The OAuth account hosts are unmeasured (campaign M1/M17) and are not
+        // listed. Production does not connect-redirect MiniMax Code until the
+        // campaign's M17, so every host is `HermeticTestOnly`.
+        const MINIMAX_CODE: &[ProviderHost] = &[
+            ProviderHost::new("api.minimax.io", TestOnly),
+            ProviderHost::new("api.minimaxi.com", TestOnly),
+        ];
         // GitHub Copilot CLI's model API (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
         // § GitHub Copilot CLI, decision Q55), where it presents its GitHub
         // token. In remote mode it is session-scoped
@@ -1375,6 +1421,9 @@ impl AgentSoftware {
             AgentSoftware::Amp => ProviderModel::HostedSubscription { hosts: AMP },
             AgentSoftware::Muse => ProviderModel::HostedSubscription { hosts: MUSE },
             AgentSoftware::Zcode => ProviderModel::HostedSubscription { hosts: ZCODE },
+            AgentSoftware::MinimaxCode => ProviderModel::HostedSubscription {
+                hosts: MINIMAX_CODE,
+            },
             AgentSoftware::Copilot => ProviderModel::HostedSubscription { hosts: COPILOT },
             AgentSoftware::AntiGravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
@@ -1395,6 +1444,7 @@ impl AgentSoftware {
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
+            AgentSoftware::MinimaxCode,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
@@ -2953,6 +3003,10 @@ mod tests {
             vec!["api.z.ai", "open.bigmodel.cn", "zcode.z.ai", "chat.z.ai"]
         );
         assert_eq!(
+            host_names(AgentSoftware::MinimaxCode.provider_model().connect_redirect_hosts()),
+            vec!["api.minimax.io", "api.minimaxi.com"]
+        );
+        assert_eq!(
             host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
             vec!["api.githubcopilot.com", "api.openai.com"]
         );
@@ -3061,6 +3115,11 @@ mod tests {
         // ZCode is not connect-redirected in production until its campaign's M17.
         assert_eq!(
             prod_host_names(&AgentSoftware::Zcode.provider_model()),
+            Vec::<&str>::new()
+        );
+        // MiniMax Code is not connect-redirected in production until its M17.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::MinimaxCode.provider_model()),
             Vec::<&str>::new()
         );
         assert_eq!(
@@ -3886,6 +3945,98 @@ mod tests {
                 assert_eq!(
                     <AgentSoftware as ValueEnum>::from_str(spelling, false),
                     Ok(zcode),
+                    "{spelling}"
+                );
+            }
+        }
+    }
+
+    /// MiniMax Code campaign M5: `AgentSoftware::MinimaxCode` answers every
+    /// helper with the value specs/3rd-Party-Agents/MiniMax-Code.md gives for
+    /// this stage: ACP over `mcode acp`, no direct launcher until M6 ships
+    /// `ah minimax-code`, and no session pipeline, hooks or credential flow
+    /// until their milestones (M8, M10, M18).
+    #[test]
+    // Pins the deprecated booleans' values too.
+    #[allow(deprecated)]
+    fn test_minimax_code_agent_software_helpers() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-minimax-code-agent-software-helpers-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, "checking MiniMax Code AgentSoftware helpers\n")
+            .expect("test log should be written");
+
+        let mcode = AgentSoftware::MinimaxCode;
+        assert_eq!(mcode.cli_arg(), "minimax-code");
+        assert_eq!(mcode.to_string(), "minimax-code");
+        assert_eq!(mcode.display_name(), "MiniMax Code");
+        assert_eq!(mcode.short_display_name(), "MiniMax Code");
+        assert_eq!(mcode.proxy_agent_type(), "minimax-code");
+        assert_eq!(mcode.acp_binary_name(), "mcode");
+        assert_eq!(mcode.acp_args(), &["acp"]);
+        assert_eq!(mcode.to_acp_command_string(), "mcode acp");
+
+        assert!(mcode.supports_acp());
+        assert!(AgentSoftware::acp_capable_variants().contains(&mcode));
+        assert!(!mcode.supports_resume());
+        assert!(!mcode.supports_credentials());
+        assert!(!AgentSoftware::credential_capable_variants().contains(&mcode));
+        assert!(!mcode.has_session_writer());
+        assert!(!mcode.has_session_watcher());
+        assert!(!mcode.has_snapshot_hooks());
+        assert!(!mcode.supports_sub_agents());
+        assert!(!mcode.supports_append_system_prompt());
+        assert!(!mcode.supports_replace_system_prompt());
+        assert!(!mcode.supports_tool_allow_list());
+        assert_eq!(mcode.upstream_provider_id(), None);
+        let credentials = mcode.credential_switching_capability();
+        assert_eq!(
+            credentials.preferred_strategy,
+            CredentialSwitchStrategy::FailClosed
+        );
+        assert_eq!(credentials.verified_version, "unclassified");
+        assert_eq!(mcode.supports_mcp(), ExtraPieceSupport::Unverified);
+        let ProviderModel::HostedSubscription { hosts } = mcode.provider_model() else {
+            panic!("MiniMax Code ships its own hosted provider (MiniMax)");
+        };
+        assert!(hosts.iter().all(|h| h.scope == ProviderHostScope::HermeticTestOnly));
+
+        // Registry membership and every spelling; `minimax` names the
+        // provider, not this agent.
+        assert!(AgentSoftware::all().contains(&mcode));
+        for spelling in [
+            "minimax-code",
+            "MiniMaxCode",
+            "minimax_code",
+            "mcode",
+            "MCode",
+        ] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(spelling),
+                Some(mcode),
+                "{spelling}"
+            );
+        }
+        for not_mcode in ["minimax", "mmx", "minimax-cli"] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(not_mcode),
+                None,
+                "{not_mcode}"
+            );
+        }
+        assert_eq!("mcode".parse::<AgentSoftware>(), Ok(mcode));
+        assert_eq!(
+            AgentSoftware::from_config_spelling("MinimaxCode"),
+            Some(mcode)
+        );
+        #[cfg(feature = "clap")]
+        {
+            use clap::ValueEnum;
+            for spelling in ["minimax-code", "mcode"] {
+                assert_eq!(
+                    <AgentSoftware as ValueEnum>::from_str(spelling, false),
+                    Ok(mcode),
                     "{spelling}"
                 );
             }
