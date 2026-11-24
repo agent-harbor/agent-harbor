@@ -120,9 +120,9 @@ function AnswerPane(props: {
         when={props.response}
         fallback={
           <div class="space-y-2" aria-hidden="true">
-            <div class="h-4 w-3/4 animate-pulse rounded bg-bdr" />
-            <div class="h-4 w-full animate-pulse rounded bg-bdr" />
-            <div class="h-4 w-2/3 animate-pulse rounded bg-bdr" />
+            <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
+            <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
+            <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
           </div>
         }
       >

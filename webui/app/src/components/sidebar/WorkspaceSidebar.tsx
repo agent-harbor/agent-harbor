@@ -282,7 +282,7 @@ function LoadingRows() {
         {width => (
           <div class="flex h-8 items-center gap-2 px-3 motion-safe:animate-pulse">
             <span class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px] border-bdr-interactive" />
-            <span class={`h-3 rounded bg-surface-hover ${width}`} />
+            <span class={`h-3 rounded bg-surface-skeleton ${width}`} />
           </div>
         )}
       </For>

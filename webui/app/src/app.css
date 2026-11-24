@@ -48,6 +48,9 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one loading-skeleton fill: about 1.3-1.45:1 on the card, section
+     and popup surfaces, so a skeleton's bars read in both themes. */
+  --surface-skeleton: #22304f;
   /* The one background of the page's sections: top bar, sidebars, centre
      column and status bar (the operator, 2026-11-19: "consistent background
      color with very subtle borders"), the centre column's colour. */
@@ -263,6 +266,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-skeleton: #d5dae1;
   --surface-section: #ffffff;
 
   /* Text */
@@ -395,6 +399,7 @@
   --color-surface-overlay: var(--surface-overlay);
   --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
+  --color-surface-skeleton: var(--surface-skeleton);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);

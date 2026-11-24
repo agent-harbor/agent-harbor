@@ -324,9 +324,9 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
       </Match>
       <Match when={vm.selected() && vm.detailLoading()}>
         <div class="flex flex-col gap-2 py-2" aria-busy="true">
-          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-24 w-full animate-pulse rounded bg-surface-hover" />
+          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-24 w-full animate-pulse rounded bg-surface-skeleton" />
         </div>
       </Match>
     </Switch>
@@ -573,12 +573,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                 {i => (
                   <div class="flex flex-col gap-2 rounded-md border border-bdr-subtle bg-surface-card px-3 py-2.5 motion-safe:animate-pulse">
                     <div class="flex items-center justify-between">
-                      <span class="h-[1.125rem] w-14 rounded bg-surface-hover" />
-                      <span class="h-3 w-16 rounded bg-surface-hover" />
+                      <span class="h-[1.125rem] w-14 rounded bg-surface-skeleton" />
+                      <span class="h-3 w-16 rounded bg-surface-skeleton" />
                     </div>
-                    <span class="h-3.5 w-11/12 rounded bg-surface-hover" />
-                    <span class={`h-3.5 rounded bg-surface-hover ${i % 2 ? 'w-1/2' : 'w-2/3'}`} />
-                    <span class="h-3 w-3/4 rounded bg-surface-hover" />
+                    <span class="h-3.5 w-11/12 rounded bg-surface-skeleton" />
+                    <span
+                      class={`h-3.5 rounded bg-surface-skeleton ${i % 2 ? 'w-1/2' : 'w-2/3'}`}
+                    />
+                    <span class="h-3 w-3/4 rounded bg-surface-skeleton" />
                   </div>
                 )}
               </For>

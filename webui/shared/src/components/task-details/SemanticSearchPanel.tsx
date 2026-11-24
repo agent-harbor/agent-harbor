@@ -287,9 +287,9 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
               <For each={[1, 2, 3]}>
                 {() => (
                   <div class="bg-surface-section border border-bdr rounded-lg p-3 animate-pulse">
-                    <div class="h-3 bg-surface-hover rounded w-1/3 mb-2" />
-                    <div class="h-3 bg-surface-hover rounded w-2/3 mb-2" />
-                    <div class="h-3 bg-surface-hover rounded w-1/2" />
+                    <div class="h-3 bg-surface-skeleton rounded w-1/3 mb-2" />
+                    <div class="h-3 bg-surface-skeleton rounded w-2/3 mb-2" />
+                    <div class="h-3 bg-surface-skeleton rounded w-1/2" />
                   </div>
                 )}
               </For>
