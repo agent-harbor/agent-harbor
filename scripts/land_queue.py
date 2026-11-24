@@ -824,9 +824,14 @@ class Config:
     #: ask ``ah daemon status`` for the daemon's REST address; it never lets
     #: ``ah`` start a daemon inside the service (§5.1).
     daemon_socket: Path | None = field(default_factory=lambda: _default_daemon_socket())
-    #: argv template for the tmux fallback of a session on this host only:
-    #: {host} {window} {session} {message}. Never used for another host.
+    #: argv template for the tmux fallback of a session on this host:
+    #: {host} {window} {session} {message}.
     notify: list[str] | None = None
+    #: argv template (the same fields) for a session on another host when the
+    #: hub did not deliver its notice (§5.1): ``fleet-campaign send`` reaches
+    #: the handle's ``<host>:<window>`` over SSH, without the hub. None only
+    #: counts the hub's failure.
+    remote_notify: list[str] | None = None
     #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
     notify_timeout: float = 60
     #: The handle of the session told when the queue cannot land for a reason
@@ -916,6 +921,7 @@ class Queue:
             "landing_notify_manager_copies_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            "landing_notify_remote_fallbacks_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
             "landing_interval_relaxes_total": 0,
@@ -1655,7 +1661,9 @@ class Queue:
         ``<host>:<window>@<manager>``. A session on another host is reached
         through the fleet hub (``ah session prompt --server <hub>``), one on
         this host through the host's running daemon, falling back to its tmux
-        window only when no daemon can take it. Nothing goes over SSH. The
+        window only when no daemon can take it. When the hub does not deliver
+        a notice to another host, it goes to the handle's window through
+        ``remote_notify`` (``fleet-campaign send``, over SSH). The
         delivery id is :func:`notice_operation_id`, so the same notice sent
         twice is one delivery at the hub. A failure of any kind is counted
         and logged and never raised: the outcome the notice reports stands.
@@ -1667,7 +1675,7 @@ class Queue:
         copied, so no one is told twice.
         """
 
-        if not session or (self.c.ah is None and self.c.notify is None):
+        if not session or (self.c.ah is None and self.c.notify is None and self.c.remote_notify is None):
             return False
         address = session.split()[0]
         operation_id = notice_operation_id(kind, snapshot, message)
@@ -1701,11 +1709,15 @@ class Queue:
         local = _same_host(host, self.c.host)
         if not local:
             if self.c.ah is None:
-                return "failed"
-            if not self.c.hub:
+                failures.append("no ah is configured to reach the hub")
+                outcome = "failed"
+            elif self.c.hub:
+                outcome = self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
+            else:
                 failures.append("no --hub is configured for a session on another host")
-                return "failed"
-            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
+                outcome = "failed"
+            return outcome if outcome == "ok" else self._remote_fallback(host, window, address, message,
+                                                                        operation_id, outcome, failures)
         outcome = "unreachable"
         if self.c.ah is not None:
             base = self._daemon_base_url(failures)
@@ -1721,6 +1733,32 @@ class Queue:
             return outcome
         argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
         return "ok" if self._run_notifier(argv, failures)[0] else "failed"
+
+    def _remote_fallback(self, host: str, window: str, address: str, message: str, operation_id: str,
+                         outcome: str, failures: list[str]) -> str:
+        """Sends a notice the hub did not deliver straight to the session's window, without the hub (§5.1).
+
+        Any failure of the hub's counts, a conflict or a timeout too: the
+        hub's 503 ``origin_no_answer`` and its 409 for a delivery "waiting
+        behind an earlier ordered input" leave the session uninformed for
+        hours, and a notice seen twice costs less than one never seen. The
+        text says so, with the delivery id, so a copy the hub delivers later
+        is known for the same notice. When this route fails too, the hub's
+        ``outcome`` stands: it is what decides whether the manager gets a
+        copy (:meth:`_send`).
+        """
+
+        if not self.c.remote_notify or not window:
+            return outcome
+        said = failures[-1] if failures else "no route"
+        text = (f"{message}\n\n(Sent by fleet-campaign because the hub did not deliver it: {said[:300]}. "
+                f"Delivery id {operation_id}; if the hub delivers it later, it is this notice again.)")
+        argv = [part.format(host=host, window=window, session=address, message=text) for part in self.c.remote_notify]
+        if not self._run_notifier(argv, failures)[0]:
+            return outcome
+        self.metrics["landing_notify_remote_fallbacks_total"] += 1
+        self.log(f"the hub did not deliver a notice to {address} ({said[:300]}); sent it to {host}:{window} instead")
+        return "ok"
 
     def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
                 failures: list[str]) -> str:
@@ -2436,6 +2474,11 @@ def main(argv: list[str] | None = None) -> int:
                      help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
                      help="argv template of the tmux fallback for a session on this host ('' disables)")
+    # Off unless the unit asks for it: the operator's decision 7 (2026-11-17)
+    # gives the queue no SSH key, and this route needs one to every host.
+    run.add_argument("--remote-notify", default="",
+                     help="argv template for a session on another host whose notice the hub did not deliver, "
+                          "e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
     run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
@@ -2498,6 +2541,7 @@ def main(argv: list[str] | None = None) -> int:
                 hub=args.hub,
                 host=args.host,
                 notify=args.notify.split() if args.notify else None,
+                remote_notify=args.remote_notify.split() if args.remote_notify else None,
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
