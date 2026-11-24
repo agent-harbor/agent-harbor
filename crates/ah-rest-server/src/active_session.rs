@@ -344,9 +344,10 @@ impl ActiveSession {
     /// [`SEQ_UNKNOWN`] when that count is not at hand).
     pub fn new(meta: ActiveSessionMeta, next_seq: EventSeq, config: ActiveSessionConfig) -> Self {
         let (tx, _) = broadcast::channel(config.channel_capacity.max(1));
+        let id = Arc::from(meta.session.id.as_str());
         let (meta, _) = watch::channel(Arc::new(meta));
         Self {
-            id: Arc::from(meta.borrow().session.id.as_str()),
+            id,
             config,
             meta,
             fanout: Mutex::new(Fanout { next_seq, ring: VecDeque::new(), ring_bytes: 0 }),
