@@ -32,9 +32,9 @@ export type CacheKind = 'read' | 'write' | 'uncached';
 export const CACHE_FILL: Record<CacheKind, JSX.CSSProperties> = {
   read: { 'background-color': 'var(--brand-primary)' },
   write: {
-    'background-color': 'color-mix(in oklab, var(--status-active) 35%, transparent)',
+    'background-color': 'color-mix(in oklab, var(--status-warning) 35%, transparent)',
     'background-image':
-      'repeating-linear-gradient(135deg, var(--status-active) 0 2px, transparent 2px 4px)',
+      'repeating-linear-gradient(135deg, var(--status-warning) 0 2px, transparent 2px 4px)',
   },
   uncached: { 'background-color': 'color-mix(in oklab, var(--status-neutral) 55%, transparent)' },
 };
