@@ -1,7 +1,6 @@
 {
   "route": [
     "routes/admin/settings.tsx",
-    "routes/admin/tenants/new.tsx",
     "routes/auth/callback.tsx",
     "routes/auth/login.tsx",
     "routes/auth/passkey.tsx",
