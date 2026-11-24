@@ -14,6 +14,7 @@ import { useNavigate, A } from '@solidjs/router';
 import { createSignal, Show } from 'solid-js';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
 import type { CreateTenantRequest } from '~/services/admin/types';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function CreateTenantPage() {
   const navigate = useNavigate();
@@ -179,7 +180,7 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Create New Tenant</h1>
+          <h2 class="text-xl font-semibold text-heading">Create New Tenant</h2>
           <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
@@ -188,7 +189,7 @@ export default function CreateTenantPage() {
         {/* Error Message */}
         <Show when={error()}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+            class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
             role="alert"
           >
             {error()}
@@ -196,12 +197,12 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>
               <label for="name" class="block text-sm font-medium text-primary">
-                Organization Name <span class="text-red-500">*</span>
+                Organization Name <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -211,7 +212,7 @@ export default function CreateTenantPage() {
                 placeholder="e.g., Acme Corporation"
                 maxLength={255}
                 required
-                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="input mt-1 block w-full px-3"
               />
               <p class="mt-1 text-xs text-secondary">
                 The display name for this tenant organization.
@@ -221,7 +222,7 @@ export default function CreateTenantPage() {
             {/* Slug Field */}
             <div>
               <label for="slug" class="block text-sm font-medium text-primary">
-                URL Slug <span class="text-red-500">*</span>
+                URL Slug <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -232,7 +233,7 @@ export default function CreateTenantPage() {
                 maxLength={64}
                 pattern="^[a-z]([a-z0-9-]*[a-z0-9])?$"
                 required
-                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="input mt-1 block w-full px-3 font-mono"
               />
               <p class="mt-1 text-xs text-secondary">
                 A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only.
@@ -247,13 +248,9 @@ export default function CreateTenantPage() {
               >
                 Cancel
               </A>
-              <button
-                type="submit"
-                disabled={submitting()}
-                class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-              >
+              <button type="submit" disabled={submitting()} class="btn btn-primary">
                 <Show when={submitting()}>
-                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                 </Show>
                 {submitting() ? 'Creating...' : 'Create Tenant'}
               </button>

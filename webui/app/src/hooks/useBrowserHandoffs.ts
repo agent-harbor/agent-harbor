@@ -40,7 +40,7 @@ import {
   HANDOFF_KINDS,
   type HandoffResponseBody,
   type RoutedNotification,
-} from '~/viewmodel/browser-handoff-vm';
+} from '@agent-harbor/webui-shared/viewmodel/browser-handoff-vm';
 
 /** The page of open handoffs one poll reads. */
 const LIST_LIMIT = 100;

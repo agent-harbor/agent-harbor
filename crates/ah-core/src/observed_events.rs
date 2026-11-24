@@ -734,6 +734,8 @@ pub enum AgentType {
     Grok,
     /// Meta Muse Code CLI agent (`muse`)
     Muse,
+    /// Z.ai ZCode CLI agent (`zcode`)
+    Zcode,
     /// Google's Gemini CLI agent
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
@@ -773,6 +775,7 @@ impl AgentType {
             AgentType::OpenCode => "OpenCode",
             AgentType::Grok => "Grok Build",
             AgentType::Muse => "Muse Code",
+            AgentType::Zcode => "ZCode (Z.ai)",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
@@ -807,6 +810,7 @@ impl AgentType {
             AgentSoftware::Opencode => AgentType::OpenCode,
             AgentSoftware::Grok => AgentType::Grok,
             AgentSoftware::Muse => AgentType::Muse,
+            AgentSoftware::Zcode => AgentType::Zcode,
             AgentSoftware::Gemini => AgentType::Gemini,
             AgentSoftware::Qwen => AgentType::Qwen,
             AgentSoftware::Copilot => AgentType::Copilot,
@@ -844,6 +848,7 @@ impl AgentType {
             AgentType::OpenCode => AgentSoftware::Opencode,
             AgentType::Grok => AgentSoftware::Grok,
             AgentType::Muse => AgentSoftware::Muse,
+            AgentType::Zcode => AgentSoftware::Zcode,
             AgentType::Gemini => AgentSoftware::Gemini,
             AgentType::Qwen => AgentSoftware::Qwen,
             AgentType::Copilot => AgentSoftware::Copilot,
@@ -1567,6 +1572,11 @@ mod tests {
         assert_eq!(AgentType::Grok.display_name(), "Grok Build");
         assert_eq!(AgentType::Muse.display_name(), "Muse Code");
         assert_eq!(serde_json::to_string(&AgentType::Muse).unwrap(), "\"muse\"");
+        assert_eq!(AgentType::Zcode.display_name(), "ZCode (Z.ai)");
+        assert_eq!(
+            serde_json::to_string(&AgentType::Zcode).unwrap(),
+            "\"zcode\""
+        );
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1593,6 +1603,7 @@ mod tests {
             AgentType::OpenCode,
             AgentType::Grok,
             AgentType::Muse,
+            AgentType::Zcode,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

@@ -34,11 +34,9 @@ function TeamManagementContent() {
     <Show
       when={orgId()}
       fallback={
-        <div class="mx-auto max-w-3xl px-4 py-8">
-          <h1 class="font-mono text-2xl font-bold text-primary">Teams</h1>
-          <p class="mt-4 font-mono text-sm text-secondary">
-            You are not part of an organization yet.
-          </p>
+        <div class="max-w-2xl">
+          <h2 class="text-xl font-semibold text-heading">Your teams</h2>
+          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }
     >

@@ -13,10 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CODEX_ALL_EVENTS } from '../stories/fixtures/recorded';
-import {
-  createRecordedPtySource,
-  createRecordedTerminalSocket,
-} from '../stories/pages/task-details-mock-services';
+import { createRecordedPtySource, createRecordedTerminalSocket } from '../stand-ins/task-details';
 
 const PACED_FRAMES = [
   { type: 'terminal_resize' as const, cols: 80, rows: 24, timestamp: 0 },

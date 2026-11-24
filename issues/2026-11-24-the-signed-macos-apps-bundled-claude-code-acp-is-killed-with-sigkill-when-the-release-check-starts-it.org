@@ -1,0 +1,63 @@
+#+TITLE: The signed macOS app's bundled claude-code-acp is killed with SIGKILL when the release check starts it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: release dry run 45320467851, job "Build macOS app" on m3-agent-harbor-001, agents @ b83510f108c; first CI run to execute the check (it landed in 9a513d39e26 on 2026-11-23 21:44, after the previous run's commit)
+  :area: scripts/check-macos-claude-code-acp.sh, .github/workflows/release.yml (build-macos, "Check bundled claude-code-acp (app)"), the app's signing and entitlements
+  :END:
+
+* Observed
+
+  The macOS job built, signed and bundled the app and then failed in the new step
+  "Check bundled claude-code-acp (app)", which runs after "Sign App Bundle":
+
+  #+begin_example
+  ./scripts/check-macos-claude-code-acp.sh: line 116: 10779 Killed: 9  /usr/bin/env -i PATH=... HOME=... "$@"
+  [check-claude-code-acp] 'claude-code-acp --version' took 5s (exit status 137).
+  --- stdout ---
+  --- stderr ---
+  [check-claude-code-acp] FAIL: 'claude-code-acp --version' exited 137 and did not print the bundled adapter's version 0.52.0
+  #+end_example
+
+  The process was killed by SIGKILL (137) five seconds after it started, with
+  empty stdout and stderr. It is not the script's own timeout: the check's bound is
+  AH_CLAUDE_CODE_ACP_CHECK_MAX_SECS (300 s) and it reports a timeout in its own
+  words. A kill with no output is how macOS ends a process it refuses to run
+  (code signing or entitlements), which is exactly what the script's header says
+  the check exists to catch ("what signing can break").
+
+  The steps before it passed: Setup Nix, the Rust build, "Build Electron App",
+  "Sign App Bundle" and "Check Background Process bundle (app)". Every step after
+  it was skipped: "Package CLI tarball", "Verify CLI tarball portability",
+  "Verify macOS ah serves the embedded WebUI", the DMG, notarization and the
+  upload. So this failure also hides those steps in this run (the previous two
+  runs, which ran before the check existed, passed them).
+
+* Expected
+
+  =claude-code-acp --version= from the signed app prints the bundled adapter's
+  version (0.52.0) under =env -i= with only /usr/bin:/bin on PATH.
+
+* Not known
+
+  - Which exit path it is: the kernel's code-signing enforcement (an entitlement
+    the hardened-runtime executable lacks, a restricted entitlement without its
+    provisioning profile, a signature broken by a later modification of the
+    bundle) or something the adapter does after it starts. Nothing in the job log
+    says; the kill leaves no stderr.
+  - Whether it happens on every runner (it was one run, one runner).
+  - Whether the same failure was already present before the check existed: the
+    earlier runs never started the signed app's executable as Node.
+
+* Suggested direction
+
+  Whoever owns the check can get the reason on the runner: run the failing
+  command by hand in a job step before the check (or in the failure path of the
+  script) and print =codesign -dvvv --entitlements :-= of the app and of the
+  executable the launcher starts, =spctl --assess --verbose=4= and the macOS
+  log's =AMFI= / =taskgated= lines for the killed pid
+  (=log show --last 2m --predicate 'process == "amfid" OR eventMessage CONTAINS "AMFI"'=).
+  The unsigned-bundle fixture of tests/macos_claude_code_acp_contract.py cannot
+  show it, which is why this failure only appears in a real signed run.

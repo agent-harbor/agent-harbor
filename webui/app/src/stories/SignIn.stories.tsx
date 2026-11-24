@@ -12,6 +12,7 @@
  * timer runs, so each screenshot is stable.
  */
 
+import type { JSX } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import {
   PasskeySignInView,
@@ -73,6 +74,7 @@ export const WrongPassword: Story = {
     message: {
       tone: 'error',
       text: 'The password was not recognized. If the hub has no password yet, run `ah server set-password` on the hub.',
+      field: true,
     },
   },
 };
@@ -131,10 +133,23 @@ export const PasskeyOnlyNotice: Story = {
   args: { passwordOffered: false },
 };
 
-/** The form at a phone's width, with the 16 px gutter. */
+/**
+ * The form at a phone's width, with the 16 px gutter. The browser viewport is
+ * pinned to a phone, and the page is drawn in a 375 px column so a desktop-size
+ * screenshot shows the phone layout too.
+ */
 export const PhoneWidth: Story = {
   args: { insecureOrigin: true, keepSignedIn: true },
   globals: { viewport: { value: 'mobile1', isRotated: false } },
+  decorators: [
+    (Story: () => JSX.Element) => (
+      <div class="min-h-screen bg-surface-inset">
+        <div class="mx-auto w-[375px] border-x border-bdr">
+          <Story />
+        </div>
+      </div>
+    ),
+  ],
 };
 
 /**

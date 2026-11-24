@@ -32,9 +32,9 @@ export type CacheKind = 'read' | 'write' | 'uncached';
 export const CACHE_FILL: Record<CacheKind, JSX.CSSProperties> = {
   read: { 'background-color': 'var(--brand-primary)' },
   write: {
-    'background-color': 'color-mix(in oklab, var(--status-active) 35%, transparent)',
+    'background-color': 'color-mix(in oklab, var(--status-warning) 35%, transparent)',
     'background-image':
-      'repeating-linear-gradient(135deg, var(--status-active) 0 2px, transparent 2px 4px)',
+      'repeating-linear-gradient(135deg, var(--status-warning) 0 2px, transparent 2px 4px)',
   },
   uncached: { 'background-color': 'color-mix(in oklab, var(--status-neutral) 55%, transparent)' },
 };
@@ -115,12 +115,12 @@ export function CostSection(props: { summary: LlmTrafficExchangeSummary }): JSX.
           : undefined;
   return (
     <section data-testid="cost-section">
-      <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Cost</h3>
+      <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Cost</h3>
       <Show when={split()}>
         {s => (
           <div class="mb-1.5 flex items-center gap-2">
             <CacheBar split={s()} width={160} />
-            <span class="text-[10px] text-muted">
+            <span class="text-[11px] text-muted">
               {compactNumber(s().total)} prompt tokens,{' '}
               {s().total > 0 ? Math.round((s().read.tokens / s().total) * 100) : 0}% from the cache
             </span>
@@ -140,7 +140,7 @@ export function CostSection(props: { summary: LlmTrafficExchangeSummary }): JSX.
         {cost => (
           <table class="font-mono text-[11px]" data-testid="cost-table">
             <thead>
-              <tr class="text-[10px] text-muted">
+              <tr class="text-[11px] text-muted">
                 <th class="pr-4 text-left font-normal" />
                 <th class="pr-3 text-right font-normal">tokens</th>
                 <th class="pr-3 text-right font-normal">× rate</th>

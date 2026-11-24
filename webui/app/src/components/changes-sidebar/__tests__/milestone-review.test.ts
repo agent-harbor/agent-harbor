@@ -10,7 +10,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { emptyReviewRecord, type BranchChanges } from '../changes-api';
-import { createMockChangesApi } from '../changes-mock';
+import { createMockChangesApi } from '../../../stand-ins/changes';
 import {
   parseMilestoneReviews,
   readMilestoneReviews,

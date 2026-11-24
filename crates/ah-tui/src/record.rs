@@ -6932,6 +6932,10 @@ fn observe_injected_input<'a>(
     observe_operator_input(tui_injection, attended, origin.source(), bytes)
 }
 
+/// An answer for the parked native-TUI question, and who gave it: a human
+/// (`DeliverQuestionAnswer`) or the Manager (`DeliverManagerQuestionAnswer`).
+pub(crate) type QuestionAnswer = (ah_rest_api_contract::SessionDeliverer, Vec<u8>);
+
 /// A human answered a question this session parked (Agent Question
 /// Automation M14): the session is attended, whatever the question pipe
 /// then does with the answer.
@@ -8263,7 +8267,7 @@ async fn setup_session_socket(
     inject_tx: mpsc::UnboundedSender<InjectedInput>,
     signal_tx: mpsc::UnboundedSender<u32>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
-    answer_tx: mpsc::UnboundedSender<Vec<u8>>,
+    answer_tx: mpsc::UnboundedSender<QuestionAnswer>,
     (cols, rows): (u16, u16),
 ) -> Result<(SessionSocket, SessionSocketServer)> {
     // Never take over a socket another live recorder serves (see
@@ -8436,7 +8440,8 @@ async fn setup_session_socket(
                                     TaskManagerMessage::InjectInput(_)
                                     | TaskManagerMessage::Signal(_)
                                     | TaskManagerMessage::PtyResize(_)
-                                    | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                    | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                    | TaskManagerMessage::DeliverManagerQuestionAnswer(_),
                                 ),
                                 Err(refusal),
                             ) = (&message, &steering)
@@ -8477,7 +8482,12 @@ async fn setup_session_socket(
                                     // M14 human path: route the human answer to the
                                     // record loop, which owns the native-TUI question
                                     // pipe and calls deliver_answer.
-                                    let _ = answer_tx.send(bytes);
+                                    let _ = answer_tx.send((ah_rest_api_contract::SessionDeliverer::Human, bytes));
+                                }
+                                Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(bytes)) => {
+                                    // The Manager's answer takes the same route, as
+                                    // the Manager's.
+                                    let _ = answer_tx.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
                                 }
                                 Ok(_) => {
                                     // Ignore other message types from follower
@@ -11488,8 +11498,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
-    // M14 human path: inbound human answers for a parked native-TUI question.
-    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Inbound answers for a parked native-TUI question: a human's (M14) or the
+    // Manager's, each tagged with who gave it.
+    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11624,6 +11635,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         signal: tm_signal_tx.clone(),
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
+                        answer: tm_answer_tx.clone(),
                     },
                 ))
             }
@@ -13097,6 +13109,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A contributed status row widget's plugin is told the recorded
+        // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
+        switchable.set_viewed_session(args.session_id.clone());
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
         // The version item and the version popup (SVSB-AREQ12): the `ah`
         // binary's version, this process's daemon, and the agent CLI's
@@ -14161,20 +14176,30 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // native-TUI question. Routes through the question pipe's
                     // deliver_answer (recognize → drive → confirm), not a raw PTY write.
                     answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
-                        if let Some(bytes) = answer {
-                            // HD-AREQ2: the least ambiguous human signal the
-                            // recorder has. A person answered a question this
-                            // session parked, so the session is attended — even
-                            // though the answer reaches the PTY through the
-                            // question pipe's recognize/drive/confirm rather than
-                            // through `write_operator_input`.
-                            let answer = observe_question_answer(&attended_at_ns, &bytes);
-                            debug!(answer = %answer, "Received human question answer from task manager");
-                            if let Some(pipe) = question_pipe.as_mut() {
-                                if pipe.deliver_answer(&answer) {
-                                    debug!("delivered human answer to parked native-TUI question");
-                                } else {
-                                    debug!("no parked native-TUI question for the human answer");
+                        if let Some((deliverer, bytes)) = answer {
+                            // HD-AREQ2: a human's answer is the least ambiguous
+                            // human signal the recorder has. A person answered a
+                            // question this session parked, so the session is
+                            // attended — even though the answer reaches the PTY
+                            // through the question pipe's recognize/drive/confirm
+                            // rather than through `write_operator_input`. The
+                            // Manager's answer is no sign of a person.
+                            let answer = match deliverer {
+                                ah_rest_api_contract::SessionDeliverer::Human => {
+                                    observe_question_answer(&attended_at_ns, &bytes)
+                                }
+                                _ => String::from_utf8_lossy(&bytes).into_owned(),
+                            };
+                            debug!(answer = %answer, ?deliverer, "Received a question answer from task manager");
+                            match question_pipe.as_mut().map(|pipe| pipe.deliver_answer_as(&answer, deliverer)) {
+                                Some(true) => {
+                                    debug!(?deliverer, "delivered the answer to the parked native-TUI question");
+                                }
+                                Some(false) => {
+                                    warn!(?deliverer, "no parked native-TUI question takes the answer");
+                                }
+                                None => {
+                                    warn!(?deliverer, "this recording has no native-TUI question pipe for the answer");
                                 }
                             }
                         }
@@ -14854,7 +14879,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // a terminal state (Stop → Clear) even when the agent doesn't emit an
                                 // explicit completion status.
                                 if let Some(link) = control_link.as_ref() {
-                                    link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                    link.send_exit_status(exit_code).await;
                                 }
 
                                 // Followers (passthrough mode) should exit immediately rather than waiting
@@ -15396,7 +15421,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     let exit_code = u32::MAX;
 
                                     if let Some(link) = control_link.as_ref() {
-                                        link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                        link.send_exit_status(exit_code).await;
                                     }
 
                                     if let Some(sock) = session_socket_broadcast.as_ref() {
@@ -18793,7 +18818,13 @@ mod session_socket_tests {
             "only the unsandboxed input arrives, tagged as coming from outside this process"
         );
         let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
-        assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+        assert_eq!(
+            answer,
+            Some((
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"host".to_vec()
+            ))
+        );
         assert_eq!(
             timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
             Some(15)
@@ -18877,7 +18908,10 @@ mod session_socket_tests {
             .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
         assert_eq!(
             answer,
-            b"JWT",
+            (
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"JWT".to_vec()
+            ),
             "wrong answer payload; {}",
             socket_log_hint(&log_path)
         );
@@ -18977,7 +19011,10 @@ mod session_socket_tests {
             .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
         assert_eq!(
             answer,
-            b"JWT",
+            (
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"JWT".to_vec()
+            ),
             "wrong answer payload; {}",
             socket_log_hint(&log_path)
         );

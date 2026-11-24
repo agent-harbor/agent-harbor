@@ -1,0 +1,7 @@
+{
+  "method": "contribution/close",
+  "params": {
+    "contributionId": "ci-status:ci",
+    "viewer": "v-3f9c2a7e51b04d6c8a1e0b7d2c4f6a90"
+  }
+}

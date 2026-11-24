@@ -5,10 +5,12 @@
 //! roles, their trees at the role branches and the newest release tag, and
 //! the records under `.ah/areqs`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ah_rest_api_contract::areq_ledger::AreqLedgerError;
 
+use crate::active_branches::declared_branches;
 use crate::ledger::{LedgerInput, RefTree, RepoInput};
 use crate::record::read_records;
 use crate::source::{
@@ -34,6 +36,7 @@ pub struct WorkspaceReader {
     root: PathBuf,
     roles: RolesSource,
     cache: SnapshotCache,
+    session_branches: Vec<String>,
 }
 
 impl WorkspaceReader {
@@ -42,6 +45,7 @@ impl WorkspaceReader {
             root: root.into(),
             roles,
             cache: SnapshotCache::default(),
+            session_branches: Vec::new(),
         }
     }
 
@@ -125,8 +129,10 @@ impl WorkspaceReader {
                 unstable,
                 mainline,
                 release,
+                active: Vec::new(),
             });
         }
+        self.read_active_branches(&mut repos, &mut keep, &mut errors);
         self.cache.retain(&keep);
 
         let (records, record_errors) = read_records(&self.root);
@@ -139,6 +145,65 @@ impl WorkspaceReader {
             records,
             errors,
             missing,
+            session_branches: self.session_branches.clone(),
+        }
+    }
+
+    /// The branches live sessions work on (from the server's session
+    /// registry): read, and active, whatever the plans say (`FM-AREQ43`).
+    pub fn set_session_branches(&mut self, branches: Vec<String>) {
+        self.session_branches = branches;
+    }
+
+    /// Read every active branch in every repository that has it: the
+    /// `:landing_branch:` of a plan that is not completed, on any tree read
+    /// so far, and the session branches. A plan found on a newly read
+    /// branch may declare another, so this repeats until no new branch
+    /// appears (bounded, since names come from finitely many trees).
+    fn read_active_branches(
+        &mut self,
+        repos: &mut [RepoInput],
+        keep: &mut Vec<(PathBuf, String)>,
+        errors: &mut Vec<AreqLedgerError>,
+    ) {
+        let mut wanted: BTreeSet<String> = self.session_branches.iter().cloned().collect();
+        let mut tried: BTreeSet<String> = BTreeSet::new();
+        loop {
+            wanted.extend(declared_branches(
+                repos.iter().flat_map(|r| r.working().into_iter().chain(r.active.iter())),
+            ));
+            let new: Vec<String> = wanted.difference(&tried).cloned().collect();
+            if new.is_empty() {
+                break;
+            }
+            for branch in new {
+                tried.insert(branch.clone());
+                for repo in repos.iter_mut() {
+                    let is_role = repo.roles.unstable.as_deref() == Some(branch.as_str())
+                        || repo.roles.mainline == branch;
+                    if is_role {
+                        continue;
+                    }
+                    let Some((_, commit)) = resolve_ref(&repo.roles.path, &branch) else {
+                        continue;
+                    };
+                    keep.push((repo.roles.path.clone(), commit.clone()));
+                    match self.cache.tree(&repo.roles.path, &commit) {
+                        Ok(tree) => {
+                            repo.active.push(RefTree {
+                                branch: branch.clone(),
+                                commit,
+                                tree,
+                            });
+                            repo.active.sort_by(|a, b| a.branch.cmp(&b.branch));
+                        }
+                        Err(message) => errors.push(AreqLedgerError {
+                            repo: Some(repo.roles.name.clone()),
+                            message,
+                        }),
+                    }
+                }
+            }
         }
     }
 }

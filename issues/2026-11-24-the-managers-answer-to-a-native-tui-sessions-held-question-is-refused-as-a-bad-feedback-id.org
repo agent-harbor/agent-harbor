@@ -1,0 +1,97 @@
+#+TITLE: The Manager's answer to a native TUI session's held question is refused as a bad feedback id
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =agents= at =b95d8a457a= (from the code; no run yet)
+  :area: =crates/ah-rest-server/src/session_delivery.rs= (=deliver_manager_decision=); =crates/ah-rest-server/src/inbox.rs=; =crates/ah-tui/src/native_tui_question_pipe.rs=
+  :END:
+
+* Expected
+
+  A native TUI session's recorder recognizes a rendered question, parks it
+  with =SessionAwaitingInput= and =SessionEvent::AgentQuestion=, and takes
+  an out-of-band answer through =RecorderQuestionPipe::deliver_answer=. That
+  answer reaches the recorder as =TaskManagerMessage::DeliverQuestionAnswer=
+  (=specs/Agent-Question-Automation.md= § Delivering to a held question;
+  milestone =M12= of =milestones/Agent-Question-Automation.milestones.org=).
+  So when the evaluation scheduler decides =answer_blocking_question= for
+  such a session, and its consent allows that (=specs/Manager-Agent.md=
+  FM-AREQ8), the answer is driven into the agent's question. The same
+  applies to a permission gate under =permissions=.
+
+* Observed (from the code)
+
+  - The inbox takes the park's =request= bytes as the item's =request_id=
+    (=inbox.rs=, the =SessionAwaitingInput= / =AgentQuestion= arm). For the
+    recorder's pipe, that is the agent's tool-use id, a string such as
+    =toolu_…=.
+  - =deliver_manager_decision= handles a held question in one way only, as
+    an SDK/ACP feedback request. It parses =request_id= as an =i64=, and
+    fails with =400 invalid feedback request id "toolu_…"= otherwise
+    (=SessionDeliveryCompletion::Feedback=).
+  - No server path sends =DeliverQuestionAnswer=. =git grep
+    DeliverQuestionAnswer -- crates/ah-rest-server/src= finds only the
+    frame's name and the arms that drop it.
+
+  So the Manager can never answer a native TUI session's question or
+  permission gate. The delivery fails, and the scheduler records the
+  evaluation as not delivered. This blocks cases 2 and 3 of the Manager
+  full-loop e2e on the native path
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs=;
+  Inbox Prioritization =M15=).
+
+* Plan
+
+  The delivery seam routes on what the hold is:
+  - a feedback request (an integer id the feedback table knows) keeps its
+    path;
+  - a recorder-parked question goes to the session's recorder as
+    =DeliverQuestionAnswer(answer)=, through the task controller beside
+    =inject_message=. The delivery is acknowledged when the recorder's
+    =SessionResumed{Manager}= arrives for that request.
+
+  Test it in =evaluation_scheduler_rest.rs= with a session parked by an
+  =AgentQuestion= whose request is a tool-use id. Then add cases 2 and 3 to
+  the full-loop e2e with a real Claude Code leaf: =AskUserQuestion=, and a
+  =Bash= permission prompt.
+
+* Resolution (in progress)
+
+  Inbox7 (Inbox Prioritization =M15=) delivers this, on the shared core of
+  Agent Question Automation =M12=; its milestone notes say so.
+  - =deliver_manager_decision= first tries =deliver_native_question_answer=.
+    A held question whose request id is not a feedback id is answered with
+    =TaskController::deliver_manager_question_answer=, which sends the new
+    frame =DeliverManagerQuestionAnswer=.
+  - A separate frame, not =DeliverQuestionAnswer=: the recorder takes that
+    one as a person's answer. It marks the session attended (HD-AREQ2) and
+    resumes it as =Human=. The Manager's answer must resume it as =Manager=,
+    which the Prevented-Halts metric counts.
+  - The recorder's control connection now routes both answer frames. Before,
+    it dropped =DeliverQuestionAnswer=, and the executor tries that
+    connection first.
+  - =RecorderQuestionPipe::deliver_answer_as(answer, deliverer)= drives
+    either answer.
+  - Tests: =e2e_scheduler_answers_a_native_tui_question_through_its_recorder=,
+    =the_link_routes_question_answers_with_who_gave_them=,
+    =a_parked_question_takes_the_managers_answer_and_resumes_as_the_manager=.
+    The real-agent coverage is cases 2 and 3 of the full-loop e2e.
+  - The spec's precondition for this delivery (§ "Answering a permission
+    gate": native approval dialogs are marked as gates first) is met. Each
+    recognition says whether it read a gate (=RecognizedQuestion::gate=), and
+    =recognized_to_contract= marks a gate's options with their permission
+    kinds. Without this, the Claude recognizer read Claude Code's
+    tool-permission dialog ("Do you want to proceed?" / =1. Yes= / =2. No=)
+    as an =AskUserQuestion=, so =questions= alone would have approved a
+    tool run. The new =recognize_claude_permission_prompt= runs first. Its
+    golden, =claude_2_1_322_permission_prompt.screen=, is a real capture from
+    2.1.322. That capture also showed that an =ask= rule still prompts under
+    =--dangerously-skip-permissions=.
+  - A native gate's answer is mapped onto the option it chooses by the ACP
+    gate rules (=blocking_question_bridge::gate_option_for=). The recorder
+    drives that option's label.
+  - The full-loop e2e has case 2 (=AskUserQuestion=, consent =questions=)
+    and case 3 (a =Bash= call gated by =permissions.ask=, consent
+    =permissions=).

@@ -7,7 +7,7 @@
  * The shapes are the ones `ux-changes` proposed to `ux-ledger`
  * (`~/ah/ux-changes-questions.md`, P1); JSON is snake_case like
  * `crates/ah-rest-server/src/review_record.rs`. Storybook injects the stand-in
- * (`changes-mock.ts`) that implements the same `ChangesApi`.
+ * (`stand-ins/changes.ts`) that implements the same `ChangesApi`.
  */
 
 import { SESSION_CHANGES_PATH } from './changes-config';
@@ -234,6 +234,15 @@ export interface ChangesApi {
   milestoneReviews?(branches: readonly BranchChanges[]): Promise<MilestoneReview[]>;
   /** `GET /api/v1/tasks/{id}/review-record` (RS-AREQ7): one task's record, ungrouped. */
   reviewRecord?(taskId: string): Promise<ReviewRecord>;
+  /**
+   * One file of a session's workspace as text (the session file route,
+   * `GET /api/v1/sessions/{id}/files/content/*path`): the Specs tab's
+   * renderers read the spec documents with it
+   * (specs/Specialized-Spec-Renderers.md SSR-AREQ6). Absent: a document shows
+   * what the record's patches carry (an added file whole, a modified one as
+   * its diff).
+   */
+  readFile?(sessionId: string, path: string): Promise<string>;
 }
 
 export interface ManagerCommentInput {

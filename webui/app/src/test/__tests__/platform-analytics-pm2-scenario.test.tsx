@@ -26,7 +26,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
 import { Show, createMemo } from 'solid-js';
 import type { PlatformAnalyticsPayload } from '@agent-harbor/rest-client';
-import { buildCommercialAnalyticsView } from '../../viewmodel/commercial-analytics-view-vm';
+import { buildCommercialAnalyticsView } from '@agent-harbor/webui-shared/viewmodel/commercial-analytics-view-vm';
 import { CommercialAnalyticsSections } from '@agent-harbor/webui-shared/components/analytics/CommercialAnalyticsSections';
 
 afterEach(cleanup);

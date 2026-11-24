@@ -42,9 +42,7 @@ function CommercialMarketplace() {
     <Show
       when={orgId()}
       fallback={
-        <p class="mx-auto max-w-5xl px-4 py-4 font-mono text-sm text-secondary">
-          You are not part of an organization yet.
-        </p>
+        <p class="max-w-2xl text-sm text-secondary">You are not part of an organization yet.</p>
       }
     >
       <MarketplacePage api={apiClient} orgId={orgId()} />

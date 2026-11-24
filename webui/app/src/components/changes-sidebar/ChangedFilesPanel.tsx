@@ -18,12 +18,22 @@
  */
 
 import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  STATUS_TEXT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
-import { FileDiff } from '../task-details/FileDiff';
-import { ModifiedFiles } from '../task-details/ModifiedFiles';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import {
+  LineCounts,
+  ModifiedFiles,
+} from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
 import { TaskDiffSummary } from '../task-details/TaskDiffSummary';
-import type { FilePreviewState } from '../task-details/FileDiff';
-import type { ModifiedFile } from '../task-details/file-types';
+import type { FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import {
+  getStatusBadge,
+  type ModifiedFile,
+} from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 
 export interface DiffRange {
@@ -61,17 +71,14 @@ export interface ChangedFilesPanelProps {
   testId?: string;
 }
 
-const STATUS_TONE: Record<string, string> = {
-  running: 'text-orange-400/80',
-  working: 'text-orange-400/80',
-  'waiting for review': 'text-amber-300',
-  landing: 'text-green-400',
-};
-
-function dotClass(status: string): string {
-  if (status === 'added') return 'bg-status-success';
-  if (status === 'deleted') return 'bg-status-error';
-  return 'bg-status-warning';
+/** A file's status as the shared chip's letter (A / M / D / R), not a dot alone (RSB-29). */
+function StatusLetter(props: { status: string }): JSX.Element {
+  const badge = () => getStatusBadge(props.status);
+  return (
+    <span class={`chip ${badge().chip} w-[1.125rem] justify-center px-0`} title={badge().label}>
+      {badge().letter}
+    </span>
+  );
 }
 
 export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
@@ -147,9 +154,13 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const pinnedList = () => (
-    <div class="flex min-h-0 flex-col border-b border-bdr @4xl:w-72 @4xl:flex-none @4xl:border-b-0 @4xl:border-r">
+    // Narrow, the list sits above the diffs at its own height (max-h-72, it
+    // scrolls inside): never shrunk by the scrolling column to a clipped sliver.
+    <div class="flex flex-none flex-col border-b border-bdr @4xl:min-h-0 @4xl:w-72 @4xl:border-b-0 @4xl:border-r">
       <div class="flex items-center justify-between px-3 pt-2">
-        <span class="text-[10px] font-bold uppercase tracking-wide text-muted">Changed files</span>
+        <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
+          Changed files
+        </span>
         {pinButton()}
       </div>
       <ModifiedFiles
@@ -166,8 +177,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const diffs = () => (
+    // pt-2: the first file's header keeps a gap from the summary above it.
     <div
-      class="grid min-w-0 grid-cols-1"
+      class="grid min-w-0 grid-cols-1 pt-2"
       classList={{
         '@6xl:grid-cols-2': !pinned() && shown().length > 1,
         '@7xl:grid-cols-2': pinned() && shown().length > 1,
@@ -188,7 +200,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
               when={props.diffFor(file.path) || props.onLoadDiff}
               fallback={
                 <div class="flex items-center gap-2 border-b border-bdr px-4 py-2 text-xs">
-                  <span class={`h-1.5 w-1.5 rounded-full ${dotClass(file.status)}`} />
+                  <StatusLetter status={file.status} />
                   <span class="min-w-0 truncate font-mono text-secondary">{file.path}</span>
                   <span class="ml-auto flex-none text-muted">no diff in the record</span>
                 </div>
@@ -227,7 +239,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       data-testid={props.testId ?? 'changed-files-panel'}
     >
       <div
-        class="border-b border-white/[0.04] bg-surface-page px-3 py-2"
+        class="border-b border-bdr-subtle bg-surface-section px-3 py-2"
         classList={{ 'sticky top-0 z-20': !!props.scroll }}
       >
         <Show when={props.title || props.status}>
@@ -236,7 +248,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
             <Show when={props.status}>
               {status => (
                 <span
-                  class={`flex-none text-xs ${STATUS_TONE[status()] ?? 'text-secondary'}`}
+                  class={`flex-none text-xs ${STATUS_TEXT_CLASS[statusTone(status())]}`}
                   data-testid="changed-files-status"
                 >
                   ● {status()}
@@ -248,73 +260,71 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
         <Show when={props.subtitle}>
           <div class="truncate font-mono text-[11px] text-muted">{props.subtitle}</div>
         </Show>
-        <div class="relative mt-1.5">
-          <button
-            type="button"
-            class="flex w-full items-center overflow-hidden rounded border border-bdr-subtle text-left transition-colors hover:border-cyan-500/40"
-            onClick={() => setListOpen(v => !v)}
-            title="Show the changed files"
-            aria-expanded={listOpen() || pinned()}
-            data-testid="changed-files-summary"
-          >
-            <span class="min-w-0 flex-1 [&>div]:border-b-0 [&>div]:px-2 [&>div]:py-1">
-              <TaskDiffSummary data={stats()} />
-            </span>
-            <svg
-              class={`mx-2 h-3 w-3 flex-none text-secondary transition-transform duration-150 ${
-                listOpen() || pinned() ? 'rotate-180' : ''
-              }`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
+        {/* No files: no "No changes" selector over nothing; the notice says it. */}
+        <Show when={props.files.length > 0}>
+          <div class="relative mt-1.5">
+            <button
+              type="button"
+              class="flex w-full items-center overflow-hidden rounded-md border border-bdr-interactive bg-surface-inset text-left transition-colors hover:border-brand/60"
+              onClick={() => setListOpen(v => !v)}
+              title="Show the changed files"
+              aria-expanded={listOpen() || pinned()}
+              data-testid="changed-files-summary"
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </button>
-          <Show when={listOpen() && !pinned()}>
-            <div
-              class="popup-surface absolute left-0 right-0 z-30 mt-1"
-              data-testid="changed-files-popup"
-            >
-              <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
-                <span class="text-[10px] font-bold uppercase tracking-wide text-muted">
-                  Changed files
-                </span>
-                {pinButton()}
+              <span class="min-w-0 flex-1 [&>div]:border-b-0 [&>div]:px-2 [&>div]:py-1">
+                <TaskDiffSummary data={stats()} />
+              </span>
+              <svg
+                class={`mx-2 h-3 w-3 flex-none text-secondary transition-transform duration-150 ${
+                  listOpen() || pinned() ? 'rotate-180' : ''
+                }`}
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </button>
+            <Show when={listOpen() && !pinned()}>
+              <div
+                class="popup-surface absolute left-0 right-0 z-30 mt-1"
+                data-testid="changed-files-popup"
+              >
+                <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">
+                  <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                    Changed files
+                  </span>
+                  {pinButton()}
+                </div>
+                <div class="max-h-80 overflow-y-auto py-1">
+                  <For each={props.files}>
+                    {file => (
+                      <button
+                        type="button"
+                        class="flex min-h-7 w-full cursor-pointer items-center justify-between px-3 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
+                        onClick={() => {
+                          scrollTo(file.path);
+                          setListOpen(false);
+                        }}
+                      >
+                        <span class="flex min-w-0 items-center gap-2">
+                          <StatusLetter status={file.status} />
+                          <span class="truncate">{file.path}</span>
+                        </span>
+                        <LineCounts file={file} class="ml-2 flex-shrink-0" />
+                      </button>
+                    )}
+                  </For>
+                </div>
               </div>
-              <div class="max-h-80 overflow-y-auto py-1">
-                <For each={props.files}>
-                  {file => (
-                    <button
-                      type="button"
-                      class="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-primary"
-                      onClick={() => {
-                        scrollTo(file.path);
-                        setListOpen(false);
-                      }}
-                    >
-                      <span class="flex min-w-0 items-center gap-2">
-                        <span
-                          class={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${dotClass(file.status)}`}
-                        />
-                        <span class="truncate">{file.path}</span>
-                      </span>
-                      <span class="ml-2 flex-shrink-0">
-                        <span class="text-status-success">+{file.linesAdded}</span>{' '}
-                        <span class="text-status-error">-{file.linesRemoved}</span>
-                      </span>
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
-          </Show>
-        </div>
+            </Show>
+          </div>
+        </Show>
       </div>
 
       {props.notice}

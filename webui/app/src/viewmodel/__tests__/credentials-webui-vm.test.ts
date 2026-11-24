@@ -24,7 +24,7 @@ import {
   getResetRecommendation,
   toCredentialRenderModel,
   SECRET_FIELD_PATTERN,
-} from '../credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 
 // =============================================================================
 // Fixtures

@@ -678,6 +678,13 @@ pub const AGENTS: &[AgentCoverage] = &[
         agent: AgentSoftware::Muse,
         providers: &[LimitProvider::Unknown],
     },
+    // ZCode's Z.ai Coding Plan limits reuse the Z.ai quota collector once
+    // ZCode accounts are held (ZCode campaign M18); until then
+    // `limit_provider_for` answers `Unknown`.
+    AgentCoverage {
+        agent: AgentSoftware::Zcode,
+        providers: &[LimitProvider::Unknown],
+    },
     AgentCoverage {
         agent: AgentSoftware::AntiGravity,
         providers: &[LimitProvider::GoogleCodeAssist],
@@ -908,6 +915,7 @@ mod tests {
             | AgentSoftware::Grok
             | AgentSoftware::Amp
             | AgentSoftware::Muse
+            | AgentSoftware::Zcode
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -1174,6 +1182,7 @@ mod tests {
             (AgentSoftware::CloudJules, None),
             (AgentSoftware::Amp, None),
             (AgentSoftware::Muse, None),
+            (AgentSoftware::Zcode, None),
         ] {
             assert_eq!(sources(agent, shape, None), Vec::new(), "{agent:?}");
         }

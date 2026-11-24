@@ -149,6 +149,16 @@ impl InstructionDeliveryState {
         matches!(self, Self::Consumed | Self::Ambiguous)
     }
 
+    /// Whether an earlier generation's instruction in this state blocks the
+    /// next generation altogether: it goes to `recovery_blocked` with the
+    /// reason `ambiguous_instruction_delivery`, shown to the user, until
+    /// someone resolves the ambiguity (SS-12, operator decision 2026-11-23).
+    /// Only an instruction reconciled as ambiguous does: a consumed one is
+    /// reconciled first, and delivery evidence releases it.
+    pub fn blocks_next_generation(self) -> bool {
+        self == Self::Ambiguous
+    }
+
     /// The state `evidence` resolves this state to.
     ///
     /// Only a consumed or ambiguous instruction is resolved. A delivered one
@@ -310,6 +320,21 @@ mod tests {
             (Cancelled, false),
         ] {
             assert_eq!(state.holds_later_instructions(), holds, "{state:?}");
+        }
+    }
+
+    /// SS-12 (operator decision 2026-11-23): an instruction reconciled as
+    /// ambiguous blocks the next generation; no other state does, and every
+    /// state that blocks also holds back later instructions.
+    #[test]
+    fn only_an_ambiguous_delivery_blocks_the_next_generation() {
+        for state in InstructionDeliveryState::ALL {
+            assert_eq!(
+                state.blocks_next_generation(),
+                state == InstructionDeliveryState::Ambiguous,
+                "{state:?}"
+            );
+            assert!(!state.blocks_next_generation() || state.holds_later_instructions());
         }
     }
 

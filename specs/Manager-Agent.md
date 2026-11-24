@@ -65,6 +65,13 @@ That manager knows where every campaign stands, mostly from the plans and issues
 the repositories rather than from session screens, well enough to spot duplicated
 work and conflicting plans or directions.
 
+**Wherever the sessions run** (approved by the operator, 2026-11-24, verbatim: "the
+hub and the daemons form a communication substrate that should abstract details like
+where sessions are running, how notifications are delivered, etc."). The Manager sees
+every session's events, and acts on them, through the hub and the daemons, whatever
+host the Manager runs on and whatever hosts the sessions run on. Nothing in its
+behaviour depends on where a session runs or how its notifications travel.
+
 ### FM-AREQ3: Fleet-wide operational problems are solved proactively
 
 Problems that affect many sessions — disk space, the aftermath of outages, tooling
@@ -75,6 +82,13 @@ operator having to find them.
 
 Every manager is a session the operator can see and interact with, surfaced on the
 main dashboard, never a hidden sub-agent.
+
+**Launched from the command line** (approved by the operator, 2026-11-24). The
+Manager can be launched as a TUI from the command line, in any working directory,
+with its workspace given by path (for example `--workspace <dir>`). The workspace
+supplies the Manager's state: the Manager Journal, the Workspace Index and the
+Behavior Files (FM-AREQ22). The working directory supplies the environment and the
+tools the Manager's agent runs with. ☐ Open: the command's name.
 
 ### FM-AREQ5: Management can be reorganized freely
 
@@ -101,7 +115,16 @@ system is configured for drafting and the operator has not answered by
 click. If it is configured for automatic answers and `time-to-answer` is reached,
 the manager answers on the operator's behalf. Drafting without automatic answers is
 a supported configuration. Which agent drafts — the campaign's manager or a fresh
-agent given the specs — is configurable.
+agent given the specs — is configurable. Every answer reaches the agent through Agent
+Harbor's wrapper, its only writer ([How a decision is delivered](#how-a-decision-is-delivered)).
+
+Which waiting items a manager may answer on its own is the session's consent:
+the `manager` block (`autoAnswer`, `autoAnswerTiming`) given when the session
+starts. A task carries it on `POST /api/v1/tasks`, and an interactive session
+carries the same block on `POST /api/v1/sessions`. Both are stored with the
+session and enforced the same way. So an interactive session can let the
+manager answer its questions and permission requests while it stays open
+(operator decision, 2026-11-24). A session with no consent gets drafts only.
 
 ### FM-AREQ9: The inbox models the operator's memory of a session
 
@@ -144,6 +167,13 @@ and there is no manager tier between it and the campaign managers that
 When an agent's event monitor expires, Agent Harbor re-arms it without relying on
 the model, by the same proxy mechanism that armed it, if the agent offers no way to
 automate this.
+
+**The Manager's watches live on the Agent Harbor side** (approved by the operator,
+2026-11-24). The watches a Manager session arms are Agent Harbor monitors
+(`ah agent monitor`), not background processes inside the agent's process, so every
+fork of the Manager session and every restart of it sees them. A fork is a new
+process, and a monitor armed inside the forked session's process would not carry
+over.
 
 ### FM-AREQ15: Specs describe the product, not one operator's fleet
 
@@ -206,7 +236,10 @@ it (FM-AREQ25), from three file groups:
    discovering governing specs;
 2. **The Manager Behavior Files (`manager-behavior-paths`)** — the files defining the
    behavior, operating rules, and autonomy policy of the Manager Agent (`AGENTS.md`,
-   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository); and
+   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository). A
+   deployment changes the Manager's role by changing the Behavior Files its workspace
+   lists, not the product's role prompt (approved by the operator, 2026-11-24): two
+   Managers with different roles differ only in those files; and
 3. **The Manager Journal (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository)** —
    hierarchical, timestamped Org-mode entry files at
    `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (alongside
@@ -456,7 +489,9 @@ every fork can read one provider cache. Observed (☐ not yet): the live runs of
 § How a Manager Session Is Made report, per fork, the cache-read share of its first
 request, through a local and through the remote proxy.
 
-### FM-AREQ33: Manager forks can run in an agent's terminal UI
+<a id="fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui"></a>
+
+### FM-AREQ33: Manager forks can run in an agent's terminal UI, from the seeded state
 
 Operator requirement (2026-11-13), verbatim: "I hope that we'll be able to drive the
 fork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will
@@ -468,6 +503,12 @@ yet): per agent, a fork started from a TUI baseline appears as a multiplexer pan
 its first request's prefix is recorded in the fork matrix
 ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
 item 3).
+
+**Forks start from the seeded state and inherit its environment** (approved by the
+operator, 2026-11-24). An event fork starts from the Manager session's seeded state
+(the seeded start, FM-AREQ36), so every fork shares its prefix and the prompt cache
+serves it. A fork runs with the working directory and the environment of the session
+it forks from (FM-AREQ4), so it can use the same tools.
 
 ### FM-AREQ34: Each agent's Manager session mechanism is the most efficient one buildable
 
@@ -539,6 +580,28 @@ The grounds are § Results (2026-11-14, part 4): at 200 entries it is at cache
 parity with continuing forward, each journal entry written once, and costs about
 2.8 times less per event in steady state than the native fork.
 
+**The seeded start** (approved by the operator, 2026-11-24). Before the Manager
+session is handed to the upstream model, it is built through the proxy-fed baseline:
+the proxy answers the agent's requests with scripted model turns, and the real agent
+executes the tool calls those turns make. In order:
+
+1. the Manager's system prompt: what the fleet or workspace is, where its Behavior
+   Files are and how to change them, and what the Manager Journal and the Workspace
+   Index are and where;
+2. reads of the Behavior Files (FM-AREQ22);
+3. reads of the journal's current window and of the Workspace Index, with any cut
+   stated in the tool result (for example "the last N entries; older ones in
+   `<path>`");
+4. the arming of the Manager's watches (FM-AREQ14).
+
+Because the agent executes the reads, the session holds the files' exact current
+bytes, and none of this reaches the upstream model. Then the proxy hands off: from the
+next turn on it forwards the session's turns upstream. The operator's rationale
+(2026-11-24, verbatim): "simulating the reading of the files with simulated
+in-session tool use will prime the LLMs better … so they make more accurate edits
+right away instead of first orienting themselves". Event forks start from this
+seeded state (FM-AREQ33).
+
 Stated as an outcome: the proxy's feed stage is a production part of the proxy,
 not a test-only measurement build
 ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
@@ -561,8 +624,8 @@ model as Claude Code. agy uses the IN-PROCESS FORK with prefix normalization
 after pin 22 deploys (the hub needs listed Codex accounts and Q119)."
 
 Stated as an outcome: a Manager whose agent is claude-code-acp makes its sessions
-as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
-event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
+as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, starting
+with the seeded start, each event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
 agy instance holding the journal, and each event is a `ForkConversation` fork of
 it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
 several events can be evaluated at once. "Rule 4" ships as both of the proxy's agy
@@ -667,7 +730,7 @@ An AREQ is in exactly one stage at a time:
 
 | Stage                | Means                                                                               | Computed from                                                                                     |
 | -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card                                                                   |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
 | `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
 | `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
 | `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
@@ -685,6 +748,12 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+The stage tags are read from the card's heading only, with or without code-span
+backticks around them. A `☐ Proposed` marker is the documentation conventions'
+implementation-status mark for design text (planned, not built), not an AREQ
+stage: it does not make a card `proposed`, and a card that carries it is staged
+by its heading tags like any other.
 
 An approved AREQ is **stuck** when its stage has not changed for
 `areq-ledger.stuck-after` (default 3 days), or when a plan or spec change citing
@@ -776,18 +845,24 @@ programming language, product scope, …) and reads the user's expertise in it
 from the user's profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)):
 
-- **Where the user is expert**, or the profile has no evidence for the domain,
-  only an AREQ whose text is close to verbatim to the user's words and
-  unambiguous is approved; one the agent had to reword, combine or interpret is
-  written `[status:proposed]` and the user is asked.
+- **Where the profile has no evidence for the domain**, the Manager asks the
+  user first how well they know it (operator decision, 2026-11-24), records the
+  answer as the domain's line in the profile, and then applies the rule below
+  for that level. Until the user answers, the AREQ is written
+  `[status:proposed]`.
+- **Where the user is expert**, only an AREQ whose text is close to verbatim to
+  the user's words and unambiguous is approved; one the agent had to reword,
+  combine or interpret is written `[status:proposed]` and the user is asked.
 - **Where the user is less expert** (`familiar` or `novice`), the agent also
   approves a reworded AREQ whose interpretation it is confident in, and asks
   only when the readings it cannot choose between would lead to materially
   different products. The less expert the user, the fewer such questions.
 
-Treating a domain with no evidence as expert is this spec's choice: a profile
-that has learnt nothing yet asks rather than decides for the user, and it
-learns from the answers (Agent-Memory.md).
+A domain with no evidence is asked about, not assumed (operator decision,
+2026-11-24, replacing this spec's choice of 2026-11-19 to treat it as expert):
+the question about the user's expertise is asked once per domain, its answer is
+the profile's evidence for that domain, and later AREQs in the domain are judged
+without asking again (Agent-Memory.md).
 
 **Provenance and attribution.** Every AREQ card carries its provenance, using
 the vocabulary of
@@ -833,7 +908,12 @@ not, or when both hold it and the expertise profile
 them more expert in the AREQ's domain. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
-when, and the message, so the card keeps its history. An override by someone
+when, and the message, so the card keeps its history. The line reads
+`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+(the overriding person first, then the approver overridden, both spelled as in
+`[approved-by:…]`); a card overridden more than once has one such line per
+override, oldest first. A reader that finds another form shows the text after
+`Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
 for the approver's side, through the ordinary `requirements.change` decision.
 
@@ -2144,6 +2224,12 @@ rewording, what is global); the REST surface is owned by
 [REST-Service/API.md → AREQ Ledger](REST-Service/API.md#areq-ledger), which
 follows them where the two differ.
 
+A proposed AREQ, including one proposed in a Manager conversation, is a card in
+its governing spec file marked with the existing `[status:proposed]` tag; there
+are no `.ah/areqs/` proposal records (FM-AREQ41; confirmed by the operator,
+2026-11-24, verbatim: "I think we already have a way to indicate that an AREQ
+is proposed in the spec file itself. It should go there").
+
 #### Approving, rewording and rejecting
 
 The operator acts on a proposed AREQ in the changes sidebar
@@ -2157,7 +2243,9 @@ The operator acts on a proposed AREQ in the changes sidebar
   `approved`, and it is in the undelivered inventory from then on) and writes
   the spec edit itself: the card, as edited, with `[status:approved]` and
   `[origin:developer]` in place of `[status:proposed]` (operator, 2026-11-19,
-  Q9). Approve on an agent-added card (FM-AREQ50) confirms it the same way.
+  Q9). The card is already in its governing spec file, so Approve changes its
+  marker in place and moves nothing (operator, 2026-11-24). Approve on an
+  agent-added card (FM-AREQ50) confirms it the same way.
 - **Reject** writes `[status:rejected]` with an optional reason the Manager
   reads.
 - **Comment** (operator, 2026-11-18) sends `Regarding "<selection>": <comment>`
@@ -3352,6 +3440,14 @@ agent's process is still alive:
 - if the session is **`Live`**, the message is pushed to the running agent;
 - if the session has gone **`Dormant`** while parked, `deliver` **restores and resumes** it,
   and the resumed process consumes the message on startup.
+
+**The wrapper is the only writer into the agent's terminal** (approved by the operator,
+2026-11-24). A third-party agent running in its own TUI runs under Agent Harbor's
+wrapper, which owns the agent's PTY: it reads the screen and carries out decisions by
+writing to the PTY. Every Manager decision reaches the agent through the wrapper, never
+by typing into a terminal or multiplexer pane that shows the session: those bytes reach
+the same PTY behind the wrapper's back, and can land in the composer or collide with
+what the wrapper or the operator types.
 
 For the unblock-a-parked-session case, the session leaves `Dormant` emitting `SessionResumed`
 with the deliverer marked as the **Manager** — which is what lets analytics count it as a

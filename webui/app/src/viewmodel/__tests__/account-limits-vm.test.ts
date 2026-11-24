@@ -21,6 +21,7 @@ import type {
   AccountCredentialFacts,
   AccountFiveHourLimit,
   AccountCredentialSummary,
+  AccountLatestBinding,
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
@@ -111,8 +112,9 @@ import {
   formatDaysToReset,
   toExpiryModel,
   weeklyExpiryOf,
-} from '../account-limits-vm';
-import { expirySeverity } from '../credentials-vm';
+  ORDERING_DECIDED_LABEL,
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
+import { expirySeverity } from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 
 // =============================================================================
 // Fixtures
@@ -4142,5 +4144,87 @@ describe('weekly expiry (MAS-AREQ7)', () => {
     expect(
       toExpiryModel(account('claude:rolled', {}, [rolled]), NOW, UTC.clock).weeklyResetLabel,
     ).toBe('Weekly window rolled over');
+  });
+});
+
+// =============================================================================
+// EWS10: whether the weekly-reset ordering decided the latest binding
+// =============================================================================
+
+describe('latest binding (EWS10)', () => {
+  const weeklyWindow = window({
+    window_kind: 'weekly',
+    used_percent: 30,
+    reset_at_ms: NOW + 3 * DAY + 12 * HOUR,
+    window_seconds: 604_800,
+  });
+  // Contract-typed fixtures: what a hub that carries `latest_binding` serves.
+  const decided: AccountLatestBinding = {
+    reason: 'policy',
+    reset_ordering_decided: true,
+    at_ms: NOW - 5 * MINUTE,
+  };
+  const notDecided: AccountLatestBinding = {
+    reason: 'load_fallback',
+    reset_ordering_decided: false,
+    at_ms: NOW - 2 * MINUTE,
+  };
+
+  it('test_webui_shows_the_ordering_decision_beside_the_weekly_reset', () => {
+    const fixtures = [
+      account('claude:account-a', { latest_binding: decided }, [weeklyWindow]),
+      account('claude:account-b', { latest_binding: notDecided }, [weeklyWindow]),
+      // Absent: a hub that predates EWS10, or an account never bound through a proxy.
+      account('claude:account-c', {}, [weeklyWindow]),
+    ];
+    // Vacuity guard: one fixture per case (true, false, absent) in this run.
+    expect(fixtures.map(fixture => fixture.latest_binding?.reset_ordering_decided)).toEqual([
+      true,
+      false,
+      undefined,
+    ]);
+    expect('latest_binding' in fixtures[2]!).toBe(false);
+    const [a, b, c] = fixtures.map(fixture => toAccountCardModel(fixture, NOW, UTC));
+
+    // true: "ordering decided this binding" and the reason, beside the weekly reset and the unspent share.
+    expect(a!.expiry.weeklyResetLabel).toMatch(/^Weekly reset .+ \(in 3d 12h\)$/);
+    expect(a!.expiry.unspentLabel).toBe('70% unspent');
+    expect(ORDERING_DECIDED_LABEL).toBe('ordering decided this binding');
+    expect(a!.expiry.binding).toEqual({
+      orderingDecided: true,
+      orderingLabel: 'ordering decided this binding',
+      reason: 'policy',
+      reasonLabel: 'reason: policy',
+      atMs: NOW - 5 * MINUTE,
+    });
+
+    // false: the reason alone.
+    expect(b!.expiry.unspentLabel).toBe('70% unspent');
+    expect(b!.expiry.binding).toEqual({
+      orderingDecided: false,
+      orderingLabel: null,
+      reason: 'load_fallback',
+      reasonLabel: 'reason: load fallback',
+      atMs: NOW - 2 * MINUTE,
+    });
+
+    // absent: nothing, while the weekly reset and the unspent share stay as they were.
+    expect(c!.expiry.binding).toBeNull();
+    expect(c!.expiry.weeklyResetLabel).toBe(a!.expiry.weeklyResetLabel);
+    expect(c!.expiry.unspentLabel).toBe('70% unspent');
+
+    // A served `null` (never sent by the contract, which omits the member) reads as absent.
+    const nulled = { ...fixtures[2]!, latest_binding: null } as unknown as AccountLimits;
+    expect(toExpiryModel(nulled, NOW, UTC.clock).binding).toBeNull();
+    // A reason the proxy host did not state is not shown as an empty string.
+    expect(
+      toExpiryModel(
+        account('claude:account-d', { latest_binding: { ...decided, reason: '  ' } }, [
+          weeklyWindow,
+        ]),
+        NOW,
+        UTC.clock,
+      ).binding?.reasonLabel,
+    ).toBe('reason not stated');
   });
 });

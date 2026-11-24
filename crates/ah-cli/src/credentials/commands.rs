@@ -1767,7 +1767,7 @@ impl CredentialsArgs {
                                 "--remote requires --executor-url or AH_EXECUTOR_REFRESH_URL"
                             )
                         })?;
-                    let bearer = std::env::var("AH_PLATFORM_TOKEN").ok();
+                    let bearer = ah_proc_contain::server_secrets::var("AH_PLATFORM_TOKEN").ok();
                     let endpoint = crate::credentials::remote_refresh::HttpExecutorEndpoint::new(
                         executor_id.clone(),
                         base_url,
@@ -1978,7 +1978,7 @@ async fn run_twofa_command(
             let passphrase = resolve_vault_passphrase(vault_passphrase)?;
             let seed = match secret {
                 Some(s) => s,
-                None => match std::env::var("AH_TOTP_SECRET") {
+                None => match ah_proc_contain::server_secrets::var("AH_TOTP_SECRET") {
                     Ok(v) if !v.is_empty() => v,
                     _ => {
                         eprint!("TOTP seed (Base32): ");
@@ -2077,7 +2077,8 @@ async fn run_twofa_command(
             Ok(())
         }
         TwofaCommands::List { account } => {
-            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let passphrase =
+                ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
             let store = VaultTwoFactorStore::new(config.clone(), passphrase);
             let factors =
                 store.list(&account).await.map_err(|e| anyhow::anyhow!("list factors: {e}"))?;
@@ -2114,7 +2115,8 @@ async fn run_twofa_command(
             Ok(())
         }
         TwofaCommands::Remove { account, label } => {
-            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let passphrase =
+                ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
             let store = VaultTwoFactorStore::new(config.clone(), passphrase);
             let removed = store
                 .remove(&account, &label)
@@ -2739,7 +2741,7 @@ fn resolve_recovery_key(provided: Option<String>) -> Result<String> {
     if let Some(p) = provided {
         return Ok(p);
     }
-    if let Ok(v) = std::env::var("AH_VAULT_RECOVERY_KEY") {
+    if let Ok(v) = ah_proc_contain::server_secrets::var("AH_VAULT_RECOVERY_KEY") {
         if !v.is_empty() {
             return Ok(v);
         }
@@ -3001,7 +3003,7 @@ fn resolve_service_secret(secret: Option<String>, secret_file: Option<PathBuf>) 
             .map_err(|e| anyhow::anyhow!("read secret file {}: {e}", path.display()))?;
         return Ok(raw.trim_end_matches(['\n', '\r']).to_string());
     }
-    if let Ok(v) = std::env::var("AH_SERVICE_SECRET") {
+    if let Ok(v) = ah_proc_contain::server_secrets::var("AH_SERVICE_SECRET") {
         if !v.is_empty() {
             return Ok(v);
         }

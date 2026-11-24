@@ -105,8 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     config = config.with_auth_env_fallbacks(
-        std::env::var("AH_JWT_SECRET").ok(),
-        std::env::var("AH_API_KEY").ok(),
+        ah_proc_contain::server_secrets::var("AH_JWT_SECRET").ok(),
+        ah_proc_contain::server_secrets::var("AH_API_KEY").ok(),
     );
 
     // Inbound Email M2: adapter keys of the inbound message API arrive as
@@ -134,9 +134,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config.platform.serving_database_url.is_some()
                     || config.platform.worker_database_url.is_some()
                     || config.platform.maintenance_database_url.is_some(),
-                std::env::var("AH_SERVING_DATABASE_URL").ok(),
-                std::env::var("AH_WORKER_DATABASE_URL").ok(),
-                std::env::var("AH_MAINTENANCE_DATABASE_URL").ok(),
+                ah_proc_contain::server_secrets::var("AH_SERVING_DATABASE_URL").ok(),
+                ah_proc_contain::server_secrets::var("AH_WORKER_DATABASE_URL").ok(),
+                ah_proc_contain::server_secrets::var("AH_MAINTENANCE_DATABASE_URL").ok(),
             )
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
         // The product state database must use the same restricted request
@@ -148,12 +148,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.platform.worker_database_url = Some(worker_url);
         config.platform.maintenance_database_url = Some(maintenance_url);
 
-        config.platform.org_context_signer = std::env::var("AH_ORG_CONTEXT_HMAC_KEY")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .and_then(|raw| ah_rest_server::config::decode_org_context_signer(&raw));
-    } else if let Some(url) =
-        std::env::var("AH_SERVING_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        config.platform.org_context_signer =
+            ah_proc_contain::server_secrets::var("AH_ORG_CONTEXT_HMAC_KEY")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .and_then(|raw| ah_rest_server::config::decode_org_context_signer(&raw));
+    } else if let Some(url) = ah_proc_contain::server_secrets::var("AH_SERVING_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
     {
         // Preserve the existing non-production/self-hosted configuration
         // compatibility outside the strict real-hosted branch.
@@ -164,9 +166,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // from TOML) and exactly 32 bytes as hex or base64. A value that does not
     // decode leaves the key unset, so a real-hosted boot refuses with a
     // precise message rather than serving with a key of its own.
-    if let Some(raw) = std::env::var(ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV)
-        .ok()
-        .filter(|value| !value.is_empty())
+    if let Some(raw) =
+        ah_proc_contain::server_secrets::var(ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
     {
         config.platform.sdk_token_key = ah_rest_server::sdk_auth::SdkTokenKey::decode(&raw);
         if config.platform.sdk_token_key.is_none() {
@@ -176,9 +179,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    if let Some(raw) = std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV)
-        .ok()
-        .filter(|value| !value.is_empty())
+    if let Some(raw) =
+        ah_proc_contain::server_secrets::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
     {
         config.platform.executor_credential_key = ah_local_db::ExecutorCredentialKey::decode(&raw);
         if config.platform.executor_credential_key.is_none() {
@@ -195,10 +199,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // values so an operator can inject secrets without a config file. The KEK is
     // env-only (never read from TOML) and decoded with the shared helper so the
     // server and the access-point accept byte-identical key encodings.
-    if let Some(raw) = std::env::var("SSO_SECRETS_KEK").ok().filter(|s| !s.is_empty()) {
+    if let Some(raw) = ah_proc_contain::server_secrets::var("SSO_SECRETS_KEK")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         match ah_rest_server::config::decode_sso_kek(&raw) {
             Some(bytes) => {
-                let kek_id = std::env::var("SSO_SECRETS_KEK_ID")
+                let kek_id = ah_proc_contain::server_secrets::var("SSO_SECRETS_KEK_ID")
                     .ok()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "sso-kek-env-v1".to_string());

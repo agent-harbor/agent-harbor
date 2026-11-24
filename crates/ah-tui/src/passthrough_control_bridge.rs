@@ -86,6 +86,7 @@ pub async fn run(config: BridgeConfig) {
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
     // Without a driver, requests go nowhere (the receiver is dropped).
     let (prepare_tx, upgrade_frames) = match config.upgrade {
         Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
@@ -105,6 +106,7 @@ pub async fn run(config: BridgeConfig) {
             signal: signal_tx,
             resize: resize_tx,
             prepare: prepare_tx,
+            answer: answer_tx,
         },
     ));
     // The driver's frames reach the task manager whether or not the session
@@ -176,6 +178,13 @@ pub async fn run(config: BridgeConfig) {
                 }
                 Some((cols, rows)) = resize_rx.recv() => {
                     pending.push_back(TaskManagerMessage::PtyResize((cols, rows)));
+                    connected = write_pending(&mut writer, &mut pending).await;
+                }
+                // An answer for the parked question goes to the recorder's
+                // question pipe the way a follower's would: as the frame it
+                // came as, so who gave it survives the hop.
+                Some((deliverer, bytes)) = answer_rx.recv() => {
+                    pending.push_back(question_answer_frame(deliverer, bytes));
                     connected = write_pending(&mut writer, &mut pending).await;
                 }
                 Some(signal) = signal_rx.recv() => {
@@ -311,6 +320,21 @@ async fn forward_output(
 /// Write the queued input to the session socket, oldest first; what cannot
 /// be written stays queued for the next connection. Whether the connection
 /// still takes writes.
+/// The session-socket frame that carries `deliverer`'s answer for the parked
+/// question: the Manager's as `DeliverManagerQuestionAnswer`, any other as a
+/// person's `DeliverQuestionAnswer`.
+fn question_answer_frame(
+    deliverer: ah_rest_api_contract::SessionDeliverer,
+    bytes: Vec<u8>,
+) -> TaskManagerMessage {
+    match deliverer {
+        ah_rest_api_contract::SessionDeliverer::Manager => {
+            TaskManagerMessage::DeliverManagerQuestionAnswer(bytes)
+        }
+        _ => TaskManagerMessage::DeliverQuestionAnswer(bytes),
+    }
+}
+
 async fn write_pending(
     writer: &mut tokio::io::WriteHalf<ah_core::task_manager_ipc::BoxedIpcStream>,
     pending: &mut VecDeque<TaskManagerMessage>,

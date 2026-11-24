@@ -12,7 +12,7 @@ import { test, expect } from '@playwright/test';
  */
 
 test('Debug Tom Select elements', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/dashboard');
   await page.waitForLoadState('load');
 
   const draftCard = page.locator('[data-testid="draft-task-card"]');

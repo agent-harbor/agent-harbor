@@ -28,7 +28,7 @@ import {
   sessionFsSnapshotsToProviderStatus,
   agentHarborFsBranchInfoToBrowserBranch,
   agentHarborFsBranchesToBrowserBranches,
-} from '../snapshot-vm';
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 
 // =============================================================================
 // Test Fixtures

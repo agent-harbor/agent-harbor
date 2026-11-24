@@ -216,7 +216,10 @@ impl TargetIdentityRules {
             AgentType::OpenCode => rules(SessionIdFormat::OpenCode, false, CwdUse::Keyed),
             AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
             AgentType::Muse => rules(SessionIdFormat::Uuid, false, CwdUse::Recorded),
-            AgentType::Goose
+            // ZCode: `sess_<uuid>` ids in a SQLite store; `--resume` needs the
+            // same cwd, so the cwd is recorded. No writer until ZCode M10.
+            AgentType::Zcode
+            | AgentType::Goose
             | AgentType::Copilot
             | AgentType::Cursor
             | AgentType::CopilotChat

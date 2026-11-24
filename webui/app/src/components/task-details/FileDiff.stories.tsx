@@ -10,8 +10,8 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FileDiff } from './FileDiff';
-import type { ModifiedFile } from './file-types';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
 export default {
   title: 'Components/TaskDetails/FileDiff',
@@ -23,7 +23,8 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="max-w-5xl w-full bg-surface-card rounded-xl border border-bdr overflow-hidden">
+      // A definite width: in the centered layout a `w-full` box shrinks to its content.
+      <div class="w-[48rem] max-w-[calc(100vw-2rem)] bg-surface-card rounded-xl border border-bdr overflow-hidden">
         <Story />
       </div>
     ),
@@ -210,9 +211,23 @@ export const WithNavigation: Story = {
   },
 };
 
+/** The whole file "Load Full File" fetched, shown under the diff (RSB-40). */
+const FULL_FILE_TEXT = [
+  "import { AuthConfig } from './config';",
+  "import { createToken, refreshToken } from './token';",
+  "import { TokenStore } from './store';",
+  '',
+  'export async function authenticate(config: AuthConfig): Promise<Token> {',
+  '  const tokenStore = new TokenStore(config.storePath);',
+  '  const existing = await tokenStore.load();',
+  '  if (existing && !existing.isExpired()) return existing;',
+  '  return createToken(config.clientId, config.secret);',
+  '}',
+].join('\n');
+
 /**
- * Shows the "Load Full File" button. Clicking it fires the
- * onLoadFullFile callback with the file object.
+ * After "Load Full File": the file's whole text in an inset block under the
+ * diff (its type, size and the text).
  */
 export const LoadFullFile: Story = {
   args: {
@@ -222,6 +237,12 @@ export const LoadFullFile: Story = {
     onNavigate: noop,
     onLoadFullFile: logLoadFull,
     diffContent: modifiedDiffContent,
+    preview: {
+      loading: false,
+      metadata: { binary: false, contentType: 'text/typescript', sizeBytes: FULL_FILE_TEXT.length },
+      text: FULL_FILE_TEXT,
+      bytesLoaded: FULL_FILE_TEXT.length,
+    },
   },
 };
 

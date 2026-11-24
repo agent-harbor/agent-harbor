@@ -7,7 +7,8 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { ModelsDropdown } from './ModelsDropdown';
+import { expect, userEvent, within } from 'storybook/test';
+import { ModelsDropdown } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { mockAvailableModels } from '../../stories/fixtures/task-details';
 
 export default {
@@ -31,6 +32,12 @@ export const Default: Story = {
   args: {
     availableModels: mockAvailableModels,
     onSelectionChange: models => console.log('Selection:', models),
+  },
+  // Open: the list under the trigger (the design review's popups group).
+  play: async ({ canvasElement }) => {
+    const toggle = await within(canvasElement).findByRole('button', { name: 'Open model list' });
+    await userEvent.click(toggle);
+    await expect(await within(canvasElement).findByRole('listbox')).toBeVisible();
   },
 };
 

@@ -12,7 +12,9 @@ recommendation, what is not known), it writes:
    schema constrains the reply), and template.render() writes the Markdown,
    so every brief has the template's sections whatever the model writes;
    Why now is asked for, and kept, only for an urgent call, whose reason
-   comes from the situation record, not from the model;
+   comes from the situation record, not from the model; Expected questions
+   (VUC-C9) are the questions the writer itself expects the user to ask,
+   each with a short answer from the Facts or "Not known.";
 2. the talker summary: plain spoken text written from the brief alone, which
    must fit the talker's context (SUMMARY_TOKEN_LIMIT, counted with the
    talker's tokenizer as the talker prefills it). A summary over the limit
@@ -86,9 +88,13 @@ def brief_schema(urgent: bool) -> dict:
             "required": ["question", "options", "recommendation", "reason"]}},
         "facts": {"type": "object", "properties": {key: strings for key, _ in tpl.FACT_GROUPS},
                   "required": [key for key, _ in tpl.FACT_GROUPS]},
+        "expected_questions": {"type": "array", "minItems": 1, "items": {
+            "type": "object",
+            "properties": {"question": {"type": "string"}, "answer": {"type": "string"}},
+            "required": ["question", "answer"]}},
         "not_known": strings,
     }
-    required = ["title", "situation", "questions", "facts", "not_known"]
+    required = ["title", "situation", "questions", "expected_questions", "facts", "not_known"]
     if urgent:
         props["why_now"] = {"type": "object",
                             "properties": {"text": {"type": "string"}, "cost_of_waiting": {"type": "string"}},
@@ -114,9 +120,11 @@ def brief_from_reply(data: dict, kind: str, urgency_reason: str | None) -> tpl.B
                          cost_of_waiting=str(w.get("cost_of_waiting", "")))
     facts = {key: [str(i) for i in data.get("facts", {}).get(key, []) if str(i).strip()]
              for key, _ in tpl.FACT_GROUPS}
+    expected = [tpl.ExpectedQuestion(question=str(e.get("question", "")).strip(), answer=str(e.get("answer", "")).strip())
+                for e in data.get("expected_questions", []) if str(e.get("question", "")).strip()]
     return tpl.Brief(title=str(data.get("title", "")), kind=kind, situation=str(data.get("situation", "")),
                      questions=questions, facts=facts, not_known=[str(i) for i in data.get("not_known", [])],
-                     why_now=why)
+                     why_now=why, expected_questions=expected)
 
 
 def _recommendation_label(q: tpl.Question) -> None:

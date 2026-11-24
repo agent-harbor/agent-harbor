@@ -535,6 +535,33 @@ pub struct RecorderHandle {
     /// Process stdout reader for log capture. Draining stdout also prevents a
     /// headless recorder from blocking on a full pipe during teardown.
     stdout_task: Option<tokio::task::JoinHandle<()>>,
+
+    /// The steps [`Self::kill`] took itself because the recorder did not
+    /// retire its recorded tree through its own control path (see
+    /// [`TeardownFallback`]). Empty when the recorder did all of it.
+    teardown_fallbacks: Vec<TeardownFallback>,
+}
+
+/// A step [`RecorderHandle::kill`] takes on its own, outside the recorder's
+/// control path, so that a broken recorder cannot leak processes into the
+/// test runner. Each one means the product did not retire the recorded tree
+/// by itself: a test of the recorder's teardown asserts that none was taken
+/// ([`RecorderHandle::teardown_fallbacks`]), since the fallback would
+/// otherwise hide exactly the regression it tests for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownFallback {
+    /// The control socket was unusable and descendants remained, so the
+    /// harness sent them `SIGTERM` directly.
+    SignalledDescendantsAfterDeadSocket,
+    /// The forced stop could not be requested through the control socket, so
+    /// the harness sent the tracked tree `SIGKILL` directly.
+    KilledTreeAfterFailedForceRequest,
+    /// The recorder did not exit after the forced stop, so the harness
+    /// killed the recorder process itself.
+    KilledUnresponsiveRecorder,
+    /// Tracked descendants outlived the recorder's exit, so the harness sent
+    /// them `SIGKILL` directly.
+    KilledSurvivorsAfterRecorderExit,
 }
 
 // Manual Debug implementation because Child, ChildStdin, and JoinHandle don't implement Debug
@@ -749,6 +776,7 @@ impl RecorderHandle {
             stdin,
             stderr_task,
             stdout_task,
+            teardown_fallbacks: Vec::new(),
         })
     }
 
@@ -965,12 +993,21 @@ impl RecorderHandle {
             .context("Failed to wait for recorder")
     }
 
+    /// The steps the last [`Self::kill`] had to take itself, outside the
+    /// recorder's control path ([`TeardownFallback`]).
+    pub fn teardown_fallbacks(&self) -> &[TeardownFallback] {
+        &self.teardown_fallbacks
+    }
+
     /// Kill the recorder process.
     ///
-    /// Sends SIGTERM to the recorded PTY process group, escalates to SIGKILL
-    /// after a bounded grace period, and reaps the recorder process.
+    /// Asks the recorder, through its control socket, to stop the recorded
+    /// process tree (`SIGTERM`), asks again for a forced stop after a bounded
+    /// grace period, and reaps the recorder process. Whatever it then has to
+    /// do itself is recorded in [`Self::teardown_fallbacks`].
     pub async fn kill(&mut self) -> Result<()> {
         let recorder_pid = self.pid();
+        self.teardown_fallbacks.clear();
         #[cfg(unix)]
         let mut tracked_processes = recorder_pid.map(snapshot_process_tree).unwrap_or_default();
         info!(pid = recorder_pid, "Stopping ah agent record process tree");
@@ -1020,6 +1057,8 @@ impl RecorderHandle {
                         .context("reap recorder after recorded process exited")?;
                     true
                 } else {
+                    self.teardown_fallbacks
+                        .push(TeardownFallback::SignalledDescendantsAfterDeadSocket);
                     signal_processes(&descendants, libc::SIGTERM);
                     false
                 }
@@ -1049,6 +1088,8 @@ impl RecorderHandle {
 
                         #[cfg(unix)]
                         if force_signal.is_err() {
+                            self.teardown_fallbacks
+                                .push(TeardownFallback::KilledTreeAfterFailedForceRequest);
                             signal_processes(&tracked_processes, libc::SIGKILL);
                         }
 
@@ -1064,6 +1105,8 @@ impl RecorderHandle {
                                 info!(pid = recorder_pid, %status, "ah agent record exited after escalation");
                             }
                             Err(_) => {
+                                self.teardown_fallbacks
+                                    .push(TeardownFallback::KilledUnresponsiveRecorder);
                                 self.process
                                     .start_kill()
                                     .context("force kill unresponsive recorder process")?;
@@ -1080,6 +1123,7 @@ impl RecorderHandle {
             let mut survivors =
                 wait_for_processes_to_exit(&tracked_processes, Duration::from_millis(100)).await;
             if !survivors.is_empty() {
+                self.teardown_fallbacks.push(TeardownFallback::KilledSurvivorsAfterRecorderExit);
                 signal_processes(&survivors, libc::SIGKILL);
                 survivors = wait_for_processes_to_exit(&survivors, Duration::from_secs(1)).await;
             }
@@ -1407,6 +1451,7 @@ mod tests {
             stdin: None,
             stderr_task: None,
             stdout_task: None,
+            teardown_fallbacks: Vec::new(),
         };
         recorder
             .kill()

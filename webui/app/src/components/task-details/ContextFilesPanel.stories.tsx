@@ -10,8 +10,11 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ContextFilesPanel } from './ContextFilesPanel';
-import type { ContextFilesGrouped, ContextFileInfo } from '~/viewmodel/context-files-vm';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
+import type {
+  ContextFilesGrouped,
+  ContextFileInfo,
+} from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 function makeFile(path: string, reason: ContextFileInfo['reason']): ContextFileInfo {
   return { path, contentHash: `hash-${path}`, reason };
@@ -84,7 +87,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="w-[420px] bg-gray-950">
+      <div class="w-[420px] bg-surface-page">
         <Story />
       </div>
     ),
@@ -99,6 +102,7 @@ export const Empty: Story = {
   args: {
     grouped: emptyGrouped,
     totalCount: 0,
+    initialExpanded: true,
   },
 };
 
@@ -107,6 +111,7 @@ export const FewFiles: Story = {
   args: {
     grouped: fewFilesGrouped,
     totalCount: totalOf(fewFilesGrouped),
+    initialExpanded: true,
   },
 };
 
@@ -115,6 +120,7 @@ export const ManyFiles: Story = {
   args: {
     grouped: manyFilesGrouped,
     totalCount: totalOf(manyFilesGrouped),
+    initialExpanded: true,
   },
 };
 
@@ -123,6 +129,7 @@ export const AllReasonTypes: Story = {
   args: {
     grouped: allReasonsGrouped,
     totalCount: totalOf(allReasonsGrouped),
+    initialExpanded: true,
   },
 };
 
@@ -131,5 +138,6 @@ export const AgentsMdOnly: Story = {
   args: {
     grouped: agentsMdOnlyGrouped,
     totalCount: totalOf(agentsMdOnlyGrouped),
+    initialExpanded: true,
   },
 };

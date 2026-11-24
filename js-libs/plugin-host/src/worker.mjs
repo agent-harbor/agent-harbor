@@ -111,6 +111,8 @@ async function run() {
         visible: content.visible,
         forms: content.forms,
         ...(content.action !== undefined ? { action: content.action } : {}),
+        // Protocol 1.4: content addressed to one viewer.
+        ...(typeof content.viewer === 'string' ? { viewer: content.viewer } : {}),
       });
     },
     onEvent(handler) {

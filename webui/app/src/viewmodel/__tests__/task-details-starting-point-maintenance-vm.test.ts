@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import type { BranchMaintenanceStatusResponse, Session } from '../../lib/api';
-import { buildTaskDetailsStartingPointMaintenanceStatus } from '../task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-maintenance-vm';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');

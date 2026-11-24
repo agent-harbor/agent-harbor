@@ -32,6 +32,8 @@ export type SidebarTabId = 'areqs' | 'spec' | 'tests' | 'implementation' | 'code
 export interface SidebarTab {
   id: SidebarTabId;
   label: string;
+  /** The label where the five full ones do not fit on one row (RSB-3). */
+  short: string;
 }
 
 /**
@@ -41,11 +43,11 @@ export interface SidebarTab {
  */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'Requirements' },
-    { id: 'spec', label: 'Specs' },
-    { id: 'implementation', label: 'Implementation Details' },
-    { id: 'tests', label: 'Tests' },
-    { id: 'code', label: 'Code' },
+    { id: 'areqs', label: 'Requirements', short: 'Reqs' },
+    { id: 'spec', label: 'Specs', short: 'Specs' },
+    { id: 'implementation', label: 'Implementation Details', short: 'Impl.' },
+    { id: 'tests', label: 'Tests', short: 'Tests' },
+    { id: 'code', label: 'Code', short: 'Code' },
   ];
   return options.keepImplementationDetails ? tabs : tabs.filter(t => t.id !== 'implementation');
 }
@@ -128,6 +130,8 @@ export interface ScopeGroup {
   /** Manager scope only: working, waiting for review, landing. */
   stageLabel?: string;
   record: ReviewRecord;
+  /** The branch the group is part of (the Specs tab opens its documents from it). */
+  branch?: BranchChanges;
 }
 
 export type ScopeData =
@@ -152,6 +156,7 @@ export function scopeGroups(data: ScopeData, grouping: BranchGrouping): ScopeGro
       subtitle: [b.repo, b.sessionAlias ?? b.sessionId].filter(Boolean).join(' · '),
       stageLabel: STAGE_LABELS[b.stage],
       record: b.record,
+      branch: b,
     }));
   }
   const grouped = grouping === 'commit' ? data.branch.byCommit : data.branch.byMilestone;
@@ -162,6 +167,7 @@ export function scopeGroups(data: ScopeData, grouping: BranchGrouping): ScopeGro
         label: data.branch.branch,
         subtitle: data.branch.repo,
         record: data.branch.record,
+        branch: data.branch,
       },
     ];
   }
@@ -170,6 +176,7 @@ export function scopeGroups(data: ScopeData, grouping: BranchGrouping): ScopeGro
     label: g.label,
     subtitle: g.kind === 'commit' ? g.key.slice(0, 7) : g.key,
     record: g.record,
+    branch: data.branch,
   }));
 }
 
