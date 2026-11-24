@@ -100,8 +100,9 @@ The feed has five author roles. Every row belongs to exactly one.
   §9 (deuteranopia, protanopia, tritanopia, achromatopsia).
 - **FEED-2** The five roles use five author colour tokens
   (`--author-self`, `--author-operator-<n>`, `--author-agent`,
-  `--author-subagent`, `--author-system`), defined for both themes in
-  `app.css`, never raw Tailwind hues (`orange-400`, `cyan-400`,
+  `--author-subagent`, `--author-system`), defined once for every theme
+  (the feed's `tokens.css`, derived from the theme's text tokens;
+  activity-feed-gui.md FST-2), never raw Tailwind hues (`orange-400`, `cyan-400`,
   `purple-400`) in components.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
