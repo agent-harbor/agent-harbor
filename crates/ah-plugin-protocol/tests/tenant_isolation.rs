@@ -68,6 +68,8 @@ fn render_for_tenant(
             scope: Some("global".into()),
             time_range: Some("7d".into()),
             theme: Some("dark".into()),
+            session: None,
+            view: None,
             extra: Default::default(),
         };
         packets.push(serde_json::to_string(&open).expect("serialize open"));
