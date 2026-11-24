@@ -1455,8 +1455,9 @@ button.af-divider-label:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Header and body cells share one padding: nothing sits flush on the table's edge. */
 .af-prose--exec .ah-markdown :is(th, td) {
-  padding: 4px 12px 4px 0;
+  padding: 4px 10px;
   border-bottom: 1px solid var(--af-edge);
   text-align: left;
   vertical-align: top;
@@ -1496,9 +1497,16 @@ button.af-divider-label:hover {
   }
 }
 
-.af-prose--exec .ah-markdown td:last-child {
+/* The result column: right-aligned under a right-aligned header. */
+.af-prose--exec .ah-markdown :is(th, td):last-child {
   text-align: right;
   white-space: nowrap;
+}
+
+/* A failed step's result (the summary writes it bold): the error tone (FST-B-18). */
+.af-prose--exec .ah-markdown td:last-child strong {
+  font-weight: 600;
+  color: var(--status-error-text);
 }
 
 /* A nested open row inside an open group: a tint, not a second frame. */
