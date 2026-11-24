@@ -19,9 +19,14 @@ import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView
 import { CustomersPageView } from '../../pages/admin/CustomersPageView';
 import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
 import { RevenuePageView } from '../../pages/admin/RevenuePageView';
+import { TenantDetailPageView } from '../../pages/admin/TenantDetailPageView';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
-import { createStandInAdminApi, createStandInAdminPlatformApi } from '../../stand-ins/admin';
+import {
+  STAND_IN_TENANTS,
+  createStandInAdminApi,
+  createStandInAdminPlatformApi,
+} from '../../stand-ins/admin';
 import { AdminPageLayout } from '../portal-admin-layouts';
 
 const meta = {
@@ -97,6 +102,17 @@ export const Revenue: Story = {
   render: () => (
     <AdminPageLayout activeNav="Revenue">
       <RevenuePageView api={standInServices(createStandInAdminPlatformApi())} />
+    </AdminPageLayout>
+  ),
+};
+
+const ACME = STAND_IN_TENANTS.tenants[0]!.id;
+
+/** One tenant: Acme's details and the links to its quotas, keys and usage. */
+export const TenantDetail: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Tenants">
+      <TenantDetailPageView tenantId={ACME} />
     </AdminPageLayout>
   ),
 };
