@@ -776,18 +776,24 @@ programming language, product scope, …) and reads the user's expertise in it
 from the user's profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)):
 
-- **Where the user is expert**, or the profile has no evidence for the domain,
-  only an AREQ whose text is close to verbatim to the user's words and
-  unambiguous is approved; one the agent had to reword, combine or interpret is
-  written `[status:proposed]` and the user is asked.
+- **Where the profile has no evidence for the domain**, the Manager asks the
+  user first how well they know it (operator decision, 2026-11-24), records the
+  answer as the domain's line in the profile, and then applies the rule below
+  for that level. Until the user answers, the AREQ is written
+  `[status:proposed]`.
+- **Where the user is expert**, only an AREQ whose text is close to verbatim to
+  the user's words and unambiguous is approved; one the agent had to reword,
+  combine or interpret is written `[status:proposed]` and the user is asked.
 - **Where the user is less expert** (`familiar` or `novice`), the agent also
   approves a reworded AREQ whose interpretation it is confident in, and asks
   only when the readings it cannot choose between would lead to materially
   different products. The less expert the user, the fewer such questions.
 
-Treating a domain with no evidence as expert is this spec's choice: a profile
-that has learnt nothing yet asks rather than decides for the user, and it
-learns from the answers (Agent-Memory.md).
+A domain with no evidence is asked about, not assumed (operator decision,
+2026-11-24, replacing this spec's choice of 2026-11-19 to treat it as expert):
+the question about the user's expertise is asked once per domain, its answer is
+the profile's evidence for that domain, and later AREQs in the domain are judged
+without asking again (Agent-Memory.md).
 
 **Provenance and attribution.** Every AREQ card carries its provenance, using
 the vocabulary of
