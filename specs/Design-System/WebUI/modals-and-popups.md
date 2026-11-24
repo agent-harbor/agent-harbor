@@ -140,7 +140,14 @@ modals are where they configure something larger. Top workflows:
   popup is rendered and `followAnchor` has measured its height — the free
   edge, which grows by a few px (`min-height`) onto a row under it. The
   share menu and the session navigator are placed by it like every other
-  anchored popup (no `absolute` call-site offsets).
+  anchored popup (no `absolute` call-site offsets). An inline overlay
+  attached to a row (an open question's form, [feedback.md FB-26–FB-28](feedback.md))
+  follows the same rule without the helper: it is placed in its rows' own
+  box, so its sides are the rows' sides and its top edge the rows' bottom
+  edge (never a few px under the row with the container's padding and rule
+  between), and at full height its bottom edge lies on the edge it stops
+  at (the dock's top), covering whatever runs between instead of leaving a
+  sliver of it.
 - **POP-14** Hover-opened popups (the strip, tooltips) open after ≥ 300 ms
   (tooltips 400–500 ms), stay open while the pointer moves into them, and
   close ≤ 150 ms after it leaves both.
