@@ -55,6 +55,7 @@
 //! | cgroup.kill                | 5.14           | Atomic kill (vs. PID enumeration)|
 
 pub mod cgroup;
+pub mod delegation;
 pub mod pidfd;
 pub mod process_tree;
 pub mod session;

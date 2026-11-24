@@ -501,7 +501,11 @@ The runner's start, agreed with LU-M3 on 2026-11-04:
    `systemd-run --user --unit=ah-runner-<session-id>-<runner_generation> --collect`.
    The generation is part of the name because the old and the new runner of
    one session run side by side during an agent upgrade (§ Stop and resume
-   step 4).
+   step 4). The unit is started with `--property=Delegate=yes`: the runner
+   creates the session cgroup its agent runs in, inside its own unit
+   ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input),
+   "Implementation"). _Amendment (Agent Session Supervision M4 P2,
+   2026-11-24)._
 2. **The environment goes through a file, not the command line.** The
    launcher writes the runner's environment to a file in the session's run
    directory, created `0600` and exclusively (`O_EXCL`). The runner reads it

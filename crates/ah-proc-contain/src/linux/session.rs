@@ -64,6 +64,18 @@
 //! then is the root reaped. A `/proc` this process cannot fully read (a
 //! foreign PID namespace's, `hidepid`) never confirms anything.
 //!
+//! # A root another owner reaps
+//!
+//! The runner starts its agent through a PTY layer that spawns and reaps the
+//! child itself and takes no `pre_exec` hook. Such a root joins the session
+//! cgroup on its own, as the first thing it does
+//! ([`crate::session_join`]), and the controller takes it over with
+//! [`SessionContainer::adopt_spawned_root`] (cgroup tier only). The root is
+//! then signalled through a pidfd opened while its identity still matched,
+//! its status is the one its owner records
+//! ([`SessionContainedProcess::record_root_termination`]), and it counts as
+//! ended once that status is known or its identity is gone from `/proc`.
+//!
 //! # What dropping does
 //!
 //! Nothing is killed on drop: a runner must survive the loss of whoever held
@@ -308,6 +320,10 @@ struct Execution {
     members: Mutex<Vec<Identity>>,
     root_exit: Mutex<Option<RootTermination>>,
     confirmed: AtomicBool,
+    /// The root was started and is reaped by another owner in this process
+    /// (the runner's PTY layer), not through [`Self::child`]; see
+    /// [`SessionContainer::adopt_spawned_root`].
+    reaped_elsewhere: bool,
 }
 
 impl Execution {
@@ -316,7 +332,7 @@ impl Execution {
         if let Some(done) = *lock(&self.root_exit, "root exit") {
             return Some(done);
         }
-        if lock(&self.child, "child").is_none() {
+        if lock(&self.child, "child").is_none() && !self.reaped_elsewhere {
             // Reaped by confirmation; the status was recorded then.
             return *lock(&self.root_exit, "root exit");
         }
@@ -335,7 +351,9 @@ impl Execution {
         // SAFETY: reading the fields waitid filled.
         let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
         if rc != 0 || pid == 0 {
-            return None;
+            // A root reaped by its other owner is no longer waitable here
+            // (`ECHILD`); its status is whatever that owner recorded.
+            return *lock(&self.root_exit, "root exit");
         }
         let termination = match info.si_code {
             libc::CLD_EXITED => RootTermination::Exited(status),
@@ -350,6 +368,15 @@ impl Execution {
         };
         *lock(&self.root_exit, "root exit") = Some(termination);
         Some(termination)
+    }
+
+    /// Whether the root has ended: its status is known, or, for a root
+    /// another owner reaps, its identity is gone from `/proc` (that owner
+    /// reaped it before recording a status). A root whose `/proc` entry
+    /// cannot be read has not ended as far as this controller can tell.
+    fn root_ended(&self) -> bool {
+        self.root_termination().is_some()
+            || (self.reaped_elsewhere && identity_present(self.root) == Some(false))
     }
 
     /// Read the boundary and refresh the remembered members.
@@ -433,7 +460,7 @@ impl Execution {
                     }
                 }
             }
-            if self.root_termination().is_none() {
+            if !self.root_ended() {
                 self.kill_root();
                 if matches!(self.boundary, Boundary::ProcessGroup) {
                     // The unreaped root reserves its PID and so its group
@@ -477,6 +504,10 @@ impl Execution {
         } else if let Some(child) = lock(&self.child, "child").as_mut() {
             // An unreaped child cannot suffer PID reuse.
             let _ = child.kill();
+        } else if self.reaped_elsewhere {
+            // No pidfd and no handle: the root is reached by its identity,
+            // like any other member.
+            let _ = signal_identity(self.root, libc::SIGKILL);
         }
     }
 
@@ -485,7 +516,12 @@ impl Execution {
         if self.confirmed.load(Ordering::SeqCst) {
             return true;
         }
-        if self.root_termination().is_none() {
+        if !self.root_ended() {
+            return false;
+        }
+        // A root another owner reaps is a member until it is gone from
+        // `/proc` (a zombie still is one, as for any other member).
+        if self.reaped_elsewhere && identity_present(self.root) != Some(false) {
             return false;
         }
         let observation = self.observe();
@@ -837,6 +873,7 @@ impl SessionContainer {
             members: Mutex::new(vec![root]),
             root_exit: Mutex::new(None),
             confirmed: AtomicBool::new(false),
+            reaped_elsewhere: false,
         });
         *lock(&self.previous, "previous") = Some(Arc::clone(&execution));
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
@@ -845,6 +882,100 @@ impl SessionContainer {
             self.label, root.pid, root.start
         ));
         debug!(container = %id.as_str(), "started a session execution");
+        Ok(SessionContainedProcess {
+            id,
+            execution,
+            freeze_available: self.freeze_available,
+        })
+    }
+
+    /// The `cgroup.procs` file a root started by another spawner writes `0`
+    /// to before it executes anything, to be born into the session cgroup
+    /// ([`crate::session_join`]). `None` for the process-group tier.
+    #[must_use]
+    pub fn join_target(&self) -> Option<PathBuf> {
+        self.cgroup_dir().map(|dir| dir.join("cgroup.procs"))
+    }
+
+    /// Take over, as this session's next execution, a root that another
+    /// spawner in this process started and will reap itself (the runner's
+    /// PTY layer, which cannot take a `pre_exec` hook). The root joins the
+    /// session cgroup itself before it executes anything
+    /// ([`Self::join_target`], [`crate::session_join`]);
+    /// [`SessionContainedProcess::wait_joined`] says when it has.
+    ///
+    /// Call [`Self::require_previous_gone`] *before* starting the root: this
+    /// checks only that the previous execution was confirmed gone, since the
+    /// new root may already be in the session cgroup. Call this at once
+    /// after the spawn, while the spawner has not reaped the root, so the
+    /// identity read is the root's.
+    ///
+    /// Only the cgroup tier: the process-group tier relies on the root
+    /// staying unreaped until the confirmation (its PID reserves the group
+    /// number `killpg` uses), which a root reaped by another owner does not.
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::NotSupported`] for the process-group tier,
+    /// [`ContainError::NotConfirmedGone`] when the previous execution was not
+    /// confirmed gone, [`ContainError::SpawnFailed`] when the root's identity
+    /// cannot be read.
+    pub fn adopt_spawned_root(&self, pid: u32) -> Result<SessionContainedProcess, ContainError> {
+        if matches!(self.boundary, Boundary::ProcessGroup) {
+            return Err(ContainError::not_supported(
+                "a root reaped by another owner needs the session cgroup tier",
+            ));
+        }
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| ContainError::spawn_failed(format!("{pid} is not a root pid")))?;
+        if let Some(previous) = lock(&self.previous, "previous").clone() {
+            if !previous.confirmed.load(Ordering::SeqCst) {
+                return Err(ContainError::NotConfirmedGone(format!(
+                    "execution rooted at pid {} of {} was not confirmed gone",
+                    previous.root.pid, self.label
+                )));
+            }
+        }
+        let start = match read_stat(pid) {
+            StatRead::Entry(entry) => entry.start,
+            _ => {
+                return Err(ContainError::spawn_failed(format!(
+                    "cannot read the start time of the adopted root {pid}"
+                )));
+            }
+        };
+        let root = Identity { pid, start };
+        let execution = Arc::new(Execution {
+            root,
+            boundary: self.boundary.clone(),
+            root_pidfd: if pidfd_available() {
+                PidFd::open(pid as u32).ok()
+            } else {
+                None
+            },
+            child: Mutex::new(None),
+            members: Mutex::new(vec![root]),
+            root_exit: Mutex::new(None),
+            confirmed: AtomicBool::new(false),
+            reaped_elsewhere: true,
+        });
+        // The pidfd is checked against the identity read above: a pidfd
+        // opened after the root was reaped and its PID reused would pin
+        // another process.
+        if execution.root_pidfd.is_some() && identity_present(root) != Some(true) {
+            return Err(ContainError::spawn_failed(format!(
+                "the adopted root {pid} ended before it could be pinned"
+            )));
+        }
+        *lock(&self.previous, "previous") = Some(Arc::clone(&execution));
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let id = ContainerId::new(format!(
+            "linux-session:{}:{}@{}#{serial}",
+            self.label, root.pid, root.start
+        ));
+        debug!(container = %id.as_str(), "adopted a session execution started elsewhere");
         Ok(SessionContainedProcess {
             id,
             execution,
@@ -970,6 +1101,57 @@ impl SessionContainedProcess {
             }
             if Instant::now() >= deadline {
                 return None;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Record how the root ended, as its other owner observed it, for a root
+    /// taken over by [`SessionContainer::adopt_spawned_root`]. A status this
+    /// controller read itself is kept.
+    pub fn record_root_termination(&self, termination: RootTermination) {
+        let mut recorded = lock(&self.execution.root_exit, "root exit");
+        if recorded.is_none() {
+            *recorded = Some(termination);
+        }
+    }
+
+    /// Wait up to `timeout` for the root to be a member of the session
+    /// cgroup (`/proc/<pid>/cgroup` names it). `Ok(false)` when the root
+    /// ended, or the time ran out, without that being seen. Always `Ok(true)`
+    /// for a root this container spawned itself: it joined before `exec`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::NotSupported`] for the process-group tier.
+    pub fn wait_joined(&self, timeout: Duration) -> Result<bool, ContainError> {
+        let Boundary::Cgroup { dir } = &self.execution.boundary else {
+            return Err(ContainError::not_supported(
+                "the process-group tier has no cgroup to join",
+            ));
+        };
+        if !self.execution.reaped_elsewhere {
+            return Ok(true);
+        }
+        let Some(wanted) = cgroup_relative_path(dir) else {
+            return Ok(false);
+        };
+        let root = self.execution.root;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if identity_present(root) != Some(true) {
+                return Ok(false);
+            }
+            let joined =
+                fs::read_to_string(format!("/proc/{}/cgroup", root.pid)).is_ok_and(|text| {
+                    text.lines().any(|line| line.strip_prefix("0::") == Some(&wanted))
+                });
+            if joined {
+                // Re-check the identity: the reading must be the root's.
+                return Ok(identity_present(root) == Some(true));
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -1115,6 +1297,7 @@ mod tests {
             members: Mutex::new(vec![identity]),
             root_exit: Mutex::new(None),
             confirmed: AtomicBool::new(false),
+            reaped_elsewhere: false,
         };
         let result = execution.kill();
         log.record(format!("kill: {result:?}"));
@@ -1143,6 +1326,100 @@ mod tests {
             Some(libc::SIGKILL),
             "the member was not killed by identity after cgroup.kill failed"
         );
+    }
+
+    /// The libtest name of [`an_adopted_root_is_fenced_and_confirmed`].
+    const ADOPTED: &str = "linux::session::tests::an_adopted_root_is_fenced_and_confirmed";
+
+    /// A root another owner in this process spawns and reaps (as the
+    /// runner's PTY layer does) joins the session cgroup itself, is adopted,
+    /// counts as present until it is reaped, is killed with its descendants
+    /// by the controller, and the execution is confirmed gone only once it is
+    /// reaped and the cgroup is empty; a replacement is refused before that.
+    /// Real processes in a real session cgroup, isolated as the contract
+    /// suite is.
+    #[test]
+    fn an_adopted_root_is_fenced_and_confirmed() {
+        use crate::contract::TestLog;
+        use crate::contract::linux::{Isolation, isolated};
+        let Some(env) = isolated(ADOPTED, Isolation::DelegatedScopeAndPidNamespace) else {
+            return;
+        };
+        let mut log = TestLog::new("an_adopted_root_is_fenced_and_confirmed").expect("log");
+        let session =
+            SessionContainer::with_cgroup(&env.delegated_root, "adopted").expect("session cgroup");
+        assert!(
+            SessionContainer::process_group_only("adopted-pg")
+                .expect("pg")
+                .adopt_spawned_root(4242)
+                .is_err(),
+            "the process-group tier must refuse a root it cannot keep unreaped"
+        );
+        session.require_previous_gone().expect("empty before the launch");
+        let procs = session.join_target().expect("join target");
+        let report = tempfile::NamedTempFile::new().expect("report");
+        // The root joins the cgroup first, as `session_join` does, then
+        // starts a descendant and waits.
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf 0 > "$1"; sleep 600 & echo "$!" > "$2"; wait"#)
+            .arg("sh")
+            .arg(&procs)
+            .arg(report.path())
+            .spawn()
+            .expect("root");
+        let adopted = session.adopt_spawned_root(root.id()).expect("adopt");
+        let joined = adopted.wait_joined(Duration::from_secs(10));
+        log.record(format!("joined: {joined:?}"));
+        assert_eq!(joined, Ok(true), "the root did not join the session cgroup");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(report.path()).unwrap_or_default().trim().is_empty() {
+            assert!(Instant::now() < deadline, "the descendant never started");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        assert!(
+            matches!(
+                session.require_previous_gone(),
+                Err(ContainError::NotConfirmedGone(_))
+            ),
+            "a replacement was allowed while the adopted execution lives"
+        );
+        assert_eq!(adopted.wait_empty(Duration::from_millis(100)), Ok(false));
+        adopted.kill().expect("kill");
+        // The owner observed the exit (the PTY layer reads it before it
+        // reaps), but has not reaped the root yet: a zombie root is still a
+        // member, and nothing is confirmed.
+        adopted.record_root_termination(RootTermination::Signaled {
+            signal: libc::SIGKILL,
+            core_dumped: false,
+        });
+        let zombie_deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::read_to_string(format!("/proc/{}/stat", root.id())).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, tail)| tail.trim_start().starts_with('Z'))
+        }) {
+            assert!(Instant::now() < zombie_deadline, "the root did not end");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let before_reap = adopted.wait_empty(Duration::from_millis(200));
+        log.record(format!("confirmed before the reap: {before_reap:?}"));
+        assert_eq!(
+            before_reap,
+            Ok(false),
+            "an unreaped adopted root was taken for gone"
+        );
+        // Reaped by its owner, as the PTY layer reaps the runner's agent.
+        let status = root.wait().expect("reap the root");
+        log.record(format!("root status: {status:?}"));
+        let confirmed = adopted.wait_empty(Duration::from_secs(10));
+        log.record(format!("confirmed: {confirmed:?}"));
+        assert_eq!(
+            confirmed,
+            Ok(true),
+            "the adopted execution was not confirmed gone"
+        );
+        session.require_previous_gone().expect("a replacement may start now");
+        session.remove().expect("remove the session cgroup");
     }
 
     #[test]

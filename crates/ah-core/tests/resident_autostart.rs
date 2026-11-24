@@ -1787,6 +1787,60 @@ fn test_systemd_unit_carries_the_executable_condition() {
     );
 }
 
+/// The daemon's unit delegates its cgroup subtree (`Delegate=yes` in
+/// `[Service]`), so the daemon can host runners that create session cgroups
+/// (Agent Session Supervision §5, §9.2); the background process's unit does
+/// not. A daemon unit written without it is stale, so the next `enable` (and
+/// the daemon's self-heal) rewrites it.
+#[test]
+fn test_session_supervision_daemon_unit_delegates_its_cgroup() {
+    use ah_core::resident::autostart::render_linux_systemd_unit;
+    let mut log = TestLog::create("test_session_supervision_daemon_unit_delegates_its_cgroup");
+    let fixture = Fixture::new();
+    let spec = fixture.spec();
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- daemon unit ---\n{unit}"));
+    let service = unit
+        .split("[Service]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Service] section");
+    assert!(
+        service.lines().any(|line| line == "Delegate=yes"),
+        "[Service] must carry Delegate=yes; {}",
+        log.hint()
+    );
+    let background = AutostartSpec::new(BACKGROUND_APP, &fixture.program);
+    let background_unit = render_linux_systemd_unit(&background).expect("render unit");
+    log.record(format!("--- background unit ---\n{background_unit}"));
+    assert!(
+        !background_unit.contains("Delegate="),
+        "the background process's unit delegates nothing; {}",
+        log.hint()
+    );
+
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    engine.enable(&spec).expect("enable");
+    assert!(!engine.status(&spec).stale, "{}", log.hint());
+    let unit_path = fixture.paths.linux_unit_path(&DAEMON_APP);
+    let old = fs::read_to_string(&unit_path).expect("read unit").replace("Delegate=yes\n", "");
+    fs::write(&unit_path, &old).expect("write the old unit");
+    log.record(format!("--- old unit ---\n{old}"));
+    let status = engine.status(&spec);
+    log.record(format!("status of the old unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a daemon unit without Delegate=yes is stale; {}",
+        log.hint()
+    );
+}
+
 /// `Environment=` takes `$` literally: systemd.exec(5) says "Variable
 /// expansion is not performed inside the strings and the `$` character has
 /// no special meaning", while `%` specifiers are expanded, so only `%` is

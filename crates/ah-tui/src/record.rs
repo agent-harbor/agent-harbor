@@ -6186,6 +6186,7 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+mod session_containment;
 mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
@@ -8971,6 +8972,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // package hooks can observe the process that owns the long-lived session.
     let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
     write_runner_manifest(&args, &pin_status)?;
+    // The session cgroup of the agent this runner starts (Agent Session
+    // Supervision §5, M4); dropped before `runner_files` (see `execute`).
+    let mut session_containment = session_containment::RunnerContainment::establish(
+        args.session_id.as_deref(),
+        args.runner_manifest.as_deref(),
+    );
     // The upgrade driver (Live-Upgrades "Stop and resume").
     let handover_context =
         crate::runner_handover::HandoverContext::from_args(&args, (pty_cols, pty_rows));
@@ -9368,6 +9375,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         _ => None,
     };
 
+    // A local agent joins the session cgroup, whose baseline is taken and
+    // recorded first; a command run on a remote host has none here.
+    let local_agent = remote_command_socket.is_none();
+    let session_cgroup_join = if local_agent {
+        session_containment.prepare()
+    } else {
+        None
+    };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -9386,6 +9402,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         telemetry: passthrough_telemetry.clone(),
         input_gate: upgrade_runner.as_ref().map(UpgradeRunner::gate),
         handover: handover_signal.clone(),
+        session_cgroup_join,
         ..Default::default()
     };
 
@@ -9426,6 +9443,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+    if local_agent {
+        session_containment.adopt(recorder.child_pid());
+    }
     // OpenTelemetry (M7): while the session exports, the recorder samples
     // its agent's process tree, on a thread of its own, for the session's
     // `ah.session.cpu.utilization` and `ah.session.io.bytes`. A recording
@@ -10199,6 +10219,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let _ = lifecycle_shutdown_task.await;
     }
     let result = recorder_result?;
+    session_containment.record_exit(result.exit_status.code, result.exit_status.signaled);
 
     // FM1 (passthrough): stop the watcher and let the forwarding task wind down
     // (its send loop breaks once the recorder's feed receiver is dropped).
@@ -10923,6 +10944,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         info!("Using NEW PassthroughRecorder API implementation");
         return execute_with_passthrough_api(args).await;
     }
+
+    // The session cgroup of the agent this runner starts (Agent Session
+    // Supervision §5, M4). Declared after `runner_files`, so it is dropped
+    // (the execution's end observed and recorded in the manifest) before the
+    // manifest is removed.
+    let mut session_containment = session_containment::RunnerContainment::establish(
+        args.session_id.as_deref(),
+        args.runner_manifest.as_deref(),
+    );
 
     // Create autocomplete dependencies from TuiDependencies
     let autocomplete_dependencies = Arc::new(AutocompleteDependencies {
@@ -12249,6 +12279,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     };
 
+    // The baseline of the session cgroup is taken, and recorded, before the
+    // agent starts; the PTY child joins the cgroup before it executes.
+    pty_config.session_cgroup_join = session_containment.prepare();
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context(if cfg!(unix) {
@@ -12256,6 +12290,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         } else {
             "Failed to spawn command in PTY"
         })?;
+    session_containment.adopt(recorder.child_pid());
 
     info!("Command spawned, starting capture");
 
@@ -14832,12 +14867,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // and no terminal status is emitted or left in the
                                 // launch's settlement slot (NI-OD5).
                                 info!(?code, signaled, "The agent ended as the hand-over of an upgrade");
+                                session_containment.record_exit(code, signaled);
                                 handed_over = true;
                                 exited = true;
                                 break;
                             }
                             Some(PtyEvent::Exit { code, signaled }) => {
                                 info!(?code, signaled, "Process exited");
+                                session_containment.record_exit(code, signaled);
 
                                 let exit_code = code.unwrap_or(u32::MAX);
                                 process_exit_code = Some(exit_code);

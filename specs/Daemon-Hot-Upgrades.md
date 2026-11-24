@@ -591,6 +591,18 @@ writes the schema `agent-harbor.runner-manifest.v1`
 LU-M6 writes it, and the agent file, for every recorded session at the
 default path above.
 
+On Linux the manifest also carries `containment`, written by the runner
+(`crates/ah-tui/src/record/session_containment.rs`): `status` `unavailable`
+with the `reason` when the runner has no session cgroup; `prepared`, written
+before the agent starts, with the session `cgroup` and the OOM baseline of its
+`memory.events` (`oom_baseline`); `running`, once the agent's process is
+adopted, with its `execution` (session cgroup, root PID and start time, boot
+id, baseline); and `ended`, with the classified `end` of the execution. It
+holds no secret. It is what a supervisor that lost its memory reads to tell
+the execution, fence it, and collect its OOM evidence
+([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
+_Amendment (Agent Session Supervision M4 P2, 2026-11-24)._
+
 ### Runner Registration
 
 Runner to daemon registration should be a new opening handshake. It can live in

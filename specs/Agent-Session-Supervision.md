@@ -624,9 +624,34 @@ the session cgroup that the containment controller
 starts, reads it again when the execution ends or is lost, and, only when a
 counter moved, reads the kernel's `oom-kill:` record for that cgroup from
 `/dev/kmsg` or the system journal, where this user may read either. A session
-cgroup is not a systemd unit, so no service result applies to it. No launch
-path starts its executions through that controller yet, and no path reads a
-Job Object notification.
+cgroup is not a systemd unit, so no service result applies to it. No path
+reads a Job Object notification yet.
+
+The runner of a recorded session creates the session cgroup
+(`crates/ah-tui/src/record/session_containment.rs`). It runs in a systemd unit
+with `Delegate=yes`: its own transient unit
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)),
+or the daemon's unit when the daemon forks it; the daemon's per-user unit
+(the CLI's registration, the NixOS and Home Manager modules) declares
+`Delegate=yes`, and the daemon moves itself into the unit's `daemon` leaf at
+startup. Delegation is read from the unit's manager, never assumed from
+ownership of the cgroup files. The runner makes its own subtree in the unit
+(the unit itself when the unit is the runner's), moves into its `runner`
+leaf, and creates the session cgroup beside the leaf with the memory
+controller. Before the agent starts, it confirms the session cgroup empty,
+takes the OOM baseline and writes both to its manifest. The agent's PTY child
+joins the session cgroup before it executes anything
+(`crates/ah-proc-contain/src/session_join.rs`) and starts nothing when the
+join fails. The runner then records the agent's PID and start time. When the
+agent ends, the runner collects the evidence against the baseline, classifies
+it, records the result in its manifest, kills what the session left in its
+cgroup and removes the cgroup once it is confirmed empty. It signals nothing
+for an agent it never saw in the session cgroup, whose recorded PID may by
+then name another process. Where no delegated
+unit exists (another platform, no systemd, a unit without `Delegate=yes`),
+the agent runs as before and the manifest says why. A runner that is lost
+leaves the baseline and the identity in its manifest, from which a
+supervisor collects the evidence. _Amendment (M4 P2, 2026-11-24)._
 
 Recovery messages are system-authored instructions, not anonymous user input.
 They carry a stable instruction identity, cause, recovery generation, and

@@ -7195,6 +7195,8 @@ fn external_pty_relay_recorder_config(
         // A relay serves no agent upgrade: it has no runner to fence.
         input_gate: None,
         handover: None,
+        // A relay spawns no agent, so there is no session cgroup to join.
+        session_cgroup_join: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command

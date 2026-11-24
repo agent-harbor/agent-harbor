@@ -427,7 +427,170 @@ pub fn launch_session_execution(
     Ok(SupervisedExecution { process, oom })
 }
 
+/// A launch whose root another spawner starts (the runner's PTY layer):
+/// the previous execution is confirmed gone and the OOM baseline is taken,
+/// and the root is still to be started with [`Self::join_target`] and then
+/// adopted ([`Self::adopt`]). See
+/// `ah_proc_contain::linux::SessionContainer::adopt_spawned_root`.
+#[derive(Debug)]
+pub struct PreparedSessionLaunch {
+    oom: Result<SessionOomCollector, String>,
+    join_target: std::path::PathBuf,
+}
+
+/// Confirm the previous execution of `container` gone, then take the OOM
+/// baseline of its session cgroup, for a root another spawner will start
+/// (the order and its reason are [`launch_session_execution`]'s).
+///
+/// # Errors
+///
+/// The controller's refusal, or [`ContainError::NotSupported`] for the
+/// process-group tier, whose roots must be this controller's own children.
+pub fn prepare_session_launch(
+    container: &SessionContainer,
+) -> Result<PreparedSessionLaunch, ContainError> {
+    let Some(join_target) = container.join_target() else {
+        return Err(ContainError::not_supported(
+            "a root started elsewhere needs the session cgroup tier",
+        ));
+    };
+    container.require_previous_gone()?;
+    let oom = match container.cgroup_dir() {
+        Some(dir) => SessionOomCollector::capture(dir).map_err(|error| error.to_string()),
+        None => Err("the session has no cgroup".to_string()),
+    };
+    Ok(PreparedSessionLaunch { oom, join_target })
+}
+
+impl PreparedSessionLaunch {
+    /// The session cgroup's `cgroup.procs`, which the root joins before it
+    /// executes anything (`ah_proc_contain::session_join`).
+    #[must_use]
+    pub fn join_target(&self) -> &Path {
+        &self.join_target
+    }
+
+    /// The baseline, or why there is none.
+    pub fn oom(&self) -> &Result<SessionOomCollector, String> {
+        &self.oom
+    }
+
+    /// Take over the root `pid` the other spawner started.
+    ///
+    /// # Errors
+    ///
+    /// The controller's refusal (see `adopt_spawned_root`).
+    pub fn adopt(
+        self,
+        container: &SessionContainer,
+        pid: u32,
+    ) -> Result<SupervisedExecution, ContainError> {
+        let process = container.adopt_spawned_root(pid)?;
+        Ok(SupervisedExecution {
+            process,
+            oom: self.oom,
+        })
+    }
+}
+
+/// What a runner records of its execution's containment in its manifest
+/// (Agent Session Supervision §3, "process-tree containment identity"), so
+/// that a supervisor that lost its memory can tell the execution, fence it
+/// and collect its OOM evidence against the baseline taken at launch.
+/// Secret-free: paths, numbers and the baseline's counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionContainmentRecord {
+    /// The session cgroup.
+    pub cgroup: std::path::PathBuf,
+    /// The root's PID and start time (`proc(5)` field 22, clock ticks since
+    /// boot): its birth identity.
+    pub root_pid: u32,
+    pub root_start_ticks: u64,
+    /// The host boot the root was started in.
+    pub boot_id: String,
+    /// The OOM baseline taken at launch, when there is one.
+    pub oom_baseline: Option<SessionOomCollector>,
+    /// Why there is none, when there is none.
+    pub oom_baseline_unavailable: Option<String>,
+}
+
+/// The evidence of an execution's end, as a runner records it in its
+/// manifest: the classification and what it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionEndRecord {
+    pub observation: TerminationObservation,
+    pub evidence: RecoveryEvidence,
+    /// Where the kernel record was looked for, when OOM evidence was
+    /// collected.
+    pub kernel_log: Option<KernelLogAccess>,
+    /// Why the counters could not be read again, when they could not.
+    pub cgroup_read_error: Option<String>,
+}
+
+impl ExecutionEndRecord {
+    fn from_parts(
+        observation: TerminationObservation,
+        collected: Option<CollectedOomEvidence>,
+    ) -> Self {
+        let evidence = classify_termination(&observation);
+        Self {
+            observation,
+            evidence,
+            kernel_log: collected.as_ref().map(|c| c.kernel_log.clone()),
+            cgroup_read_error: collected.and_then(|c| c.cgroup_read_error),
+        }
+    }
+}
+
+impl ExecutionContainmentRecord {
+    /// The end of the execution this record names, observed by a supervisor
+    /// that did not see it end: `termination` is the status some other
+    /// record holds, or `None` for a lost execution, and the OOM evidence is
+    /// collected against the recorded baseline.
+    #[must_use]
+    pub fn observe_end(&self, termination: Option<ProcessTermination>) -> ExecutionEndRecord {
+        let pid = Some(self.root_pid);
+        let collected = self.oom_baseline.as_ref().map(|collector| collector.collect(pid));
+        let observation = TerminationObservation {
+            pid,
+            termination,
+            oom_evidence: collected.as_ref().map(|c| c.sources.clone()).unwrap_or_default(),
+            panic: None,
+        };
+        ExecutionEndRecord::from_parts(observation, collected)
+    }
+}
+
 impl SupervisedExecution {
+    /// What the runner records of this execution in its manifest.
+    ///
+    /// # Errors
+    ///
+    /// The process-group tier has no session cgroup to record, and the boot
+    /// id may be unreadable.
+    pub fn containment_record(&self) -> Result<ExecutionContainmentRecord, String> {
+        let cgroup = self
+            .process
+            .cgroup_dir()
+            .ok_or("the execution has no session cgroup")?
+            .to_path_buf();
+        Ok(ExecutionContainmentRecord {
+            cgroup,
+            root_pid: self.process.root_pid(),
+            root_start_ticks: self.process.root_start_time(),
+            boot_id: boot_id().map_err(|error| format!("cannot read the boot id: {error}"))?,
+            oom_baseline: self.oom.as_ref().ok().cloned(),
+            oom_baseline_unavailable: self.oom.as_ref().err().cloned(),
+        })
+    }
+
+    /// [`Self::observe_end`], classified, in the form the runner records.
+    #[must_use]
+    pub fn end_record(&self) -> ExecutionEndRecord {
+        let (observation, collected) = self.observe_end();
+        ExecutionEndRecord::from_parts(observation, collected)
+    }
+
     /// What is known of the execution's end: the root's status (`None` when
     /// it has not ended or was lost) and the collected OOM evidence.
     #[must_use]

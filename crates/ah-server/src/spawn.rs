@@ -572,6 +572,10 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["--user", "--quiet", "--collect"].map(OsString::from).into();
     args.push(with("--unit=", OsStr::new(spawn.unit)));
     args.push(OsString::from("--property=Type=exec"));
+    // The runner's cgroup subtree is its own: it creates the session cgroup
+    // its agent runs in (specs/Agent-Session-Supervision.md §5;
+    // `ah_proc_contain::linux::delegation`).
+    args.push(OsString::from("--property=Delegate=yes"));
     args.push(with("--working-directory=", spawn.working_dir.as_os_str()));
     args.push(with(
         "--property=StandardOutput=append:",
@@ -821,6 +825,7 @@ mod user_unit_tests {
                 "--collect",
                 "--unit=ah-runner-sess-9-2",
                 "--property=Type=exec",
+                "--property=Delegate=yes",
                 "--working-directory=/w",
                 "--property=StandardOutput=append:/run/r.log",
                 "--property=StandardError=append:/run/r.log",
