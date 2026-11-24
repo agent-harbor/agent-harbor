@@ -18,6 +18,10 @@
  */
 
 import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  STATUS_TEXT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import { FileDiff } from '../task-details/FileDiff';
 import { ModifiedFiles } from '../task-details/ModifiedFiles';
@@ -65,13 +69,6 @@ export interface ChangedFilesPanelProps {
   class?: string;
   testId?: string;
 }
-
-const STATUS_TONE: Record<string, string> = {
-  running: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
-  working: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
-  'waiting for review': 'text-[color-mix(in_oklab,var(--status-warning)_62%,var(--text-primary))]',
-  landing: 'text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]',
-};
 
 /** A file's status as the shared chip's letter (A / M / D / R), not a dot alone (RSB-29). */
 function StatusLetter(props: { status: string }): JSX.Element {
@@ -156,7 +153,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const pinnedList = () => (
-    <div class="flex min-h-0 flex-col border-b border-bdr @4xl:w-72 @4xl:flex-none @4xl:border-b-0 @4xl:border-r">
+    // Narrow, the list sits above the diffs at its own height (max-h-72, it
+    // scrolls inside): never shrunk by the scrolling column to a clipped sliver.
+    <div class="flex flex-none flex-col border-b border-bdr @4xl:min-h-0 @4xl:w-72 @4xl:border-b-0 @4xl:border-r">
       <div class="flex items-center justify-between px-3 pt-2">
         <span class="text-[11px] font-semibold uppercase tracking-wide text-muted">
           Changed files
@@ -177,8 +176,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const diffs = () => (
+    // pt-2: the first file's header keeps a gap from the summary above it.
     <div
-      class="grid min-w-0 grid-cols-1"
+      class="grid min-w-0 grid-cols-1 pt-2"
       classList={{
         '@6xl:grid-cols-2': !pinned() && shown().length > 1,
         '@7xl:grid-cols-2': pinned() && shown().length > 1,
@@ -247,7 +247,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
             <Show when={props.status}>
               {status => (
                 <span
-                  class={`flex-none text-xs ${STATUS_TONE[status()] ?? 'text-secondary'}`}
+                  class={`flex-none text-xs ${STATUS_TEXT_CLASS[statusTone(status())]}`}
                   data-testid="changed-files-status"
                 >
                   ● {status()}

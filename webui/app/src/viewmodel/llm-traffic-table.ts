@@ -134,11 +134,19 @@ export interface TrafficRow {
 
 export type TrafficBadge = 'slow-first-byte' | 'max-tokens' | 'cache-miss' | 'retried';
 
-export const BADGE_LABELS: Record<TrafficBadge, { glyph: string; title: string }> = {
-  'slow-first-byte': { glyph: '◔', title: 'Slow first byte (over 5 s waiting)' },
-  'max-tokens': { glyph: '⤒', title: 'Stopped at the max_tokens limit' },
-  'cache-miss': { glyph: '○', title: 'Cache miss: most of the prompt was not cached' },
-  retried: { glyph: '↻', title: 'A retry of the previous call, which failed' },
+export const BADGE_LABELS: Record<TrafficBadge, { glyph: string; label: string; title: string }> = {
+  'slow-first-byte': {
+    glyph: '◔',
+    label: 'slow',
+    title: 'Slow first byte (over 5 s waiting)',
+  },
+  'max-tokens': { glyph: '⤒', label: 'max_tokens', title: 'Stopped at the max_tokens limit' },
+  'cache-miss': {
+    glyph: '○',
+    label: 'cache miss',
+    title: 'Cache miss: most of the prompt was not cached',
+  },
+  retried: { glyph: '↻', label: 'retried', title: 'A retry of the previous call, which failed' },
 };
 
 /** A first byte later than this is slow. */

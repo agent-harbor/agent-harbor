@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-23
+  :resolved: 2026-11-23
   :observed_in: the remote proxy on macbook-2012 (pin 24 with the SDS3 hot fix 509ae3ebca, started 2026-11-22 22:38:13 EET), against the fleet hub during its 22:38–22:44 outage
   :area: crates/llm-api-proxy/src/remote/usage_feed.rs (RetryPolicy, post_batch, log_dropped, USAGE_QUEUE_CAPACITY)
   :spec: specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md POST /api/v1/llm-proxy/usage ("Re-posts")
@@ -82,3 +83,25 @@
   - Regression test: a poster that refuses connections for longer than the
     current re-post window (e.g. 2 min of virtual time), then accepts. Every
     record is delivered exactly once, and nothing is logged as dropped.
+
+* Resolution (2026-11-23, Status Row And Cost Meter M2e)
+
+  Resolved by M2e of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
+  (commit bfaa64ac70). The proxy no longer gives up on a
+  batch for its number of posts. Every item the hub has not taken waits in a
+  backlog bounded by size, 32,768 items and 32 MiB, and an item that does
+  not fit drops the oldest, counted and logged. A post with no answer or a
+  transient one waits 1 s, doubling to 30 s, and the first post the hub
+  takes ends the wait. While the hub does not take posts, the backlog is
+  kept in =usage-backlog.json= in =serve-remote --state-dir=, so a proxy
+  restart during an outage keeps it. The hub's de-duplication by
+  =requestId= is unchanged, and it makes a late or repeated post safe.
+  REST-Service/API.md `POST /api/v1/llm-proxy/usage` ("The proxy's
+  backlog", "Kept across a restart", "Re-posts", "Diagnostics") and
+  LLM-Request-Capture.md LRC-AREQ1 state the behaviour.
+  =a_hub_refusing_connections_for_two_minutes_gets_every_record_once=
+  (=crates/llm-api-proxy/tests/usage_feed_reposts.rs=) refuses connections
+  for two minutes against the real hub and checks that every record arrives
+  once.
+
+  Deploy: only the proxy host's =llm-api-proxy=. The hub does not change.

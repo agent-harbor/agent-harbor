@@ -5,10 +5,12 @@
  * TaskPhaseIndicator — Shows which phase a long-horizon task is in.
  *
  * Compact horizontal indicator showing: Research → Planning → Implementation → Review → Complete
- * Current phase is highlighted; completed phases show as filled dots.
+ * Done phases are filled success dots, the current one a brand ring with its
+ * label, pending ones an outlined ring (DASH-41), all on theme tokens so the
+ * order reads the same in both themes.
  */
 
-import { For, type JSX } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 
 // =============================================================================
 // Types
@@ -48,56 +50,56 @@ const PHASE_INDEX: Record<TaskPhase, number> = {
 // =============================================================================
 
 export function TaskPhaseIndicator(props: TaskPhaseIndicatorProps): JSX.Element {
-  if (props.isSimple) {
-    return <></>;
-  }
-
   const currentIdx = () => PHASE_INDEX[props.currentPhase];
 
   return (
-    <div
-      class="flex items-center gap-0.5"
-      data-testid="task-phase-indicator"
-      title={`Phase: ${props.currentPhase}`}
-    >
-      <For each={PHASES}>
-        {(phaseInfo, idx) => {
-          const isCompleted = () => idx() < currentIdx();
-          const isCurrent = () => idx() === currentIdx();
-          const isFuture = () => idx() > currentIdx();
+    <Show when={!props.isSimple}>
+      <div
+        class="flex items-center gap-1"
+        data-testid="task-phase-indicator"
+        title={`Phase: ${props.currentPhase}`}
+      >
+        <For each={PHASES}>
+          {(phaseInfo, idx) => {
+            const isCompleted = () => idx() < currentIdx();
+            const isCurrent = () => idx() === currentIdx();
 
-          return (
-            <>
-              {/* Connector line (not before first) */}
-              {idx() > 0 && (
+            return (
+              <>
+                {/* Connector line (not before first) */}
+                {idx() > 0 && (
+                  <div
+                    class={`h-px w-2 ${isCompleted() || isCurrent() ? 'bg-status-success' : 'bg-bdr-interactive'}`}
+                  />
+                )}
+
+                {/* Phase dot */}
                 <div
-                  class={`w-2 h-px ${isCompleted() || isCurrent() ? 'bg-cyan-500/50' : 'bg-gray-700'}`}
-                />
-              )}
-
-              {/* Phase dot */}
-              <div
-                class={`
-                  flex items-center justify-center rounded-full transition-colors
-                  ${
-                    isCurrent()
-                      ? 'w-4 h-4 bg-cyan-500/20 border border-cyan-400 text-cyan-400'
-                      : isCompleted()
-                        ? 'w-3 h-3 bg-green-500/30 text-green-400'
-                        : 'w-3 h-3 bg-gray-800 text-gray-600'
-                  }
-                `}
-                title={`${phaseInfo.label}${isCurrent() ? ' (current)' : isCompleted() ? ' (done)' : ''}`}
-              >
-                <span class={`text-[7px] font-bold ${isFuture() ? 'opacity-40' : ''}`}>
-                  {isCompleted() ? '✓' : phaseInfo.icon}
-                </span>
-              </div>
-            </>
-          );
-        }}
-      </For>
-    </div>
+                  class={`
+                    flex flex-none items-center justify-center rounded-full transition-colors
+                    ${
+                      isCurrent()
+                        ? 'h-4 w-4 border-[1.5px] border-brand bg-brand/15 text-brand'
+                        : isCompleted()
+                          ? 'h-3.5 w-3.5 bg-status-success text-text-inverse'
+                          : 'h-3.5 w-3.5 border-[1.5px] border-bdr-interactive text-muted'
+                    }
+                  `}
+                  title={`${phaseInfo.label}${isCurrent() ? ' (current)' : isCompleted() ? ' (done)' : ''}`}
+                >
+                  <span class="text-[9px] font-bold leading-none" aria-hidden="true">
+                    {isCompleted() ? '✓' : phaseInfo.icon}
+                  </span>
+                </div>
+                <Show when={isCurrent()}>
+                  <span class="text-[11px] font-medium text-heading">{phaseInfo.label}</span>
+                </Show>
+              </>
+            );
+          }}
+        </For>
+      </div>
+    </Show>
   );
 }
 

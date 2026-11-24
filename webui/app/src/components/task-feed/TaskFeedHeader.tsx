@@ -4,19 +4,17 @@
  */
 
 import { createSignal, createMemo, For, onMount, Show } from 'solid-js';
+import {
+  STATUS_DOT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import { useSession } from '../../contexts/SessionContext';
 import { FilterSelect } from '../layout/FilterSelect';
 import { type SessionsResponse } from '../../lib/server-data';
 
-/** The status filter's dot: the story's colours, one per state. */
-const STATUS_DOT: Record<string, string> = {
-  running: 'bg-orange-400',
-  completed: 'bg-green-400',
-  failed: 'bg-red-400',
-  paused: 'bg-yellow-400',
-};
-const statusDot = (value: string): string => STATUS_DOT[value] ?? 'bg-gray-400';
+/** The status filter's dot: the shared status tone of the state filtered on. */
+const statusDot = (value: string): string => STATUS_DOT_CLASS[statusTone(value)];
 
 /** A repository's one-letter mark in its filter pill, from the last path segment of its URL. */
 const repoMark = (url: string): string => {
