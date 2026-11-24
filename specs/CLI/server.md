@@ -298,6 +298,26 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+
+OPTIONS (metrics)
+  --metrics-listen <ADDR:PORT>
+                              Serve the hub's Prometheus metrics at
+                              `GET /metrics` (text format 0.0.4) on a
+                              listener of its own. Off by default. The
+                              listener has no authentication; the
+                              metrics carry no credential and no
+                              per-session or per-user label. Bind it to
+                              loopback or to an address only the
+                              metrics collector reaches (the NixOS
+                              module: the host's home address, port
+                              39031). A bind failure is logged and the
+                              server runs without it. The `ah_hub_*`
+                              metrics (requests per route template,
+                              database pools, runtime stalls, jobs) are
+                              defined in `crates/ah-hub-metrics`; their
+                              names are a contract with the fleet's
+                              scrape job and dashboards (infra
+                              `docs/Hub-Profiling-Agent-Harbor-Handoff.md`).
                               SIGHUP stops it as SIGTERM does. On any
                               stop it retires the process groups of
                               the ACP adapters its access point
@@ -534,6 +554,23 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- **Where it logs.** The server writes its log to `acp-access-point.log` in
+  the platform log directory (`~/Library/Logs` on macOS,
+  `$XDG_DATA_HOME/agent-harbor` or `~/.local/share/agent-harbor` on Linux;
+  `AH_LOG_FILE` or `--log-file`/`--log-dir` override it). Once its REST
+  listener is up it logs "Server listening" with the port and the log
+  file's path, besides the machine-readable `[ah-rest-server] Server
+listening on port <PORT>` line on standard output.
+- **Timing lines on standard error.** The operational timing lines go to
+  standard error as well as to the log file, so a service manager's journal
+  (and the fleet's log shipping) carries them: one INFO line per request
+  slower than its route's target (HPA-AREQ2; 250 ms when the route has
+  none) with the route template, method, status, duration, pool-wait share
+  and request id (at most 20 a second; the next line counts those left
+  out); one INFO line per background job slower than 1 s; one WARN line
+  when an async worker is blocked for 100 ms or more, naming the request or
+  job that blocked it, or when the 100 ms runtime watchdog runs late. Their
+  log target is `ah_hub_perf`.
 - When another daemon holds the instance lock for the same PID file
   (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
   `ah server start` waits for it briefly, then reports "another daemon is

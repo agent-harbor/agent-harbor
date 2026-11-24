@@ -86,6 +86,11 @@ export interface ActivityCardProps {
   collapsedBodyClass?: string | undefined;
   /** More of the header after the action label, e.g. a link to the fork that served a turn. */
   meta?: JSX.Element;
+  /**
+   * A row of the feed rather than a box: no frame, its text on the feed's
+   * text edge (the Started event, activity-feed.md FEED-37).
+   */
+  frameless?: boolean;
 }
 
 // =============================================================================
@@ -234,7 +239,9 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       ? (props.index ?? 0) % 2 === 0
         ? 'bg-surface-hover/20'
         : ''
-      : 'rounded-lg border border-bdr-interactive';
+      : props.frameless
+        ? ''
+        : 'rounded-lg border border-bdr-interactive';
 
   return (
     <article

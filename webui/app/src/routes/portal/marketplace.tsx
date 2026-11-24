@@ -17,49 +17,36 @@
  * This replaces today's whole-route `<PlatformOnly feature="billing">` that
  * showed only an upgrade CTA for the entire marketplace in the OSS edition.
  *
+ * The page is pages/portal/PortalMarketplacePageView; the route supplies the
+ * framework's Extras calls (`useMarketplaceServices`), the commercial calls
+ * (`usePortalPlatformServices`) and the org id from the platform context.
+ *
  * No Stripe loader is threaded through — the paid-Extra purchase flow is a plain
  * Stripe Checkout REDIRECT (the returned URL from `createExtraCheckout`), so the
  * shell never imports `@stripe/stripe-js`.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { MarketplacePage } from '@agent-harbor/platform-contract/marketplace';
-import { apiClient } from '~/lib/api';
-import { MarketplaceFramework } from '~/components/marketplace/MarketplaceFramework';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-/**
- * The commercial purchase / entitlement + multi-tenant-admin surface. Renders the
- * real `MarketplacePage` from the platform submodule; gated behind `billing`.
- */
-function CommercialMarketplace() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <p class="max-w-2xl text-sm text-secondary">You are not part of an organization yet.</p>
-      }
-    >
-      <MarketplacePage api={apiClient} orgId={orgId()} />
-    </Show>
-  );
-}
+import { useMarketplaceServices } from '~/pages/marketplace/services-context';
+import { PortalMarketplacePageView } from '~/pages/portal/PortalMarketplacePageView';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
+import { createPortalMarketplacePageVM } from '~/pages/portal/portal-marketplace-page-vm';
 
 export default function MarketplaceRoute() {
+  const { user } = usePlatform();
+  const vm = createPortalMarketplacePageVM(
+    {
+      extras: useMarketplaceServices().extras,
+      marketplace: usePortalPlatformServices().marketplace,
+    },
+    { orgId: () => user()?.orgId ?? '' },
+  );
   return (
     <>
       <Title>Marketplace - Agent Harbor</Title>
-      {/* OSS framework — always rendered (browse / install / manage). */}
-      <MarketplaceFramework />
-      {/* Commercial-only — paid purchase / entitlement + multi-tenant admin. */}
-      <PlatformOnly feature="billing" featureLabel="Paid Extras & multi-tenant admin">
-        <CommercialMarketplace />
-      </PlatformOnly>
+      <PortalMarketplacePageView vm={vm} />
     </>
   );
 }

@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-24
+  :resolved: 2026-11-24
   :observed_in: agent-harbor =agents= at =e728e5b8ba9= (code), and the OpenCode =1.18.31= release binary's =--help= (measured)
   :area: crates/ah-cli/src/server/in_vm_local_services.rs (=build_agent_arg_plan=, =execute_agent=)
   :END:
@@ -50,6 +51,49 @@
     (SHA-256 =b283e8dbe9e6fc224bb4b79992ce3bd2174b8b7b0c3e7d1b4e6024a1d11edc84=).
   - Not run end to end: the NSP10 local guest test runs a test agent, not
     OpenCode.
+
+* Resolution (2026-11-24)
+
+  =build_agent_arg_plan= has an =opencode= arm (matched by binary name, as
+  the other arms are, so =/usr/local/bin/opencode= matches):
+
+  - Non-interactive (=non_interactive=, which every VM session launch sets):
+    =opencode run [--model M]=, with the prompt on standard input through the
+    executor's prompt-file wrapper, as for Codex, Claude Code and Gemini. The
+    prompt file lives under =.local/state/opencode/agent-harbor-prompts= in
+    the agent's home, OpenCode's own state directory, which it does not scan
+    for configuration or plugins. =--model= follows =run= because it is an
+    option of =run= (=opencode run --help= of =1.18.31=).
+  - Interactive: the TUI with ~--prompt=<prompt>~, as the host-side launcher
+    passes =--prompt= to the TUI; the ~--prompt=~ form keeps a prompt that starts
+    with =-= from being read as an option.
+
+  Why stdin rather than =run -- "<prompt>"= (what the host-side launcher
+  does): the bundled =run= handler of the pinned =1.18.31= binary reads its
+  standard input to the end when it is not a terminal
+  (=process.stdin.isTTY ? void 0 : await Bun.stdin.text()=) and, with no
+  message argument, uses that text verbatim as the message. So a prompt that
+  starts with =-= never reaches the option parser, the prompt stays out of
+  argv, and OpenCode's re-quoting of message arguments that contain a space
+  (=G.includes(" ")?`"${...}"`:G=, in the same handler) does not apply.
+  Checked by reading the handler out of the release binary, and by the review
+  (2026-11-24) running the release (archive SHA-256 re-checked) through the
+  Nix glibc loader in an empty home, with no provider: =opencode run --model
+  nonexist/model= with empty stdin exits 1 with "You must provide a message
+  or a command", and with =--help me fix it= on stdin it passes that check
+  and fails later with a server error (no provider is configured) instead of
+  printing help, so the stdin text became the message and its leading
+  =--help= was not parsed as an option. A model reply was not run
+  (that needs a model provider).
+
+  Tests (=crates/ah-cli/src/server/in_vm_local_services.rs=), which failed
+  before the change and pass after it:
+  =build_agent_args_opencode_non_interactive_runs_the_prompt_on_stdin= and
+  =build_agent_args_opencode_interactive_passes_the_prompt_as_an_option=.
+
+  Not yet shown end to end: no run of the real =1.18.31= binary on a VM has
+  executed an =ExecuteAgent= for =opencode= with this change. That remains
+  NSP11's "local run of the real pinned OpenCode on the stand-in guest".
 
 * Related
 
