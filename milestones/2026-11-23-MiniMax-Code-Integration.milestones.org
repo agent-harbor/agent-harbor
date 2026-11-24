@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (adapter + AgentSoftware::MinimaxCode) lands; next M6 (`ah minimax-code` direct launcher), then M7 (ACP test infra).
+  :next_steps: M5-M7 land; next M4/M8 (session file format and watcher), M9 (output matcher), then M10-M12.
   :last_updated: 2026-11-24
-  :current_milestone: M6
+  :current_milestone: M8
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -210,7 +210,7 @@
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M5
    :END:
 
@@ -227,7 +227,7 @@
 
 ** M7: ACP Test Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M6
    :END:
 
@@ -235,8 +235,8 @@
    synthetic data dir.
 
 *** Deliverables
-    - [ ] Agent type and launcher spawn
-    - [ ] Handshake E2E (=initialize=, =session/new=, one prompt)
+    - [X] Agent type and launcher spawn (=AgentType::MinimaxCode=; =spawn_minimax_code_agent= launches =mcode acp= through the production adapter in a synthetic data dir routed to the proxy); proxy tool profile =map_minimax_code_tool_call= + valid tools
+    - [X] Handshake E2E (=initialize=, =session/new=, one prompt): =e2e_minimax_code_acp_handshake_and_prompt= passes against 0.7.6
 
 *** Verification
     - ACP handshake E2E passes against the mock LLM where the binary is present

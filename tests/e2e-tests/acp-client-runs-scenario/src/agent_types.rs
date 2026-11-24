@@ -132,6 +132,15 @@ pub enum AgentType {
     /// Requires usable pre-seeded credentials or a Grok API-key env var for non-interactive use.
     Grok,
 
+    /// MiniMax Code CLI agent with ACP support (MiniMax)
+    ///
+    /// MiniMax's first-party agent with native ACP support via `mcode acp`.
+    /// Speaks Anthropic Messages to an `agent-harbor` custom provider the
+    /// launcher writes into a synthetic data dir (`MINIMAX_DATA_DIR`), so it
+    /// needs no MiniMax account against the mock proxy
+    /// (specs/3rd-Party-Agents/MiniMax-Code.md § Measured behaviour).
+    MinimaxCode,
+
     /// Gemini CLI agent (Google)
     ///
     /// Google's Gemini CLI. Renders a genuine structured `ask_user` question in
@@ -241,9 +250,8 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Acp
             | AgentSoftware::Antigravity
             | AgentSoftware::Muse
-            | AgentSoftware::Zcode
-            // MiniMax Code gets its own ACP test type in its campaign's M7.
-            | AgentSoftware::MinimaxCode => AgentType::OpenCode,
+            | AgentSoftware::Zcode => AgentType::OpenCode,
+            AgentSoftware::MinimaxCode => AgentType::MinimaxCode,
         }
     }
 }
@@ -262,6 +270,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
             AgentType::Goose => Ok(AgentSoftware::Goose),
             AgentType::Grok => Ok(AgentSoftware::Grok),
+            AgentType::MinimaxCode => Ok(AgentSoftware::MinimaxCode),
             AgentType::Gemini => Ok(AgentSoftware::Gemini),
             AgentType::Qwen => Ok(AgentSoftware::Qwen),
             AgentType::Copilot => Ok(AgentSoftware::Copilot),
@@ -300,6 +309,9 @@ impl AgentType {
             AgentType::OpenCode => Some((QuestionAgent::OpenCode, "1.14.35")),
             AgentType::Goose => Some((QuestionAgent::Goose, "unknown")),
             AgentType::Grok => Some((QuestionAgent::Grok, "unknown")),
+            // MiniMax Code joins the question-capability registry with its
+            // campaign's M12 (`QuestionAgent::MinimaxCode`, `ask_user`).
+            AgentType::MinimaxCode => None,
             // Gemini's `ask_user` capability is version-independent (VersionScope::Any);
             // the concrete native version is threaded to the proxy separately.
             AgentType::Gemini => Some((QuestionAgent::Gemini, "0.40.1")),
@@ -387,6 +399,7 @@ impl AgentType {
             // shadow the pinned build; both resolve to goose-default in the flake.
             AgentType::Goose => &["goose-local", "goose"],
             AgentType::Grok => &["grok"],
+            AgentType::MinimaxCode => &["mcode"],
             AgentType::Gemini => &["gemini"],
             AgentType::Qwen => &["qwen"],
             AgentType::Copilot => &["copilot"],
@@ -412,6 +425,7 @@ impl AgentType {
             AgentType::Codex => Some("codex"),
             AgentType::Goose => Some("goose"),
             AgentType::Grok => Some("grok"),
+            AgentType::MinimaxCode => Some("mcode"),
             AgentType::OpenCode => Some("opencode"),
             AgentType::Gemini => Some("gemini"),
             AgentType::Qwen => Some("qwen"),
@@ -439,6 +453,7 @@ impl AgentType {
             AgentType::ClaudeCode => vec![], // claude-agent-acp binary launches directly in ACP mode
             AgentType::Goose => vec!["acp"],
             AgentType::Grok => vec!["agent", "stdio"],
+            AgentType::MinimaxCode => vec!["acp"],
             // Gemini is driven only through its NATIVE TUI here (RA-Gemini); no ACP
             // subcommand is used.
             AgentType::Gemini => vec![],
@@ -568,6 +583,7 @@ impl AgentType {
             AgentType::ClaudeCode => "claude-code",
             AgentType::Goose => "goose",
             AgentType::Grok => "grok",
+            AgentType::MinimaxCode => "minimax-code",
             // Use the canonical `gemini-cli` key (matches the capability model's
             // software_key + the question-tools registry + the cross-version
             // request archive under agent-requests/gemini-cli/<version>/). Parses to
@@ -608,6 +624,7 @@ impl AgentType {
             AgentType::ClaudeCode => crate::config_gen::ApiStyle::Anthropic,
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Grok => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::MinimaxCode => crate::config_gen::ApiStyle::Anthropic,
             AgentType::Gemini => crate::config_gen::ApiStyle::OpenAi,
             AgentType::Qwen => crate::config_gen::ApiStyle::OpenAi,
             // Copilot BYOK speaks an OpenAI-compatible Chat Completions surface.
@@ -691,6 +708,9 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
+            // The native TUI path arrives with the output matcher (M9) and the
+            // session watcher (M8).
+            AgentType::MinimaxCode => false,
             AgentType::Gemini => true,
             AgentType::Qwen => true,
             AgentType::Copilot => true,
@@ -733,6 +753,7 @@ impl AgentType {
             AgentType::ClaudeCode => ah_core::observed_events::AgentType::ClaudeCode,
             AgentType::Goose => ah_core::observed_events::AgentType::Goose,
             AgentType::Grok => ah_core::observed_events::AgentType::Grok,
+            AgentType::MinimaxCode => ah_core::observed_events::AgentType::MinimaxCode,
             // ah_core has no dedicated Gemini variant yet; carry the name through.
             AgentType::Gemini => ah_core::observed_events::AgentType::Unknown("Gemini".to_string()),
             // ah_core has no dedicated Qwen variant yet; carry the name through.
@@ -796,6 +817,14 @@ impl AgentType {
                 requires_auth: true,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: false,
+            },
+            AgentType::MinimaxCode => AgentCapabilities {
+                supports_thinking: false,
+                // The launcher's custom provider needs no MiniMax account.
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::Anthropic,
+                // `initialize` advertises image prompts.
+                supports_multimodal: true,
             },
             AgentType::Gemini => AgentCapabilities {
                 supports_thinking: false,
@@ -1039,6 +1068,38 @@ impl AgentBehavior for GrokBehavior {
     }
 }
 
+/// Behavior implementation for MiniMax Code
+///
+/// MiniMax Code serves ACP over stdio (`mcode acp`, `@agentclientprotocol/sdk`
+/// 1.3.0). The launcher runs it with `permissionMode: bypassPermissions`, so
+/// it asks for no approvals.
+pub struct MinimaxCodeBehavior;
+
+impl AgentBehavior for MinimaxCodeBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        // `session/new` returns modes and the agent reports changes with
+        // `current_mode_update` (spec § ACP).
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        false
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        vec![
+            "0.7.6 aborts with SIGABRT in better-sqlite3 teardown in about a third of runs, \
+             including at exit after a completed prompt \
+             (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org)",
+            "Sends POST /v1/messages/count_tokens before each turn",
+        ]
+    }
+}
+
 /// Behavior implementation for Goose agent
 ///
 /// Goose is Block's agent with native ACP support via 'goose acp' subcommand.
@@ -1157,6 +1218,7 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         AgentType::ClaudeCode => Box::new(ClaudeCodeBehavior),
         AgentType::Goose => Box::new(GooseBehavior),
         AgentType::Grok => Box::new(GrokBehavior),
+        AgentType::MinimaxCode => Box::new(MinimaxCodeBehavior),
         // Gemini is exercised only through its native TUI here (RA-Gemini); the
         // generic behavior is sufficient for that path.
         AgentType::Gemini => Box::new(OpenCodeBehavior),
