@@ -115,14 +115,42 @@ pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
 
+/// The log target of the hub's performance lines (`ah_hub_metrics::PERF_TARGET`;
+/// this crate does not depend on that one).
+pub const PERF_TARGET: &str = "ah_hub_perf";
+
+/// Report what an error of `sqlx` says about the hub's health: a pool acquire
+/// timeout (`PoolTimedOut`) is logged at WARN under [`PERF_TARGET`] with
+/// `event = "pool_acquire_timeout"`, which the subscriber's metrics layer
+/// counts as `ah_hub_db_pool_acquire_timeouts_total` (HHP-M1). `sqlx` names
+/// no pool in the error, so the pool is not known here.
+pub fn note_sqlx_error(error: &sqlx::Error) {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        tracing::warn!(
+            target: PERF_TARGET,
+            event = "pool_acquire_timeout",
+            "timed out waiting for a pooled database connection"
+        );
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        note_sqlx_error(&error);
+        Error::Database(error)
+    }
+}
+
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Error type for database operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Built from a `sqlx::Error` through `From`, which reports a pool
+    /// acquire timeout ([`note_sqlx_error`]).
     #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
 
     #[error("Migration error: {message}")]
     Migration { message: String },
@@ -274,9 +302,10 @@ pub use account_limits::{
     AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
     DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
     HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
-    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
-    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
-    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LATEST_BINDING_REASON_MAX_LEN,
+    LatestBindingRow, LatestChange, LatestWindowRow, LimitObservationRow, PruneReport,
+    PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow,
+    UnsyncedHold, WindowKey,
 };
 /// The hub's copy of each account's standing record
 /// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).

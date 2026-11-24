@@ -211,6 +211,8 @@ pub struct BoundServer {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
     product_request_pool: sqlx::AnyPool,
     product_worker_pool: sqlx::AnyPool,
+    /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
+    metrics_listen: Option<SocketAddr>,
 }
 
 /// A [`Server`] construction or bind step, on the heap.
@@ -1031,6 +1033,13 @@ impl Server {
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
+            // HHP-M1: per-route timing, in-flight and counts, the slow-request
+            // log, and the request's context for pool waits and blocked-worker
+            // reports (`crate::perf`). Inside the request-id layers, so a slow
+            // request's line carries its id.
+            .layer(axum::middleware::from_fn(
+                crate::perf::request_metrics_middleware,
+            ))
             // The request span records the method and the path only, never
             // the query: a query can carry a single-use secret (the WebUI's
             // login code, SDS5) and must not reach the log.
@@ -1957,9 +1966,14 @@ impl Server {
             )
             .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
             .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // WHOME-AREQ2: initiatives with per-campaign progress, from the
-            // workspace's milestones files.
-            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Active branches with per-campaign progress, from the
+            // workspace's milestones files (API.md § Active branches);
+            // `/initiatives` is its deprecated alias until the WebUI moves.
+            .route(
+                "/active-branches",
+                get(handlers::areqs::list_active_branches),
+            )
+            .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
             // Conversations; Manager-Agent.md FM-AREQ45..48).
             .route(
@@ -1988,6 +2002,11 @@ impl Server {
             .route(
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
+            )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
             )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
@@ -2216,6 +2235,12 @@ impl Server {
             .route(
                 "/sessions/:id/permissions/:req_id",
                 post(handlers::running_agent::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(handlers::session_question_answer::respond_to_session_question),
             )
             // Logs and events
             .route(
@@ -4049,6 +4074,11 @@ impl Server {
             self.pending_state.branch_maintenance_shutdown_tx.clone();
         let product_request_pool = self.pending_state.db.pool().clone();
         let product_worker_pool = self.pending_state.background_db.pool().clone();
+        // HHP-M1: the pools' occupancy, sampled at each scrape.
+        crate::perf::register_database_pools(
+            &self.pending_state.db,
+            &self.pending_state.background_db,
+        );
         Ok(BoundServer {
             listener,
             session_listener: None,
@@ -4063,6 +4093,7 @@ impl Server {
             hosted_cell: self.hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen: self.config.metrics_listen,
         })
     }
 
@@ -5251,7 +5282,18 @@ impl BoundServer {
             println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, addr.port());
         }
 
-        info!("Starting server on {}", addr);
+        // The announcement through tracing as well, with the log file's path,
+        // so the journal and the log say where the hub listens and logs
+        // (HHP-M1; `specs/CLI/server.md` § `ah server start`).
+        info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            port = addr.port(),
+            %addr,
+            log_file = %ah_logging::get_current_log_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(stderr)".to_string()),
+            "Server listening"
+        );
 
         let BoundServer {
             listener,
@@ -5267,7 +5309,25 @@ impl BoundServer {
             hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen,
         } = self;
+
+        // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
+        // on its own listener while this server runs. A metrics listener that
+        // cannot bind is reported and the hub serves without it.
+        ah_hub_metrics::watchdog::start(&tokio::runtime::Handle::current());
+        let _metrics_listener_guard = match metrics_listen {
+            Some(metrics_addr) => match TcpListener::bind(metrics_addr).await {
+                Ok(metrics_listener) => Some(crate::channel_inbound::AbortOnDrop(
+                    crate::perf::spawn_metrics_listener(metrics_listener),
+                )),
+                Err(error) => {
+                    tracing::error!(%metrics_addr, %error, "cannot serve metrics: bind failed");
+                    None
+                }
+            },
+            None => None,
+        };
 
         // SDS5: the session listener serves the same application behind the
         // token-only gate. It lives exactly as long as the main listener: the

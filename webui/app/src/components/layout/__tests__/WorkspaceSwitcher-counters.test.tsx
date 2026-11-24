@@ -18,7 +18,7 @@ import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client
 
 import { WorkspaceSwitcher } from '../WorkspaceSwitcher';
 import { PageTitleCrumbs } from '../PageWorkspaceSwitcher';
-import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stand-ins/workspace-index';
 
 const ws = (id: string, name: string, isDefault = false): Workspace => ({
   id,
@@ -178,11 +178,23 @@ describe("the crumb's own counters (TOP-60..TOP-62, WSIX-AREQ8)", () => {
     expect(screen.getByTestId('workspace-switcher-popup')).toBeTruthy();
     fireEvent.click(screen.getByTestId('workspace-switcher-chevron'));
     expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
-    // The ▾ is not a second tab stop: the name is the trigger.
-    expect(screen.getByTestId('workspace-switcher-chevron').getAttribute('tabindex')).toBe('-1');
-    // The ▾ follows the counters.
+  });
+
+  it('top_64_the_chevron_leads_the_label_inside_the_trigger', async () => {
+    const { counters } = crumb(loader);
+    await within(counters()).findByRole('link', { name: /live issues/ });
+    const trigger = screen.getByTestId('workspace-switcher-trigger');
+    const chevron = screen.getByTestId('workspace-switcher-chevron');
+    // Part of the one tab stop, not a second button.
+    expect(trigger.contains(chevron)).toBe(true);
+    expect(trigger.firstElementChild).toBe(chevron);
+    // Before the name; the counters stay after it.
     expect(
-      counters().compareDocumentPosition(screen.getByTestId('workspace-switcher-chevron')) &
+      chevron.compareDocumentPosition(screen.getByTestId('workspace-switcher-name')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('workspace-switcher-name').compareDocumentPosition(counters()) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });

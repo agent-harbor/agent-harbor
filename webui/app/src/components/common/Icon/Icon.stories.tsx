@@ -5,8 +5,8 @@
 
 import type { Meta } from 'storybook-solidjs-vite';
 
-import { Icon, type IconProps } from './Icon';
-import { icon_variants } from './iconManifest';
+import { Icon, type IconProps } from '@agent-harbor/webui-shared/components/common/Icon/Icon';
+import { icon_variants } from '@agent-harbor/webui-shared/components/common/Icon/iconManifest';
 
 export default {
   title: 'Components/Icon',

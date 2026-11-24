@@ -20,7 +20,7 @@ import {
   applyEventToActivity,
   formatActivityRow,
   initialActivityFromRecentEvents,
-} from '../types';
+} from '@agent-harbor/webui-shared/state/types/index';
 
 const utf8Bytes = (value: string) => Array.from(new TextEncoder().encode(value));
 

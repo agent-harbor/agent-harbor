@@ -228,24 +228,30 @@ test.describe('Tenant Creates API Key', () => {
     await page.goto('/portal');
     await page.waitForLoadState('networkidle');
 
-    // Test desktop layout
-    await page.setViewportSize({ width: 1200, height: 800 });
-    await expect(page.locator('aside')).toBeVisible();
-
-    // Test mobile layout - sidebar should be hidden
-    await page.setViewportSize({ width: 375, height: 667 });
-    await expect(page.locator('aside')).toBeHidden();
-
-    // Mobile header should be visible
-    await expect(page.locator('header')).toBeVisible();
+    // The app frame at every width: the shell's top bar with the page's
+    // title, and the section tabs (they scroll sideways when narrow; no
+    // drawer). specs/Design-System/WebUI/portal-and-admin.md PORT-1..PORT-4.
+    for (const size of [
+      { width: 1200, height: 800 },
+      { width: 375, height: 667 },
+    ]) {
+      await page.setViewportSize(size);
+      await expect(page.getByTestId('navbar')).toBeVisible();
+      await expect(page.locator('h1:has-text("Dashboard")')).toBeVisible();
+      await expect(page.locator('[data-testid="section-tabs"] a[href="/portal"]')).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+    }
   });
 
-  test('should display teal color scheme distinct from admin', async ({ page }) => {
+  test('portal renders in the app frame, labelled Portal', async ({ page }) => {
     await page.goto('/portal');
     await page.waitForLoadState('networkidle');
 
-    // Portal uses teal colors - verify the logo icon has teal class
-    const logoIcon = page.locator('aside svg.text-teal-600').first();
-    await expect(logoIcon).toBeVisible();
+    // The same frame as every app page (the operator, 2026-11-24): no
+    // portal-specific accent; the area is named by its section header.
+    await expect(page.getByTestId('app-frame')).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Portal sections' })).toBeVisible();
   });
 });

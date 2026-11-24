@@ -50,10 +50,10 @@ export default function AdminSettingsPage() {
     <>
       <Title>Settings - Agent Harbor Admin</Title>
 
-      <div class="space-y-6">
+      <div class="max-w-2xl space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Admin Settings</h1>
+          <h2 class="text-xl font-semibold text-heading">Admin Settings</h2>
           <p class="mt-1 text-sm text-secondary">
             Configure global admin preferences and default settings.
           </p>

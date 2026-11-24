@@ -15,7 +15,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FeedbackBadge } from './FeedbackBadge';
+import { FeedbackBadge } from '@agent-harbor/webui-shared/components/task-feed/session/FeedbackBadge';
 
 // =============================================================================
 // Meta

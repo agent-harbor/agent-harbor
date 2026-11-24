@@ -8,7 +8,7 @@
  *   `e2e_local_mode_no_platform_nav`
  *   (platform/specs/Platform-Commercial.milestones.org).
  *
- *   - "Portal sidebar shows Team/Billing when platform mode is active."
+ *   - "Portal sidebar shows Members/Invoices when platform mode is active."
  *   - "Portal sidebar hides platform items in local mode."
  *
  * =============================================================================
@@ -17,13 +17,14 @@
  * The portal layout (`webui/app/src/routes/portal.tsx`) renders its sidebar from
  * the capability-gated nav-registry (`webui/app/src/lib/nav-registry.ts`,
  * delivered in M0c). These specs prove the M3 platform-shell integration: when
- * platform capabilities are active the Team / Subscription / Billing items are
+ * platform capabilities are active the Members / Subscription / Invoices items are
  * injected into the portal sidebar, and in local/non-platform mode those same
  * items are hidden while the core nav (Dashboard, Usage, …) still renders.
  *
  * The capabilities + `/user/me` endpoints are served by in-test doubles
- * (`page.route`), the same harness M2's auth specs use. The portal sidebar is
- * `hidden md:block`, so these run on the desktop `browser-tests` project.
+ * (`page.route`), the same harness M2's auth specs use. The portal's nav is
+ * its section tab row in the app frame (it was a left sidebar until the
+ * operator's decision of 2026-11-24, specs/Design-System/WebUI/portal-and-admin.md).
  */
 
 import { test, expect, type Page } from '@playwright/test';
@@ -39,13 +40,13 @@ async function routeCapabilities(page: Page, caps: Record<string, unknown>): Pro
   });
 }
 
-/** The portal sidebar (desktop) — scope nav assertions to it. */
+/** The portal's section tabs (its nav) — scope nav assertions to them. */
 function sidebar(page: Page) {
-  return page.locator('aside nav');
+  return page.locator('[data-testid="section-tabs"]');
 }
 
 test.describe('e2e_platform_nav_items_visible', () => {
-  test('portal sidebar shows Team / Subscription / Billing when platform mode is active', async ({
+  test('portal sidebar shows Members / Subscription / Invoices when platform mode is active', async ({
     page,
   }) => {
     // Hosted platform mode with teams + billing capabilities, authenticated.
@@ -69,9 +70,9 @@ test.describe('e2e_platform_nav_items_visible', () => {
 
     const nav = sidebar(page);
     // The platform-injected sections + items are visible.
-    await expect(nav.getByRole('link', { name: 'Team', exact: true })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Members', exact: true })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Subscription' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Billing' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Invoices' })).toBeVisible();
     // Section dividers from the platform sections are present.
     await expect(nav.getByText('Organization')).toBeVisible();
     // The core nav is still there.
@@ -103,9 +104,9 @@ test.describe('e2e_local_mode_no_platform_nav', () => {
     await expect(nav.getByRole('link', { name: 'Usage' })).toBeVisible();
 
     // The platform-only items are hidden.
-    await expect(nav.getByRole('link', { name: 'Team', exact: true })).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: 'Members', exact: true })).toHaveCount(0);
     await expect(nav.getByRole('link', { name: 'Subscription' })).toHaveCount(0);
-    await expect(nav.getByRole('link', { name: 'Billing' })).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: 'Invoices' })).toHaveCount(0);
     // The platform section dividers are absent.
     await expect(nav.getByText('Organization')).toHaveCount(0);
   });

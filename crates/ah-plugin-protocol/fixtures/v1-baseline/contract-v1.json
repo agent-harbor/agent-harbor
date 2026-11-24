@@ -1,5 +1,5 @@
 {
-  "protocol": "1.3",
+  "protocol": "1.4",
   "interfaces": {
     "ci.provider": "1",
     "forge.provider": "1"
@@ -10,10 +10,12 @@
     "activity-feed",
     "slot"
   ],
-  "schema_sha256": "67713e21526e26ce9019eb2242c4b270dc83aae3df3531dbf8f2e03e50228da5",
+  "schema_sha256": "8c681ac48975d539e2850b44eff84e7fb270cde76a4805e840dfa7c5b36885f3",
   "goldens": {
+    "contribution_close_viewer": "6414c0ce15218cf0c663fb79571cd903fa6a990cae1f102227688e7818c2789a",
     "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
     "contribution_open": "03e76e3df063be47cb1be7f321d5293a9be24225cdcbebfe0b71fb14973ef11f",
+    "contribution_open_slot": "d5cb10bebfdc8061265a87e42ec49fe4380faa780c5b2a191dddde4cecdfb503",
     "contribution_resize": "387fcc70216342cb43fbf535eadc09096b956f7ba1642263be13b17c33b749c6",
     "hello": "a5bbd43af7f8b79b60068986f337d5de52ca8f10bf919bb778c9498f956662f1",
     "hello_newer_minor": "07f49de7f7120a3c38ce06710f2303e472e511302337cb4b3d68a16f07425b3b",
@@ -30,6 +32,7 @@
     "sessions_result": "e0a60169934205683e717e309309be4a2545a1ece3d0f2644a659c1ae9d009f5",
     "sessions_result_refused": "88b725a487b08e1a0f6591cdcc4b50fca101a601a16682e53f88b0f3a848abeb",
     "slot_upsert": "bf95e5f4ce6cebc3337b709952c5a206e382f4a1b486a81cb47c37c7b5a359a1",
-    "slot_upsert_hidden_link": "d15720465815e5524562fec5795c0b790b37a9a44aecbc11ffe30a814a164734"
+    "slot_upsert_hidden_link": "d15720465815e5524562fec5795c0b790b37a9a44aecbc11ffe30a814a164734",
+    "slot_upsert_viewer": "c4c176b0df8c64012833a8011e3f1c7aa8df4ab7a4fd51d4d9af1b3703b59730"
   }
 }

@@ -11,17 +11,14 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { PortalApiKeyManager } from '~/components/portal';
-import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
+
+import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 
 export default function PortalApiKeysPage() {
   return (
-    <HostedOnlyRoute areaLabel="API key management">
-      <>
-        <Title>API Keys - Agent Harbor Portal</Title>
-        {/* The manager carries the page's one heading, beside Create Key. */}
-        <PortalApiKeyManager />
-      </>
-    </HostedOnlyRoute>
+    <>
+      <Title>API Keys - Agent Harbor Portal</Title>
+      <PortalApiKeysPageView />
+    </>
   );
 }

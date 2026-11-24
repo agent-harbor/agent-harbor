@@ -1838,6 +1838,10 @@ impl SessionForker {
                 // No ZCode session writer until the ZCode campaign's M10.
                 return Err(ForkError::UnsupportedAgent(AgentType::Zcode));
             }
+            AgentType::MinimaxCode => {
+                // No MiniMax Code session writer until its campaign's M10.
+                return Err(ForkError::UnsupportedAgent(AgentType::MinimaxCode));
+            }
             AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
                 return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }

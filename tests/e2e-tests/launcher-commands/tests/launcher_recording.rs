@@ -16,6 +16,11 @@
 //! Muse runs in Agent Harbor's managed home under a temporary `AH_HOME`; every
 //! proxy variable points at a local tripwire so a request that tries to leave
 //! for anywhere but the mock fails the test.
+//!
+//! `launcher_zcode_basic_scenario` (ZCode campaign M6) does the same for the
+//! REAL `zcode` CLI through `ah zcode`: the scenario test server stands in for
+//! the model behind an Anthropic Messages endpoint and ZCode runs in Agent
+//! Harbor's managed home.
 
 use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
@@ -201,7 +206,7 @@ fn test_all_agent_launchers_exist() {
     let ah_bin = resolve_ah_bin();
 
     let agents = [
-        "codex", "claude", "copilot", "gemini", "goose", "grok", "muse", "amp", "cursor",
+        "codex", "claude", "copilot", "gemini", "goose", "grok", "muse", "zcode", "amp", "cursor",
         "opencode", "qwen", "agy",
     ];
 
@@ -332,7 +337,30 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-fn muse_test_log_path() -> PathBuf {
+/// Make `workspace` a git repository with one empty commit, as a launch's
+/// working copy expects.
+fn init_git_workspace(workspace: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ][..],
+    ] {
+        let status = Command::new("git").args(args).current_dir(workspace).status().expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
+/// A unique log file for one run of a launcher scenario test, named after it.
+fn launcher_test_log_path(name: &str) -> PathBuf {
     let dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-logs/launcher-commands");
     std::fs::create_dir_all(&dir).expect("create launcher test log directory");
@@ -340,7 +368,11 @@ fn muse_test_log_path() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    dir.join(format!("muse-basic-{}-{nonce}.log", std::process::id()))
+    dir.join(format!("{name}-{}-{nonce}.log", std::process::id()))
+}
+
+fn muse_test_log_path() -> PathBuf {
+    launcher_test_log_path("muse-basic")
 }
 
 /// The Muse M4 verification test `launcher_muse_basic_scenario`.
@@ -382,23 +414,7 @@ async fn launcher_muse_basic_scenario() {
     for dir in [&workspace, &fake_home, &ah_home, &sockets] {
         std::fs::create_dir_all(dir).expect("create test directory");
     }
-    for args in [
-        &["init", "-q"][..],
-        &[
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "user.name=Test",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ][..],
-    ] {
-        let status = Command::new("git").args(args).current_dir(&workspace).status().expect("git");
-        assert!(status.success(), "git {args:?} failed");
-    }
+    init_git_workspace(&workspace);
     std::fs::write(workspace.join(MUSE_SCENARIO_FILE.0), MUSE_SCENARIO_FILE.1)
         .expect("write the invented file");
 
@@ -549,6 +565,239 @@ async fn launcher_muse_basic_scenario() {
         .collect();
     assert!(
         String::from_utf8_lossy(&terminal).contains(MUSE_SCENARIO_REPLY),
+        "the AHR recording's terminal stream must hold the scripted reply; {hint}"
+    );
+}
+
+// ── ZCode: `ah zcode` against the scenario LLM mock (ZCode campaign M6) ────
+
+/// One scripted `Read` call on the invented `notes.txt`, then a scripted reply.
+const ZCODE_SCENARIO: &str = "tests/scenarios/e2e/zcode-simple-message.yaml";
+const ZCODE_SCENARIO_PROMPT: &str = "Read notes.txt and tell me the code word it contains";
+const ZCODE_SCENARIO_FILE: (&str, &str) = ("notes.txt", "The code word is marigold.\n");
+const ZCODE_SCENARIO_REPLY: &str = "The code word in notes.txt is marigold.";
+
+/// The real ZCode CLI: `AH_ZCODE_BINARY` when set (the adapter honours it
+/// too), else `zcode` on `PATH` when that answers as the CLI. The ZCode
+/// desktop app installs an Electron launcher under the same name, whose
+/// `--version` does not print a bare CLI version, so a PATH match must prove
+/// itself first.
+fn zcode_cli_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AH_ZCODE_BINARY").filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let found = which::which("zcode").ok()?;
+    let output = Command::new(&found).arg("--version").reliable_output().ok()?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let version = version.trim();
+    (output.status.success()
+        && !version.is_empty()
+        && version.split('.').all(|part| part.chars().all(|c| c.is_ascii_digit())))
+    .then_some(found)
+}
+
+/// The ZCode M6 verification test `launcher_zcode_basic_scenario`.
+///
+/// `ah zcode --non-interactive` (recorded: the launcher re-executes itself
+/// under the recorder) runs the real `zcode --prompt` against the scenario
+/// LLM mock. It passes when the launch exits 0 and prints the scripted reply,
+/// ZCode's `Read` really read the invented file (its session store holds the
+/// file's content, worded differently from the reply, as the tool result),
+/// nothing reached the tripwire behind the generic proxy variables, ZCode's
+/// session store landed in Agent Harbor's managed home (not the caller's
+/// HOME), and an AHR recording of the session holds the reply.
+///
+/// ZCode's own `ZCODE_HTTP_PROXY` is removed rather than pointed at the
+/// tripwire: ZCode sends its model requests through it even to a loopback
+/// endpoint (it ignores `NO_PROXY`) and retries a refused request for minutes
+/// (measured with 0.18.0; spec § Measured behaviour), so the tripwire would
+/// only stall the turn. Its start-up CDN fetch does not use that variable
+/// either, so this test cannot observe it; routing it is campaign M17's.
+///
+/// Skips (recorded through `ci_skip_tracker`, never silently) when no ZCode
+/// CLI is available: it is built from source until the campaign's M15
+/// packages it.
+#[tokio::test]
+async fn launcher_zcode_basic_scenario() {
+    let Some(zcode) = zcode_cli_binary() else {
+        ci_skip_tracker::skip_void!(
+            "no ZCode CLI: AH_ZCODE_BINARY is unset and no `zcode` on PATH answers as the CLI \
+             (the desktop app's launcher does not); this test runs the real CLI through \
+             `ah zcode` against the scenario LLM mock. It is built from source until \
+             milestones/2026-11-23-Zai-ZCode-Integration.milestones.org M15 packages it."
+        );
+    };
+    let ah_bin = resolve_ah_bin();
+    let log_path = launcher_test_log_path("zcode-basic");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    let fake_home = tmp.path().join("home");
+    let ah_home = tmp.path().join("ah-home");
+    let sockets = tmp.path().join("sockets");
+    for dir in [&workspace, &fake_home, &ah_home, &sockets] {
+        std::fs::create_dir_all(dir).expect("create test directory");
+    }
+    init_git_workspace(&workspace);
+    std::fs::write(workspace.join(ZCODE_SCENARIO_FILE.0), ZCODE_SCENARIO_FILE.1)
+        .expect("write the invented file");
+
+    let scenario = resolve_scenario_file(ZCODE_SCENARIO);
+    let mut proxy = ProxyHandle::spawn(&scenario, "zcode", tmp.path()).await.expect(
+        "spawn llm-api-proxy test-server --agent-type zcode (cargo build -p llm-api-proxy)",
+    );
+    let tripwire = EgressTripwire::start();
+    // ZCode appends `/v1/messages` to an Anthropic base URL, so the endpoint
+    // is the server's origin.
+    let llm_api_url = proxy.base_url();
+
+    let mut cmd = tokio::process::Command::new(&ah_bin);
+    cmd.args([
+        "zcode",
+        "--non-interactive",
+        "--no-sandbox",
+        "--working-copy",
+        "in-place",
+        "--llm-api",
+        &llm_api_url,
+        "--cwd",
+    ])
+    .arg(&workspace)
+    .arg(ZCODE_SCENARIO_PROMPT)
+    .current_dir(&workspace)
+    .env("AH_ZCODE_BINARY", &zcode)
+    .env("_AH_TEST_HOME", &fake_home)
+    .env("NO_COLOR", "1")
+    .env("NO_PROXY", "127.0.0.1,localhost")
+    .env("no_proxy", "127.0.0.1,localhost")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    // ZCode ignores the generic proxy variables (any use of them is a
+    // regression this catches); its own proxy variable is removed below.
+    for name in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        cmd.env(name, tripwire.url());
+    }
+    for name in [
+        "AH_SESSION_ID",
+        "AH_TASK_MANAGER_SOCKET",
+        "AH_RECORD_OUT_FILE",
+        "ZCODE_CREDENTIAL_SECRET",
+        "ZCODE_CREDENTIAL_SECRET_FILE",
+        "ZCODE_HTTP_PROXY",
+        "ZCODE_AGENT_CA_CERT",
+    ] {
+        cmd.env_remove(name);
+    }
+
+    apply_env(cmd.as_std_mut(), &private_daemon_env(tmp.path(), &ah_home));
+    let mut daemon_stop = PrivateDaemonStop::new(&ah_home);
+
+    let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {}: {e}", ah_bin.display()));
+    // A timeout drops (and so kills) the launch; what is known then is still
+    // written to the log before the test fails.
+    let waited = tokio::time::timeout(Duration::from_secs(240), child.wait_with_output()).await;
+    let _ = proxy.kill().await;
+    let daemon_leak = daemon_stop.stop_and_verify();
+    let hits = tripwire.hits();
+    let recordings = files_named(&ah_home.join("recordings"), "recording.ahr");
+    let managed_stores = files_named(&ah_home.join("agents/zcode"), "db.sqlite");
+    let (status, stdout, stderr) = match &waited {
+        Ok(Ok(output)) => (
+            format!("{:?}", output.status.code()),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ),
+        Ok(Err(e)) => (format!("wait failed: {e}"), String::new(), String::new()),
+        Err(_) => (
+            "timed out after 240 s".to_string(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    std::fs::write(
+        &log_path,
+        format!(
+            "zcode={}\nstatus={status}\ntripwire={hits:?}\nrecordings={recordings:?}\n\
+             managed_stores={managed_stores:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
+            zcode.display(),
+        ),
+    )
+    .expect("write test log");
+    let hint = format!("test log: {}", log_path.display());
+    let output = match waited {
+        Ok(Ok(output)) => output,
+        _ => panic!("`ah zcode` did not finish: {status}; {hint}"),
+    };
+
+    assert!(
+        output.status.success(),
+        "ah zcode exited with {:?}; {hint}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains(ZCODE_SCENARIO_REPLY),
+        "ah zcode must print the scripted reply on stdout; {hint}"
+    );
+    assert!(
+        hits.is_empty(),
+        "a request went through a generic proxy variable: {hits:?}; {hint}"
+    );
+    if let Err(leak) = daemon_leak {
+        panic!("ah zcode left its local daemon behind:\n{leak}\n{hint}");
+    }
+    assert_eq!(
+        managed_stores.len(),
+        1,
+        "ZCode's session store must land in Agent Harbor's managed home \
+         (AH_HOME/agents/zcode); {hint}"
+    );
+    assert!(
+        !fake_home.join(".zcode").exists(),
+        "ZCode must not write the caller's HOME; {hint}"
+    );
+
+    // The scenario's Read call ran for real: the store (or its write-ahead
+    // log, which may not be checkpointed yet) holds the invented file's
+    // content as the tool result.
+    let store = &managed_stores[0];
+    let wal = store.with_file_name("db.sqlite-wal");
+    let needle = ZCODE_SCENARIO_FILE.1.trim_end().as_bytes();
+    let holds = |path: &Path| {
+        std::fs::read(path).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+    };
+    assert!(
+        holds(store) || holds(&wal),
+        "ZCode's session store must hold the scripted Read result; {hint}"
+    );
+
+    assert_eq!(
+        recordings.len(),
+        1,
+        "exactly one AHR recording expected; {hint}"
+    );
+    let replay = ah_recorder::replay_ahr_file(&recordings[0])
+        .unwrap_or_else(|e| panic!("replay {}: {e}; {hint}", recordings[0].display()));
+    let terminal: Vec<u8> = replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::Data { data, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&terminal).contains(ZCODE_SCENARIO_REPLY),
         "the AHR recording's terminal stream must hold the scripted reply; {hint}"
     );
 }

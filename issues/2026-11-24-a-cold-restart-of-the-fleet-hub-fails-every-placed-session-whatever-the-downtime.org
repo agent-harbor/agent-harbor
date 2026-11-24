@@ -1,0 +1,134 @@
+#+TITLE: A cold restart of the fleet hub fails every placed session whatever the downtime, and no spec states what a restarted hub owes its executors
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 23643f60ea
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-local-db/src/models.rs, crates/ah-rest-server/src/executor_presence.rs, specs/Executor-Enrollment.md
+  :kind: gap
+  :severity: high
+  :source: lu-m7, reading for the LU-M7 fleet procedure, 2026-11-24
+  :END:
+
+* Observed
+
+  Found by reading code and specs. Nothing was run.
+
+  The fleet hub (=ah-fleet-hub.service= on macbook-2012) is not handed over at
+  a pin rollout. Its unit stops, and the new build backs the database up
+  before it serves: 2 min 23 s for pin 19, and about 9 minutes before infra
+  #2438. The LU-M7 fleet procedure must count that downtime (approved by
+  agent-upgrades on 2026-11-24), but nothing states what the downtime costs
+  the executors and the sessions placed on them.
+
+  What the code does today, on any start that is not a hot hand-over
+  (=--upgrade-from=):
+  - The start reconciles its sessions (=crates/ah-cli/src/daemon/live_runners.rs=,
+    around lines 84-91).
+  - Before the REST endpoint serves, the startup step "marking stale persisted
+    sessions interrupted" (=crates/ah-cli/src/daemon/runtime.rs=, around lines
+    1820-1849) calls =SessionStore::mark_active_vm_sessions_failed=
+    (=crates/ah-local-db/src/models.rs=, around lines 2921-2947). That sets
+    every =vm-session-%= row in =provisioning= or =running= to =failed=,
+    whatever the downtime. Its doc comment gives the reason: "If that daemon is
+    replaced, any persisted VM session still in =provisioning= or =running= is
+    orphaned: the old request future and presence registry are gone".
+  - Placed sessions get =vm-session-= ids
+    (=crates/ah-rest-server/src/handlers/vm_sessions.rs=, around lines
+    1604-1619) and are dispatched over the executor's connection
+    (=crates/ah-cli/src/agent/access_point.rs=, around lines 5826-5829). This
+    link is inferred from the id format and the call site; it was not traced
+    in a run.
+
+  What the specs say:
+  - =specs/Executor-Enrollment.md= §6.7.1 defines the only hub-side clock for
+    an executor that stops reporting: =Lost= after 6 missed heartbeats (30 s
+    at the 5 s interval), then =Reaped= when the =reattach_window= (default
+    120 s) expires, after which running sessions follow their =RestartPolicy=.
+    That clock lives in a running hub: during the window the server "keeps the
+    executor row and its session graph in memory".
+    =ExecutorPresenceRegistry= (=executor_presence.rs=;
+    =PresenceConfig::production= at line 309) starts empty after a restart.
+    Its durable checkpoint (=LeaseLastSeenCheckpointSink=) writes only for
+    rows that have a =lease_id=. The access point registers enrolled
+    executors with =register_in_org=, which sets no lease (=access_point.rs=,
+    around lines 5813-5821; =executor_presence.rs=, around lines 1059-1071),
+    so nothing durable exists for them.
+  - =specs/Durable-Execution-State-and-HA.md= §3, "Boot reconnect-grace",
+    holds back the stale-heartbeat reap on boot for
+    =salvage_window + max_executor_backoff=, measured from the replica's
+    start. It is written for instance leases (=session_instance=,
+    =managed_executor_host=), and it is specified but not built: nothing under
+    =crates/= has a =max_executor_backoff= or a reconnect grace, and
+    =milestones/Durable-Execution-State-and-HA.milestones.org= M18 is
+    unchecked.
+  - =specs/Durable-Execution-State-and-HA.md= §6, "Upgrade interaction (a
+    planned crash)", is the closest to a restart rule
+    (=salvage_window ≥ reattach_window=, re-adoption within the window). It
+    covers only the hot hand-over (=--upgrade-from=), not a cold unit restart,
+    which is how the hub moves.
+
+  The dotfiles' committed =docs/agent-harbor-deployment.md= § 7 "The hub on
+  macbook-2012" says, with no source: "Executors reconnect with backoff 1 to
+  60 s under durable SVIDs and reattach within 120 s, or placed sessions get
+  re-run", and of pin 19's 2 min 23 s, "expect placed sessions to be re-run".
+  The code above fails them instead. The pending LU-M7 dotfiles change
+  replaces those sentences with a pointer to this issue.
+
+* Expected
+
+  Not specified. Proposed: =specs/Executor-Enrollment.md= §6.7.1, or a
+  section it points to, states what a cold-restarted hub does with each
+  executor it knew and with each session placed on one, as a function of the
+  downtime. For example:
+  - every known operator-enrolled executor starts =Lost= at the new process's
+    start, with the full =reattach_window= from there;
+  - a placed session whose executor reattaches within it keeps running, and
+    one whose executor does not follows its =RestartPolicy=.
+
+  The startup step then follows that rule instead of failing every
+  =vm-session-*= row. The rule is the bound a hub restart's downtime counts
+  against, and the fleet procedure cites it.
+
+* Evidence
+
+  Read at =agents= @ 23643f60ea:
+  - =git show origin/agents:crates/ah-cli/src/daemon/runtime.rs= (lines
+    1815-1852), =crates/ah-local-db/src/models.rs= (2921-2947),
+    =crates/ah-cli/src/daemon/live_runners.rs= (84-91),
+    =crates/ah-rest-server/src/executor_presence.rs= (290-330, 839-848,
+    1059-1071), =crates/ah-rest-server/src/handlers/vm_sessions.rs=
+    (1604-1619) and =crates/ah-cli/src/agent/access_point.rs= (5813-5829);
+  - =specs/Executor-Enrollment.md= §6.7.1 and
+    =specs/Durable-Execution-State-and-HA.md= §3 and §6.
+
+  Inferred, not measured: that placed sessions on the fleet hub are the
+  =vm-session-*= rows the startup step fails, and that the hub runs this
+  startup path (its unit runs =ah server start --no-access-point-loop
+  --fleet-listen …=, a start without =--upgrade-from=).
+
+* Suggested direction
+
+  Decide the rule in §6.7.1 first. Then make the startup step defer placed
+  sessions to it, rather than failing them, for executors that can reattach,
+  with a restart test on both sides of the bound. A reap caused by a restart
+  revokes the executor's SVID (§6.7.1 =Reaped=), so a bound that is too short
+  would also drop operator hosts out of the fleet until they re-enroll.
+
+* Related
+
+  - =issues/2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite.org=
+    (why the pre-start backup took 9 minutes).
+  - =milestones/Live-Upgrades.milestones.org= LU-M7, the fleet procedure item.
+  - =milestones/Durable-Execution-State-and-HA.milestones.org= M18 (the boot
+    reconnect-grace, unbuilt).
+
+* Confirmation
+
+  A test that starts a hub with an enrolled executor and a placed session,
+  stops the hub cleanly, starts it again without =--upgrade-from= within
+  60 s, and lets the executor reattach. It demonstrates the finding when the
+  session reads =failed= after the restart even though its executor came
+  back within the =reattach_window=. Until it exists, the placement-to-
+  =vm-session-*= link above is inferred.

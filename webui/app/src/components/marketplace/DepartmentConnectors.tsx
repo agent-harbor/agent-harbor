@@ -52,7 +52,8 @@ export interface DepartmentConnectorsTabServices extends DepartmentConnectorsSer
   decideConnectorProposals: DecideConnectorProposals;
 }
 
-const liveServices: DepartmentConnectorsTabServices = {
+/** The live services: the REST client. */
+export const liveDepartmentConnectorsServices: DepartmentConnectorsTabServices = {
   listSaasConnectors: () => apiClient.listSaasConnectors(),
   listDepartmentPresets: () => apiClient.listDepartmentPresets(),
   getExtensionCredentialStatus: name => apiClient.getExtensionCredentialStatus(name),
@@ -428,7 +429,7 @@ function ProposalQueue(props: { list: ListConnectorProposals; decide: DecideConn
 }
 
 export function DepartmentConnectors(props: { services?: DepartmentConnectorsTabServices }) {
-  const services = () => props.services ?? liveServices;
+  const services = () => props.services ?? liveDepartmentConnectorsServices;
   const [catalog] = createResource(() => loadDepartmentConnectors(services()));
   return (
     <div class="space-y-6" data-testid="department-connectors">

@@ -5,12 +5,12 @@
  * FM16 / RS-AREQ9..RS-AREQ13: the changes sidebar's AREQs tab on `/changes`.
  * The page reads the real REST routes (`/api/v1/areqs`, `/api/v1/manager/changes`,
  * `/api/v1/sessions/{id}/changes`); this spec answers them from the changes
- * stand-in (`changes-mock.ts`, stateful), so it needs only the SSR/dev app.
+ * stand-in (`stand-ins/changes.ts`, stateful), so it needs only the SSR/dev app.
  */
 
 import { expect, test, type Page } from '@playwright/test';
 
-import { createMockChangesApi } from '../../app/src/components/changes-sidebar/changes-mock';
+import { createMockChangesApi } from '../../app/src/stand-ins/changes';
 
 /** Serves the changes routes from one stateful stand-in for the whole test. */
 async function serveChanges(page: Page): Promise<void> {

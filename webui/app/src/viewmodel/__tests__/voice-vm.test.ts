@@ -26,7 +26,7 @@ import {
   getVoiceStatusIcon,
   getVoiceStatusLabel,
   normalizeVoiceCallConnectionState,
-} from '../voice-vm';
+} from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 
 describe('voice status helpers', () => {
   it('uses the VMC5 persistent-call state vocabulary', () => {

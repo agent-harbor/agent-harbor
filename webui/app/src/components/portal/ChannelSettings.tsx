@@ -18,7 +18,7 @@ import {
   getChannelStatusColor,
   getChannelStatusLabel,
   formatLastUsed,
-} from '../../viewmodel/channels-vm';
+} from '@agent-harbor/webui-shared/viewmodel/channels-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
@@ -264,7 +264,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                         <div class="flex items-center justify-end gap-1">
                           <button
                             type="button"
-                            class="btn btn-secondary btn-sm"
+                            class="btn btn-ghost btn-sm"
                             onClick={() => props.onTestChannel?.(channel)}
                             disabled={isTesting()}
                           >

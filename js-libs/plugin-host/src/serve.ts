@@ -31,7 +31,13 @@
  *     PF-AREQ3): the last box per tenant and contribution is kept and delivered
  *     to the plugin's worker as a `resize` contribution event, and a worker that
  *     activates after its box arrived (the server replays the kept boxes right
- *     after `hello`) is told it once it has activated, and
+ *     after `hello`) is told it once it has activated, and inbound
+ *     `contribution/open` / `contribution/close` of a status row widget
+ *     (protocol 1.4, specs/Plugin-Framework.md § Per-viewer slot content): each
+ *     viewer that shows the widget, with its session and view, is kept per
+ *     tenant and told to the plugin's tenant-tier worker as an `open` or `close`
+ *     contribution event (replayed after `activate` like a box), and a
+ *     `slot/upsert` addressed to a viewer is relayed only while it is open, and
  *   - asks the core for a tenant's sessions on behalf of a plugin granted the
  *     `sessions.read` capability (protocol 1.3): a `sessions/query` line on
  *     stdout, tagged with the worker's tenant, answered by one inbound
@@ -88,6 +94,15 @@ import {
   resizeEvent,
 } from './box-memory.js';
 import { scopedUnits } from './scope.js';
+import {
+  ViewerOpens,
+  closeEvent,
+  isViewerId,
+  openEvent,
+  parseViewerClose,
+  parseViewerOpen,
+  type ViewerOpen,
+} from './viewer-opens.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import { parseConsumes, parseProvides } from './services.js';
 
@@ -376,6 +391,28 @@ async function main(): Promise<void> {
     );
   };
 
+  /**
+   * The ids of a plugin's status row widgets: its manifest `slots[]` of
+   * location `session-viewer.status-bar`, the only slots a viewer opens
+   * (protocol 1.4).
+   */
+  const statusBarSlotIds = (pluginId: string): Set<string> => {
+    const manifest = admitted.find(d => d.id === pluginId)?.manifest;
+    const contributes = manifest?.['contributes'] as { slots?: unknown } | undefined;
+    const slots = Array.isArray(contributes?.slots) ? contributes.slots : [];
+    return new Set(
+      slots
+        .map(slot => slot as { id?: unknown; location?: unknown })
+        .filter(slot => slot.location === 'session-viewer.status-bar')
+        .map(slot => slot.id)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+  };
+
+  // The viewers that show each status row widget (protocol 1.4,
+  // specs/Plugin-Framework.md § Per-viewer slot content).
+  const opens = new ViewerOpens();
+
   const caps = new CapabilityBroker();
   const sessions = new SessionsRoundTrip(sessionsTimeoutMs());
   const host = new LiveServiceHost({
@@ -436,10 +473,28 @@ async function main(): Promise<void> {
         logErr(`dropping slot/upsert for undeclared slot ${up.contributionId} of ${pluginId}`);
         return;
       }
+      // Protocol 1.4: content addressed to one viewer is relayed only while
+      // that viewer of this worker's tenant has the widget open, so a plugin
+      // can address no viewer it was not told of (and no shared-tier worker,
+      // which is told of none, addresses anyone).
+      if (up.viewer !== undefined) {
+        const tenant = origin.scope === 'tenant' ? origin.tenant : undefined;
+        if (
+          !isViewerId(up.viewer) ||
+          tenant === undefined ||
+          !opens.isOpen(tenant, up.contributionId, up.viewer)
+        ) {
+          logErr(
+            `dropping slot/upsert of ${up.contributionId} for a viewer that has not opened it`,
+          );
+          return;
+        }
+      }
       emit(
         'slot/upsert',
         {
           contributionId: up.contributionId,
+          ...(up.viewer !== undefined ? { viewer: up.viewer } : {}),
           visible: up.visible,
           forms: up.forms,
           ...(up.action !== undefined ? { action: up.action } : {}),
@@ -528,10 +583,76 @@ async function main(): Promise<void> {
       logErr(`box delivery to ${pluginId} failed: ${String(err)}`);
     }
   };
-  /** A consumer worker activated: tell it the boxes kept for it. */
+  /** Tell a tenant's worker of a plugin one viewer's open or close of its widget. */
+  const deliverViewerEvent = (event: ContributionEvent, tenant: string): void => {
+    const pluginId = pluginOfContribution(event.contributionId);
+    try {
+      host.sendConsumerEvent(pluginId, event, tenant);
+    } catch (err) {
+      logErr(`viewer ${event.type} delivery to ${pluginId} failed: ${String(err)}`);
+    }
+  };
+  /** A consumer worker activated: tell it the boxes and the viewers kept for it. */
   const onConsumerActivated = (pluginId: string, tenant: string | undefined): void => {
     activated.add(workerKey(pluginId, tenant));
     for (const kept of boxes.forWorker(pluginId, tenant)) deliverBox(kept, tenant);
+    // Only a tenant-tier worker is told its viewers: a session id is tenant
+    // data, and the shared tier is tenant-blind.
+    if (tenant !== undefined) {
+      for (const open of opens.forWorker(pluginId, tenant)) {
+        deliverViewerEvent(openEvent(open), tenant);
+      }
+    }
+  };
+
+  /**
+   * The tenant of a viewer's open or close, when the widget it names is a
+   * status row widget of a consumer the tenant has enabled and runs in the
+   * tenant tier; otherwise `undefined` and the line is dropped.
+   */
+  const viewerTenant = (msg: InboundMessage, contributionId: string): string | undefined => {
+    const tenant = typeof msg.tenant === 'string' && msg.tenant ? msg.tenant : DEFAULT_TENANT;
+    const pluginId = pluginOfContribution(contributionId);
+    const slotId = contributionId.slice(pluginId.length + 1);
+    const plugin = admitted.find(d => d.id === pluginId);
+    if (
+      !plugin ||
+      !plugin.hasTenant ||
+      !consumerPlugins.has(pluginId) ||
+      !enablement.get(tenant)?.has(pluginId) ||
+      !statusBarSlotIds(pluginId).has(slotId)
+    ) {
+      return undefined;
+    }
+    return tenant;
+  };
+
+  /** Keep a viewer's open of a widget and tell the plugin, once its worker has activated. */
+  const applyViewerOpen = (msg: InboundMessage): void => {
+    const contributionId = msg.params?.['contributionId'];
+    const tenant =
+      typeof contributionId === 'string' ? viewerTenant(msg, contributionId) : undefined;
+    const open: ViewerOpen | undefined =
+      tenant !== undefined ? parseViewerOpen(tenant, msg.params) : undefined;
+    if (!open) {
+      logErr(`contribution/open of ${String(contributionId)}: not a viewer's open; dropped`);
+      return;
+    }
+    const pluginId = pluginOfContribution(open.contributionId);
+    if (opens.open(open) && hasActivated(pluginId, open.tenant)) {
+      deliverViewerEvent(openEvent(open), open.tenant);
+    }
+  };
+
+  /** Forget a viewer's open of a widget and tell the plugin, when it was open. */
+  const applyViewerClose = (msg: InboundMessage): void => {
+    const close = parseViewerClose(msg.params);
+    const tenant = close ? viewerTenant(msg, close.contributionId) : undefined;
+    if (!close || tenant === undefined) return;
+    const pluginId = pluginOfContribution(close.contributionId);
+    if (opens.close(tenant, close.contributionId, close.viewer) && hasActivated(pluginId, tenant)) {
+      deliverViewerEvent(closeEvent(close.contributionId, close.viewer), tenant);
+    }
   };
 
   /** Keep a reported box and deliver it to its worker if that has activated. */
@@ -571,6 +692,12 @@ async function main(): Promise<void> {
     }
     if (msg.method === 'contribution/resize') {
       applyResize(msg);
+    } else if (msg.method === 'contribution/open') {
+      // Protocol 1.4: kept as it arrives and told the worker once it has
+      // activated, like a box.
+      applyViewerOpen(msg);
+    } else if (msg.method === 'contribution/close') {
+      applyViewerClose(msg);
     } else if (msg.method === 'sessions/result') {
       // Applied as it arrives: a plugin may read sessions during activation.
       sessions.answer(msg);

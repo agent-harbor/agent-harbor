@@ -96,7 +96,7 @@ test.describe('TDP-AREQ1 instant Next', () => {
       } as typeof WebSocket;
     });
 
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`, {
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`, {
       waitUntil: 'domcontentloaded',
     });
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');

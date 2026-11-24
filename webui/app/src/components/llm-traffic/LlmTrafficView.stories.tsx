@@ -6,7 +6,7 @@
  * LLM view", "Observed by"): at the centre column's width (550 px,
  * stacked) and a wide one (1100 px, side by side), over a recorded run served
  * by the stand-ins; and the states a recording cannot show, derived from it
- * (`traffic-scenarios.ts`): an overloaded call and its retry, a partial call,
+ * (`stand-ins/llm-traffic-scenarios.ts`): an overloaded call and its retry, a partial call,
  * a 500 KB request body, a live session, and the provider's prompt cache at
  * work (LTV-AREQ10: the stacked prompt bars, the savings, the Cost section,
  * the cached-prefix divider).
@@ -22,7 +22,7 @@ import {
   scenarioPicker,
   type ScenarioArgs,
 } from '../../stories/pages/scenario-picker';
-import { createStandInLlmTraffic } from '../../stories/pages/task-details-mock-services';
+import { createStandInLlmTraffic } from '../../stand-ins/task-details';
 import {
   createLlmTrafficPageVM,
   createMemoryTrafficStateStore,
@@ -36,7 +36,7 @@ import {
   withPartialCall,
   withProviderCache,
   type TrafficScenario,
-} from './traffic-scenarios';
+} from '../../stand-ins/llm-traffic-scenarios';
 
 const meta = {
   title: 'Components/LlmTraffic/RawLlmView',

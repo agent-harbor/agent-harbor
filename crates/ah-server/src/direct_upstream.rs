@@ -2710,8 +2710,30 @@ pub fn registration_of(
         // (`specs/Live-Upgrades.md` § Display); the hub cannot.
         runner_behind: session.activity.runner_behind,
         agent_upgrade_pending: session.activity.agent_upgrade_pending,
+        // Read from the store, not the API view, by `describe`.
+        manager: None,
     }
     .sanitized()
+}
+
+/// The Manager block `session_id` carries in this machine's store
+/// (`InternalSession::manager_request`), if any; `None` when it has none or
+/// the store cannot be read.
+async fn manager_consent(
+    state: &ah_rest_server::state::AppState,
+    session_id: &str,
+) -> Option<ah_rest_api_contract::ManagerRequest> {
+    match state.session_store.get_session(session_id).await {
+        Ok(stored) => stored.and_then(|stored| stored.manager_request),
+        Err(error) => {
+            tracing::warn!(
+                session_id = ah_rest_server::handlers::direct_sessions::loggable_id(session_id),
+                %error,
+                "could not read the session's Manager consent to register it"
+            );
+            None
+        }
+    }
 }
 
 /// The name `session_id` holds in this machine's store, and whether its
@@ -2780,12 +2802,17 @@ impl LocalSessions for AppStateLocalSessions {
         .ok()?
         .0;
         let (handle, replace) = own_handle(&self.state, session_id).await;
-        Some(registration_of(
+        let mut registration = registration_of(
             &view.session,
             self.host.as_deref(),
             handle.as_deref(),
             replace,
-        ))
+        );
+        // The consent its launch recorded (`specs/Manager-Agent.md` FM-AREQ8),
+        // which the API view does not show: a Manager on the server may answer
+        // only what the session consented to here.
+        registration.manager = manager_consent(&self.state, session_id).await;
+        Some(registration)
     }
 
     /// SH-AREQ3: renames the session in this machine's store

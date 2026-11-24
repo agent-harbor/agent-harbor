@@ -48,7 +48,7 @@ import {
   type InboxIndexing,
   type NavigatorPlace,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { apiClient } from '../lib/api';
 import { createViewingHeartbeat } from '../lib/viewing-heartbeat';
 import { currentRequestScope } from '../state/live-store';
