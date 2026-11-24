@@ -20,6 +20,15 @@ import { ExecutorsPageView } from '../../pages/portal/ExecutorsPageView';
 import { createExecutorsPageVM } from '../../pages/portal/executors-page-vm';
 import { createOrgPlatformPageVM } from '../../pages/portal/org-platform-page-vm';
 import { OrgSettingsPageView } from '../../pages/portal/OrgSettingsPageView';
+import { TeamPageView } from '../../pages/portal/TeamPageView';
+import { createTeamPageVM } from '../../pages/portal/team-page-vm';
+import { TeamManagementPageView } from '../../pages/portal/TeamManagementPageView';
+import { OrgConfigPageView } from '../../pages/portal/OrgConfigPageView';
+import { UsagePageView } from '../../pages/portal/UsagePageView';
+import { createUsagePageVM } from '../../pages/portal/usage-page-vm';
+import { PortalMarketplacePageView } from '../../pages/portal/PortalMarketplacePageView';
+import { createPortalMarketplacePageVM } from '../../pages/portal/portal-marketplace-page-vm';
+import { createStandInMarketplaceApi } from '../../stand-ins/marketplace';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -144,6 +153,86 @@ export const OrgSettings: Story = {
     <PortalPageLayout activeNav="Settings">
       <OrgSettingsPageView
         vm={createOrgPlatformPageVM(platform().orgSettings, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The members: four, one invitation pending, five of ten seats. */
+export const Team: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Members">
+      <TeamPageView
+        vm={createTeamPageVM(platform().team, {
+          orgId: () => STAND_IN_ORG_ID,
+          currentUserId: () => 'u-1',
+          currentUserRole: () => 'owner',
+          seatLimit: () => 10,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The organization's teams: Platform (two members) and Mobile (one). */
+export const TeamManagement: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Teams">
+      <TeamManagementPageView
+        vm={createOrgPlatformPageVM(platform().teamManagement, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The organization's roles, people and grants (version 3, grants enforced). */
+export const OrgConfig: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Org & People">
+      <OrgConfigPageView
+        vm={createOrgPlatformPageVM(platform().orgConfig, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** Usage on a billing deployment: seats and executor hours, by class, project and member. */
+export const Usage: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Usage">
+      <UsagePageView
+        vm={createUsagePageVM(platform().usage, {
+          orgId: () => STAND_IN_ORG_ID,
+          billing: () => true,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** Usage without billing: the core view, quotas over the portal API. */
+export const UsageCore: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Usage">
+      <UsagePageView
+        vm={createUsagePageVM(platform().usage, { orgId: () => '', billing: () => false })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** The marketplace: the OSS framework, then the paid Extras for the organization. */
+export const Marketplace: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Marketplace">
+      <PortalMarketplacePageView
+        vm={createPortalMarketplacePageVM(
+          standInServices({
+            extras: createStandInMarketplaceApi(),
+            marketplace: platform().marketplace,
+          }),
+          { orgId: () => STAND_IN_ORG_ID },
+        )}
       />
     </PortalPageLayout>
   ),

@@ -8,9 +8,9 @@
 
 import type { JSX } from 'solid-js';
 
-export function NoOrganization(props: { title: string }): JSX.Element {
+export function NoOrganization(props: { title: string; testId?: string }): JSX.Element {
   return (
-    <div class="max-w-2xl" data-testid="portal-no-organization">
+    <div class="max-w-2xl" data-testid={props.testId ?? 'portal-no-organization'}>
       <h2 class="text-xl font-semibold text-heading">{props.title}</h2>
       <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
     </div>
