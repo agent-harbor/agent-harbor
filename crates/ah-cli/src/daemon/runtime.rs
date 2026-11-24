@@ -1321,10 +1321,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // after the REST server and is installed into this shared handle then.
     let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
     // Badge milestone M6: where the periodic merge detector delivers the
-    // user's session-less merge observations (the server this daemon
-    // uploads its sessions' recordings to, under the user's `ah login`
-    // credential). Installed below with the AHR uploader; empty otherwise,
-    // and then the observations reach this daemon's own ledger only.
+    // user's session-less merge observations: each server that holds one of
+    // the request's sessions (D6), the `--remote-server` uploader's under the
+    // user's `ah login` credential and each catalog server over its pooled
+    // connection. Installed below with the AHR uploader and the direct
+    // upstream; empty otherwise, and then the observations reach this
+    // daemon's own ledger only.
     let badge_observation_delivery =
         ah_rest_server::badge_periodic_merge::BadgeObservationDeliverySlot::default();
 
@@ -2047,6 +2049,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     ah_repository_fetcher::FetcherConfig::server()
                 },
             ),
+            // Badge M6 (D7): the `[badges]` section of the same host files,
+            // for the device daemon and `ah server start` alike (one set of
+            // defaults); `None`, the detector off, when it is refused.
+            badge_merge_detector: crate::badges_config::configured_detector_settings(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3527,13 +3533,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     {
                         // Badge milestone M6: the same server, under the same
                         // user credential, receives the periodic detector's
-                        // observations (retried by the detector on failure).
+                        // observations of the requests whose sessions it
+                        // holds (D6; retried by the detector on failure).
                         match access.rest_client(ah_rest_client::AuthConfig::default()) {
-                            Ok(client) => badge_observation_delivery.install(Arc::new(
-                                ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
-                                    client,
+                            Ok(client) => badge_observation_delivery.install(
+                                ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                Arc::new(
+                                    ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
+                                        ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                        client,
+                                        ah_server::badge_delivery::uploaded_sessions(
+                                            recordings_dir.clone(),
+                                        ),
+                                    ),
                                 ),
-                            )),
+                            ),
                             Err(err) => warn!(
                                 remote = %url,
                                 error = %err,
@@ -3600,6 +3614,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
+        // Badge milestone M6 (D6): each catalog server the sessions are
+        // streamed to receives the periodic detector's observations of the
+        // requests whose sessions it holds, over its pooled connection
+        // (the access those sessions are streamed with).
+        if direct_upstream.is_some() {
+            badge_observation_delivery.install(
+                ah_server::badge_delivery::POOL_DELIVERY,
+                Arc::new(ah_server::badge_delivery::PoolObservationDelivery::new(
+                    &server_pool,
+                    recordings_dir.clone(),
+                )),
+            );
+        }
         shutdown_uploader = uploader.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(

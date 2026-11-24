@@ -50,3 +50,16 @@
   a draft =specs/Configuration.md= section and tests) is on the local branch
   =badges-launchers-wip-github-app-config=; it is not landed and its spec
   text is not approved.
+
+* Decision (2026-11-24)
+
+  Approved 2026-11-24 by operator (relayed by fm-mgr): a chat-integration
+  task finishes the GitHub App configuration, starting from the partial
+  work. Secrets come only from a private file or the environment, never
+  from argv. fm-mgr hands the task to the chat owner.
+
+  The partial work is now on origin as =wip/badges-github-app-config= at
+  =6156d06fc34df027b96c40399ae8953d8ad42a2c= (the former local branch
+  =badges-launchers-wip-github-app-config=). It is based on
+  =4a998ecf62=, so it needs a merge of =agents= first. Its draft spec text
+  is still not approved; only the approach to secrets above is.
