@@ -6,8 +6,9 @@
  * "circular progress bar that also double as activity indicators … A subtle
  * difference in the main color can be used to render a pie chart indicator").
  *
- * The colour is the state (green running, yellow waiting, red stalled or
- * failed, grey planned or done, brand while starting). It is a ring with an
+ * The colour is the state, the shared status tone's (common/status-tone): blue
+ * running, violet starting, amber waiting, slate paused, orange stuck, red
+ * failed, grey planned or done. It is a ring with an
  * empty centre (operator, 2026-11-18: "they might look better if we make them
  * colored outlines with an empty center"): with a `fraction`, the part done
  * is an arc in the full colour, clockwise from twelve o'clock, over a faint
@@ -19,22 +20,52 @@
 
 import { Show, type JSX } from 'solid-js';
 
-/** The state a dot shows, which picks its colour. */
-export type ProgressDotTone = 'running' | 'waiting' | 'failed' | 'idle' | 'done' | 'starting';
+import { STATUS_ICON_CLASS, statusTone, type StatusTone } from '../common/status-tone.js';
 
-/** The text colour of each tone; the SVG draws in `currentColor`. */
-const TONE_CLASS: Record<ProgressDotTone, string> = {
-  running: 'text-status-success',
-  waiting: 'text-status-warning',
-  failed: 'text-status-error',
-  idle: 'text-status-neutral',
-  done: 'text-status-neutral',
-  starting: 'text-brand',
+/** The state a dot shows, which picks its colour. */
+export type ProgressDotTone =
+  | 'running'
+  | 'waiting'
+  | 'paused'
+  | 'stuck'
+  | 'failed'
+  | 'idle'
+  | 'done'
+  | 'starting';
+
+/**
+ * The status tone each dot tone draws in; the SVG draws in `currentColor`. A
+ * done ring is grey like a planned one (the operator, 2026-11-18), not green.
+ */
+const STATUS_OF_TONE: Record<ProgressDotTone, StatusTone> = {
+  running: 'active',
+  waiting: 'waiting',
+  paused: 'paused',
+  stuck: 'warning',
+  failed: 'error',
+  idle: 'neutral',
+  done: 'neutral',
+  starting: 'queued',
+};
+
+/** The dot tone of each status tone. */
+const TONE_OF_STATUS: Record<StatusTone, ProgressDotTone> = {
+  active: 'running',
+  queued: 'starting',
+  waiting: 'waiting',
+  paused: 'paused',
+  warning: 'stuck',
+  error: 'failed',
+  success: 'done',
+  skipped: 'idle',
+  neutral: 'idle',
 };
 
 const TONE_LABEL: Record<ProgressDotTone, string> = {
   running: 'Running',
   waiting: 'Waiting',
+  paused: 'Paused',
+  stuck: 'Stuck',
   failed: 'Failed',
   idle: 'Planned',
   done: 'Done',
@@ -57,28 +88,7 @@ export interface ProgressDotProps {
 
 /** The tone of a session or campaign status (the task page's crumb, the tree's rows). */
 export function progressDotTone(status: string | null | undefined): ProgressDotTone {
-  switch (status) {
-    case 'running':
-    case 'resuming':
-      return 'running';
-    case 'provisioning':
-    case 'starting':
-      return 'starting';
-    case 'paused':
-    case 'pausing':
-    case 'stopping':
-    case 'waiting':
-    case 'paused_by_budget':
-      return 'waiting';
-    case 'failed':
-    case 'stalled':
-      return 'failed';
-    case 'completed':
-    case 'finished':
-      return 'done';
-    default:
-      return 'idle';
-  }
+  return TONE_OF_STATUS[statusTone(status)];
 }
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
@@ -129,7 +139,7 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       : `${TONE_LABEL[props.tone]} · ${percent()}% done`);
   return (
     <span
-      class={`inline-flex flex-none ${TONE_CLASS[props.tone]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
+      class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
       style={{
         width: `${size()}px`,
         height: `${size()}px`,

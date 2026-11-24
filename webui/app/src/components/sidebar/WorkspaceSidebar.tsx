@@ -46,18 +46,6 @@ import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
 import { countSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
 
-/** The colour a campaign's or an initiative's state gives its pie. */
-const STATE_TONE: Record<string, ProgressDotTone> = {
-  running: 'running',
-  waiting: 'waiting',
-  failed: 'failed',
-  stalled: 'failed',
-  completed: 'done',
-  planned: 'idle',
-};
-
-const stateTone = (state: string): ProgressDotTone => STATE_TONE[state] ?? 'idle';
-
 const fraction = (completed: number, total: number) => (total > 0 ? completed / total : 0);
 
 /** One indentation step of a nested session. */
@@ -521,7 +509,7 @@ function CampaignRow(props: {
         attrs={{ 'data-state': props.campaign.state }}
         leading={
           <ProgressPie
-            tone={stateTone(props.campaign.state)}
+            tone={progressDotTone(props.campaign.state)}
             completed={props.campaign.completed}
             total={props.campaign.total}
             label={`${props.campaign.title} (${props.campaign.state})`}
@@ -582,7 +570,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const holds = () => !open() && forestHas(initiativeSessions(props.node), vm.selectedSessionId());
   const pie = (p: { completed: number; total: number }) => (
     <ProgressPie
-      tone={stateTone(state())}
+      tone={progressDotTone(state())}
       completed={p.completed}
       total={p.total}
       label={`${title()} (${state()})`}

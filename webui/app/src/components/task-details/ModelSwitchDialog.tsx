@@ -17,16 +17,19 @@
  * dropped on a squeezed card) it is centred.
  */
 
-import { For, Show, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
 import type { ModelSwitchVM } from '../../pages/task-details/session-models';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '@agent-harbor/webui-shared/lib/popup-position';
 
-/** The gap between the chip and the dialog, and the least margin to the window's edge (px). */
-const GAP = 6;
-const MARGIN = 8;
-/** The dialog's width (px): `max-w-md`. */
+/** The popup's width (POP-7). */
 const WIDTH = 448;
 
 export function ModelSwitchDialog(props: {
@@ -35,26 +38,26 @@ export function ModelSwitchDialog(props: {
   anchor?: () => HTMLElement | undefined;
 }): JSX.Element {
   const vm = props.vm;
-  /** Where the dialog goes: above or below the chip, its left edge kept on screen. */
-  const placement = (): JSX.CSSProperties | undefined => {
-    const rect = props.anchor?.()?.getBoundingClientRect();
-    if (!rect || (rect.width === 0 && rect.height === 0)) return undefined;
-    const width = Math.min(WIDTH, window.innerWidth - 2 * MARGIN);
-    const left = Math.max(
-      MARGIN,
-      Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - MARGIN),
-    );
-    const above = rect.top >= window.innerHeight - rect.bottom;
-    return {
-      position: 'fixed',
-      left: `${left}px`,
-      width: `${width}px`,
-      ...(above
-        ? { bottom: `${window.innerHeight - rect.top + GAP}px` }
-        : { top: `${rect.bottom + GAP}px` }),
-      'max-height': `${(above ? rect.top : window.innerHeight - rect.bottom) - GAP - MARGIN}px`,
-      'overflow-y': 'auto',
+  /** Where the popup goes: above or below its chip, start-aligned, kept on screen (POP-11). */
+  const [position, setPosition] = createSignal<AnchoredPopupPosition>();
+  const shownAnchor = () => {
+    const anchor = props.anchor?.();
+    const rect = anchor?.getBoundingClientRect();
+    return anchor && rect && (rect.width > 0 || rect.height > 0) ? anchor : undefined;
+  };
+  // While open it follows the chip (the card's row re-flows as its data arrives).
+  createEffect(() => {
+    if (!vm.open()) return;
+    const place = () => {
+      const anchor = shownAnchor();
+      setPosition(anchor ? anchoredPopupPosition(anchor, WIDTH) : undefined);
     };
+    place();
+    onCleanup(followAnchor(shownAnchor, place));
+  });
+  const placement = (): JSX.CSSProperties | undefined => {
+    const at = position();
+    return at ? { ...anchoredPopupStyle(at), 'overflow-y': 'auto' } : undefined;
   };
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -67,8 +70,6 @@ export function ModelSwitchDialog(props: {
     document.addEventListener('keydown', onKey, true);
     onCleanup(() => document.removeEventListener('keydown', onKey, true));
   });
-  const button =
-    'rounded px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50';
   return (
     <Show when={vm.open()}>
       <Portal>
@@ -80,14 +81,14 @@ export function ModelSwitchDialog(props: {
         >
           <div
             style={placement()}
-            class="popup-surface w-full max-w-md p-4 text-xs"
+            class={`popup-surface p-3 text-[13px] ${placement() ? 'fixed' : 'w-full max-w-md'}`}
             role="dialog"
             aria-modal="true"
             aria-labelledby="model-switch-title"
             data-testid="model-switch-dialog"
             data-step={vm.step()}
           >
-            <h2 id="model-switch-title" class="mb-3 text-sm font-semibold text-heading">
+            <h2 id="model-switch-title" class="mb-2 text-[13px] font-semibold text-heading">
               {vm.step() === 'confirm' ? 'Switch the agent software?' : 'Model of the session'}
             </h2>
             <Show
@@ -105,10 +106,10 @@ export function ModelSwitchDialog(props: {
             >
               <Show
                 when={vm.catalog()}
-                fallback={<p class="text-muted">{vm.error() ? '' : 'Reading the models…'}</p>}
+                fallback={<p class="popup-item-meta">{vm.error() ? '' : 'Reading the models…'}</p>}
               >
                 <div
-                  class="mb-3 flex flex-wrap gap-1"
+                  class="segmented mb-2 flex w-full flex-wrap"
                   role="radiogroup"
                   aria-label="Agent software"
                   data-testid="model-switch-agents"
@@ -119,17 +120,13 @@ export function ModelSwitchDialog(props: {
                         type="button"
                         role="radio"
                         aria-checked={vm.agentId() === agent.id}
-                        class={`${button} border ${
-                          vm.agentId() === agent.id
-                            ? 'border-brand/50 bg-brand/15 text-brand'
-                            : 'border-bdr-subtle text-secondary hover:text-heading'
-                        }`}
+                        class="segmented-item"
                         data-testid={`model-switch-agent-${agent.id}`}
                         onClick={() => vm.chooseAgent(agent.id)}
                       >
                         {agent.name}
                         <Show when={agent.id === vm.catalog()?.current.agentId}>
-                          <span class="ml-1 text-[10px] text-muted">(current)</span>
+                          <span class="text-[11px] font-normal text-muted">(current)</span>
                         </Show>
                       </button>
                     )}
@@ -138,7 +135,7 @@ export function ModelSwitchDialog(props: {
                 <div role="radiogroup" aria-label="Model" data-testid="model-switch-models">
                   <For each={vm.chosenAgent()?.models ?? []}>
                     {model => (
-                      <label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-hover">
+                      <label class="popup-item cursor-pointer">
                         <input
                           type="radio"
                           name="model-switch-model"
@@ -150,7 +147,7 @@ export function ModelSwitchDialog(props: {
                           {modelLabel(model.id)}
                         </span>
                         <span
-                          class="font-mono text-[10px] text-muted"
+                          class="popup-item-meta min-w-0 truncate font-mono"
                           data-testid="model-switch-model-id"
                         >
                           {model.id}
@@ -161,14 +158,17 @@ export function ModelSwitchDialog(props: {
                             model.id === vm.catalog()?.current.modelId
                           }
                         >
-                          <span class="text-[10px] text-muted">current</span>
+                          <span class="popup-item-meta ml-auto">current</span>
                         </Show>
                       </label>
                     )}
                   </For>
                 </div>
                 <Show when={vm.changesAgent()}>
-                  <p class="mt-2 text-amber-300" data-testid="model-switch-agent-note">
+                  <p
+                    class="mt-2 text-xs text-status-warning-text"
+                    data-testid="model-switch-agent-note"
+                  >
                     Another agent software: the session is stopped and resumed.
                   </p>
                 </Show>
@@ -177,7 +177,7 @@ export function ModelSwitchDialog(props: {
             <Show when={vm.error()}>
               {message => (
                 <p
-                  class="mt-3 rounded border border-red-500/40 bg-red-500/10 px-2 py-1.5 text-red-300"
+                  class="mt-3 rounded-md border border-status-error/40 bg-status-error/10 px-2 py-1.5 text-xs text-status-error"
                   role="alert"
                   data-testid="model-switch-error"
                 >
@@ -185,10 +185,10 @@ export function ModelSwitchDialog(props: {
                 </p>
               )}
             </Show>
-            <div class="mt-4 flex justify-end gap-2">
+            <div class="mt-3 flex justify-end gap-2">
               <button
                 type="button"
-                class={`${button} text-secondary hover:text-heading`}
+                class="btn btn-ghost"
                 disabled={vm.step() === 'switching'}
                 data-testid="model-switch-cancel"
                 onClick={() => (vm.step() === 'confirm' ? vm.backToChoice() : vm.close())}
@@ -197,7 +197,7 @@ export function ModelSwitchDialog(props: {
               </button>
               <button
                 type="button"
-                class={`${button} bg-cyan-500 text-gray-950 hover:bg-cyan-400`}
+                class="btn btn-primary"
                 disabled={!vm.canApply()}
                 data-testid="model-switch-apply"
                 onClick={() => void vm.apply()}

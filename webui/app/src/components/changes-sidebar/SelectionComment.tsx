@@ -297,7 +297,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
                     }}
                   />
                   <Show when={failure()}>
-                    {message => <p class="mt-1 text-status-error">{message()}</p>}
+                    {message => <p class="mt-1 text-status-error-text">{message()}</p>}
                   </Show>
                   <div class="mt-2 flex items-center gap-2">
                     <span class="min-w-0 flex-1 truncate text-[11px] text-muted">

@@ -158,8 +158,8 @@ const POPUP_LABEL: Record<PopupKind, string> = {
 /** The tone of the runway chip: the warning color under 30 minutes, the error color while limited. */
 const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
   normal: '',
-  warning: 'text-status-warning',
-  error: 'text-status-error',
+  warning: 'text-status-warning-text',
+  error: 'text-status-error-text',
 };
 
 const CHIP_CLASS =
@@ -553,15 +553,7 @@ function ContextPie(props: { fraction: number }) {
       data-testid="context-pie"
       data-fraction={props.fraction.toFixed(2)}
     >
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        stroke-opacity="0.25"
-        stroke-width="2"
-      />
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--border-interactive)" stroke-width="2" />
       <circle
         cx="7"
         cy="7"
@@ -856,11 +848,14 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     <Show when={props.grouped} fallback={items()}>
       {grouped => (
         <div
-          class="inline-flex h-6 min-w-0 flex-none items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-subtle bg-surface-hover/60"
+          // It shrinks (the model name truncates) rather than run under the
+          // composer's buttons on a narrow card (CARD-10, CARD-14); its edge is
+          // the controls' boundary, >= 3:1 (CARD-11).
+          class="inline-flex h-6 min-w-0 shrink items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-interactive bg-surface-hover/60"
           data-testid="usage-chip-group"
         >
           <Show when={grouped().leading}>{grouped().leading}</Show>
-          <div class="inline-flex items-stretch">{items()}</div>
+          <div class="inline-flex flex-none items-stretch">{items()}</div>
         </div>
       )}
     </Show>

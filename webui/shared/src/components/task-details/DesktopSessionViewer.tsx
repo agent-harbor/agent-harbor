@@ -12,10 +12,9 @@
  * logic lives in the ViewModel (computer-use-vm.ts). The component only handles
  * rendering and user interaction.
  *
- * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Dark surface backgrounds
- * - Status colors: green (active), amber (paused), gray (completed)
+ * **Design**: semantic tokens only (specs/Design-System/WebUI/center-views.md
+ * VIEW-40..44): the section and inset surfaces, the status text tones, the
+ * brand colour for the screenshot's outlines.
  */
 
 import { Present } from '../common/Present';
@@ -60,34 +59,23 @@ export interface DesktopSessionViewerProps {
 }
 
 // =============================================================================
-// Color mapping helpers (View layer responsibility)
+// Status tones (View layer responsibility)
 // =============================================================================
 
-function statusColorClass(semanticColor: string): string {
-  switch (semanticColor) {
-    case 'success':
-      return 'text-emerald-400';
-    case 'warning':
-      return 'text-amber-400';
-    case 'muted':
-      return 'text-muted';
-    default:
-      return 'text-secondary';
-  }
-}
+/**
+ * The status as a dot and a word in the semantic status tokens (VIEW-40):
+ * the word in its AA text tone, the dot in the state's colour. Static: no
+ * infinite animation on the page (TDP-AREQ15).
+ */
+const STATUS_TONE: Record<string, { text: string; dot: string }> = {
+  success: { text: 'text-status-success-text', dot: 'bg-status-success' },
+  warning: { text: 'text-status-waiting-text', dot: 'bg-status-waiting' },
+  muted: { text: 'text-secondary', dot: 'bg-status-skipped' },
+};
+const statusTone = (semanticColor: string) => STATUS_TONE[semanticColor] ?? STATUS_TONE['muted']!;
 
-function statusDotClass(semanticColor: string): string {
-  switch (semanticColor) {
-    case 'success':
-      return 'bg-emerald-400';
-    case 'warning':
-      return 'bg-amber-400';
-    case 'muted':
-      return 'bg-gray-500';
-    default:
-      return 'bg-gray-500';
-  }
-}
+/** The roles the screenshot outlines. */
+const OUTLINED_ROLES = ['button', 'text-field', 'link', 'checkbox', 'radio', 'menu-item'];
 
 // =============================================================================
 // Sub-components
@@ -99,24 +87,30 @@ function TreeNode(props: { node: AccessibilityNode; depth: number }): JSX.Elemen
   const iconName = () => getNodeRoleIcon(props.node.role);
 
   return (
-    <div data-testid={`tree-node-${props.node.id}`}>
+    <div
+      data-testid={`tree-node-${props.node.id}`}
+      role="treeitem"
+      aria-expanded={hasChildren() ? expanded() : undefined}
+    >
       <button
+        type="button"
         onClick={() => hasChildren() && setExpanded(!expanded())}
         class={`
-          w-full flex items-center gap-1.5 py-1 px-2 text-left text-xs
-          hover:bg-white/[0.03] rounded transition-colors
+          flex min-h-6 w-full items-center gap-1.5 rounded px-2 py-0.5 text-left text-xs transition-colors
+          hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60
           ${hasChildren() ? 'cursor-pointer' : 'cursor-default'}
         `}
         style={{ 'padding-left': `${props.depth * 16 + 8}px` }}
         disabled={!hasChildren()}
       >
         {/* Expand/collapse chevron */}
-        <Show when={hasChildren()} fallback={<span class="w-3" />}>
+        <Show when={hasChildren()} fallback={<span class="w-3 flex-shrink-0" />}>
           <svg
-            class={`w-3 h-3 text-muted transition-transform duration-150 flex-shrink-0 ${expanded() ? 'rotate-90' : ''}`}
+            class={`h-3 w-3 flex-shrink-0 text-secondary transition-transform duration-150 ${expanded() ? 'rotate-90' : ''}`}
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
+            aria-hidden="true"
           >
             <path
               stroke-linecap="round"
@@ -127,32 +121,34 @@ function TreeNode(props: { node: AccessibilityNode; depth: number }): JSX.Elemen
           </svg>
         </Show>
 
-        {/* Role badge */}
-        <span class="text-cyan-400/70 font-mono flex-shrink-0" data-icon={iconName()}>
+        {/* Role */}
+        <span class="flex-shrink-0 font-mono text-secondary" data-icon={iconName()}>
           {props.node.role}
         </span>
 
         {/* Name */}
-        <span class="text-primary truncate" title={props.node.name}>
+        <span class="truncate text-primary" title={props.node.name}>
           {truncateNodeName(props.node.name, 30)}
         </span>
 
         {/* Value */}
         <Show when={props.node.value}>
-          <span class="text-muted truncate">= {props.node.value}</span>
+          <span class="truncate text-secondary">= {props.node.value}</span>
         </Show>
 
         {/* Bounds */}
-        <span class="text-muted/50 font-mono ml-auto flex-shrink-0 text-[10px]">
+        <span class="ml-auto flex-shrink-0 font-mono text-[11px] tabular-nums text-muted">
           {formatBounds(props.node.bounds)}
         </span>
       </button>
 
       {/* Children */}
       <Show when={expanded() && hasChildren()}>
-        <For each={props.node.children}>
-          {child => <TreeNode node={child} depth={props.depth + 1} />}
-        </For>
+        <div role="group">
+          <For each={props.node.children}>
+            {child => <TreeNode node={child} depth={props.depth + 1} />}
+          </For>
+        </div>
       </Show>
     </div>
   );
@@ -168,115 +164,123 @@ function TreeNode(props: { node: AccessibilityNode; depth: number }): JSX.Elemen
  * Split view showing:
  * - Left: Screenshot with bounding box overlays for interactive elements
  * - Right: Collapsible accessibility tree
- * - Top: Session status indicator and platform label
+ * - Top: one header row with the status, the focused app and the platform
+ *
+ * Narrower than two 240 px panels, the tree wraps under the screenshot.
  */
 export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Element {
-  const statusColor = () => getSessionStatusColor(props.session.status);
+  const tone = () => statusTone(getSessionStatusColor(props.session.status));
+  // The screenshot's own pixels: the outlines are placed in its coordinates,
+  // so they stay on their elements however the image is scaled.
+  const [natural, setNatural] = createSignal<{ width: number; height: number }>();
 
   return (
-    <div class="w-full" data-testid="desktop-session-viewer">
-      {/* Header */}
-      <div class="flex items-center justify-between mb-3 px-1">
-        <div class="flex items-center gap-2">
-          <span class="text-sm font-medium text-primary">Desktop Session</span>
-          {/* Status indicator */}
-          <div class="flex items-center gap-1.5">
-            <span
-              class={`w-2 h-2 rounded-full ${statusDotClass(statusColor())} ${props.session.status === 'active' ? 'animate-pulse' : ''}`}
-            />
-            <span class={`text-xs capitalize ${statusColorClass(statusColor())}`}>
-              {props.session.status}
-            </span>
-          </div>
-        </div>
-        {/* Platform label */}
-        <span
-          class="text-xs px-2 py-0.5 rounded-full bg-surface-hover border border-bdr text-secondary"
-          data-testid="platform-label"
-        >
+    <div class="w-full text-[13px]" data-testid="desktop-session-viewer">
+      {/* Header: one row (VIEW-40) */}
+      <div class="mb-2 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 px-1">
+        <span class="text-sm font-medium text-heading">Desktop session</span>
+        <span class="flex items-center gap-1.5" data-testid="session-status">
+          <span class={`h-2 w-2 rounded-full ${tone().dot}`} aria-hidden="true" />
+          <span class={`text-xs font-medium capitalize ${tone().text}`}>
+            {props.session.status}
+          </span>
+        </span>
+        <Show when={props.session.currentApp}>
+          <span class="min-w-0 truncate text-xs text-secondary">
+            Focused: <span class="text-primary">{props.session.currentApp}</span>
+          </span>
+        </Show>
+        <span class="chip chip-neutral ml-auto" data-testid="platform-label">
           {props.session.platform}
         </span>
       </div>
 
-      {/* Current app */}
-      <Show when={props.session.currentApp}>
-        <div class="text-xs text-muted mb-2 px-1">
-          Focused: <span class="text-cyan-400/80">{props.session.currentApp}</span>
-        </div>
-      </Show>
-
       {/* Split view */}
-      <div class="flex gap-3" data-testid="split-view">
+      <div class="flex flex-wrap gap-3" data-testid="split-view">
         {/* Left: Screenshot */}
-        <div class="flex-1 min-w-0">
+        <div class="min-w-[240px] flex-1">
           <Show
             when={props.session.screenshotUrl}
             fallback={
               <div
-                class="flex items-center justify-center h-48 rounded-lg border border-bdr bg-surface-hover text-muted text-sm"
+                class="flex h-48 flex-col items-center justify-center gap-1 rounded-lg border border-bdr bg-surface-inset text-xs text-secondary"
                 data-testid="no-screenshot"
               >
-                No screenshot available
+                <span class="font-medium text-primary">No screenshot available</span>
+                <span>The session has not captured the screen yet.</span>
               </div>
             }
           >
-            <div class="relative rounded-lg overflow-hidden border border-bdr">
-              <img
-                src={props.session.screenshotUrl}
-                alt={`Desktop session screenshot - ${props.session.currentApp || 'desktop'}`}
-                class="w-full h-auto"
-                data-testid="session-screenshot"
-              />
-              {/* Bounding box overlays for interactive elements */}
-              <Present when={props.accessibilityTree}>
-                {tree => {
-                  const interactiveNodes = () =>
-                    flattenTree(tree())
-                      .filter(f =>
-                        ['button', 'text-field', 'link', 'checkbox', 'radio', 'menu-item'].includes(
-                          f.node.role,
-                        ),
-                      )
-                      .slice(0, 20); // Limit overlays for performance
-
-                  return (
-                    <For each={interactiveNodes()}>
-                      {flatNode => (
-                        <div
-                          class="absolute border border-cyan-400/40 bg-cyan-400/5 pointer-events-none"
-                          style={{
-                            left: `${flatNode.node.bounds.x}px`,
-                            top: `${flatNode.node.bounds.y}px`,
-                            width: `${flatNode.node.bounds.width}px`,
-                            height: `${flatNode.node.bounds.height}px`,
-                          }}
-                          title={`${flatNode.node.role}: ${flatNode.node.name}`}
-                          data-testid="bounding-box"
-                        />
-                      )}
-                    </For>
-                  );
-                }}
-              </Present>
+            {/* Letterboxed on the inset surface, never upscaled past 1:1 (VIEW-41). */}
+            <div class="flex justify-center overflow-hidden rounded-lg border border-bdr bg-surface-inset">
+              <div class="relative">
+                <img
+                  src={props.session.screenshotUrl}
+                  alt={`Desktop session screenshot - ${props.session.currentApp || 'desktop'}`}
+                  class="block h-auto max-w-full"
+                  data-testid="session-screenshot"
+                  onLoad={event =>
+                    setNatural({
+                      width: event.currentTarget.naturalWidth,
+                      height: event.currentTarget.naturalHeight,
+                    })
+                  }
+                />
+                {/* Bounding boxes for interactive elements: a 2 px brand outline
+                    with a 1 px contrasting halo, legible on any screenshot. */}
+                <Present when={props.accessibilityTree ? natural() : undefined}>
+                  {size => {
+                    const interactiveNodes = () =>
+                      flattenTree(props.accessibilityTree!)
+                        .filter(f => OUTLINED_ROLES.includes(f.node.role))
+                        .slice(0, 20); // Limit overlays for performance
+                    const pct = (value: number, of: number) => `${(value / of) * 100}%`;
+                    return (
+                      <For each={interactiveNodes()}>
+                        {flatNode => (
+                          <div
+                            class="pointer-events-none absolute rounded-sm border-2 border-brand-primary"
+                            style={{
+                              left: pct(flatNode.node.bounds.x, size().width),
+                              top: pct(flatNode.node.bounds.y, size().height),
+                              width: pct(flatNode.node.bounds.width, size().width),
+                              height: pct(flatNode.node.bounds.height, size().height),
+                              'box-shadow':
+                                '0 0 0 1px var(--surface-page), inset 0 0 0 1px var(--surface-page)',
+                            }}
+                            title={`${flatNode.node.role}: ${flatNode.node.name}`}
+                            data-testid="bounding-box"
+                          />
+                        )}
+                      </For>
+                    );
+                  }}
+                </Present>
+              </div>
             </div>
           </Show>
         </div>
 
         {/* Right: Accessibility tree */}
-        <div class="flex-1 min-w-0 max-h-[400px] overflow-y-auto rounded-lg border border-bdr bg-surface-hover">
-          <div class="p-2 border-b border-bdr/50">
-            <span class="text-xs font-medium text-secondary">Accessibility Tree</span>
+        <div class="max-h-[400px] min-w-[240px] flex-1 overflow-y-auto rounded-lg border border-bdr bg-surface-inset">
+          <div class="sticky top-0 border-b border-bdr bg-surface-inset px-3 py-2">
+            <span class="text-xs font-medium text-secondary">Accessibility tree</span>
           </div>
           <Present
             when={props.accessibilityTree}
             fallback={
-              <div class="p-4 text-center text-muted text-xs">
-                {props.loading ? 'Loading tree...' : 'No accessibility tree available'}
+              <div class="p-4 text-center text-xs text-secondary">
+                {props.loading ? 'Loading the tree…' : 'No accessibility tree available'}
               </div>
             }
           >
             {tree => (
-              <div class="py-1" data-testid="accessibility-tree">
+              <div
+                class="py-1"
+                role="tree"
+                aria-label="Accessibility tree"
+                data-testid="accessibility-tree"
+              >
                 <TreeNode node={tree()} depth={0} />
               </div>
             )}

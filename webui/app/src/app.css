@@ -68,12 +68,35 @@
   --brand-light: rgba(143, 245, 255, 0.1);
   --brand-glow: rgba(143, 245, 255, 0.5);
 
-  /* Status */
-  --status-success: #4ade80;
-  --status-active: #fb923c;
-  --status-warning: #facc15;
+  /* Status: the one colour of each state a session, task, step or check
+     shows (as a chip, a dot, a ring or a word). Each state has
+     - --status-<state>: the dot, ring and rail, >= 3:1 on the page, card,
+       section, popup and hover surfaces;
+     - --status-<state>-text: the word, >= 4.5:1 on those surfaces and on the
+       state's tint (`bg-status-<state>-bg`, the tone at 14%).
+     One hue per state, in both themes: active (running, working) the blue of
+     work in progress, queued (provisioning, starting) violet, waiting (for
+     input, review or approval) amber, warning (stuck, stalled) orange, error
+     red, success green, paused slate, skipped (cancelled, stopped) and
+     neutral (idle, planned) grey. */
+  --status-active: #38bdf8;
+  --status-active-text: #7dd3fc;
+  --status-queued: #a78bfa;
+  --status-queued-text: #c4b5fd;
+  --status-waiting: #fbbf24;
+  --status-waiting-text: #fcd34d;
+  --status-warning: #fb923c;
+  --status-warning-text: #fdba74;
   --status-error: #ff716c;
+  --status-error-text: #fca5a5;
+  --status-success: #4ade80;
+  --status-success-text: #86efac;
+  --status-paused: #94a3b8;
+  --status-paused-text: #cbd5e1;
+  --status-skipped: #6b7280;
+  --status-skipped-text: #9ca3af;
   --status-neutral: #6b7280;
+  --status-neutral-text: var(--text-secondary);
 
   /* The question accent (feedback.md FB-38/39/40): the kind chip, the row's
      tint and edge, the open row. Warm, apart from brand cyan and the status
@@ -94,7 +117,7 @@
   --cmd-op: #c084fc;
   --cmd-var: #fb923c;
   --cmd-redir: #f472b6;
-  --cmd-running: #22d3ee;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
   --cmd-fail: var(--status-error);
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
@@ -115,6 +138,20 @@
      boundaries were hard to see): a surface above the page's blues, a
      brighter border and a soft shadow (.popup-surface). */
   --surface-popup: #16213a;
+  /* The TUI view's terminal (center-views.md VIEW-4/5, lib/terminal-theme.ts):
+     a slightly recessed panel close to the centre column, in a subtle frame. */
+  --terminal-bg: #0b1222;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #24314f;
+  /* The LLM view's thread lanes (llm-traffic/TrafficTable.tsx): one
+     categorical set, each >= 3:1 on the section (VIEW-51, VIEW-52). */
+  --lane-1: #22d3ee;
+  --lane-2: #e879f9;
+  --lane-3: #facc15;
+  --lane-4: #4ade80;
+  --lane-5: #60a5fa;
+  --lane-6: #f87171;
   /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
   --border-popup: #5a6e9a;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
@@ -191,12 +228,26 @@
   --brand-light: rgba(40, 129, 255, 0.08);
   --brand-glow: transparent;
 
-  /* Status */
-  --status-success: #16a34a;
-  --status-active: #ea580c;
-  --status-warning: #ca8a04;
+  /* Status: the same hues, dark enough for white (the 600 tones as dots,
+     darker tones as words); waiting stays a yellow amber, not olive. */
+  --status-active: #0284c7;
+  --status-active-text: #075985;
+  --status-queued: #7c3aed;
+  --status-queued-text: #6d28d9;
+  --status-waiting: #b98000;
+  --status-waiting-text: #855800;
+  --status-warning: #ea580c;
+  --status-warning-text: #a63c0c;
   --status-error: #dc2626;
-  --status-neutral: #9ca3af;
+  --status-error-text: #b91c1c;
+  --status-success: #15803d;
+  --status-success-text: #166534;
+  --status-paused: #64748b;
+  --status-paused-text: #475569;
+  --status-skipped: #7b8494;
+  --status-skipped-text: #575f6c;
+  --status-neutral: #7b8494;
+  --status-neutral-text: var(--text-secondary);
 
   /* The question accent: dark amber text on pale tints (FB-55). */
   --question-fg: #92400e;
@@ -213,7 +264,7 @@
   --cmd-op: #7e22ce;
   --cmd-var: #c2410c;
   --cmd-redir: #be185d;
-  --cmd-running: #0e7490;
+  --cmd-running: var(--status-active-text);
   --cmd-ok: #15803d;
   --cmd-fail: #b91c1c;
   --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
@@ -229,6 +280,18 @@
   --surface-input: #f8fafc;
   --surface-popup: #ffffff;
   --border-popup: #8b95a5;
+  /* The terminal stays dark in light (the agents' TUIs pick colours for a
+     dark background): a deliberately framed dark panel in the light shell. */
+  --terminal-bg: #151a24;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #8b95a5;
+  --lane-1: #0e7490;
+  --lane-2: #c026d3;
+  --lane-3: #a16207;
+  --lane-4: #15803d;
+  --lane-5: #2563eb;
+  --lane-6: #dc2626;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders (>= 3:1 on white, WUI-HF-5) */
@@ -373,6 +436,8 @@
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
   --color-surface-popup: var(--surface-popup);
+  --color-terminal: var(--terminal-bg);
+  --color-terminal-frame: var(--terminal-frame);
   --color-bdr-popup: var(--border-popup);
 
   --color-text-primary: var(--text-primary);
@@ -419,16 +484,36 @@
   --color-brand-light: var(--brand-light);
   --color-brand-glow: var(--brand-glow);
 
-  --color-status-success: var(--status-success);
+  /* The status of a session, task or check (see :root): `bg-status-<state>`
+     and `text-status-<state>` for a dot or ring, `text-status-<state>-text`
+     for the word, `bg-status-<state>-bg` for a chip's tint. */
   --color-status-active: var(--status-active);
+  --color-status-active-text: var(--status-active-text);
+  --color-status-active-bg: color-mix(in oklab, var(--status-active) 14%, transparent);
+  --color-status-queued: var(--status-queued);
+  --color-status-queued-text: var(--status-queued-text);
+  --color-status-queued-bg: color-mix(in oklab, var(--status-queued) 14%, transparent);
+  --color-status-waiting: var(--status-waiting);
+  --color-status-waiting-text: var(--status-waiting-text);
+  --color-status-waiting-bg: color-mix(in oklab, var(--status-waiting) 14%, transparent);
   --color-status-warning: var(--status-warning);
+  --color-status-warning-text: var(--status-warning-text);
+  --color-status-warning-bg: color-mix(in oklab, var(--status-warning) 14%, transparent);
   --color-status-error: var(--status-error);
-  /* A status as text on a page or card (Connected, Expired, +12): the tone
-     mixed toward the primary text like .chip, so it reaches 4.5:1 in both
-     themes (the light 600 hues alone are ~3:1; WUI-HF-4). */
-  --color-status-success-text: color-mix(in oklab, var(--status-success) 62%, var(--text-primary));
-  --color-status-warning-text: color-mix(in oklab, var(--status-warning) 62%, var(--text-primary));
-  --color-status-error-text: color-mix(in oklab, var(--status-error) 62%, var(--text-primary));
+  --color-status-error-text: var(--status-error-text);
+  --color-status-error-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --color-status-success: var(--status-success);
+  --color-status-success-text: var(--status-success-text);
+  --color-status-success-bg: color-mix(in oklab, var(--status-success) 14%, transparent);
+  --color-status-paused: var(--status-paused);
+  --color-status-paused-text: var(--status-paused-text);
+  --color-status-paused-bg: color-mix(in oklab, var(--status-paused) 14%, transparent);
+  --color-status-skipped: var(--status-skipped);
+  --color-status-skipped-text: var(--status-skipped-text);
+  --color-status-skipped-bg: color-mix(in oklab, var(--status-skipped) 14%, transparent);
+  --color-status-neutral: var(--status-neutral);
+  --color-status-neutral-text: var(--status-neutral-text);
+  --color-status-neutral-bg: color-mix(in oklab, var(--status-neutral) 14%, transparent);
   --color-question-fg: var(--question-fg);
   --color-question-bg: var(--question-bg);
   --color-question-bg-open: var(--question-bg-open);
@@ -450,7 +535,6 @@
   --color-cmd-stop: var(--cmd-stop);
   --color-cmd-stop-bg: var(--cmd-stop-bg);
   --color-cmd-stop-border: var(--cmd-stop-border);
-  --color-status-neutral: var(--status-neutral);
 
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);
@@ -523,6 +607,16 @@
 .scrollbars-autohide *:hover::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   background-clip: padding-box;
+}
+
+/* A scroll area whose bar stays visible inside an autohide area: a diff
+   hunk's horizontal bar is the cue that clipped code lines scroll (RSB-33). */
+.scrollbars-autohide .scrollbar-visible {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.scrollbars-autohide .scrollbar-visible::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
 }
 
 /* Custom scrollbar for code blocks */
@@ -1004,6 +1098,8 @@ select option {
 @layer components {
   .chip {
     --chip-tone: var(--text-secondary);
+    /* Not inherited from an enclosing chip: the tone's mix unless a tone sets it. */
+    --chip-fg: initial;
     display: inline-flex;
     flex: none;
     align-items: center;
@@ -1012,7 +1108,7 @@ select option {
     padding: 0 0.375rem;
     border-radius: 0.25rem;
     background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
-    color: color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary));
+    color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
     font-family: var(--font-manrope);
     font-size: 10px;
     font-weight: 600;
@@ -1028,14 +1124,38 @@ select option {
   .chip-brand {
     --chip-tone: var(--brand-primary);
   }
-  .chip-success {
-    --chip-tone: var(--status-success);
+  /* A status chip: the state's tint and its text token (>= 4.5:1 on it). */
+  .chip-active {
+    --chip-tone: var(--status-active);
+    --chip-fg: var(--status-active-text);
+  }
+  .chip-queued {
+    --chip-tone: var(--status-queued);
+    --chip-fg: var(--status-queued-text);
+  }
+  .chip-waiting {
+    --chip-tone: var(--status-waiting);
+    --chip-fg: var(--status-waiting-text);
   }
   .chip-warning {
     --chip-tone: var(--status-warning);
+    --chip-fg: var(--status-warning-text);
   }
   .chip-error {
     --chip-tone: var(--status-error);
+    --chip-fg: var(--status-error-text);
+  }
+  .chip-success {
+    --chip-tone: var(--status-success);
+    --chip-fg: var(--status-success-text);
+  }
+  .chip-paused {
+    --chip-tone: var(--status-paused);
+    --chip-fg: var(--status-paused-text);
+  }
+  .chip-skipped {
+    --chip-tone: var(--status-skipped);
+    --chip-fg: var(--status-skipped-text);
   }
 }
 
@@ -1134,7 +1254,8 @@ select option {
   /* The one segmented control (Share mode, history kind/origin, the centre
      view switch, Milestones | Sessions): a framed track; the selected segment
      is a brand-tinted fill with heading text and a brand edge, readable in
-     both themes. Selection comes from aria-pressed/-selected/-checked. */
+     both themes. Selection comes from aria-pressed/-selected/-checked (or
+     data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
@@ -1166,8 +1287,18 @@ select option {
     color: var(--text-primary);
     background-color: color-mix(in oklab, var(--text-primary) 7%, transparent);
   }
-  .segmented-item:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true']),
-  .segmented-item:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true']):hover {
+  .segmented-item:is(
+    [aria-pressed='true'],
+    [aria-selected='true'],
+    [aria-checked='true'],
+    [data-selected='true']
+  ),
+  .segmented-item:is(
+      [aria-pressed='true'],
+      [aria-selected='true'],
+      [aria-checked='true'],
+      [data-selected='true']
+    ):hover {
     color: var(--text-heading);
     font-weight: 600;
     background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
