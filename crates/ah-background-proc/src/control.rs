@@ -297,17 +297,61 @@ pub trait BackgroundControl: Send + Sync + 'static {
     fn answer(&self, op: ControlOp) -> ControlAnswer;
 }
 
-/// The directory holding every recorder's control socket.
+/// The longest socket path a Unix `bind`/`connect` accepts, terminating NUL
+/// included: `sun_path` is 104 bytes on macOS and the BSDs, 108 on Linux; the
+/// smaller is used everywhere so the path is the same on every platform.
+/// <https://man7.org/linux/man-pages/man7/unix.7.html>,
+/// <https://man.freebsd.org/cgi/man.cgi?query=unix&sektion=4>
+const SOCKET_PATH_LIMIT: usize = 104;
+
+/// The directory holding every recorder's control socket, under the state
+/// base (`<state base>/run/background`).
+///
+/// A session's socket is here whenever its path fits `sun_path`
+/// ([`socket_path`]); the other directory it can be in is
+/// [`short_control_dir`].
 #[must_use]
 pub fn control_dir() -> Option<PathBuf> {
     Some(ah_domain_types::ah_run_dir()?.join("background"))
 }
 
+/// The directory a control socket is bound in when the state base is too deep
+/// for `sun_path`: `/tmp/ah-bg-<uid>`, a `0700` directory of the invoking
+/// user (the client refuses any other owner or a group/world-writable mode,
+/// so a squatter's directory is not trusted).
+///
+/// On macOS the state base is `~/Library/Application Support/agent-harbor`,
+/// which puts a `<uuid>.sock` path at about 111 bytes for a 7-character user
+/// name, past the 104-byte limit: `bind` fails with `InvalidInput`, and every
+/// `ah agent kill|list-background` then reports "no recorder".
+#[must_use]
+pub fn short_control_dir() -> PathBuf {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/ah-bg-{uid}"))
+}
+
 /// The socket path of `session_id`, or `None` when the session id cannot name
 /// a file or there is no run directory.
+///
+/// It is `<state base>/run/background/<session_id>.sock` unless that path
+/// does not fit `sun_path`, in which case the socket is `<session_id>.sock` in
+/// [`short_control_dir`]. The choice depends on nothing but the session id and
+/// the state base, so the recorder and its clients agree on it.
 #[must_use]
 pub fn socket_path(session_id: &str) -> Option<PathBuf> {
-    socket_path_in(&control_dir()?, session_id)
+    socket_path_with(&control_dir()?, &short_control_dir(), session_id)
+}
+
+/// [`socket_path`] with both directories explicit.
+#[must_use]
+pub fn socket_path_with(preferred: &Path, short: &Path, session_id: &str) -> Option<PathBuf> {
+    let path = socket_path_in(preferred, session_id)?;
+    if path.as_os_str().len() < SOCKET_PATH_LIMIT {
+        Some(path)
+    } else {
+        socket_path_in(short, session_id)
+    }
 }
 
 /// [`socket_path`] in an explicit directory.
@@ -349,7 +393,11 @@ pub fn sessions_in(dir: &Path) -> Vec<(String, PathBuf)> {
 /// Every session with a control socket in the default directory.
 #[must_use]
 pub fn sessions() -> Vec<(String, PathBuf)> {
-    control_dir().as_deref().map(sessions_in).unwrap_or_default()
+    let mut all = control_dir().as_deref().map(sessions_in).unwrap_or_default();
+    all.extend(sessions_in(&short_control_dir()));
+    all.sort();
+    all.dedup_by(|a, b| a.0 == b.0);
+    all
 }
 
 /// A bound, serving control endpoint. Dropping it stops serving and removes
@@ -381,13 +429,15 @@ impl ControlEndpoint {
     /// When the run directory cannot be resolved or created, the session id
     /// cannot name a socket, or the socket cannot be bound.
     pub fn bind(session_id: &str, handler: Arc<dyn BackgroundControl>) -> std::io::Result<Self> {
-        let dir = control_dir().ok_or_else(|| {
+        let path = socket_path(session_id).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "no agent-harbor run directory to bind the background control socket in",
+                "no agent-harbor run directory to bind the background control socket in, or \
+                 the session id cannot name a socket",
             )
         })?;
-        Self::bind_in(&dir, session_id, handler)
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        Self::bind_in(dir, session_id, handler)
     }
 
     /// [`Self::bind`] in an explicit directory (tests, and a caller that
@@ -934,6 +984,40 @@ mod tests {
             "no steering request reached the handler: {seen:?}"
         );
         assert_eq!(seen.len(), 2, "both reads did: {seen:?}");
+    }
+
+    /// A state base as deep as macOS's `~/Library/Application Support/...`
+    /// puts the socket past `sun_path`; the endpoint must still bind and
+    /// answer, at the path `socket_path_with` names for it.
+    #[test]
+    fn a_session_in_a_deep_state_base_still_gets_a_working_socket() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let deep = scratch
+            .path()
+            .join("a-user-home-directory/Library/Application Support/agent-harbor/run/background");
+        let session = "26829ac5-a108-4000-9034-8271e8eb070f";
+        assert!(
+            socket_path_in(&deep, session).expect("path").as_os_str().len() >= SOCKET_PATH_LIMIT,
+            "the fixture is deeper than sun_path allows"
+        );
+        let short = tempfile::Builder::new().prefix("ahbg").tempdir_in("/tmp").expect("short dir");
+        let socket = socket_path_with(&deep, short.path(), session).expect("a path");
+        assert!(socket.as_os_str().len() < SOCKET_PATH_LIMIT, "{socket:?}");
+        let handler = Arc::new(Recorded {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let _endpoint = ControlEndpoint::bind_in(socket.parent().expect("dir"), session, handler)
+            .expect("bind in the directory the path names");
+        assert!(matches!(
+            request(&socket, ControlOp::ListBackground {}).expect("answered"),
+            ControlAnswer::Background { .. }
+        ));
+        // A shallow state base keeps the documented location.
+        let shallow = Path::new("/s/run/background");
+        assert_eq!(
+            socket_path_with(shallow, short.path(), "ses_a"),
+            Some(shallow.join("ses_a.sock"))
+        );
     }
 
     /// The whole round trip over a real socket: every operation reaches the

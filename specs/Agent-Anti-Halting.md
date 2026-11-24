@@ -1774,7 +1774,16 @@ is Agent Harbor's per-user state root — `~/Library/Application Support/agent-h
 macOS, `${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
 `%LOCALAPPDATA%\agent-harbor` on Windows, `AH_HOME` when it is set, with the dev-mode
 worktree suffix appended — so two installations, two worktrees and two test runs never
-share one. Everything the
+share one. A Unix socket path is limited to 104 bytes (`sun_path` on macOS and the BSDs;
+Linux allows 108), and on macOS the path above is about 111 bytes for a seven-character
+user name. When `<state base>/run/background/<session_id>.sock` is 104 bytes or longer,
+the endpoint is `/tmp/ah-bg-<uid>/<session_id>.sock` instead, in a `0700` directory of the
+invoking user (a client refuses a directory another user owns or that is group- or
+world-writable). The choice depends only on the state base, the session id and the user, so the
+recorder and the four commands agree on it, and a command given no session looks in both
+directories. That fallback directory is shared by every installation and worktree of the
+user, so such a command can also list sockets of another installation's sessions; session
+ids are unique, so no request reaches the wrong recorder. Everything the
 endpoint acts on is fixed when it is bound — the **session** is the one being recorded,
 and a request carries only a protocol version and one operation, with `deny_unknown_fields`
 refusing any key that would try to name a session, a pid, a database or a path. The
