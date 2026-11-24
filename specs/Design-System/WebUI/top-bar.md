@@ -200,10 +200,18 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-12** The pie is the one progress/activity ring of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
   a 10 px coloured outline with an empty centre, the activity colour (green
-  running, yellow waiting, the other states' tones) with the milestone arc in
+  running, yellow waiting, the other states' tones) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
-  states. Tooltip "2 of 5 milestones"; accessible name says it opens the
-  milestones and sessions. A running ring rotates slowly; static under
+  states. The arc counts the plan's deliverables checked over all its
+  deliverables, falling back to its milestones when no deliverable is known
+  (WHOME-AREQ8; operator, 2026-11-24: "We can count the deliverables for the
+  circles. We should probably print both milestones and deliverable rations
+  in tooltips and detailed progress popups."). Tooltip "9 of 19 deliverables
+  · 0 of 3 milestones", then " · now <current milestone>" when one is under
+  way ("2 of 5 milestones" alone when the deliverables are not known);
+  accessible name gives the same ratios and says it opens the milestones and
+  sessions; the popup's overall progress (TOP-13) shows the same percentage
+  and both ratios. A running ring rotates slowly; static under
   reduced motion and while the terminal is shown (TDP-AREQ15).
 - **TOP-13** Its popup (Task Progress Viewer) is anchored below the pie,
   left-aligned, 448 px wide (≤ viewport − 16 px), ≤ 70 vh, **never full

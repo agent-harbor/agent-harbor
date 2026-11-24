@@ -40,6 +40,7 @@ export function MilestonesViewer(props: MilestonesViewerProps): JSX.Element {
       >
         <MilestoneTracker
           milestones={props.milestones}
+          progress={props.progress}
           {...(props.currentMilestone ? { currentMilestone: props.currentMilestone } : {})}
         />
       </Modal>

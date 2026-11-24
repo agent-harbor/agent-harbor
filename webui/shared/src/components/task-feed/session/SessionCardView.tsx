@@ -284,6 +284,8 @@ export function CardProgressRow(props: {
   label?: string | null | undefined;
   state: 'active' | 'done' | 'blocked';
   wide?: boolean;
+  /** Both ratios ("9 of 19 deliverables · 0 of 3 milestones"), the row's tooltip. */
+  summary?: string | undefined;
   /** Opens the milestones (the bar and the count become one button). */
   onClick?: (() => void) | undefined;
 }): JSX.Element {
@@ -310,11 +312,22 @@ export function CardProgressRow(props: {
   );
   return (
     <div class="flex min-w-0 items-center gap-2 text-xs" data-testid="card-progress-row">
-      <Show when={props.onClick} fallback={<span class="flex items-center gap-1.5">{bar()}</span>}>
+      <Show
+        when={props.onClick}
+        fallback={
+          <span class="flex items-center gap-1.5" title={props.summary}>
+            {bar()}
+          </span>
+        }
+      >
         <button
           type="button"
           class="group flex cursor-pointer items-center gap-1.5"
-          title="View milestones & sessions"
+          title={
+            props.summary
+              ? `${props.summary} — view milestones & sessions`
+              : 'View milestones & sessions'
+          }
           onClick={event => {
             event.stopPropagation();
             props.onClick?.();
@@ -600,6 +613,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             <CardProgressRow
               percent={progress().progressPercent}
               count={progress().progressText}
+              summary={progress().progressSummary}
               label={progress().currentMilestoneLabel}
               state={progress().barState}
             />

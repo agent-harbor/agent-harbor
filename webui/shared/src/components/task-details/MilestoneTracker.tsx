@@ -22,12 +22,15 @@ import { For, Show, type JSX } from 'solid-js';
 import {
   getMilestoneStatusIcon,
   getMilestoneStatusColor,
-  calculateProgress,
   getDeliverableProgress,
+  planProgress,
+  progressPercent,
+  progressText,
   getBlockedReason,
   sortByDependency,
   type Milestone,
   type MilestoneStatus,
+  type PlanProgress,
 } from '../../viewmodel/milestone-vm.js';
 
 // =============================================================================
@@ -44,6 +47,12 @@ export interface MilestoneTrackerProps {
   currentMilestone?: string;
   /** Whether data is loading */
   loading?: boolean;
+  /**
+   * The plan's progress when `milestones` cannot tell it (a plan known by its
+   * counts: a campaign's record, a branch's campaigns); default: from
+   * `milestones` (their statuses and deliverables).
+   */
+  progress?: PlanProgress | undefined;
 }
 
 // =============================================================================
@@ -158,18 +167,29 @@ function StatusIcon(props: { status: MilestoneStatus }): JSX.Element {
   );
 }
 
-function ProgressBar(props: { progress: number }): JSX.Element {
+/**
+ * The overall progress: the percentage done (deliverables, else milestones)
+ * on the bar, and both ratios under it (the operator, 2026-11-24: "print both
+ * milestones and deliverable rations in tooltips and detailed progress popups").
+ */
+function ProgressBar(props: { progress: PlanProgress }): JSX.Element {
+  const percent = () => progressPercent(props.progress);
   return (
     <div class="mb-4" data-testid="progress-bar">
       <div class="flex items-center justify-between mb-1.5">
         <span class="text-xs font-medium text-secondary">Overall Progress</span>
-        <span class="text-xs tabular-nums text-brand">{props.progress}%</span>
+        <span class="text-xs tabular-nums text-brand" data-testid="progress-percent">
+          {percent()}%
+        </span>
       </div>
       <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-bdr/50">
         <div
           class="h-full rounded-full bg-brand-primary transition-all duration-500"
-          style={{ width: `${props.progress}%` }}
+          style={{ width: `${percent()}%` }}
         />
+      </div>
+      <div class="mt-1 text-[11px] tabular-nums text-muted" data-testid="progress-ratios">
+        {progressText(props.progress)}
       </div>
     </div>
   );
@@ -192,7 +212,7 @@ function ProgressBar(props: { progress: number }): JSX.Element {
  */
 export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
   const sortedMilestones = () => sortByDependency(props.milestones);
-  const progress = () => calculateProgress(props.milestones);
+  const progress = () => props.progress ?? planProgress(props.milestones);
 
   return (
     <div class="w-full" data-testid="milestone-tracker">
