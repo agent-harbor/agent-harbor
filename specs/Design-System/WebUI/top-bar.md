@@ -1,4 +1,4 @@
-<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -84,6 +84,21 @@ conversation and the new-conversation page show only the "every page" slots
   buttons) keep their tight 2 px clusters. Key caps — the search box's
   `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
   a 11 px mono label on a tonal fill, no edge.
+- **TOP-68 The menu sits evenly between its neighbors.** The operator,
+  2026-11-24 (verbatim): "The chevron before the workspace in the top bar
+  appears a bit too far from the hamburger menu on its left. I think the
+  space around the menu should be equal with regard to the sidebar button
+  on the left and the chevron on the right". The leading controls — the
+  left sidebar toggle, the hamburger and the workspace crumb (whose first
+  glyph is its ▾, TOP-65) — are separated by **one gap**, the spacing token
+  `topbar-leading` (4 px, `--spacing-topbar-leading` in app.css,
+  `gap-topbar-leading`): toggle → menu and menu → crumb are the same 4 px
+  between the button boxes at every width, and since the toggle's glyph and
+  the crumb's ▾ both sit 6 px inside their boxes, the glyphs are evenly
+  spaced too. `PageTopBar` applies it to its `left` and `crumbs` slots
+  together, so every page with its own top bar (task, home, conversation,
+  workspace index) and every page in the shell's `Navbar` gets it, and the
+  macOS window-controls inset (TOP-57) only moves where the toggle starts.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be

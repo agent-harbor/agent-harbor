@@ -4,8 +4,8 @@
  *
  * The strip's no-truncation rule (specs/Fleet-Balance/Fleet-Summary.md § The
  * top row → Widths), as a check a browser test runs on rendered rows: no
- * text in the strip overflows its box, no cell runs past the strip, and the
- * strip and + New fit their row. Layout is needed, so it runs in a real
+ * text in the strip overflows its box, no cell runs past the strip, the
+ * shown cells are equal within 1 px, and the strip and + New fit their row. Layout is needed, so it runs in a real
  * browser (the `StripFits` story's play function), not in jsdom.
  */
 
@@ -24,12 +24,25 @@ export function stripOverflows(root: ParentNode): string[] {
       problems.push(`${name}: the strip overflows (${strip.scrollWidth} > ${strip.clientWidth})`);
     }
     const right = strip.getBoundingClientRect().right + 0.5;
+    const widths: Array<[string, number]> = [];
     strip.querySelectorAll<HTMLElement>('[data-cell]').forEach(cell => {
       if (getComputedStyle(cell).display === 'none') return;
-      if (cell.getBoundingClientRect().right > right) {
+      const box = cell.getBoundingClientRect();
+      widths.push([cell.dataset['cell'] ?? '?', box.width]);
+      if (box.right > right) {
         problems.push(`${name}: the ${cell.dataset['cell']} cell runs past the strip`);
       }
     });
+    // The shown cells are equal thirds (or halves): within 1 px of each other.
+    if (widths.length > 1) {
+      const min = Math.min(...widths.map(([, w]) => w));
+      const max = Math.max(...widths.map(([, w]) => w));
+      if (max - min > 1) {
+        problems.push(
+          `${name}: the cells are not equal (${widths.map(([c, w]) => `${c} ${w.toFixed(1)}`).join(', ')})`,
+        );
+      }
+    }
     strip.querySelectorAll<HTMLElement>('span').forEach(el => {
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.display === 'inline' || el.offsetParent === null)

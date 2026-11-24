@@ -120,32 +120,32 @@ export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: tr
 
 // ---- The fleet CPU profile (the strip's third cell) ------------------------
 
-/** A healthy fleet: every bar near the ideal, a full rectangle; one machine offline (a hatched slot). */
+/** A healthy fleet: every row near the ideal, a full rectangle; one machine offline (an empty bottom row). */
 export const CpuHealthy: Story = {
   render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
 };
 
-/** Under-used: half the machines idle, an incomplete rectangle. */
+/** Under-used: half the machines idle, short rows at the bottom. */
 export const CpuUnderUsed: Story = {
   render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
 };
 
-/** Overloaded: CPU pressure past the ideal rises above it, shaded toward red. */
+/** Overloaded: CPU pressure past the ideal runs on as a tip at the right, shaded toward red. */
 export const CpuOverloaded: Story = {
   render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
 };
 
-/** 500 machines: each pixel column averages several, an overload tick where one is hot; a tenth offline, their share hatched. */
+/** 500 machines: each pixel row averages several, an overload tick where one is hot; a tenth offline, their share empty rows. */
 export const CpuManyMachines: Story = {
   render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
 };
 
-/** 3 machines, none offline: wide bars. */
+/** 3 machines, none offline: three tall rows. */
 export const CpuFewMachines: Story = {
   render: () => sidebar('onTarget', { cpu: 'few', width: 360 }),
 };
 
-/** Every machine offline: the whole box is hatched empty slots, "0/6 executors". */
+/** Every machine offline: the whole box is empty rows, "0/6". */
 export const CpuAllOffline: Story = {
   render: () => sidebar('onTarget', { cpu: 'allOffline', width: 360 }),
 };
@@ -257,6 +257,8 @@ const FIT_STATES: Array<[string, StandInFleetOptions]> = [
  */
 const FIT_ROWS: Array<[string, number]> = [
   ['288', 288 - 16],
+  // The narrowest row that shows three cells: the tightest third.
+  ['266', 266 - 16],
   ['220', 220 - 16],
 ];
 

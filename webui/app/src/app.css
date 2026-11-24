@@ -1178,6 +1178,10 @@
   --spacing-inset-card: 0.625rem;
   --spacing-gutter-page: 1.5rem;
   --spacing-gutter-grid: 0.5rem;
+  /* The top bar's leading controls (the left sidebar toggle, the menu, the
+     workspace crumb): one gap between each, so the menu sits evenly between
+     its neighbors (the operator, 2026-11-24; top-bar.md TOP-68). */
+  --spacing-topbar-leading: 0.25rem;
 
   /* Semantic color tokens — values come from :root / :root.light and the
      :root[data-theme] blocks */
