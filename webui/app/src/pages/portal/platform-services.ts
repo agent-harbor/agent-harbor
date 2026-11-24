@@ -11,11 +11,13 @@
  */
 
 import type { BillingApi, StripeLoader } from '@agent-harbor/platform-contract/billing';
+import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
 
 export interface PortalPlatformServices {
   billing: BillingApi;
   subscription: SubscriptionApi;
+  executors: ExecutorApi;
   /** Stripe card entry for the deployment's publishable key; absent when Stripe is unconfigured. */
   stripeLoader: (publishableKey: string | undefined) => StripeLoader | undefined;
 }

@@ -2,7 +2,6 @@
   "route": [
     "routes/portal/account-limits.tsx",
     "routes/portal/credentials.tsx",
-    "routes/portal/executors.tsx",
     "routes/portal/marketplace.tsx",
     "routes/portal/org-config.tsx",
     "routes/portal/settings.tsx",

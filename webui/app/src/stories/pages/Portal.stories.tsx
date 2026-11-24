@@ -16,6 +16,8 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import { BillingPageView } from '../../pages/portal/BillingPageView';
 import { createBillingPageVM } from '../../pages/portal/billing-page-vm';
+import { ExecutorsPageView } from '../../pages/portal/ExecutorsPageView';
+import { createExecutorsPageVM } from '../../pages/portal/executors-page-vm';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -113,6 +115,21 @@ export const Subscription: Story = {
         vm={createSubscriptionPageVM(platform(), {
           orgId: () => STAND_IN_ORG_ID,
           stripePublishableKey: () => undefined,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** Managed executors: one running, one stopped. */
+export const Executors: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Executors">
+      <ExecutorsPageView
+        vm={createExecutorsPageVM(platform(), {
+          orgId: () => STAND_IN_ORG_ID,
+          managedExecutors: () => true,
+          byoExecutors: () => true,
         })}
       />
     </PortalPageLayout>

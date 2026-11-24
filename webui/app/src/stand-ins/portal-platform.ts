@@ -10,8 +10,14 @@
  */
 
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
+import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
-import type { Invoice, PaymentMethod } from '@agent-harbor/rest-client';
+import type {
+  Invoice,
+  MachineClass,
+  ManagedExecutor,
+  PaymentMethod,
+} from '@agent-harbor/rest-client';
 
 import type { PortalPlatformServices } from '../pages/portal/platform-services';
 
@@ -107,11 +113,98 @@ function createStandInSubscriptionApi(cards: CardStore): SubscriptionApi {
   };
 }
 
+const MACHINE_CLASSES: MachineClass[] = [
+  ['small', 'small (2 vCPU)', 2, 4, 40, 2_800],
+  ['large', 'large (8 vCPU)', 8, 32, 160, 11_100],
+].map(([id, name, vcpus, ramGb, storageGb, rate]) => ({
+  id: id as string,
+  name: name as string,
+  vcpus: vcpus as number,
+  ramGb: ramGb as number,
+  storageGb: storageGb as number,
+  storageType: 'ssd',
+  perSecondRateMicros: rate as number,
+  availableCpuArch: ['x86_64', 'arm64'],
+  availableOs: ['linux', 'macos'],
+  availableRegions: ['eu-west', 'us-east'],
+}));
+
+function createStandInExecutorApi(): ExecutorApi {
+  let executors: ManagedExecutor[] = [
+    {
+      id: 'mx-1',
+      orgId: STAND_IN_ORG_ID,
+      machineClass: 'small',
+      os: 'linux',
+      cpuArch: 'x86_64',
+      region: 'eu-west',
+      name: 'ci-runner',
+      status: 'running',
+      perSecondRateMicros: 2_800,
+      createdAt: '2026-11-20T09:00:00Z',
+      provisionedAt: '2026-11-20T09:02:00Z',
+      terminatedAt: null,
+    },
+    {
+      id: 'mx-2',
+      orgId: STAND_IN_ORG_ID,
+      machineClass: 'large',
+      os: 'macos',
+      cpuArch: 'arm64',
+      region: 'us-east',
+      name: 'ios-builds',
+      status: 'stopped',
+      perSecondRateMicros: 11_100,
+      createdAt: '2026-11-18T14:00:00Z',
+      provisionedAt: '2026-11-18T14:05:00Z',
+      terminatedAt: null,
+    },
+  ];
+  const setStatus = (id: string, status: ManagedExecutor['status']) => {
+    executors = executors.map(e =>
+      e.id === id
+        ? {
+            ...e,
+            status,
+            ...(status === 'terminated' ? { terminatedAt: '2026-11-24T12:00:00Z' } : {}),
+          }
+        : e,
+    );
+  };
+  return {
+    listMachineClasses: async () => MACHINE_CLASSES,
+    listExecutors: async () => executors,
+    provisionExecutor: async (orgId, data) => {
+      const executor: ManagedExecutor = {
+        id: `mx-${executors.length + 1}`,
+        orgId,
+        machineClass: data.machineClass,
+        os: data.os,
+        cpuArch: data.cpuArch ?? 'x86_64',
+        region: data.region,
+        name: data.name ?? null,
+        status: 'provisioning',
+        perSecondRateMicros:
+          MACHINE_CLASSES.find(c => c.id === data.machineClass)?.perSecondRateMicros ?? 0,
+        createdAt: '2026-11-24T12:00:00Z',
+        provisionedAt: null,
+        terminatedAt: null,
+      };
+      executors = [...executors, executor];
+      return executor;
+    },
+    stopExecutor: async (_orgId, id) => setStatus(id, 'stopped'),
+    startExecutor: async (_orgId, id) => setStatus(id, 'running'),
+    terminateExecutor: async (_orgId, id) => setStatus(id, 'terminated'),
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
+    executors: createStandInExecutorApi(),
     stripeLoader: () => undefined,
   };
 }

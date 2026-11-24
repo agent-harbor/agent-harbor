@@ -15,6 +15,7 @@ export function createLivePortalPlatformServices(): PortalPlatformServices {
   return {
     billing: apiClient,
     subscription: apiClient,
+    executors: apiClient,
     stripeLoader: publishableKey => makeStripeLoader(publishableKey),
   };
 }
