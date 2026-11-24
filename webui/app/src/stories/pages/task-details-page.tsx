@@ -12,11 +12,12 @@ import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-p
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
 import {
   createMockTaskDetailsServices,
   type TaskDetailsFixture,
-} from './task-details-mock-services';
+} from '../../stand-ins/task-details';
+import { standInServices } from '../../stand-ins';
 
 /** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
 export function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
@@ -26,7 +27,10 @@ export function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOption
       <FakeInboxProvider>
         <AppFrame>
           <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
+            vm={createTaskDetailsPageVM(
+              standInServices(createMockTaskDetailsServices(fixture)),
+              options,
+            )}
           />
         </AppFrame>
       </FakeInboxProvider>

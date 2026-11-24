@@ -15,7 +15,10 @@ import { expect, userEvent, within } from 'storybook/test';
 import type { JSX } from 'solid-js';
 
 import { ChangesSidebar, type ChangesSidebarProps } from '../ChangesSidebar';
-import { createFeatureCatalogSessionFixture, createMockChangesApi } from '../changes-mock';
+import {
+  createFeatureCatalogSessionFixture,
+  createMockChangesApi,
+} from '../../../stand-ins/changes';
 import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from './fixtures/whiteboard-session';
 
 const meta = {

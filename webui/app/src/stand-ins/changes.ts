@@ -19,14 +19,14 @@ import {
   type MilestoneReview,
   type NeedsYouItem,
   type ReviewRecord,
-} from './changes-api';
+} from '../components/changes-sidebar/changes-api';
 import {
   CATALOG_DIR,
   MILESTONES_PATH,
   OVERVIEW_PATH,
   whiteboardChangedFiles,
   whiteboardHeads,
-} from './spec-renderers/fixtures/whiteboard-session';
+} from '../components/changes-sidebar/spec-renderers/fixtures/whiteboard-session';
 
 const DAY = 24 * 3600 * 1000;
 
@@ -111,8 +111,8 @@ const PRD_PATCH = `@@ -40,6 +40,9 @@ ## Home: the Conversation Page
 `;
 
 const HOME_PATCH = `@@ -1,6 +1,10 @@
- import { HomePageView } from '../../pages/home/HomePageView';
-+import { createHomePageVM } from '../../pages/home/home-page-vm';
+ import { HomePageView } from '../pages/home/HomePageView';
++import { createHomePageVM } from '../pages/home/home-page-vm';
 
  export default function Home() {
 -  return <HomePageView />;

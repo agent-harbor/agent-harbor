@@ -15,11 +15,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HomePageView } from '../HomePageView';
 import { createHomePageVM, type HomePageVM } from '../home-page-vm';
-import { createFixtureHomeApi } from '../fixture-api';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
 import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
-import { createMockChangesApi } from '../../../components/changes-sidebar/changes-mock';
-import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
+import { createMockChangesApi } from '../../../stand-ins/changes';
+import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 
 afterEach(() => cleanup());
 

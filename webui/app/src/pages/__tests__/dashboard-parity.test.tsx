@@ -29,10 +29,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import DashboardRoute from '../../routes/(app)/index.csr';
 import { StorybookProviders } from '../../stories/MockProviders';
-import {
-  createMockDashboardServices,
-  defaultDashboardFixture,
-} from '../../stories/pages/dashboard-mock-services';
+import { createMockDashboardServices, defaultDashboardFixture } from '../../stand-ins/dashboard';
 import { Default, Empty } from '../../stories/pages/Dashboard.stories';
 import { DashboardServicesProvider } from '../dashboard/services-context';
 import { firstDifference, structuralSignature } from '../structural-signature';

@@ -15,8 +15,8 @@ import type {
   WorkspaceIssueDetail,
 } from '@agent-harbor/rest-client';
 
-import generated from './workspace-index.generated.json';
-import type { WorkspaceIndexServices } from '../../pages/workspace-index/services';
+import generated from '../stories/fixtures/workspace-index.generated.json';
+import type { WorkspaceIndexServices } from '../pages/workspace-index/services';
 
 export interface GeneratedWorkspaceIndex {
   id: string;

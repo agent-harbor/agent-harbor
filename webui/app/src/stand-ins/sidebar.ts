@@ -16,19 +16,22 @@
 import type { Session, SessionEvent, SessionPriority } from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { createFixtureHomeApi } from '../../pages/home/fixture-api';
-import { createStandInFleetPulseServices, type StandInFleetOptions } from '../fleet-pulse/stand-in';
-import { isFinished } from '../../pages/home/home-tree';
-import type { TreeSession } from '../../pages/home/types';
-import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
-import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
+import { createFixtureHomeApi } from './home';
+import {
+  createStandInFleetPulseServices,
+  type StandInFleetOptions,
+} from '../components/fleet-pulse/stand-in';
+import { isFinished } from '../pages/home/home-tree';
+import type { TreeSession } from '../pages/home/types';
+import type { ChatHistorySessionItemDto } from '../pages/task-details/history-types';
+import { createSessionListStore, type ListReadResult } from '../state/session-list-store';
 import type {
   SidebarCardServices,
   SidebarUrlQuery,
   WorkspaceSidebarServices,
   WorkspaceTreeApi,
-} from './workspace-sidebar-services';
-import { campaignPlan, initiativePlan, planFromCounts } from './workspace-tree';
+} from '../components/sidebar/workspace-sidebar-services';
+import { campaignPlan, initiativePlan, planFromCounts } from '../components/sidebar/workspace-tree';
 
 /** The history entries the stand-in's search finds: chats and an indexed coding session. */
 export function standInHistoryItems(): ChatHistorySessionItemDto[] {
@@ -230,7 +233,7 @@ export interface StandInSidebarOptions {
   /** The clock pacing the branches' re-sorting; default `Date.now`. */
   now?: () => number;
   /**
-   * The fleet pulse's stand-in (`../fleet-pulse/stand-in.ts`): its options,
+   * The fleet pulse's stand-in (`components/fleet-pulse/stand-in.ts`): its options,
    * or `false` for a row with the + New button alone. Default: the
    * `onTarget` scenario.
    */

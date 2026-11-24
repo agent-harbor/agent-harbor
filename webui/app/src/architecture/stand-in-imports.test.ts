@@ -118,8 +118,10 @@ const entries = ['entry-client.tsx', 'entry-server.tsx', 'entry-client-csr.tsx',
 describe('stand-in modules (fixtures)', () => {
   it('names the stand-in, fixture and story modules', () => {
     for (const path of [
-      '/r/webui/app/src/stories/pages/task-details-mock-services.ts',
-      '/r/webui/app/src/stories/fixtures/inbox.tsx',
+      '/r/webui/app/src/stand-ins/task-details.ts',
+      '/r/webui/app/src/stand-ins/inbox.tsx',
+      '/r/webui/app/src/stories/fixtures/feedback.ts',
+      '/r/webui/app/src/stories/MockProviders.tsx',
       '/r/webui/app/src/components/sidebar/stand-in.ts',
       '/r/webui/app/src/components/changes-sidebar/changes-mock.ts',
       '/r/webui/app/src/pages/home/fixture-api.ts',

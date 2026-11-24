@@ -2661,7 +2661,7 @@ scope always a host.
   (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
   without a handle). End to end against a real hub: open a session whose
   `GET /sessions/{id}` carries `handle` and read the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).

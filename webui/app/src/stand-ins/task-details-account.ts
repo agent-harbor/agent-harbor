@@ -25,7 +25,7 @@ import {
 } from '@agent-harbor/rest-client';
 import type { AccountPopupServices } from '@agent-harbor/webui-shared/viewmodel/account-popup-vm';
 
-import type { TaskDetailsFixture } from './task-details-mock-services';
+import type { TaskDetailsFixture } from './task-details';
 
 /** What a story's account answers: the limits, the picker and how the switch answers. */
 export interface StandInAccountFixture {

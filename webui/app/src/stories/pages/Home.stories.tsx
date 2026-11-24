@@ -9,7 +9,7 @@
  * empty, a server error, a missing conversation, the mock banner, the
  * deployment note, a real workspace's number of active branches, and the changes
  * sidebar's placeholder. Every story injects the changes stand-in
- * (`changes-mock.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
+ * (`stand-ins/changes.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
  * workspace switcher, as the /home demo shows them.
  */
 
@@ -18,7 +18,7 @@ import { expect, userEvent, within } from 'storybook/test';
 
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { Initiative } from '../../pages/home/types';
-import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import { createMockChangesApi } from '../../stand-ins/changes';
 import { page } from './home-page';
 
 const meta = {

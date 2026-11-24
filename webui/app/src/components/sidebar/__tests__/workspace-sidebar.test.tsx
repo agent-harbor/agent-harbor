@@ -13,13 +13,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
-import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
 import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,
   type StandInSidebarOptions,
-} from '../stand-in';
+} from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
   CARD_MIN_WIDTH,

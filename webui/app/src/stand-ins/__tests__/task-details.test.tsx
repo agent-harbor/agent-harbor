@@ -25,10 +25,10 @@ import {
   BINARY_FIXTURE_PATH,
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
-import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
-import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
-import type { TaskDetailsFixture } from '../../stories/pages/task-details-mock-services';
+} from '../task-details';
+import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
+import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
+import type { TaskDetailsFixture } from '../task-details';
 import type { SessionEvent } from '~/lib/api';
 
 const networkCalls: string[] = [];

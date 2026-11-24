@@ -20,12 +20,9 @@ import { Suspense } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
-import {
-  createMockDashboardServices,
-  defaultDashboardFixture,
-} from '../../stories/pages/dashboard-mock-services';
-import { createDashboardPageVM } from '../dashboard/dashboard-page-vm';
-import { DashboardPageView } from '../dashboard/DashboardPageView';
+import { createMockDashboardServices, defaultDashboardFixture } from '../dashboard';
+import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
+import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
 
 afterEach(() => {
   cleanup();

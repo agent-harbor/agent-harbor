@@ -21,7 +21,7 @@ import {
   streamOf,
   withNetwork,
   type NetworkProfile,
-} from '../stand-in-network';
+} from '../network';
 
 /** 100 ms latency, 8 kbps = 1 byte per millisecond, no jitter. */
 const SLOW: NetworkProfile = { name: 'Test', latencyMs: 100, bandwidthKbps: 8 };

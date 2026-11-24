@@ -12,11 +12,7 @@
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
 
-import {
-  InboxContext,
-  listenForInboxKeys,
-  type InboxContextValue,
-} from '../../contexts/InboxContext';
+import { InboxContext, listenForInboxKeys, type InboxContextValue } from '../contexts/InboxContext';
 
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 

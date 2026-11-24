@@ -29,6 +29,6 @@ describe('createHomeChangesApi', () => {
 
   it('does not build the in-memory stand-in in production', () => {
     const source = readFileSync(resolve(__dirname, '../changes-slot.ts'), 'utf8');
-    expect(source).not.toMatch(/changes-mock/);
+    expect(source).not.toMatch(/changes-mock|stand-ins\//);
   });
 });

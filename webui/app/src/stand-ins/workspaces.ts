@@ -13,7 +13,7 @@ import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client
 
 import { templateCatalog } from '~/test/fixtures/org-chart';
 import { standInIndexSummary } from './workspace-index';
-import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import type { WorkspaceSwitcherServices } from '../viewmodel/workspace-switcher-services';
 
 export const STORY_WORKSPACES: Workspace[] = [
   {

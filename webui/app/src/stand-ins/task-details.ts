@@ -25,15 +25,15 @@ import {
   type FetchKeyframes,
   type RecordedKeyframes,
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
-import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
-import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import type { AgentSoftware, SessionModelsService } from '../pages/task-details/session-models';
+import type { WorkspaceSwitcherServices } from '../viewmodel/workspace-switcher-services';
+import { createFakeWorkspaceSwitcher } from './workspaces';
 import { createStandInAccountServices, type StandInAccountFixture } from './task-details-account';
 import {
   createBranchSessionFixture,
   createMockChangesApi,
   type MockChangesFixture,
-} from '../../components/changes-sidebar/changes-mock';
+} from './changes';
 import type {
   AgentHarborFsBranchDiffResponse,
   AgentHarborFsBranchInfo,
@@ -56,14 +56,14 @@ import { ApiClientError } from '@agent-harbor/rest-client';
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
-import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
-import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
-import type { CenterView } from '../../viewmodel/center-view-vm';
+import { createStandInWorkspaceSidebarServices } from './sidebar';
+import type { VoiceRecorder } from '../pages/task-details/composer-attachments';
+import { createSessionLinkDirectoryStore } from '../state/session-link-directory-store';
+import type { CenterView } from '../viewmodel/center-view-vm';
 import type {
   RecordingEventSource,
   TerminalSocket,
-} from '../../components/task-details/TerminalPanel';
+} from '../components/task-details/TerminalPanel';
 import {
   DEFAULT_RECORDING,
   recordedAgent,
@@ -72,20 +72,20 @@ import {
   recordedTerminalLines,
   type RecordedFixture,
   type RecordedPtyFrame,
-} from '../fixtures/recorded';
-import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
-import type { PlatformCapabilities } from '../../contexts/PlatformContext';
+} from '../stories/fixtures/recorded';
+import type { LlmTrafficServices } from '../components/llm-traffic/llm-traffic-services';
+import type { PlatformCapabilities } from '../contexts/PlatformContext';
 import type {
   SessionEvents,
   TaskDetailsApi,
   TaskDetailsServices,
-} from '../../pages/task-details/services';
+} from '../pages/task-details/services';
 import {
   mockBranchMaintenanceStatus,
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
-} from '../fixtures/task-details';
+} from '../stories/fixtures/task-details';
 
 /** Everything a story varies: the task, its sessions, its events and its neighbours. */
 export interface TaskDetailsFixture {
@@ -385,14 +385,8 @@ export const oauth2Milestones: MilestoneProgressResponse = {
   ],
 };
 
-export const LOCAL_CAPABILITIES: PlatformCapabilities = {
-  mode: 'local',
-  auth: false,
-  billing: false,
-  teams: false,
-  managedExecutors: false,
-  pdfExport: false,
-};
+export { LOCAL_CAPABILITIES } from './capabilities';
+import { LOCAL_CAPABILITIES } from './capabilities';
 
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';

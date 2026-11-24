@@ -6,7 +6,7 @@
  *
  * Every story renders the production `TaskDetailsPageView` driven by the
  * production `createTaskDetailsPageVM`, in the production `AppFrame`, over fake
- * services (`task-details-mock-services.ts`). A story declares no component and
+ * services (`stand-ins/task-details.ts`). A story declares no component and
  * no layout: a variant is a fixture (what the services answer) or an initial
  * ViewModel state. "StoryBook is supposed to mock only services used by the
  * ViewModels" (operator, 2026-11-05).
@@ -24,22 +24,22 @@ import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
-import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import { defaultTaskDetailsFixture, type TaskDetailsFixture } from '../../stand-ins/task-details';
 import {
   createFakeWorkspaceSwitcher,
   EMPTY_INDEX_SUMMARY,
   LONG_NAME_WORKSPACE,
   pendingIndexSummary,
   STORY_WORKSPACES,
-} from '../fixtures/workspaces';
-import { standInIndexSummary } from '../fixtures/workspace-index';
+} from '../../stand-ins/workspaces';
+import { standInIndexSummary } from '../../stand-ins/workspace-index';
 import {
   defaultStandInAccount,
   withStandInAccount,
   type StandInAccountFixture,
-} from './task-details-account';
+} from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
-import { recordedTaskDetailsFixture } from './recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
   CLAUDE_CODE_ALL_EVENTS,

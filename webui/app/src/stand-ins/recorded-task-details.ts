@@ -10,15 +10,16 @@
 
 import type { Session, SessionEvent, TaskSessionsResponse } from '@agent-harbor/rest-client';
 
-import { createRecordedBranchFixture } from '../../components/changes-sidebar/changes-mock';
-import type { CenterView } from '../../viewmodel/center-view-vm';
+import { createRecordedBranchFixture } from './changes';
+import type { CenterView } from '../viewmodel/center-view-vm';
 import {
   recordedAgent,
   recordedFileDiffs,
   recordedTerminalLines,
   type RecordedFixture,
-} from '../fixtures/recorded';
-import { LOCAL_CAPABILITIES, type TaskDetailsFixture } from './task-details-mock-services';
+} from '../stories/fixtures/recorded';
+import { LOCAL_CAPABILITIES } from './capabilities';
+import type { TaskDetailsFixture } from './task-details';
 
 /** Epoch milliseconds of an event (the wire's `timestamp`). */
 function eventMs(event: SessionEvent | undefined): number {

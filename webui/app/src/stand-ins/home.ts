@@ -10,8 +10,8 @@
  * is refused with 409 `conversation-has-waiting`.
  */
 
-import type { HomeApi, StartConversationRequest } from './services';
-import { HomeNotFoundError, HomeProblemError } from './types';
+import type { HomeApi, StartConversationRequest } from '../pages/home/services';
+import { HomeNotFoundError, HomeProblemError } from '../pages/home/types';
 import type {
   Conversation,
   ConversationSummary,
@@ -19,7 +19,7 @@ import type {
   TreeSession,
   Turn,
   TurnAuthor,
-} from './types';
+} from '../pages/home/types';
 
 const MINUTE = 60_000;
 const HIDE_SETTLED_AFTER_MS = 3 * 24 * 60 * MINUTE;

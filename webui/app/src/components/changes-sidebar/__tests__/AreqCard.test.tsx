@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AreqCard } from '../AreqCard';
-import { createMockChangesApi } from '../changes-mock';
+import { createMockChangesApi } from '../../../stand-ins/changes';
 
 function setup(extra: { onComment?: boolean } = {}) {
   const api = createMockChangesApi();

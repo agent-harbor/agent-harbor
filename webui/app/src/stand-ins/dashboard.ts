@@ -19,14 +19,14 @@
 
 import type { DraftTask, Session } from '@agent-harbor/rest-client';
 
-import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
-import type { AgentsResponse, DashboardServices } from '../../pages/dashboard/services';
+import type { SessionsResponse, TasksResponse } from '../lib/server-data.js';
+import type { AgentsResponse, DashboardServices } from '../pages/dashboard/services';
 import type {
   SessionDiffRead,
   SessionShareCreate,
   SessionEventsSubscribe,
-} from '../../contexts/SessionCardServicesContext';
-import { mockSession } from '../fixtures/task-details';
+} from '../contexts/SessionCardServicesContext';
+import { mockSession } from '../stories/fixtures/task-details';
 
 /** Everything a story varies: the page's data and what the services offer. */
 export interface DashboardFixture {

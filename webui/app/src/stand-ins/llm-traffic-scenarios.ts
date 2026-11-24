@@ -16,7 +16,7 @@ import type {
   LlmTrafficList,
 } from '@agent-harbor/rest-client';
 
-import type { LlmTrafficServices } from './llm-traffic-services';
+import type { LlmTrafficServices } from '../components/llm-traffic/llm-traffic-services';
 
 export interface TrafficScenario {
   list: LlmTrafficList;
