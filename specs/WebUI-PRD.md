@@ -703,7 +703,7 @@ The TUI dashboard shows the same row ([TUI-Dashboard-MVP.md](TUI-Dashboard-MVP.m
 Tasks display in different states with optimized heights:
 
 - **Completed**: Compact card (dimmed surface, checkmark icon) — no activity area needed
-- **Failed**: Compact card with red left-border accent
+- **Failed**: Compact card with the failed status pill (no left-edge accent; Design-System.md, "Borders", rule 7)
 - **Active**: Adaptive-height card driven by card size tier and execution phase
 - **Draft**: Variable height card with text area and controls (keyboard navigable, Enter to submit)
 
@@ -1500,7 +1500,7 @@ in this section differs from them, they win.
           - **Update Mode**: When `is_update=true`, shows as incremental update rather than full replacement
       - **Hero Card (Active State)**: The currently executing action, always docked below the scroll area
         - **Position**: Always docked above the Instructions Card, outside the scrollable timeline. Not rendered inline in the timeline.
-        - **Style**: Minimal left accent border (`border-l-2 border-l-cyan-400`), bottom gradient line. No status bar or badge.
+        - **Style**: A running bullet, bottom gradient line; no left accent border (Design-System.md, "Borders", rule 7). No status bar or badge.
         - **Time display**: Elapsed duration (e.g., "00:45") shown on hover in the card's control area alongside copy button and timestamp. No always-visible timer.
         - **Stop button**: Shown on hover in the card's control area
       - **Card Control Box**: Each activity card has a control box in the header, visible on hover

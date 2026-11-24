@@ -55,9 +55,10 @@ operator's words and the dropped styles are Appendix A.
   FEED-81):
   - `self` 262 (blue);
   - `agent` 251 at chroma 0.03 (a cool neutral: the agent writes most rows,
-    so its cue is the mark and the rail, not a hue);
+    so its cue is the mark, not a hue);
   - `subagent` 298 at chroma 0.026 (a greyed violet): it is always paired
-    with its own model mark and a dashed rail, which frees the violet band
+    with its own model mark and its indented strip under the neutral guide
+    (no coloured rail (Design-System.md, "Borders", rule 7)), which frees the violet band
     for operators (round 3);
   - `system` neutral (chroma 0), shown only as quieter type (FEED-7);
   - `operator-0..3`: rose 350, orchid 317, lilac 296 (pale in dark themes,
