@@ -135,12 +135,10 @@ export function ShortcutButton(props: {
       }}
       onClick={() => props.shortcut.run()}
     >
-      {/* One look on both sides of the bar: the key and its label in the same
-          colour, the key set apart by its weight only, never brighter than
-          the label (the operator, 2026-11-21). */}
-      <span class="font-mono font-semibold text-secondary group-enabled:group-hover:text-heading group-aria-expanded:text-heading group-disabled:text-muted">
-        {props.shortcut.keys}
-      </span>
+      {/* One look on both sides of the bar: the key a key cap (the shared
+          `.kbd`, as the search box's), never brighter than its label (the
+          operator, 2026-11-21); both dim when the hint has nothing to do. */}
+      <kbd class="kbd group-disabled:text-muted">{props.shortcut.keys}</kbd>
       <span class="font-manrope text-secondary group-enabled:group-hover:text-heading group-aria-expanded:text-heading group-disabled:text-muted">
         {props.shortcut.label}
       </span>
