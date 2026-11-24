@@ -183,36 +183,71 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const tabListFade = (): JSX.CSSProperties | undefined => {
     const { start, end } = tabOverflow();
     if (!start && !end) return undefined;
-    // The chevron buttons (24 px) cover the faded ends.
-    const mask = `linear-gradient(to right, ${start ? 'transparent 16px, black 40px' : 'black'}, ${
-      end ? 'black calc(100% - 40px), transparent calc(100% - 16px)' : 'black'
+    // The chevron buttons (24 px) cover the ends; the text fades out under
+    // their last 8 px, so no tab is ever hard-cut at the edge.
+    const mask = `linear-gradient(to right, ${start ? 'transparent 20px, black 32px' : 'black'}, ${
+      end ? 'black calc(100% - 32px), transparent calc(100% - 20px)' : 'black'
     })`;
     return { 'mask-image': mask, '-webkit-mask-image': mask };
   };
+  /** The tabs' boxes in the row's scroll coordinates. */
+  const tabBoxes = () =>
+    tabList
+      ? Array.from(tabList.children, el => {
+          const left = (el as HTMLElement).offsetLeft - tabList!.offsetLeft;
+          return { left, right: left + (el as HTMLElement).offsetWidth };
+        })
+      : [];
+  /**
+   * A scroll position where a whole tab starts right after the start chevron
+   * (never a count orphaned by a label under the chevron, RSB-3).
+   */
+  const snapTabs = (target: number): number => {
+    if (!tabList) return 0;
+    const max = tabList.scrollWidth - tabList.clientWidth;
+    if (target <= 0) return 0;
+    if (target >= max) return max;
+    const first = tabBoxes().find(b => b.left >= target + TAB_EDGE);
+    return first ? Math.min(max, Math.max(0, first.left - TAB_EDGE)) : max;
+  };
   const scrollTabs = (direction: -1 | 1) => {
     if (!tabList) return;
-    tabList.scrollBy({
-      left: direction * Math.max(80, tabList.clientWidth * 0.6),
-      behavior: 'smooth',
-    });
+    const { scrollLeft, clientWidth } = tabList;
+    const boxes = tabBoxes();
+    let target: number;
+    if (direction === 1) {
+      // The first tab clipped at the end starts the view.
+      const next = boxes.find(b => b.right > scrollLeft + clientWidth - TAB_EDGE);
+      target = next ? next.left - TAB_EDGE : scrollLeft + clientWidth;
+    } else {
+      // The last tab clipped at the start ends the view.
+      const prev = boxes.filter(b => b.left < scrollLeft + TAB_EDGE).at(-1);
+      target = prev ? prev.right + TAB_EDGE - clientWidth : 0;
+    }
+    tabList.scrollTo({ left: snapTabs(target), behavior: 'smooth' });
   };
-  // Keep the selected tab in view in a scrolled row; scroll only the row
-  // (scrollIntoView would also move the shell's clipped ancestors).
+  // Keep the selected tab in view in a scrolled row, clear of the chevrons;
+  // scroll only the row (scrollIntoView would also move the shell's clipped
+  // ancestors).
   const revealSelectedTab = () => {
     const el = tabList?.querySelector<HTMLElement>(`[data-testid="changes-tab-${currentTab()}"]`);
     if (tabList && el) {
       const left = el.offsetLeft - tabList.offsetLeft;
       const right = left + el.offsetWidth;
-      if (left < tabList.scrollLeft) tabList.scrollLeft = left;
-      else if (right > tabList.scrollLeft + tabList.clientWidth)
-        tabList.scrollLeft = right - tabList.clientWidth;
+      if (left < tabList.scrollLeft + TAB_EDGE) tabList.scrollLeft = snapTabs(left - TAB_EDGE);
+      else if (right > tabList.scrollLeft + tabList.clientWidth - TAB_EDGE)
+        tabList.scrollLeft = snapTabs(right + TAB_EDGE - tabList.clientWidth);
     }
     updateTabOverflow();
   };
   onMount(() => {
     if (!tabList || typeof ResizeObserver === 'undefined') return;
+    // The row and each tab: a label or count that changes width (a web font
+    // that loads, a count that appears) changes the overflow too.
     const observer = new ResizeObserver(revealSelectedTab);
     observer.observe(tabList);
+    for (const tab of Array.from(tabList.children)) observer.observe(tab);
+    void document.fonts?.ready.then(revealSelectedTab);
     onCleanup(() => observer.disconnect());
   });
   createEffect(on(currentTab, revealSelectedTab));
@@ -1089,6 +1124,9 @@ export type { BranchChanges };
 export default ChangesSidebar;
 
 /** A chevron over a clipped end of the tab row: it scrolls the row (RSB-3). */
+/** The room a tab-row chevron takes at an overflowing edge (24 px and a gap). */
+const TAB_EDGE = 32;
+
 function TabScrollButton(props: { side: 'start' | 'end'; show: boolean; onClick: () => void }) {
   return (
     <Show when={props.show}>
