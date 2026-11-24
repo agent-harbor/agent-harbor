@@ -122,9 +122,8 @@ function isSessionCompleted(status: string | undefined): boolean {
   );
 }
 
-const CENTER_TAB_CLASS = 'rounded px-2.5 py-1 text-xs font-medium transition-colors';
-const CENTER_TAB_SELECTED = 'bg-brand/15 text-brand shadow-sm';
-const CENTER_TAB_IDLE = 'text-secondary hover:bg-surface-hover hover:text-primary';
+/** A tab of the centre's view switch: a segment of the shared segmented control. */
+const CENTER_TAB_CLASS = 'segmented-item';
 
 function ExportButton(props: {
   label: string;
@@ -684,9 +683,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // end of the instructions card's bottom row (the operator, 2026-11-19).
   const viewSwitch = () => (
     <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
-      <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
+      <div class="segmented flex-none">
         <div
-          class="flex items-center gap-0.5"
+          class="flex items-stretch gap-0.5"
           role="tablist"
           aria-label="Center panel view"
           data-testid="center-view-tabs"
@@ -694,7 +693,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
               "GUI" opens the style menu; "GUI" itself switches views. */}
           <span
-            class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
+            class={`${CENTER_TAB_CLASS} gap-0 p-0`}
+            data-selected={centerView() === 'activity'}
             role="presentation"
           >
             <button
@@ -704,9 +704,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               data-testid="center-view-tab-activity"
               title="GUI: the conversation and the agent's activity, rendered"
               onClick={() => switchCenterView('activity')}
-              class={`${CENTER_TAB_CLASS} pr-1 ${
-                centerView() === 'activity' ? '' : CENTER_TAB_IDLE
-              }`}
+              class="self-stretch py-0.5 pl-2.5 pr-1"
             >
               GUI
             </button>
@@ -720,7 +718,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               }}
               guiShown={centerView() === 'activity'}
               onShowGui={() => switchCenterView('activity')}
-              class={centerView() === 'activity' ? '' : CENTER_TAB_IDLE}
             />
           </span>
           <button
@@ -730,9 +727,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             data-testid="center-view-tab-terminal"
             title="TUI: the agent's own terminal interface"
             onClick={() => switchCenterView('terminal')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+            class={CENTER_TAB_CLASS}
           >
             TUI
           </button>
@@ -745,9 +740,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 loadAvailability={loadLlmTrafficAvailability}
                 selected={centerView() === 'raw-llm'}
                 onSelect={() => switchCenterView('raw-llm')}
-                class={`${CENTER_TAB_CLASS} ${
-                  centerView() === 'raw-llm' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                }`}
+                class={CENTER_TAB_CLASS}
               />
             )}
           </Present>

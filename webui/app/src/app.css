@@ -1134,7 +1134,8 @@ select option {
   /* The one segmented control (Share mode, history kind/origin, the centre
      view switch, Milestones | Sessions): a framed track; the selected segment
      is a brand-tinted fill with heading text and a brand edge, readable in
-     both themes. Selection comes from aria-pressed/-selected/-checked. */
+     both themes. Selection comes from aria-pressed/-selected/-checked (or
+     data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
@@ -1166,8 +1167,18 @@ select option {
     color: var(--text-primary);
     background-color: color-mix(in oklab, var(--text-primary) 7%, transparent);
   }
-  .segmented-item:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true']),
-  .segmented-item:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true']):hover {
+  .segmented-item:is(
+    [aria-pressed='true'],
+    [aria-selected='true'],
+    [aria-checked='true'],
+    [data-selected='true']
+  ),
+  .segmented-item:is(
+      [aria-pressed='true'],
+      [aria-selected='true'],
+      [aria-checked='true'],
+      [data-selected='true']
+    ):hover {
     color: var(--text-heading);
     font-weight: 600;
     background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
