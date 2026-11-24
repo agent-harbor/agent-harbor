@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved -- premise withdrawn 2026-11-23 (the cost is about 2 ms, not 130 ms)
+  :status: open -- premise withdrawn 2026-11-23 (the cost is about 2 ms, not 130 ms), kept open by operator ruling
   :recorded: 2026-11-22
   :observed_in: agent-harbor =anti-halting-channel= on m4 (macOS 15.5, 16 cores), fleet pin agent-harbor-cli-0.6.17
   :area: crates/ah-command-trace-client/src/lib.rs, crates/ah-command-trace-client/src/io_trait.rs
@@ -241,6 +241,12 @@
   about 56 MB of free RAM while these numbers were taken, where an
   unshimmed no-op spawn costs 650--1650 ms. At about 2 ms per process
   start, tracing is a fraction of a percent of a multi-hour gate.
+
+  Reopened 2026-11-24 by operator ruling: the measurement above stands,
+  but closing this was not the measuring agent's call. What remains open
+  is not the 130 ms claim -- that is withdrawn -- but whether the ~2 ms a
+  traced process start does cost is worth reducing, and the 8 KiB send
+  buffer's behaviour against a recorder that stalls.
 
   Harness (session scratchpad): =sndbuf-truth.py= (the socket-level
   table), =execbench.c= and =ab701-bigenv.sh= (the three-arm counter
