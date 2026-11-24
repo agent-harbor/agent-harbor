@@ -170,25 +170,35 @@ export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
   return { sessions: sessions.size, oldestEnteredAt: oldest };
 }
 
-/** Accepts the operator history (Fleet-Summary.md G7). */
+/**
+ * Accepts the response-time history (Fleet-Summary.md G7,
+ * `GET /api/v1/inbox/response-times/history`): `{ "steps": [{ "at", "count",
+ * "median_seconds", "p90_seconds", "present_median_seconds", "by_responder":
+ * { "operator", "manager", "auto_answer" } }] }`, optionally with
+ * `target_seconds`.
+ */
 export function acceptOperatorHistory(body: unknown): OperatorHistory | null {
-  if (!isObject(body) || !Array.isArray(body['hours'])) return null;
-  const rows = (body['hours'] as unknown[]).filter(isObject);
+  const steps =
+    isObject(body) && Array.isArray(body['steps']) ? (body['steps'] as unknown[]) : null;
+  if (!steps) return null;
+  const rows = steps.filter(isObject);
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const series = (key: string) => rows.map(r => ({ t: ms(r['at']), v: num(r[key]) }));
   return {
-    p50: series('p50_seconds'),
+    count: series('count'),
+    p50: series('median_seconds'),
     p90: series('p90_seconds'),
-    present_p50: series('present_p50_seconds'),
-    target_seconds: num(body['target_seconds']),
-    answered: Array.isArray(body['answered'])
-      ? (body['answered'] as unknown[]).filter(isObject).map(d => ({
-          day: ms(d['day']),
-          operator: num(d['operator']) ?? 0,
-          manager: num(d['manager']) ?? 0,
-          automatic: num(d['automatic']) ?? 0,
-        }))
-      : [],
+    present_p50: series('present_median_seconds'),
+    by_responder: rows.map(r => {
+      const by = isObject(r['by_responder']) ? r['by_responder'] : {};
+      return {
+        t: ms(r['at']),
+        operator: num(by['operator']) ?? 0,
+        manager: num(by['manager']) ?? 0,
+        auto_answer: num(by['auto_answer']) ?? 0,
+      };
+    }),
+    target_seconds: num((body as Record<string, unknown>)['target_seconds']),
   };
 }
 
@@ -426,15 +436,21 @@ export function createLiveFleetPulseServices(navigate: (path: string) => void): 
         'response-times',
         acceptResponseTimes,
       ),
-    // G7 is specified but not served by any server yet: its path is read so a
-    // server that adds it is shown; until then the read is the gap.
-    operatorHistory: range =>
-      readJson(
+    // G7 is specified but no server serves it yet: its path is read so the
+    // drill-down shows it the day a server adds it; until then the read is the gap.
+    operatorHistory: range => {
+      const to = Date.now();
+      return readJson(
         fetchImpl,
-        `/api/v1/fleet/operator/history?${new URLSearchParams({ range })}`,
+        `/api/v1/inbox/response-times/history?${new URLSearchParams({
+          from: iso(to - RANGE_MS[range]),
+          to: iso(to),
+          step: range === '1h' ? '5m' : range === '24h' ? '1h' : '6h',
+        })}`,
         'operator-history',
         acceptOperatorHistory,
-      ),
+      );
+    },
     executorCount: async () => {
       if (!hasWindow()) return { state: 'loading' };
       try {
