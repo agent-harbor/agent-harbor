@@ -13,7 +13,16 @@
  * across markdown code snippets and file diffs.
  */
 
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 import { useLazyLoad, useLazyLoadBatch } from '../../hooks/useLazyLoad.js';
 import { useReducedMotion } from '../../hooks/useAccessibility.js';
 import { type HighlightRange } from '../../viewmodel/diff-viewer-vm.js';
@@ -67,28 +76,25 @@ const LAZY_LOAD_THRESHOLD = 100;
 // =============================================================================
 
 // RSB-33/34: rows tint with the theme's diff tokens and carry a +/− marker,
-// so colour is never the only sign of an added or removed line.
+// so colour is never the only sign of an added or removed line. Each row is
+// painted once, opaque, on the card surface (the tint over it): the gutter
+// and the code cell take the row's own fill, so nothing is tinted twice and
+// the viewer looks the same in whatever it sits (FileDiff, a story, a card).
 const lineClasses = {
-  hunk: 'bg-surface-inset text-muted',
+  hunk: 'text-muted',
   addition: 'text-primary',
   deletion: 'text-primary',
-  context: 'bg-surface-overlay text-secondary',
+  context: 'text-secondary',
 };
 
-const lineStyles = {
-  addition: { 'background-color': 'var(--diff-add-bg)' },
-  deletion: { 'background-color': 'var(--diff-del-bg)' },
-};
-
-/** The sticky gutter's fill: opaque, so code scrolled under it does not show through. */
-const gutterStyles = {
+const rowStyles = {
   hunk: { background: 'var(--surface-inset)' },
-  context: { background: 'var(--surface-overlay)' },
+  context: { background: 'var(--surface-elevated)' },
   addition: {
-    background: 'linear-gradient(var(--diff-add-bg), var(--diff-add-bg)), var(--surface-overlay)',
+    background: 'linear-gradient(var(--diff-add-bg), var(--diff-add-bg)), var(--surface-elevated)',
   },
   deletion: {
-    background: 'linear-gradient(var(--diff-del-bg), var(--diff-del-bg)), var(--surface-overlay)',
+    background: 'linear-gradient(var(--diff-del-bg), var(--diff-del-bg)), var(--surface-elevated)',
   },
 };
 
@@ -355,11 +361,6 @@ function renderLineContent(
  */
 function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element {
   const lineType = () => props.line.type;
-  const lineStyle = () => {
-    const type = lineType();
-    if (type === 'addition' || type === 'deletion') return lineStyles[type];
-    return undefined;
-  };
   const numberStyle = () => ({ width: `${props.digits ?? 4}ch` });
   const markerClass = () =>
     lineType() === 'addition'
@@ -372,14 +373,15 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
     <div
       class="flex"
       classList={{ [lineClasses[lineType()]]: true }}
-      style={lineStyle()}
+      style={rowStyles[lineType()]}
       role="row"
       data-diff-line-type={lineType()}
       data-line={props.line.newNumber ?? props.line.oldNumber}
     >
       <div
         class="sticky left-0 z-[1] flex flex-none select-none border-r border-bdr text-right text-[12px] tabular-nums text-muted"
-        style={gutterStyles[lineType()]}
+        // Opaque (the row's fill), so code scrolled under it does not show through.
+        style={{ background: 'inherit' }}
         data-diff-gutter
         role="cell"
       >
@@ -406,6 +408,51 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
           props.line.highlightedHtml,
         )}
       </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// HunkScroller Component
+// =============================================================================
+
+/**
+ * RSB-36: a hunk scrolls sideways on its own (the gutter stays, sticky), and
+ * a clipped right edge fades out (32 px, alpha only) so a cut line reads as
+ * "more this way" even where scrollbars are overlays hidden at rest — the
+ * activity feed's code blocks' cue. The start edge does not fade: the
+ * sticky gutter is there.
+ */
+function HunkScroller(props: { children: JSX.Element }): JSX.Element {
+  let scroller: HTMLDivElement | undefined;
+  const [clipped, setClipped] = createSignal(false);
+  const measure = () => {
+    if (!scroller) return;
+    const { scrollLeft, scrollWidth, clientWidth } = scroller;
+    setClipped(scrollLeft + clientWidth < scrollWidth - 1);
+  };
+  onMount(() => {
+    // Absent where nothing lays out (the server, jsdom): measured once.
+    if (typeof ResizeObserver === 'undefined') return measure();
+    const observer = new ResizeObserver(measure);
+    if (scroller) {
+      observer.observe(scroller);
+      if (scroller.firstElementChild) observer.observe(scroller.firstElementChild);
+    }
+    onCleanup(() => observer.disconnect());
+  });
+  const fade = 'linear-gradient(to right, black calc(100% - 32px), transparent)';
+  return (
+    <div
+      ref={scroller}
+      class="scrollbar-visible overflow-x-auto"
+      role="rowgroup"
+      data-testid="diff-hunk"
+      data-clipped={clipped() ? '' : undefined}
+      style={clipped() ? { 'mask-image': fade, '-webkit-mask-image': fade } : undefined}
+      onScroll={measure}
+    >
+      <div class="w-max min-w-full">{props.children}</div>
     </div>
   );
 }
@@ -446,7 +493,7 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
 
   return (
     <div
-      class="flex flex-col gap-1 p-4 bg-surface-overlay rounded"
+      class="flex flex-col gap-1 p-4 bg-surface-elevated rounded"
       role="status"
       aria-label={`Loading ${props.lineCount} diff lines...`}
     >
@@ -604,11 +651,9 @@ export const DiffViewer = (props: DiffViewerProps) => {
             <Show when={hunk[0]?.type === 'hunk' && index() > 0}>
               <HunkExpander />
             </Show>
-            <div class="scrollbar-visible overflow-x-auto" role="rowgroup" data-testid="diff-hunk">
-              <div class="w-max min-w-full">
-                <For each={hunk}>{line => <DiffLine line={line} digits={gutterDigits()} />}</For>
-              </div>
-            </div>
+            <HunkScroller>
+              <For each={hunk}>{line => <DiffLine line={line} digits={gutterDigits()} />}</For>
+            </HunkScroller>
           </>
         )}
       </For>
@@ -616,7 +661,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-surface-overlay border-t border-bdr"
+          class="flex items-center justify-center p-4 bg-surface-elevated border-t border-bdr"
         >
           <button
             onClick={loadMore}
@@ -630,7 +675,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
       <Show when={shouldLazyLoad() && !hasMore()}>
         <div
-          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-overlay border-t border-bdr"
+          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-elevated border-t border-bdr"
           role="status"
         >
           All {totalLineCount()} lines loaded

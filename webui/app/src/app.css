@@ -305,6 +305,11 @@
   --scrollbar-thumb: #d1d5db;
   --scrollbar-thumb-hover: #9ca3af;
   --scrollbar-thumb-active: #2881ff;
+
+  /* The changed characters inside a diff row: on white the dark theme's 32%
+     reads heavier than the row's other cues; 22% is GitHub's weight. */
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
 }
 
 /* =============================================================================
