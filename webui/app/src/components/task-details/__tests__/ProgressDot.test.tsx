@@ -60,8 +60,8 @@ describe('ProgressDot as a ring', () => {
     expect(zero.querySelector('[data-testid="progress-dot-wedge"]')).toBeNull();
   });
 
-  it('closes the ring when done and scales its stroke with its size', () => {
-    render(() => <ProgressDot tone="done" fraction={1} size={24} />);
+  it('closes the ring when complete and scales its stroke with its size', () => {
+    render(() => <ProgressDot tone="running" fraction={1} size={24} />);
     const arc = screen
       .getByTestId('progress-dot')
       .querySelector('[data-testid="progress-dot-wedge"]')!;
@@ -69,5 +69,26 @@ describe('ProgressDot as a ring', () => {
     expect(arc.getAttribute('stroke-width')).toBe('4');
     expect(ringStroke(12)).toBe(2);
     expect(ringStroke(6)).toBe(1.5);
+  });
+
+  it('tells done, cancelled and paused from planned by their shape, not only the tone', () => {
+    render(() => (
+      <>
+        <ProgressDot tone="idle" testId="idle" />
+        <ProgressDot tone="done" testId="done" />
+        <ProgressDot tone="done" fraction={1} testId="done-full" />
+        <ProgressDot tone="cancelled" testId="cancelled" />
+        <ProgressDot tone="paused" testId="paused" />
+      </>
+    ));
+    const part = (id: string, part: string) =>
+      screen.getByTestId(id).querySelector(`[data-testid="progress-dot-${part}"]`);
+    expect(part('idle', 'ring')).not.toBeNull();
+    expect(part('idle', 'disc')).toBeNull();
+    expect(part('done', 'disc')!.getAttribute('fill')).toBe('currentColor');
+    expect(part('done-full', 'disc')).not.toBeNull();
+    expect(part('cancelled', 'slash')).not.toBeNull();
+    expect(part('paused', 'pause')).not.toBeNull();
+    expect(screen.getByTestId('cancelled').getAttribute('aria-label')).toBe('Cancelled');
   });
 });

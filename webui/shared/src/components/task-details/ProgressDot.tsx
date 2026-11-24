@@ -31,11 +31,14 @@ export type ProgressDotTone =
   | 'failed'
   | 'idle'
   | 'done'
+  | 'cancelled'
   | 'starting';
 
 /**
  * The status tone each dot tone draws in; the SVG draws in `currentColor`. A
- * done ring is grey like a planned one (the operator, 2026-11-18), not green.
+ * done dot is grey like a planned one (the operator, 2026-11-18), not green:
+ * the shape tells them apart (a filled disc, not a ring), as it does a
+ * cancelled one (a struck ring) and a paused one (a ring with a pause mark).
  */
 const STATUS_OF_TONE: Record<ProgressDotTone, StatusTone> = {
   running: 'active',
@@ -45,6 +48,7 @@ const STATUS_OF_TONE: Record<ProgressDotTone, StatusTone> = {
   failed: 'error',
   idle: 'neutral',
   done: 'neutral',
+  cancelled: 'skipped',
   starting: 'queued',
 };
 
@@ -57,7 +61,7 @@ const TONE_OF_STATUS: Record<StatusTone, ProgressDotTone> = {
   warning: 'stuck',
   error: 'failed',
   success: 'done',
-  skipped: 'idle',
+  skipped: 'cancelled',
   neutral: 'idle',
 };
 
@@ -69,6 +73,7 @@ const TONE_LABEL: Record<ProgressDotTone, string> = {
   failed: 'Failed',
   idle: 'Planned',
   done: 'Done',
+  cancelled: 'Cancelled',
   starting: 'Starting',
 };
 
@@ -136,6 +141,8 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
   // The stroke is centred on the circle: inset by half of it so it fits.
   const r = () => (size() - stroke()) / 2;
   const fraction = () => (props.fraction === undefined ? undefined : clamp(props.fraction));
+  // Done (without part of it still to do): a filled disc.
+  const disc = () => props.tone === 'done' && (fraction() ?? 1) >= 1;
   const percent = () => {
     const f = fraction();
     return f === undefined ? undefined : Math.round(f * 100);
@@ -168,17 +175,41 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
         class="block"
       >
         <Show
-          when={fraction() !== undefined}
+          when={fraction() !== undefined && !disc()}
           fallback={
-            <circle
-              cx={c()}
-              cy={c()}
-              r={r()}
-              fill="none"
-              stroke="currentColor"
-              stroke-width={stroke()}
-              data-testid="progress-dot-ring"
-            />
+            <>
+              <circle
+                cx={c()}
+                cy={c()}
+                r={disc() ? size() / 2 : r()}
+                fill={disc() ? 'currentColor' : 'none'}
+                stroke={disc() ? 'none' : 'currentColor'}
+                stroke-width={stroke()}
+                data-testid={disc() ? 'progress-dot-disc' : 'progress-dot-ring'}
+              />
+              {/* Cancelled: the ring struck through, corner to corner. */}
+              <Show when={props.tone === 'cancelled'}>
+                <line
+                  x1={c() - r() * 0.7}
+                  y1={c() + r() * 0.7}
+                  x2={c() + r() * 0.7}
+                  y2={c() - r() * 0.7}
+                  stroke="currentColor"
+                  stroke-width={stroke()}
+                  stroke-linecap="round"
+                  data-testid="progress-dot-slash"
+                />
+              </Show>
+              {/* Paused: a pause mark inside the ring. */}
+              <Show when={props.tone === 'paused'}>
+                <path
+                  d={`M ${c() - r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45} M ${c() + r() * 0.35} ${c() - r() * 0.45} V ${c() + r() * 0.45}`}
+                  stroke="currentColor"
+                  stroke-width={Math.max(1, stroke() * 0.6)}
+                  data-testid="progress-dot-pause"
+                />
+              </Show>
+            </>
           }
         >
           {/* The track: the whole ring, the interactive boundary colour a

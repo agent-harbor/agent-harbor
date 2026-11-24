@@ -30,14 +30,9 @@ export default {
     ),
   ],
 
+  // The canvas follows the theme (the preview's), as every other story's.
   parameters: {
     layout: 'centered',
-  },
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
   },
 } satisfies Meta<typeof DesktopSessionViewer>;
 
