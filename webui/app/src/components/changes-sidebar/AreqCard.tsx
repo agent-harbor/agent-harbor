@@ -64,12 +64,13 @@ export interface AreqCardProps {
   initialComment?: SelectedRange<AreqField> & { comment?: string };
 }
 
-// The shared buttons (RSB-70/73): Approve the one primary action, Reject a
-// bordered secondary that turns to the error tone on hover, Comment and
-// more/less quiet ghosts — 28 px tall.
+// The shared buttons (RSB-70/73), 28 px tall: Approve the one primary action,
+// Reject a bordered secondary that turns to the error tone on hover, Comment
+// the same bordered secondary on every card; more/less a quiet ghost (24 px)
+// under the text.
 const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error-text';
 const BTN_PRIMARY = 'btn btn-primary btn-sm h-7';
-const BTN_GHOST = 'btn btn-ghost btn-sm h-7';
+const BTN_GHOST = 'btn btn-ghost btn-sm';
 const BTN_SECONDARY = 'btn btn-secondary btn-sm h-7';
 
 /**
@@ -263,12 +264,14 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           }
         >
           {/* An auto-growing one-line editor in the title's own type: a long
-              title wraps instead of scrolling its start out of view (RSB-16). */}
+              title wraps instead of scrolling its start out of view (RSB-16).
+              Both editors' negative margins (their padding and border) keep
+              the text where the static text was: the frame grows outward. */}
           <div class="flex min-w-0 flex-1 flex-col gap-0.5">
             <textarea
               ref={el => setTimeout(() => fitEditor(el), 0)}
               rows={1}
-              class="w-full resize-none rounded border border-brand bg-surface-input px-1 py-0.5 text-[15px] font-semibold leading-snug [field-sizing:content] text-heading focus:outline-none"
+              class="-mx-[5px] -mt-[3px] w-[calc(100%+10px)] resize-none rounded border border-brand bg-surface-input px-1 py-0.5 text-[15px] font-semibold leading-snug [field-sizing:content] text-heading focus:outline-none"
               value={a().title}
               disabled={busy()}
               data-testid={`areq-title-editor-${key()}`}
@@ -328,7 +331,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       >
         <textarea
           ref={el => setTimeout(() => fitEditor(el), 0)}
-          class="min-h-24 w-full resize-none rounded border border-brand bg-surface-input p-1.5 [field-sizing:content] text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
+          class="-mx-[7px] -mt-[7px] min-h-24 w-[calc(100%+14px)] resize-none rounded border border-brand bg-surface-input p-1.5 [field-sizing:content] text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}
@@ -340,6 +343,36 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         />
         <p class="text-[11px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
       </Show>
+
+      {/* The one expand control at every width (RSB-14): a labelled ghost
+          button under the text, its label in the text's column, so it never
+          crowds or wraps the footer's actions. */}
+      <Show when={(expanded() || long()) && editing() !== 'text'}>
+        <button
+          type="button"
+          class={`${BTN_GHOST} -ml-2 self-start gap-1`}
+          data-testid={`areq-expand-${key()}`}
+          aria-expanded={expanded()}
+          title={expanded() ? 'Show less' : 'Show the whole text'}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded() ? 'less' : 'more'}
+          <svg
+            class={`h-3.5 w-3.5 transition-transform ${expanded() ? 'rotate-180' : ''}`}
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 9l-7 7-7-7"
+            />
+          </svg>
+        </button>
+      </Show>
     </>
   );
 
@@ -347,7 +380,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     <article
       // A proposed card's border is brand-tinted, so a pending card is spotted
       // in a column of cards (RSB-14); the others have the neutral one.
-      class={`${SIDEBAR_CARD} @container flex min-w-0 flex-col gap-1 p-2.5`}
+      class={`${SIDEBAR_CARD} flex min-w-0 flex-col gap-1 p-2.5`}
       classList={{ 'border-brand/60!': a().stage === 'proposed' }}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
@@ -384,7 +417,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       </Show>
 
       <Show when={a().stage !== 'proposed'}>
-        <div class="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-muted">
+        {/* The tag row: 12 px muted (>= 4.5:1), its items apart by "·" as the meta line's. */}
+        <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-xs text-muted [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·']">
           <Show when={ageInStage(a().stageSince, Date.now())}>
             {age => <span>{age()} in stage</span>}
           </Show>
@@ -456,11 +490,10 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           </button>
         </Show>
         <Show when={props.onSendComment}>
-          {/* A quiet ghost beside Approve and Reject; on a card with no
-              other action, a bordered button (a ghost there reads as a label). */}
+          {/* One style on every card: the bordered secondary (RSB-70). */}
           <button
             type="button"
-            class={proposed() ? BTN_GHOST : BTN_SECONDARY}
+            class={BTN_SECONDARY}
             data-testid={`areq-comment-${key()}`}
             title={`Comment to the Manager ${destination()}: on the selected text, or on the whole AREQ`}
             // Keep the selection: a mouse-down on a button would clear it first.
@@ -468,21 +501,6 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             onClick={openComment}
           >
             Comment
-          </button>
-        </Show>
-        <Show when={expanded() || long()}>
-          <button
-            type="button"
-            class={`${BTN_GHOST} ml-auto @max-[20rem]:w-7 @max-[20rem]:px-0`}
-            data-testid={`areq-expand-${key()}`}
-            aria-expanded={expanded()}
-            aria-label={expanded() ? 'Show less' : 'Show more'}
-            title={expanded() ? 'Show less' : 'Show the whole text'}
-            onClick={() => setExpanded(v => !v)}
-          >
-            {/* A narrow card keeps its actions on one row: the chevron alone. */}
-            <span class="@max-[20rem]:hidden">{expanded() ? 'less' : 'more'}&nbsp;</span>
-            {expanded() ? '▴' : '▾'}
           </button>
         </Show>
       </footer>
