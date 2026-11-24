@@ -1,4 +1,4 @@
-#+TITLE: crates/ah-tui/src/record.rs is within a few hundred bytes of the large-file hook
+#+TITLE: crates/ah-tui/src/record.rs is close to the large-file hook
 
 * Issue
   :PROPERTIES:
@@ -24,8 +24,11 @@
 
   That change moved its new code into a child module,
   =crates/ah-tui/src/record/passthrough_questions.rs=, and trimmed its
-  call-site comments. =record.rs= is now 1048330 bytes, 246 under the limit.
-  The next change of any size to it will be refused again.
+  call-site comments, leaving =record.rs= 246 bytes under the limit.
+
+  Merged with =agents= at =6b26347cab=, which removed 740 lines from it,
+  =record.rs= is 1022184 bytes: 26 KB under the limit, about 2.5 %. One or
+  two features' worth of new code will reach it again.
 
 * Plan
 
