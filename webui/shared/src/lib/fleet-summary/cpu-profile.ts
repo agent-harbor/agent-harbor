@@ -4,7 +4,7 @@
  *
  * The fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU
  * profile): a line through every executor's CPU demand over the ideal
- * utilization, the executors along x (the most loaded in the centre), the
+ * utilization, the executors along x (the most loaded at the left), the
  * ideal a horizontal reference line, so a healthy fleet draws a straight line
  * on the ideal, under-used machines dip below it, and overloaded ones rise
  * above it as colour-coded excess.
@@ -154,32 +154,15 @@ export interface ProfileLine {
   x0: number;
   x1: number;
   points: ProfilePoint[];
-  /** The offline share: spans at the ends, drawn as a dotted baseline (a gap in the line). */
+  /** The offline share: a span at the right end, drawn as a dotted baseline (a gap in the line). */
   offline: Array<{ x0: number; x1: number; count: number }>;
-}
-
-/** How the executors are laid along x: a hump (most loaded in the centre) or descending. */
-export type ProfileOrder = 'hump' | 'descending';
-
-/**
- * The most loaded in the centre, the less loaded alternating outward to both
- * sides: from a descending list, each next item goes to the right, then the
- * left, of what is placed so far.
- */
-export function humpOrder<T>(descending: readonly T[]): T[] {
-  const out: T[] = [];
-  descending.forEach((item, i) => {
-    if (i % 2 === 0) out.push(item);
-    else out.unshift(item);
-  });
-  return out;
 }
 
 /**
  * The profile as a line in a box `width` px wide (Fleet-Summary.md § Fleet
- * CPU profile → Drawing). The online executors, sorted by demand, are laid
- * along x in `order` (the hump by default); the offline ones take both ends,
- * half on each side (the odd one on the right), where the line breaks.
+ * CPU profile → Drawing). The online executors are laid along x by demand,
+ * the most loaded at the left descending to the right (the operator,
+ * 2026-11-24); the offline ones take the right end, where the line breaks.
  *
  * - With at most one executor a pixel, every executor, online or offline,
  *   gets an equal slot (`width / n`), a point at the centre of each online
@@ -194,36 +177,26 @@ export function profileLine(
   executors: readonly ExecutorCpu[],
   width: number,
   target = CPU_TARGET,
-  order: ProfileOrder = 'hump',
 ): ProfileLine {
   const w = Math.max(1, width);
-  const sorted = executors
+  const online = executors
     .filter(e => e.online)
     .map(e => ({ name: e.executor, d: cpuDemand(e, target) }))
     .sort((a, b) => b.d.length - a.d.length || a.name.localeCompare(b.name));
-  const online = order === 'hump' ? humpOrder(sorted) : sorted;
   const nOff = executors.length - online.length;
   const total = executors.length;
   if (total === 0) return { x0: 0, x1: w, points: [], offline: [] };
-  const offLeft = Math.floor(nOff / 2);
-  const offRight = nOff - offLeft;
-  let leftW: number;
-  let rightW: number;
+  let offW: number;
   if (total <= w) {
-    const slot = w / total;
-    leftW = offLeft * slot;
-    rightW = offRight * slot;
+    offW = nOff * (w / total);
   } else {
-    let off = nOff > 0 ? Math.max(1, Math.round((w * nOff) / total)) : 0;
-    if (online.length > 0) off = Math.min(off, Math.floor(w) - 1);
-    leftW = Math.floor((off * offLeft) / Math.max(1, nOff));
-    rightW = off - leftW;
+    offW = nOff > 0 ? Math.max(1, Math.round((w * nOff) / total)) : 0;
+    if (online.length > 0) offW = Math.min(offW, Math.floor(w) - 1);
   }
-  const x0 = leftW;
-  const x1 = w - rightW;
+  const x0 = 0;
+  const x1 = w - offW;
   const offline: ProfileLine['offline'] = [];
-  if (offLeft > 0 && leftW > 0) offline.push({ x0: 0, x1: leftW, count: offLeft });
-  if (offRight > 0 && rightW > 0) offline.push({ x0: x1, x1: w, count: offRight });
+  if (nOff > 0 && offW > 0) offline.push({ x0: x1, x1: w, count: nOff });
   const n = online.length;
   const span = x1 - x0;
   const points: ProfilePoint[] = [];
