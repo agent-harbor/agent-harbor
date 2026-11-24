@@ -260,8 +260,9 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 - **TOP-12** The pie is the one progress/activity ring of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
-  a 10 px coloured outline with an empty centre, the activity colour (green
-  running, yellow waiting, the other states' tones) with the progress arc in
+  a 10 px coloured outline with an empty centre, the state's status token
+  (running `--status-active` blue, waiting `--status-waiting` amber, the
+  other states' tones as in LSB-13) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
   states. The arc counts the plan's deliverables checked over all its
   deliverables, falling back to its milestones when no deliverable is known
@@ -294,8 +295,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.6 Priority chevrons
 
-- **TOP-16** Three chevrons side by side in a 24 px crumb button between the
-  pie and the title; lit count = level (`urgent` 3, `high` 2, `normal` 1,
+- **TOP-16** Three chevrons side by side in a 24 px crumb button right after
+  the pie, which follows the title (TOP-63); lit count = level (`urgent` 3, `high` 2, `normal` 1,
   `low` 0); unlit chevrons visible at ≥ 3:1 against the bar so the control is
   recognizable at `low`; one small level-coloured dot as the only accent;
   `aria-label="Priority: <level>"`
@@ -385,11 +386,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.11 Activity strip (session timeline)
 
-- **TOP-29** A thin strip flush with the viewport's top edge, above the row,
+- **TOP-29** A thin strip flush with the viewport's top edge, above the row
+  (operator, 2026-11-18: "a setting, easy to flip back": `PageTopBar`'s
+  `edgePlacement`, `top` by default, `bottom` puts it under the row),
   full width less the row's padding
   ([TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
-  at rest a 1–2 px bar in low-contrast theme tones (active a muted cyan fill,
-  idle a fainter hatch, gaps outside sessions), ticks dimmer than the bar;
+  at rest a 2 px bar in low-contrast theme tones (active a brand tint, idle a
+  muted hatch, both on an interactive-border track; gaps outside sessions),
+  ticks dimmer than the bar;
   on hover or focus it grows (≤ 4 px drawn, ≥ 16 px hit area) in ≤ 200 ms.
   It never carries text. The viewing position is a bright marker; a live
   session shows a "now" end marker that does **not** ping infinitely (today
@@ -401,7 +405,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   with the event's label (13 px, 500), time and relative time (11 px,
   tabular), the active/idle state at that instant ("Idle for 12 min: waiting
   for your answer"; "approximate" marked), its links (brand text, underline on
-  hover/focus), and for a snapshot moment **Create Branch** with its one-line
+  hover/focus), and for a snapshot moment (a fork point) **Fork here** with its one-line
   explanation; the scrub-mode switch (click / hover) in its footer. It stays
   open while the pointer moves into it. No `backdrop-blur` on the popup.
 - **TOP-32** Keyboard: the strip is focusable; ←/→ step between events,

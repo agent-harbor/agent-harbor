@@ -40,7 +40,7 @@ professional developers with a slight bias towards power users". In practice:
   criterion ([Evaluation criteria](#evaluation-criteria), item 7).
 - **One calm background is a direction, not a rule.** The shell's sections
   share one background with very subtle 1 px section borders
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)).
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)).
   Tonal separation (a slightly different fill for an input, a selected row, a
   popup, the instruction card) is allowed wherever it makes an element or an
   affordance recognizable. Borders still never dominate the content.
@@ -81,9 +81,9 @@ One row shared by every page of the shell
 ([TDP-AREQ18](../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page),
 [Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9-18)),
 left to right: left sidebar toggle, hamburger menu, workspace switcher (the
-first breadcrumb), pie (progress + activity; opens the progress popup),
-priority chevrons, the title (the only element that shrinks), active-agent
-icons, a separator, Share and Open in IDE, the search box with its completion
+first breadcrumb, with its issue and AREQ counters), the title (the only
+element that shrinks; title first, TOP-63), pie (progress + activity; opens
+the progress popup), priority chevrons, active-agent icons, a separator, Share and Open in IDE, the search box with its completion
 dropdown, the right sidebar toggle. The session timeline is a thin activity
 strip on the viewport's top edge
 ([TDP-AREQ7](../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)).
@@ -195,10 +195,10 @@ box at the top speaks the filter language and ends its placeholder with
   written HTML) downward as an overlay, the feed and card not moving; every
   attachment opens in a lightbox
   ([TDP-AREQ22](../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
-- **The cardless feed** (GUI view): a chat on the shell background, no card
+- **The cardless feed** (GUI view): the activity feed on the shell background, no card
   borders, unified command display for shell runs, hidden/coalesced events
   and a verbosity knob
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background),
+  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background),
   [Activity-Feed-Presentation.md](../Activity-Feed-Presentation.md)). The
   operator's 2026-11-21 direction applies: the model is **not a row of its
   own** but an avatar-like provider/model mark at the event's top-right (name
@@ -235,7 +235,7 @@ prose cards at a reading measure, the diff viewer in Code, range comments
 ### Pages
 
 - **Home** — brief: [WebUI/home.md](WebUI/home.md). The app opens on the
-  new-conversation page: tree on the left, an empty chat column with the
+  new-conversation page: tree on the left, an empty activity-feed column with the
   input focused (no model or repository named; a settings icon opens the
   Advanced Launch dialog), the changes sidebar on the right
   ([WHOME-AREQ1](../WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own),

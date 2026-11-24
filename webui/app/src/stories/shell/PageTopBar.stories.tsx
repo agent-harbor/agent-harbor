@@ -196,7 +196,7 @@ export const StripPopupCommit: Story = {
   play: openPopup(stripTick(true), s => s.findByTestId('activity-strip-popup'), 'focus'),
 };
 
-/** The strip's popup over a moment tick (focused): seek and Create Branch. */
+/** The strip's popup over a moment tick (focused): seek and Fork here. */
 export const StripPopupMoment: Story = {
   render: taskPageBars,
   play: openPopup(stripTick(false), s => s.findByTestId('activity-strip-popup'), 'focus'),

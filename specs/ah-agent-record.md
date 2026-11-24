@@ -403,7 +403,7 @@ earlier moment, the viewer:
    agent's TUI looked at that time" view, and the session is ready to be forked from
    there.
 
-2. **Marks the branch point** with a full-width highlighted line, so the user sees
+2. **Marks the fork point** with a full-width highlighted line, so the user sees
    that the instructions they type continue the session from this moment. The line
    has:
    - A distinct background color (e.g., amber/warning theme color) that is visually
@@ -462,7 +462,7 @@ hidden while its row is cut off. When the box needs at least as many rows as
 the pane has above the status row, it takes all of them, starting on the
 pane's top row, and no terminal lines are shown above it. A box that fits
 leaves the rows above it to the terminal lines, and a jump to a moment
-positions them so that the moment's line, drawn as the branch point, is the
+positions them so that the moment's line, drawn as the fork point, is the
 last of them, right above the box; a moment with fewer lines before it than
 those rows shows the oldest held line on the top row.
 

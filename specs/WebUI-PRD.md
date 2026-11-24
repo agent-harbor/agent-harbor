@@ -122,7 +122,7 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
 at `/` (the GUI's window loads the WebUI's root):
-the left tree sidebar, an empty chat column with the input box focused, and the
+the left tree sidebar, an empty activity-feed column with the input box focused, and the
 changes sidebar on the right. Sending the first message turns the page into
 that conversation's page (`/c/<id>`, its task-details page in the GUI view;
 [WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar));
@@ -368,7 +368,9 @@ for collapsing the sidebars are there, etc."
 
 ### WHOME-AREQ8: A sidebar row is a pie, a title and a sub-session count
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "Something
+✓ Implemented (`ProgressDot`, the home tree and the top bar; deliverable
+counting and both ratios since 2026-11-24, 47451327df). Operator requests of
+2026-11-18 and 2026-11-19. The operator: "Something
 else we can try is circular progress bar that also double as activity
 indicators (the green/yellow bullet-like circles in left sidebar). A subtle
 difference in the main color can be used to render a pie chart indicator."; "I
@@ -392,8 +394,11 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   (sidebar rows, the top bar,
   [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
-  activity state the old status dots showed (green running, yellow waiting,
-  and the other states' existing tones); the progress is an arc in a subtly
+  state's status token (Design-System.md § Status, through the one map
+  `status-tone.ts`): running `--status-active` blue, starting violet, waiting
+  `--status-waiting` amber, paused slate, stuck orange, failed red, idle and
+  done neutral grey (done is a filled disc, so the shape tells it from idle);
+  the progress is an arc in a subtly
   different shade of the same color. The arc counts **deliverables**: the
   deliverable checkboxes checked over all the deliverables of the row's plans
   (a branch: its campaigns'; a campaign: its plan's; a session: the plan it
@@ -1158,7 +1163,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
    - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
    - Ownership: the selector and its navigation (the status bar's bell and Next in inbox, and Alt+[ back, TDP-AREQ21) belong to the inbox work; this section specifies only the warm-cache contract that navigation relies on.
 2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
-   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, pie, priority chevrons (decision 5), title, active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
+   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, title (title first, TOP-63), pie, priority chevrons (decision 5), active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
 3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
 4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
    - In the TUI and LLM views the bottom Instructions Card collapses to its bottom row (the view switch, the indicator group and, in TUI, **Watch only**; [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)) and the terminal takes the rest of the space. The GUI view keeps the whole card. For an ended or watch-only terminal the composer stays hidden too; instructions to such a session are sent from the GUI view.
@@ -1250,7 +1255,7 @@ in this section differs from them, they win.
 
       ##### Active Agents Row & Manager Popup
 
-      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** right after the title, before the separator that precedes the Share and Open in IDE icons:
+      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** after the title, the pie and the priority chevrons, before the separator that precedes the Share and Open in IDE icons:
       - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
@@ -1333,7 +1338,7 @@ in this section differs from them, they win.
       - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
       - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
       - **Scroll Shadows**: Gradient overlays at top/bottom of the scrollable timeline area, fading in/out based on scroll position to indicate more content above/below
-      - **Activity Card Types**: Cards use a cardless chat-style layout with a leading sender avatar and name (e.g., "Opus 4.7", "You", "Alice"); an agent's avatar is the logo of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)). No visible borders between cards — alternating subtle background tints provide visual rhythm. Controls (copy, expand, timestamp) appear on hover.
+      - **Activity Card Types**: Cards use the cardless activity-feed layout: an avatar only where the author or the model changes, at the entry's top-right with the text wrapping around it, and no leading sender name ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-36, FST-B-40); an agent's avatar is the mark of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)). No visible borders between entries and no alternating tints: the feed is on the shell's one background, and spacing gives the rhythm. Controls (copy, expand, timestamp) appear on hover.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
@@ -2948,7 +2953,7 @@ Direction for the campaign's briefs (operator, 2026-11-19):
   screenshots of comparable products.
 - **One background is a preference, not a hard rule.** The single background
   with subtle borders
-  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background))
+  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background))
   stays the direction: "I like the new design
   better than the previous one, as it makes the whole screen much calmer and
   the content pops out of the surrounding scaffolding, but perhaps it's going
