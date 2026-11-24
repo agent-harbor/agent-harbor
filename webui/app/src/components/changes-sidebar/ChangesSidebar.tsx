@@ -173,10 +173,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const tabListFade = (): JSX.CSSProperties | undefined => {
     const { start, end } = tabOverflow();
     if (!start && !end) return undefined;
-    const mask = `linear-gradient(to right, ${start ? 'transparent, black 16px' : 'black'}, ${
-      end ? 'black calc(100% - 16px), transparent' : 'black'
+    // The chevron buttons (24 px) cover the faded ends.
+    const mask = `linear-gradient(to right, ${start ? 'transparent 16px, black 40px' : 'black'}, ${
+      end ? 'black calc(100% - 40px), transparent calc(100% - 16px)' : 'black'
     })`;
     return { 'mask-image': mask, '-webkit-mask-image': mask };
+  };
+  const scrollTabs = (direction: -1 | 1) => {
+    if (!tabList) return;
+    tabList.scrollBy({
+      left: direction * Math.max(80, tabList.clientWidth * 0.6),
+      behavior: 'smooth',
+    });
   };
   // Keep the selected tab in view in a scrolled row; scroll only the row
   // (scrollIntoView would also move the shell's clipped ancestors).
@@ -368,68 +376,74 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         class="@container flex min-h-[42px] items-end border-b border-bdr px-2"
         data-testid="changes-tab-bar"
       >
-        {/* One row at every width (RSB-3): below 420 px the tabs take their short
-            labels, and where even those do not fit the row scrolls sideways, its
-            clipped edge faded; the selected tab is kept in view. Tabs are as wide
-            as their labels, not stretched across a wide sidebar. */}
-        <div
-          ref={tabList}
-          role="tablist"
-          class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[420px]:gap-x-1"
-          style={tabListFade()}
-          aria-label="Changes"
-          onScroll={updateTabOverflow}
-        >
-          <For each={tabs}>
-            {t => {
-              // Each category counts under its own filter.
-              const count = createMemo(() => {
-                const text = filterFor(t.id);
-                return tabCount(
-                  t.id,
-                  ledgerFor(text).needsApproval.length,
-                  groupsFor(text),
-                  milestonesFor(text),
+        {/* One row at every width (RSB-3): below 560 px the tabs take their short
+            labels, and where even those do not fit the row scrolls sideways:
+            each clipped edge is faded and carries a chevron button that
+            scrolls the row, in both themes; the selected tab is kept in
+            view. Tabs are as wide as their labels, not stretched across a
+            wide sidebar. */}
+        <div class="relative flex min-w-0 flex-1">
+          <TabScrollButton side="start" show={tabOverflow().start} onClick={() => scrollTabs(-1)} />
+          <TabScrollButton side="end" show={tabOverflow().end} onClick={() => scrollTabs(1)} />
+          <div
+            ref={tabList}
+            role="tablist"
+            class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[560px]:gap-x-1"
+            style={tabListFade()}
+            aria-label="Changes"
+            onScroll={updateTabOverflow}
+          >
+            <For each={tabs}>
+              {t => {
+                // Each category counts under its own filter.
+                const count = createMemo(() => {
+                  const text = filterFor(t.id);
+                  return tabCount(
+                    t.id,
+                    ledgerFor(text).needsApproval.length,
+                    groupsFor(text),
+                    milestonesFor(text),
+                  );
+                });
+                return (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={currentTab() === t.id}
+                    aria-label={t.label}
+                    title={t.label}
+                    data-testid={`changes-tab-${t.id}`}
+                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[560px]:px-2 ${
+                      currentTab() === t.id
+                        ? 'border-brand font-medium text-heading'
+                        : 'border-transparent text-secondary hover:text-heading'
+                    }`}
+                    onClick={() => {
+                      setUserPickedTab(true);
+                      setTab(t.id);
+                    }}
+                  >
+                    <Show when={t.short !== t.label} fallback={t.label}>
+                      <span class="hidden @[560px]:inline">{t.label}</span>
+                      <span class="@[560px]:hidden">{t.short}</span>
+                    </Show>
+                    <Show when={count() > 0}>
+                      {/* The Requirements count is what waits on the operator: brand-tinted. */}
+                      <span
+                        class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
+                          t.id === 'areqs'
+                            ? 'bg-brand/15 text-brand'
+                            : 'bg-surface-hover text-secondary'
+                        }`}
+                      >
+                        {count()}
+                      </span>
+                    </Show>
+                  </button>
                 );
-              });
-              return (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={currentTab() === t.id}
-                  aria-label={t.label}
-                  title={t.label}
-                  data-testid={`changes-tab-${t.id}`}
-                  class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[420px]:px-2 ${
-                    currentTab() === t.id
-                      ? 'border-brand font-medium text-heading'
-                      : 'border-transparent text-secondary hover:text-heading'
-                  }`}
-                  onClick={() => {
-                    setUserPickedTab(true);
-                    setTab(t.id);
-                  }}
-                >
-                  <Show when={t.short !== t.label} fallback={t.label}>
-                    <span class="hidden @[420px]:inline">{t.label}</span>
-                    <span class="@[420px]:hidden">{t.short}</span>
-                  </Show>
-                  <Show when={count() > 0}>
-                    {/* The Requirements count is what waits on the operator: brand-tinted. */}
-                    <span
-                      class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
-                        t.id === 'areqs'
-                          ? 'bg-brand/15 text-brand'
-                          : 'bg-surface-hover text-secondary'
-                      }`}
-                    >
-                      {count()}
-                    </span>
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
+              }}
+            </For>
+          </div>
         </div>
       </div>
 
@@ -1081,3 +1095,37 @@ function FilesTab(props: {
 
 export type { BranchChanges };
 export default ChangesSidebar;
+
+/** A chevron over a clipped end of the tab row: it scrolls the row (RSB-3). */
+function TabScrollButton(props: { side: 'start' | 'end'; show: boolean; onClick: () => void }) {
+  return (
+    <Show when={props.show}>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={props.side === 'start' ? 'Scroll tabs left' : 'Scroll tabs right'}
+        title="More tabs"
+        data-testid={`changes-tab-scroll-${props.side}`}
+        class={`absolute bottom-1 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-bdr-interactive bg-surface-section text-secondary hover:bg-surface-hover hover:text-heading ${
+          props.side === 'start' ? 'left-0' : 'right-0'
+        }`}
+        onClick={() => props.onClick()}
+      >
+        <svg
+          class="h-3.5 w-3.5"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d={props.side === 'start' ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6'}
+          />
+        </svg>
+      </button>
+    </Show>
+  );
+}
