@@ -88,7 +88,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
       // With the strip under the row there is no top edge: the macOS inset keeps
       // its 10 px above the row, so the row stays on the lights' axis (y = 32,
       // TOP-57) as with the strip on top.
-      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-chrome ${
         edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
       } ${props.class ?? ''}`}
       data-testid={testId()}
@@ -105,7 +105,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           {crumbs()}
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>

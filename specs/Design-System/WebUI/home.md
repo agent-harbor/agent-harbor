@@ -29,7 +29,9 @@ The app opens here (WHOME-AREQ1). The operator's words: "mostly a chat
 window with the sidebar being cleverly managed by the system".
 
 1. **Say what to work on**: type a first message into a focused input and
-   send it (`Ctrl+Enter`), with no model or repository to pick.
+   send it (Enter, which opens the conversation), with no model or
+   repository to pick; or fire several in a row with `Ctrl+Enter` / `⌘+Enter`,
+   staying on the page (WHOME-AREQ10, HOME-48).
 2. **Talk to the Manager**: read the conversation (turns from several forks
    as one chat), reply, see that the Manager is working, follow a citation.
 3. **Approve what the Manager proposes** in the changes sidebar without
@@ -53,7 +55,8 @@ toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
 10 px uppercase), a `live: fork-b7` link (10 px mono), and a **Settle** /
 **Reopen** text button (28 px, 11 px).
 
-- **HOME-1** The title reads "New conversation" on `/home`, the
+- **HOME-1** The title reads "New conversation" on `/` (the page the app
+  opens on, WHOME-AREQ1; `/home` redirects there), the
   conversation's title on `/c/<id>`; while loading a title placeholder
   (skeleton ≥ 120 px wide), never a bare "…" (current
   `conversation-not-found` shows "…" — fails: it must read "Conversation not
@@ -78,8 +81,9 @@ toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
 
 Current: an empty centre with the intro "What should the Manager work on?"
 (20 px bold) and one sentence (14 px, `max-w-md`) vertically centred, the
-input at the column's bottom ("Message the Manager… (Ctrl+Enter)", 11 px
-mono placeholder), a `≡` options button and **Go**.
+input at the column's bottom ("Message the Manager…"), a settings button
+and **Go**. (The 2026-11-24 composer work moved the send keys to the status
+bar and Go's tooltip, and added completion and rapid fire, HOME-48/49.)
 
 - **HOME-7** The input is focused on load (caret visible in the capture,
   WHOME-AREQ1) and shows no model, agent, repository or branch selector
@@ -135,14 +139,19 @@ fork in mono, the Markdown text; every other row has a faint tint.
   with the reason as an inline alert above it (current: the draft returns;
   the reason uses `text-amber-300` 12 px — must meet 4.5:1 in both themes).
 - **HOME-21** Questions raised in the conversation appear as rows at the top
-  of the centre column ([feedback.md](feedback.md) FB-8); current
-  `conversation-started-by-an-event` shows none — fails.
+  of the centre column ([feedback.md](feedback.md) FB-8). Built on `ux-gaps`
+  (2026-11-24): see FB-8.
 
 ### 2.4 Conversation started by an event (`…--conversation-started-by-an-event`)
 
 - **HOME-22** The first row is a system row naming the event ("Release gate
   failed on macOS · 0.6.17", a link to its source), then the Manager's turn;
   the top bar shows HOME-4's chip; the waiting question shows (HOME-21).
+  Built on `ux-gaps` (2026-11-24): the row reads the proposed
+  `ConversationSummary.originEvent` (`{kind, title, url?, at?}`,
+  [API.md](../../REST-Service/API.md) § Manager Conversations) and falls back
+  to `originReason` without a link; a schedule origin gets a clock glyph.
+  ☐ The server does not send `originEvent` yet.
 
 ### 2.5 Page states
 
@@ -231,8 +240,21 @@ composer 120 px.
 - **HOME-42** Targets: Go, settings, Settle/Reopen ≥ 28 px high (32 px
   preferred); the chip clear and citation chips ≥ 24 px.
 - **HOME-43** Go is disabled-looking (and `disabled`) while the input is
-  empty, primary when it has text; `Ctrl+Enter` sends; while sending the
-  input is read-only and Go shows progress.
+  empty, primary when it has text; Enter sends and opens the conversation;
+  while sending the input is read-only and Go shows progress.
+- **HOME-48** Rapid fire (WHOME-AREQ10, the operator 2026-11-24): on the
+  new-conversation page `Ctrl+Enter` / `⌘+Enter` sends and stays, the input
+  cleared at once and never read-only, and each message gets a row in the
+  **Sent from this page** list under the input (spinner "Starting…", then a
+  check and the conversation's title as a link, or an alert glyph, the
+  reason and Retry), each row with a dismiss button, "Clear started" for the started
+  ones. Rows are 28 px high, the list at most 192 px tall then scrolls, on
+  the overlay surface with the subtle border of the page's cards; texts ≥
+  12 px, AA in both themes. Story: `pages-home--rapid-fire`.
+- **HOME-49** The input completes as a new task (`@` files, `/` workflows,
+  `` ` `` shell commands; WAC-AREQ2); a reply in an open conversation
+  completes as its running session. The menu is the instruction card's
+  (CARD-56..CARD-59). Story: `pages-home--autocomplete-open`.
 - **HOME-44** Focus order: top bar → tree → centre (questions, turns,
   composer) → changes sidebar → status bar; focus rings visible on every
   control of the page.

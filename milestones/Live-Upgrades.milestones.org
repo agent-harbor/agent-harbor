@@ -199,6 +199,10 @@
         (Auto-Daemonization.md § Adoption, the startup grace and the live
         runner evidence) when the successor's start or its first history
         open takes minutes.
+        Passes with no fix (2026-11-24): since ff83cc5bcc and 2ae706a3ba
+        (committed 2026-11-23) the first open copies in the background and
+        never drops or vacuums =daemon.sqlite= online, so it takes no write
+        lock there.
       - *Failed drop.* A successor whose history open finds a failed earlier
         drop still answers and re-registers its sessions while the retry
         runs. How often the drop is retried is
@@ -233,6 +237,10 @@
       file: crates/ah-cli/src/agent/start_tests.rs
       description: Under the Nix layout, the agent keeps the profile route to ah and loses the store directory that pins the launching build.
       status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: a_restart_during_a_long_first_history_open_keeps_live_sessions_running
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: A restart that overlaps the first history open's SDS3 copy of a legacy history (60 records, at least 15 s) keeps a live runner's session running past the grace and after the copy, and a session row written during the copy lands within 10 s.
+      status: passing; no fix was needed. Failed with daemon.sqlite's write lock held across the copy, as the online DROP held it (2026-11-24)
 
 ** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
    :PROPERTIES:

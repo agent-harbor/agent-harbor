@@ -35,9 +35,10 @@ views is [instruction-card.md](instruction-card.md); the GUI view is
   [LLM-Traffic-Visualizer.md → WebUI redesign: the LLM view](../../LLM-Traffic-Visualizer.md#webui-redesign-the-llm-view-2026-11-19)
   (LTV-AREQ1..9), [WebUI-PRD.md → LLM Request Viewer](../../WebUI-PRD.md#llm-request-viewer),
   [LLM-Traffic-Sources.md](../../LLM-Traffic-Sources.md) (no traffic, why).
-- Desktop session viewer: the computer-use viewer (`computer-use-vm.ts`),
-  [Computer-Use](../../Computer-Use/) specs; it is a component with stories
-  and no page today.
+- Desktop session viewer: retired (2026-11-24). The story-only component and
+  its `computer-use-vm.ts` were removed; the [Computer-Use](../../Computer-Use/)
+  specs give the WebUI only the launch checkbox and the embedded RustDesk
+  web client.
 
 **Code today:** TUI — `webui/app/src/components/task-details/TerminalPanel.tsx`
 (xterm.js, 13 px JetBrains Mono, background hard-coded `#0b0f14`, the
@@ -48,8 +49,10 @@ letterbox/scroll), the page's `center-view-terminal` host. LLM —
 `webui/app/src/components/llm-traffic/` (`LlmTrafficView.tsx`,
 `TrafficToolbar.tsx`, `TrafficTable.tsx`, `ExchangeDetail.tsx`,
 `ChatBlocks.tsx`, `BodyViewer.tsx`, `TimingTab.tsx`, `DiffTab.tsx`,
-`TrafficFooter.tsx`, `LlmTrafficButton.tsx`, `LlmTrafficPanel.tsx`).
-Desktop — `webui/shared/src/components/task-details/DesktopSessionViewer.tsx`.
+`TrafficFooter.tsx`, `LlmTrafficPanel.tsx`; the instructions card's LLM tab,
+`pages/task-details/LlmTrafficTab.tsx`, replaced the separate LLM traffic
+button). Desktop — no view: the story-only `DesktopSessionViewer` was removed
+as unspecified (2026-11-24); see 2.3.
 
 **Measured today** (dark, both sidebars open): the centre column is 352 px
 at 900, 492 at 1280, 652 at 1600, 812 at 1920; the terminal pane fills it
@@ -81,9 +84,6 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
    previous request.
 4. Filter (`!error`, `@model`, `tool:`, `prompt:>50k`) and aggregate.
 5. Jump to the same moment in GUI or TUI.
-
-**Desktop session viewer** shows a computer-use session: the screenshot
-with highlighted elements and the accessibility tree.
 
 ## 2. Elements and states
 
@@ -168,7 +168,11 @@ with highlighted elements and the accessibility tree.
   (height, radius, placeholder style, `?` help), two quick chips `!error`
   and `kind:other` in the shared chip style with a visible on state, and an
   overflow `⋮` menu (Export HAR/JSONL, Columns) on the shared popup
-  surface. No native selects or checkboxes (LTV-AREQ9).
+  surface. No native selects or checkboxes (LTV-AREQ9). The chip bar and
+  the filter row take the centre column's 12 px gutter, so the filter box's
+  left edge is the composer's view switch's (no 4 px drift); the filter row
+  has no rule under it (the table's header row follows, and a rule 8 px
+  under the box doubled its edge).
 - **VIEW-22 List** (LTV-AREQ2): one line per exchange, 24 px rows; the lane
   gutter (rails ≥ 3:1, a dot per exchange, fork/join connectors with the
   thread's colour), `#`, relative time, thread chip (only when it changes
@@ -234,27 +238,12 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
 - **VIEW-34** The LLM tab is disabled with its reason when the session
   has no traffic (CARD-7), never an empty view without explanation.
 
-### 2.3 Desktop session viewer
+### 2.3 Desktop session viewer (retired)
 
-- **VIEW-40** Header: "Desktop session", the status as a dot **and** a word
-  (Active, Paused, Completed), the platform chip, the focused application;
-  one header row ≤ 32 px.
-- **VIEW-41** The screenshot keeps its aspect ratio, is never upscaled
-  beyond 1:1 device pixels, letterboxes on the background, and opens full
-  screen in the shared lightbox; highlighted bounding boxes use a token
-  colour ≥ 3:1 against typical screenshots (a 2 px outline with a 1 px
-  contrasting halo) and show their element name on hover.
-- **VIEW-42** The accessibility tree is a tree with disclosure triangles,
-  role icons (not emoji), names truncated with tooltips, keyboard
-  navigation (arrows, Enter, Home/End) and selection synced with the
-  screenshot's highlight.
-- **VIEW-43** States: no screenshot (`--no-screenshot`) shows a quiet
-  placeholder with the reason; completed shows the last screenshot and the
-  end time; no tree says "No accessibility tree available" at ≥ 4.5:1
-  (today `--text-muted`, 3.0:1).
-- **VIEW-44** Narrow (< 640 px container): the tree stacks under the
-  screenshot or becomes a toggle; the two panels never squeeze below
-  240 px each.
+- **VIEW-40..VIEW-44** retired (2026-11-24) with the story-only
+  `DesktopSessionViewer`: no spec places a desktop session view in the
+  WebUI. If one is specified, these items are the starting point (see this
+  file's history).
 
 ## 3. Layout and density
 
@@ -278,8 +267,7 @@ prompt (0 % cached) · 1.0k out · 19 s in calls`) at ≥ 12 px and ≥ 4.5:1.
   12–13 px (mono for figures and ids, UI sans for model names and
   previews); column headers ≥ 11 px (today 10 px uppercase); detail body
   13–14 px prose and 12–13 px code; chips and badges ≥ 11 px (today 10 px
-  thread and tool chips). Desktop viewer: 13–14 px UI. Nothing below 11 px
-  in any of the three.
+  thread and tool chips). Nothing below 11 px in any view.
 - **VIEW-50** Tabular numbers for every figure column and the footer.
 
 ## 5. Colour and contrast
@@ -357,9 +345,8 @@ At 900, 1280, 1600, 1920 × dark, light:
 At their own story widths × dark, light:
 
 - `components-llmtraffic-rawllmview--{narrow-550,wide-1100,codex-narrow-550,error-and-partial-rows,errors-only,empty-after-filter,large-body-500-kb,live-session,load-error,nothing-captured}`;
-- `task-details-desktopsessionviewer--{active-session,completed,no-screenshot,with-accessibility-tree}`;
-- related modals (also in `popups`):
-  `task-details-llmrequestdetailmodal--{session-tied-request,auxiliary-request,high-tokens,long-summary,no-tool-calls}`.
+- (the desktop session viewer and the LLM request detail modal were removed,
+  2026-11-24).
 
 ### `instruction-card`
 
@@ -390,8 +377,6 @@ across the three columns (VIEW-47) and the one background.
   VIEW-21.
 - `pages-taskdetails--raw-llm-unavailable` (the disabled LLM segment
   with its reason), VIEW-34, CARD-7.
-- `task-details-desktopsessionviewer--narrow` and `--lightbox-open`,
-  VIEW-41, VIEW-44.
 
 ### Target and stop criteria
 

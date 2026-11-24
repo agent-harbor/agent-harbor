@@ -217,7 +217,6 @@ describe('Task details live wiring', () => {
     // The stories render through their shared `page()` helper, which mounts the View.
     const storiesPath = resolve(testDir, '../../../stories/pages/TaskDetails.stories.tsx');
     const storyPagePath = resolve(testDir, '../../../stories/pages/task-details-page.tsx');
-    const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
     // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
     const route = readFileSync(
       resolve(dirname(routePath), '../../../pages/task-details/TaskDetailsPageView.tsx'),
@@ -225,25 +224,24 @@ describe('Task details live wiring', () => {
     );
     const stories = readFileSync(storiesPath, 'utf8');
     const storyPage = readFileSync(storyPagePath, 'utf8');
-    const appShell = readFileSync(appShellPath, 'utf8');
     const logPath = writeTestLog(
       'task-details-shared-production-storybook-shell',
       [
         `route=${routePath}`,
         `stories=${storiesPath}`,
         `story_page=${storyPagePath}`,
-        `app_shell=${appShellPath}`,
         `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
         `stories_use_page_helper=${stories.includes("from './task-details-page'")}`,
         `storybook_uses_page_view=${storyPage.includes('<TaskDetailsPageView')}`,
-        `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
+        `view_imports_shared_shell=${route.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
       ].join('\n'),
     );
 
     expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
     expect(stories, `log: ${logPath}`).toContain("import { page } from './task-details-page'");
     expect(storyPage, `log: ${logPath}`).toContain('<TaskDetailsPageView');
-    expect(appShell, `log: ${logPath}`).toContain(
+    // The one shell, webui-shared's, imported directly (no app re-export).
+    expect(route, `log: ${logPath}`).toContain(
       '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
     );
   });

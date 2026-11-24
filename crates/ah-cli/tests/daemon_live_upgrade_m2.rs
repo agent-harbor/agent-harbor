@@ -247,8 +247,55 @@ fn spawn_daemon(env: &Env, program: &Path) -> Result<Owned> {
     spawn_daemon_with(env, env.command(program))
 }
 
-/// [`spawn_daemon`] from a prepared `cmd` (the program and environment).
-fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
+/// [`spawn_daemon`] from a prepared `cmd` (the program and environment), on
+/// the test's own socket paths (see [`spawn_daemon_on`]).
+fn spawn_daemon_with(env: &Env, cmd: Command) -> Result<Owned> {
+    spawn_daemon_on(env, cmd, &Sockets::of(env))
+}
+
+/// The socket paths a daemon of the test binds, and the name its stdout and
+/// stderr logs take under the test root.
+struct Sockets {
+    dir: PathBuf,
+    control: PathBuf,
+    task_manager: PathBuf,
+    log_prefix: &'static str,
+}
+
+impl Sockets {
+    /// The test's own paths, which every daemon but a displacing one binds.
+    fn of(env: &Env) -> Self {
+        Self {
+            dir: env.root.join("run"),
+            control: env.control_sock.clone(),
+            task_manager: env.task_manager_sock.clone(),
+            log_prefix: "daemon",
+        }
+    }
+
+    /// Paths of its own under `run-<name>/`, for a second daemon on the
+    /// test's PID file, with its logs as `<name>.stdout.log`.
+    fn own(env: &Env, name: &'static str) -> Result<Self> {
+        let dir = env.root.join(format!("run-{name}"));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            control: dir.join("ctl.sock"),
+            task_manager: dir.join("tm.sock"),
+            dir,
+            log_prefix: name,
+        })
+    }
+}
+
+/// [`spawn_daemon_with`] on the given `sockets`, which decide
+/// `AH_SOCKET_DIR`, `XDG_RUNTIME_DIR`, `AH_DAEMON_CONTROL_SOCK` and
+/// `AH_TASK_MANAGER_SOCKET` whatever `cmd` already sets them to.
+fn spawn_daemon_on(env: &Env, mut cmd: Command, sockets: &Sockets) -> Result<Owned> {
+    let log = |stream: &str| env.root.join(format!("{}.{stream}.log", sockets.log_prefix));
+    cmd.env("AH_SOCKET_DIR", &sockets.dir)
+        .env("XDG_RUNTIME_DIR", &sockets.dir)
+        .env("AH_DAEMON_CONTROL_SOCK", &sockets.control)
+        .env("AH_TASK_MANAGER_SOCKET", &sockets.task_manager);
     cmd.args([
         "server",
         "start",
@@ -262,13 +309,13 @@ fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
     ])
     .arg(&env.pid_file)
     .arg("--control-sock")
-    .arg(&env.control_sock)
+    .arg(&sockets.control)
     .arg("--task-manager-sock")
-    .arg(&env.task_manager_sock)
+    .arg(&sockets.task_manager)
     .arg("--recordings-dir")
     .arg(env.root.join("recordings"))
-    .stdout(std::fs::File::create(env.root.join("daemon.stdout.log"))?)
-    .stderr(std::fs::File::create(env.root.join("daemon.stderr.log"))?);
+    .stdout(std::fs::File::create(log("stdout"))?)
+    .stderr(std::fs::File::create(log("stderr"))?);
     Ok(Owned(cmd.spawn().context("spawning ah server start")?))
 }
 
@@ -833,14 +880,26 @@ fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
 }
 
 /// Daemon A runs; its PID file and instance-lock file are removed and daemon
-/// B starts on the same coordinates, taking a lock of its own on the new lock
-/// file and the same socket paths. That is how primaries ended up running for
-/// hours beside their successor on nixos-ci-bare-001
+/// B starts on the same PID file, taking a lock of its own on the new lock
+/// file. That is how primaries ended up running for hours beside their
+/// successor on nixos-ci-bare-001
 /// (issue `2026-11-04-replaced-primary-daemons-keep-running-for-hours`).
-/// Returns A, B's PID-file record, and B.
-fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, DaemonPidFile, Owned)> {
-    // Longer than B's start, so B has taken the coordinates over (and bound
-    // the sockets) before A first looks: A's exit must then leave them alone.
+///
+/// B binds sockets of its own. Those primaries also shared their socket
+/// paths, but they were the user's own daemons, which still reclaim their
+/// default paths; a daemon with a state root of its own, as every daemon of
+/// this test is, refuses to take over a socket another process serves
+/// (Auto-Daemonization.md § Sockets and ports; issue
+/// `2026-11-18-the-displaced-daemon-tests-fail-because-the-second-daemon-now-refuses-to-take-over-a-served-socket`).
+/// A notices the displacement by its PID file and lock alone
+/// (Live-Upgrades.md § Daemon replacement, "A displaced daemon leaves").
+/// Returns A, B's PID-file record, B, and B's sockets.
+fn displace_a_daemon(
+    env: &Env,
+    a_env: &[(&str, &str)],
+) -> Result<(Owned, DaemonPidFile, Owned, Sockets)> {
+    // Longer than B's start, so B has taken the PID file over before A first
+    // looks: A's exit must then leave it alone.
     let mut cmd = env.command(&env.ah_bin);
     cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "8");
     for (key, value) in a_env {
@@ -850,7 +909,8 @@ fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, Daemon
     let a_record = wait_for_pid_file(env, Duration::from_secs(60))?;
     std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
     std::fs::remove_file(&env.pid_file)?;
-    let b = spawn_daemon(env, &env.ah_bin)?;
+    let b_sockets = Sockets::own(env, "successor")?;
+    let b = spawn_daemon_on(env, env.command(&env.ah_bin), &b_sockets)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let b_record = loop {
         if let Ok(Some(record)) = read_pid_file_opt(&env.pid_file) {
@@ -866,7 +926,7 @@ fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, Daemon
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    Ok((a, b_record, b))
+    Ok((a, b_record, b, b_sockets))
 }
 
 /// Waits up to `timeout` for the test's own child `daemon` to exit.
@@ -882,11 +942,18 @@ fn exited_within(daemon: &mut Owned, timeout: Duration) -> bool {
 }
 
 /// A displaced daemon with no children leaves within seconds, and leaves its
-/// successor's PID file and sockets alone.
+/// successor's PID file alone, and a socket file at one of its own paths that
+/// is no longer the inode it bound (Live-Upgrades.md § Daemon replacement, "A
+/// displaced daemon leaves": its shutdown releases "the socket files only
+/// while they are the inodes it bound").
 #[test]
 fn a_displaced_daemon_without_children_exits() -> Result<()> {
     let env = Env::new()?;
-    let (mut a, b_record, _b) = displace_a_daemon(&env, &[])?;
+    let (mut a, b_record, _b, b_sockets) = displace_a_daemon(&env, &[])?;
+    // Rebind A's control-socket path before A first looks (8 s), as a
+    // successor that took the path over would.
+    std::fs::remove_file(&env.control_sock)?;
+    let rebound = std::os::unix::net::UnixListener::bind(&env.control_sock)?;
     assert!(
         exited_within(&mut a, Duration::from_secs(30)),
         "the displaced daemon is still running; {}",
@@ -905,10 +972,16 @@ fn a_displaced_daemon_without_children_exits() -> Result<()> {
         env.hint()
     );
     assert!(
-        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        std::os::unix::net::UnixStream::connect(&b_sockets.control).is_ok(),
         "the successor's control socket is gone; {}",
         env.hint()
     );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        "the displaced daemon unlinked a socket file it no longer owned; {}",
+        env.hint()
+    );
+    drop(rebound);
     env.passed();
     Ok(())
 }
@@ -919,7 +992,7 @@ fn a_displaced_daemon_without_children_exits() -> Result<()> {
 #[test]
 fn a_displaced_daemon_waits_for_its_children() -> Result<()> {
     let env = Env::new()?;
-    let (mut a, b_record, _b) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
+    let (mut a, b_record, _b, _) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
     assert!(
         !exited_within(&mut a, Duration::from_secs(4)),
         "the displaced daemon left while its child was still running; {}",

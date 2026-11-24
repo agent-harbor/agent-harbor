@@ -29,7 +29,10 @@
 import { createEffect, onCleanup, type Accessor } from 'solid-js';
 import { subscribeToSession } from '~/lib/sse-manager';
 import { type SessionEvent, isTurnCompleteEvent } from '~/lib/api';
-import { TokenUsageVM, DEFAULT_MAX_TOKENS } from '~/viewmodel/token-usage-vm';
+import {
+  TokenUsageVM,
+  DEFAULT_MAX_TOKENS,
+} from '@agent-harbor/webui-shared/viewmodel/token-usage-vm';
 import { useTokenUsageContext, type TokenUsageSnapshot } from '~/contexts/TokenUsageContext';
 
 // =============================================================================

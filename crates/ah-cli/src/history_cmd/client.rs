@@ -79,7 +79,7 @@ impl std::fmt::Debug for HistoryClient {
 /// must not fall back to another way in.
 pub fn session_credentials_from_env() -> Result<Option<(String, Zeroizing<String>)>> {
     session_credentials_from(
-        std::env::var(SESSION_TOKEN_ENV).ok(),
+        ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV).ok(),
         std::env::var(SESSION_URL_ENV).ok(),
     )
 }

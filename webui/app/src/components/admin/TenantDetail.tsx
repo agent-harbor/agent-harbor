@@ -16,9 +16,10 @@
 import { createSignal, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
 import { TENANT_STATUS_CHIP } from './TenantList';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantDetailProps {
   /** Tenant ID to display */
@@ -47,6 +48,7 @@ const STATUS_ACTIONS: Record<TenantStatus, { label: string; nextStatus: TenantSt
 };
 
 export function TenantDetail(props: TenantDetailProps) {
+  const api = useAdminApi();
   const [tenant, setTenant] = createSignal<Tenant | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
@@ -64,7 +66,7 @@ export function TenantDetail(props: TenantDetailProps) {
     setError(null);
 
     try {
-      const data = await adminApiClient.getTenant(props.tenantId);
+      const data = await api.getTenant(props.tenantId);
       setTenant(data);
     } catch (err) {
       console.error('Failed to fetch tenant:', err);
@@ -105,11 +107,11 @@ export function TenantDetail(props: TenantDetailProps) {
 
     try {
       if (newStatus === 'deleted') {
-        await adminApiClient.deleteTenant(current.id);
+        await api.deleteTenant(current.id);
         // Refresh to show deleted status
         void fetchTenant();
       } else {
-        const updated = await adminApiClient.updateTenant(current.id, { status: newStatus });
+        const updated = await api.updateTenant(current.id, { status: newStatus });
         setTenant(updated);
       }
     } catch (err) {
@@ -152,7 +154,7 @@ export function TenantDetail(props: TenantDetailProps) {
     setUpdating(true);
 
     try {
-      const updated = await adminApiClient.updateTenant(current.id, { name: newName });
+      const updated = await api.updateTenant(current.id, { name: newName });
       setTenant(updated);
       setIsEditing(false);
     } catch (err) {
@@ -315,7 +317,7 @@ export function TenantDetail(props: TenantDetailProps) {
                       }
                     >
                       <div class="flex items-center space-x-2">
-                        <h1 class="text-xl font-semibold text-heading">{currentTenant().name}</h1>
+                        <h2 class="text-xl font-semibold text-heading">{currentTenant().name}</h2>
                         <button
                           onClick={startEditing}
                           class="rounded p-1 text-secondary hover:bg-surface-hover hover:text-primary"

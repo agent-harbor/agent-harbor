@@ -4,8 +4,9 @@
 //! X6 — Stabilize v1 Contracts. The three verification tests, plus the check
 //! that each recorded minor is additive over the ones before it: 1.1 (the
 //! `slot/upsert` method) over the 1.0 freeze, 1.2 (the 2026-11-11 additions'
-//! `span` and plugin options, PMON-M2) over 1.1 and 1.0, and 1.3 (the
-//! 2026-11-22 `sessions.read` capability, PMON-M3) over 1.2, 1.1 and 1.0:
+//! `span` and plugin options, PMON-M2) over 1.1 and 1.0, 1.3 (the
+//! 2026-11-22 `sessions.read` capability, PMON-M3) over 1.2, 1.1 and 1.0, and
+//! 1.4 (the 2026-11-23 per-viewer status row content) over every one of them:
 //!
 //! - the v1 protocol/extension-point/service contracts are versioned, frozen,
 //!   and carry a documented back-compat guarantee;
@@ -48,7 +49,10 @@ fn test_v1_contracts_frozen_and_documented() {
     // Minor 3: the `sessions.read` capability's `sessions/query` /
     // `sessions/result` pair (`tests/sessions_read.rs`), re-frozen additive
     // over the recorded 1.2, 1.1 and 1.0 contracts (below).
-    assert_eq!(PROTOCOL_MINOR, 3, "protocol frozen at minor 3");
+    // Minor 4: `session` and `view` on `contribution/open` and `viewer` on
+    // `contribution/close`, a status row widget's viewer, re-frozen additive
+    // over every recorded minor (below).
+    assert_eq!(PROTOCOL_MINOR, 4, "protocol frozen at minor 4");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -75,7 +79,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.3");
+    assert_eq!(recorded.protocol, "1.4");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(
@@ -320,14 +324,17 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
 /// `sessions/result` ones; a 1.3 host accepts them and enforces their shape,
 /// and a 1.2, 1.1 and 1.0 host accept them as unknown methods (a core of an
 /// older minor drops the query, and the host answers the plugin itself).
+/// (Until 1.4 was frozen this checked the current contract as 1.3; since then
+/// 1.3 is a recorded minor, and
+/// [`test_minor_1_4_is_additive_over_every_recorded_minor`] checks the current
+/// contract.)
 #[test]
 fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
     let (frozen_1_0, schema_1_0) = recorded_minor(0);
     let (frozen_1_1, schema_1_1) = recorded_minor(1);
     let (frozen_1_2, schema_1_2) = recorded_minor(2);
-    let current = compute_baseline();
+    let (current, current_schema) = recorded_minor(3);
     assert_eq!(current.protocol, "1.3");
-    let current_schema = schema::schema_value();
 
     // Each recorded minor kept every golden of the one before it, and every
     // recorded golden is still in the tree with its frozen hash.
@@ -362,7 +369,7 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
             frozen.protocol
         );
     }
-    let all_goldens = conformance::load_goldens();
+    let all_goldens = goldens_of(&current, &conformance::load_goldens());
     for (step, frozen, baseline_schema) in [
         ("1.3 over 1.2", &frozen_1_2, &schema_1_2),
         ("1.3 over 1.1", &frozen_1_1, &schema_1_1),
@@ -417,7 +424,7 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
     }
     let plugin = MockPlugin::from_packets(new_goldens);
     for (minor, host) in [
-        ("1.3", MockHost::at_v1()),
+        ("1.3", MockHost::from_schema(&current_schema)),
         ("1.2", MockHost::from_schema(&schema_1_2)),
         ("1.1", MockHost::from_schema(&schema_1_1)),
         ("1.0", MockHost::from_schema(&schema_1_0)),
@@ -429,7 +436,7 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
     // A 1.3 host enforces the new messages' own shape; an error code this
     // minor does not know is not a schema error (a reader treats it as
     // `failed`).
-    let host = MockHost::at_v1();
+    let host = MockHost::from_schema(&current_schema);
     let no_request_id = json!({
         "method": "sessions/query",
         "params": { "plugin": "p", "status": "running" }
@@ -462,6 +469,138 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
     assert!(
         MockHost::from_schema(&schema_1_2).accepts(&no_request_id).is_ok(),
         "a 1.2 host treats sessions/query as an unknown method"
+    );
+}
+
+/// The 2026-11-23 minor, 1.4 (per-viewer status row content,
+/// `specs/Plugin-Framework.md` § Per-viewer slot content), is additive over
+/// every recorded minor: the kit classifies the current contract against the
+/// recorded 1.3, 1.2, 1.1 and 1.0; every golden those froze is still in the
+/// tree, byte for byte; the 1.4 goldens are exactly a widget's open with its
+/// viewer, session and view, its close for that viewer, and an upsert
+/// addressed to that viewer; a 1.4 host accepts them and enforces the view's
+/// names, and every older host accepts them (to it `session` and `view` are
+/// unknown fields, which it keeps).
+#[test]
+fn test_minor_1_4_is_additive_over_every_recorded_minor() {
+    let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=3).map(recorded_minor).collect();
+    let current = compute_baseline();
+    assert_eq!(current.protocol, "1.4");
+    let current_schema = schema::schema_value();
+
+    // The recorded 1.3 kept every golden of 1.2, and every recorded golden
+    // is still in the tree with its frozen hash.
+    for (name, hash) in &recorded[2].0.goldens {
+        assert_eq!(
+            recorded[3].0.goldens.get(name),
+            Some(hash),
+            "1.3 edited or dropped the frozen 1.2 golden `{name}`"
+        );
+    }
+    for (frozen, _) in &recorded {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen {} golden `{name}` changed or disappeared",
+                frozen.protocol
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "{} interfaces",
+            frozen.protocol
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "{} extension points",
+            frozen.protocol
+        );
+    }
+    let all_goldens = conformance::load_goldens();
+    for (frozen, schema) in &recorded {
+        let verdict =
+            check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol 1.4 over {} must be additive: {:?}",
+            frozen.protocol,
+            verdict.changes()
+        );
+    }
+
+    // The 1.4 goldens: the open, the close and the addressed upsert, all of
+    // one widget and one viewer.
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !recorded[3].0.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        [
+            "contribution_close_viewer",
+            "contribution_open_slot",
+            "slot_upsert_viewer"
+        ],
+        "the 1.4 goldens"
+    );
+    let viewer = &new_goldens[0].1["params"]["viewer"];
+    assert!(viewer.is_string());
+    for (name, packet) in &new_goldens {
+        assert_eq!(packet["params"]["contributionId"], "ci-status:ci", "{name}");
+        assert_eq!(&packet["params"]["viewer"], viewer, "{name}");
+        match name.as_str() {
+            "contribution_open_slot" => {
+                assert_eq!(packet["method"], "contribution/open");
+                assert!(packet["params"]["session"].is_string());
+                assert_eq!(packet["params"]["view"], "native-live");
+            }
+            "contribution_close_viewer" => assert_eq!(packet["method"], "contribution/close"),
+            "slot_upsert_viewer" => assert_eq!(packet["method"], "slot/upsert"),
+            other => panic!("unexpected 1.4 golden `{other}`"),
+        }
+    }
+    let plugin = MockPlugin::from_packets(new_goldens.clone());
+    let report = run_conformance(&plugin, &MockHost::at_v1());
+    assert!(report.passed(), "a 1.4 host: {:?}", report.failures);
+    for (frozen, schema) in &recorded {
+        let report = run_conformance(&plugin, &MockHost::from_schema(schema));
+        assert!(
+            report.passed(),
+            "a {} host: {:?}",
+            frozen.protocol,
+            report.failures
+        );
+    }
+
+    // A 1.4 host enforces the view's names and the fields' types; an older
+    // host does not know them (not vacuous).
+    let open = &new_goldens[1].1;
+    let mut unknown_view = open.clone();
+    unknown_view["params"]["view"] = json!("sideways");
+    let mut numeric_session = open.clone();
+    numeric_session["params"]["session"] = json!(42);
+    let mut numeric_viewer = new_goldens[0].1.clone();
+    numeric_viewer["params"]["viewer"] = json!(7);
+    let host = MockHost::at_v1();
+    assert!(
+        host.accepts(&unknown_view).is_err(),
+        "view is one of three names"
+    );
+    assert!(
+        host.accepts(&numeric_session).is_err(),
+        "session is a string"
+    );
+    assert!(
+        host.accepts(&numeric_viewer).is_err(),
+        "a close's viewer is a string"
+    );
+    let host_1_3 = MockHost::from_schema(&recorded[3].1);
+    assert!(
+        host_1_3.accepts(&unknown_view).is_ok() && host_1_3.accepts(&numeric_session).is_ok(),
+        "a 1.3 host keeps session and view as unknown fields"
     );
 }
 

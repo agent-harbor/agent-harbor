@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { ModifiedFiles } from '../ModifiedFiles';
+import { ModifiedFiles } from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');

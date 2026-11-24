@@ -14,24 +14,31 @@ import {
 
 import { PageTitleCrumbs, PageWorkspaceSwitcher } from './PageWorkspaceSwitcher';
 import { ExecutorSummary } from './ExecutorSummary';
+import type { ExecutorSummaryService } from '~/services/executor-summary';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { getAppMenuSections, type NavSection } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { HamburgerMenu } from './HamburgerMenu';
 
 export interface NavbarProps {
+  /** The executor-summary service the bar's executor button reads (the shell's). */
+  executors: ExecutorSummaryService;
   /**
    * The workspace item that leads the crumbs, as on the task, home and
    * conversation pages (TDP-AREQ2); absent: the default workspace.
    */
   workspaceSwitcher?: WorkspaceSwitcherServices;
   /** The page's title, the crumb after the workspace; absent: the menu entry of the route. */
-  title?: JSX.Element;
+  title?: JSX.Element | undefined;
   /** The shell bar's search (TDP-AREQ20): its completions and opening one. */
   search?: {
     complete: (query: string) => Promise<SearchCompletion[]>;
     onSelect: (completion: SearchCompletion) => void;
   };
+  /** The left sidebar's toggle, at the row's start before the menu (TOP-66). */
+  leftToggle?: JSX.Element;
+  /** The right sidebar's toggle, at the row's end; disabled on a page with no side panel (TOP-66). */
+  rightToggle?: JSX.Element;
 }
 
 /** The app menu's entry for a path: the page's title in the crumbs. */
@@ -64,8 +71,12 @@ export const Navbar = (props: NavbarProps) => {
     <PageTopBar
       testId="navbar"
       left={
-        // The brand label is the hamburger menu (TDP-AREQ8).
-        <HamburgerMenu sections={menuSections()} isActive={isActive} />
+        // The left toggle, then the brand label, the hamburger menu (TDP-AREQ8),
+        // at the places the task, home and conversation pages' bars have them.
+        <>
+          {props.leftToggle}
+          <HamburgerMenu sections={menuSections()} isActive={isActive} />
+        </>
       }
       crumbs={
         // The shell bar's crumbs: the workspace item, then the page's title.
@@ -77,12 +88,12 @@ export const Navbar = (props: NavbarProps) => {
         </Show>
       }
       actions={
-        <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
+        <nav class="flex min-w-0 items-center gap-2" aria-label="Primary">
           {/* No inbox controls here: the inbox (its bell and Next in inbox)
               is the status bar's on every page, this one included (the
               footer draws it when the page has no bar of its own); Prev and
               Next in a top bar were task navigation on pages with no task. */}
-          <ExecutorSummary />
+          <ExecutorSummary read={props.executors} />
           <Show when={props.search}>
             {search => (
               <TopBarSearch
@@ -108,6 +119,7 @@ export const Navbar = (props: NavbarProps) => {
           */}
         </nav>
       }
+      right={props.rightToggle}
     />
   );
 };

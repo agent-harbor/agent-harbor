@@ -53,19 +53,23 @@ export const SESSION_CARD_FRAME =
   'relative rounded-lg border px-4 py-3 text-xs leading-relaxed transition-colors';
 
 /**
- * The card grid's columns, one rule for every grid of these cards (the
- * dashboard's tasks and sessions, the widened left sidebar): as many 20 rem
- * (320 px) columns as fit, stretched to the width (`auto-fill`), so a wide
- * window gets a further column instead of an empty band at its right. Pair it
- * with `grid items-start` and the surface's gap.
+ * The card grid, one rule for every grid of these cards (the dashboard's tasks
+ * and sessions, the widened left sidebar): masonry columns of at least 20 rem
+ * (320 px), as many as fit and stretched to the width, so a wide window gets a
+ * further column instead of an empty band at its right. CSS `columns`: a short
+ * card sits right under the card above it, so a tall card leaves no void
+ * beside it, and the cards read (and tab) down one column, then the next.
+ * Gutters of 8 px both ways.
  */
-export const CARD_GRID_COLUMNS = 'grid-cols-[repeat(auto-fill,minmax(20rem,1fr))]';
+export const CARD_GRID = 'columns-[20rem] gap-2 *:mb-2 *:break-inside-avoid';
 
 /**
- * The frame's surface for a card in no particular state: the raised surface
- * inside a boundary of at least 3:1 in both themes (DASH-54/56/66).
+ * The one card surface (session, AREQ, settings, portal and admin cards): the
+ * raised fill inside the structural hairline (`border-bdr`, 1.2-1.7:1), not
+ * the control edge, so the bordered controls a card holds stay the only strong
+ * edges in it (Design-System.md, "Borders"; DASH-54/56/66).
  */
-export const SESSION_CARD_SURFACE = 'border-bdr-interactive bg-surface-elevated';
+export const SESSION_CARD_SURFACE = 'border-bdr bg-surface-elevated';
 
 /**
  * The selected card's cue, the selected sidebar row's (LSB-20): a 3 px brand
@@ -284,6 +288,8 @@ export function CardProgressRow(props: {
   label?: string | null | undefined;
   state: 'active' | 'done' | 'blocked';
   wide?: boolean;
+  /** Both ratios ("9 of 19 deliverables · 0 of 3 milestones"), the row's tooltip. */
+  summary?: string | undefined;
   /** Opens the milestones (the bar and the count become one button). */
   onClick?: (() => void) | undefined;
 }): JSX.Element {
@@ -310,11 +316,22 @@ export function CardProgressRow(props: {
   );
   return (
     <div class="flex min-w-0 items-center gap-2 text-xs" data-testid="card-progress-row">
-      <Show when={props.onClick} fallback={<span class="flex items-center gap-1.5">{bar()}</span>}>
+      <Show
+        when={props.onClick}
+        fallback={
+          <span class="flex items-center gap-1.5" title={props.summary}>
+            {bar()}
+          </span>
+        }
+      >
         <button
           type="button"
           class="group flex cursor-pointer items-center gap-1.5"
-          title="View milestones & sessions"
+          title={
+            props.summary
+              ? `${props.summary} — view milestones & sessions`
+              : 'View milestones & sessions'
+          }
           onClick={event => {
             event.stopPropagation();
             props.onClick?.();
@@ -600,6 +617,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             <CardProgressRow
               percent={progress().progressPercent}
               count={progress().progressText}
+              summary={progress().progressSummary}
               label={progress().currentMilestoneLabel}
               state={progress().barState}
             />

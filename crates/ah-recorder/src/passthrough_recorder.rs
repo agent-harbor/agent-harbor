@@ -2204,9 +2204,13 @@ impl PassthroughRecorder {
         crate::pty::withhold_vault_secret_env(&mut cmd, &env);
         // And the variables this recording's caller withholds, as the PTY
         // backend does.
-        for key in &config.env_remove {
-            if !env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
-                cmd.env_remove(key);
+        // And the telemetry vendors' credentials, unless the recorded command
+        // exports itself, as the PTY backend does.
+        for key in config.env_remove.iter().cloned().chain(
+            crate::pty::telemetry_credentials_withheld_from(&config.command),
+        ) {
+            if !env.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key)) {
+                cmd.env_remove(&key);
             }
         }
         if let Some(cwd) = &config.cwd {

@@ -625,7 +625,7 @@ impl crate::login_acquisition::UnattendedEmailLogin for ProfileEmailLogin {
         if non_interactive {
             plan.options.step_up_timeout = None;
         }
-        let passphrase = std::env::var("AH_VAULT_PASSPHRASE").ok();
+        let passphrase = ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").ok();
         if plan.channel == ChannelChoice::ImapRead && passphrase.is_none() {
             return Ok(EmailLoginAttempt::NotApplicable(
                 "the IMAP read channel needs AH_VAULT_PASSPHRASE for an unattended sign-in"

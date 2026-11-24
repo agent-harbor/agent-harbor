@@ -34,6 +34,7 @@ SUPPORTED AGENTS
   ah goose       Goose
   ah grok        Grok Build
   ah muse        Muse Code
+  ah zcode       ZCode (Z.ai)
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -366,6 +367,7 @@ non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 | `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
 | `ah grok`     | `--always-approve`                           |
 | `ah muse`     | `--approval-mode never --disable-sandbox`    |
+| `ah zcode`    | `--mode yolo`                                |
 | `ah amp`      | `--dangerously-allow-all`                    |
 | `ah opencode` | none                                         |
 
@@ -377,6 +379,13 @@ would otherwise settle approvals Agent Harbor never sees) and
 `--trust-workspace` (for this run only); its `--llm-api` becomes Muse's
 `--base-url`, its key travels only as `META_API_KEY`, and it always runs in a
 synthetic HOME ([Muse.md](../3rd-Party-Agents/Muse.md)).
+ZCode has no model flag: its `--llm-api` and `--zcode-model` (or `--model`)
+become the one `api-key` provider of the `provider_config.json` Agent Harbor
+writes into ZCode's synthetic HOME, and a one-shot turn also disallows
+`AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`, which no client could
+answer ([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md)). Its TUI takes no
+initial prompt, so an interactive `ah zcode` that carries one is refused until
+the output matcher can type it.
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -534,15 +543,16 @@ nobody at the agent's terminal. A launch is one-shot when it has
 `--non-interactive`, or when the arguments after `--` select the agent's own
 one-shot mode (before any inner `--`):
 
-| Agent         | One-shot arguments          |
-| ------------- | --------------------------- |
-| `ah codex`    | `exec` (or its alias `e`)   |
-| `ah opencode` | `run`                       |
-| `ah claude`   | `-p`, `--print`             |
-| `ah grok`     | `-p`, `--single`            |
-| `ah muse`     | `exec`                      |
-| `ah agy`      | `-p`, `--print`, `--prompt` |
-| `ah amp`      | `-x`, `--execute`           |
+| Agent         | One-shot arguments           |
+| ------------- | ---------------------------- |
+| `ah codex`    | `exec` (or its alias `e`)    |
+| `ah opencode` | `run`                        |
+| `ah claude`   | `-p`, `--print`              |
+| `ah grok`     | `-p`, `--single`             |
+| `ah muse`     | `exec`                       |
+| `ah zcode`    | `-p`, `--prompt`, `--target` |
+| `ah agy`      | `-p`, `--print`, `--prompt`  |
+| `ah amp`      | `-x`, `--execute`            |
 
 A stdin that is not a terminal is not a signal either way: a wrapper commonly
 gives `ah` a pseudo-terminal, and an interactive launch may be fed from a pipe

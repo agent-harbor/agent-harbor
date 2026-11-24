@@ -28,7 +28,7 @@ import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import {
   createTaskDetailsPageVM,
   terminalTranscriptText,
@@ -36,7 +36,7 @@ import {
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
-import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
 
 beforeEach(() => {
@@ -123,10 +123,17 @@ describe('the task details top bar', () => {
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    // The ring counts deliverables (9 of 17 checked), its tooltip and name
+    // give both ratios (the operator, 2026-11-24; TOP-12).
+    expect(progress.getAttribute('aria-label')).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions',
+    );
+    expect(progress.getAttribute('title')).toMatch(
+      /^9 of 17 deliverables · 2 of 5 milestones · now M2: Refresh tokens with rotation/,
+    );
     expect(
-      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
-    ).toBe('0.4');
+      Number(within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction')),
+    ).toBeCloseTo(9 / 17);
     expect(progress.textContent).not.toContain('2/5');
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
@@ -198,6 +205,11 @@ describe('the task details top bar', () => {
       'feature/oauth2',
     );
     expect(viewer.textContent).not.toContain('Implement OAuth2');
+    // Its overall progress is the ring's, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('53%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones',
+    );
     const copy = within(viewer).getByTestId('task-progress-branch-copy');
     fireEvent.click(copy);
     await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));

@@ -70,8 +70,11 @@ import {
   type SSEConnectionState,
 } from '../../hooks/useActivityTimeline';
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
-import { ActivityTimelineVM, type ActivityCard } from '../../viewmodel/activity-timeline-vm';
-import { HeroCardVM } from '../../viewmodel/hero-card-vm';
+import {
+  ActivityTimelineVM,
+  type ActivityCard,
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
+import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
 // Import the runtime guard from the package directly (not the app's `lib/api`
@@ -733,6 +736,17 @@ export function ActivityFeed(props: ActivityFeedProps) {
     handleJumpToLatest();
     stick.resume('smooth');
   };
+  // The events that arrived since following stopped: the count on Jump to latest.
+  const [eventsWhenPaused, setEventsWhenPaused] = createSignal(0);
+  createRenderEffect(
+    on(isAutoFollowPaused, paused => {
+      if (paused) setEventsWhenPaused(untrack(presentedEvents).length);
+    }),
+  );
+  const unseenEventCount = () =>
+    isAutoFollowPaused() ? Math.max(0, presentedEvents().length - eventsWhenPaused()) : 0;
+  const jumpLabel = () =>
+    unseenEventCount() > 0 ? `Jump to latest (${unseenEventCount()} new)` : 'Jump to latest';
 
   // `?at=<ms>` and the activity strip's seek (TDP-AREQ7): the view brings the
   // first top-level row at or after the moment to the top, outlined briefly.
@@ -899,13 +913,33 @@ export function ActivityFeed(props: ActivityFeedProps) {
         )}
       </Show>
       <Show when={isAutoFollowPaused() && !empty()}>
+        {/* Small and in the corner (the operator, 2026-11-23: "The Jump to
+            latest button is currently too long and obscrures too much of the
+            content"): the arrow and the unseen count; the words are its
+            tooltip and accessible name (FEED-51). */}
         <button
           type="button"
           class="af-jump"
           data-testid="jump-to-latest-button"
+          title={jumpLabel()}
+          aria-label={jumpLabel()}
           onClick={jumpToLatest}
         >
-          Jump to latest ↓
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M8 3v10M3.5 8.5 8 13l4.5-4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <Show when={unseenEventCount() > 0}>
+            <span class="af-jump-count" aria-hidden="true" data-testid="unseen-event-count">
+              {unseenEventCount() > 99 ? '99+' : unseenEventCount()}
+            </span>
+          </Show>
         </button>
       </Show>
       <div

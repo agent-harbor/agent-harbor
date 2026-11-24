@@ -37,7 +37,7 @@ test.describe('Draft validation after interaction', () => {
     draftId = await createEmptyDraft(request);
     draftIds.push(draftId);
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 15_000,
     });

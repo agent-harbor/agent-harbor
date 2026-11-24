@@ -97,6 +97,8 @@ Branches extend the above with `branchId`, `name`, `status`, `snapshotId`, `moun
 
 ---
 
+> **Pipeline stages on a tool result.** The `tool_call_update` that completes a shell tool call carries the per-stage exit codes and byte counts as `_meta["agent.harbor"].pipelineStages`, the same JSON array as the REST `tool_result` event's `pipeline_stages` (snake_case elements, not the camelCase `pipelineStep` above), and the REST server's ACP bridge forwards it unchanged ([Command-Execution-Tracing.md CET-AREQ4](Command-Execution-Tracing.md#cet-areq4), proposed 2026-11-24).
+>
 > **Note:** REST counterparts for pipeline introspection (`GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines…`) are documented in `specs/REST-Service/API.md`. This section focuses on the ACP extensions that mirror those capabilities.
 
 ## Custom Methods (Client → Harbor)

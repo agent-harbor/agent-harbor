@@ -36,6 +36,25 @@
     window.parent.postMessage(envelope(type, payload), '*');
   }
 
+  /** The `--ah-*` token values a host sends are colours, never declarations. */
+  var TOKEN_NAME = /^--ah-[a-z0-9-]+$/;
+  var TOKEN_VALUE = /^[#(),.%/\w\s-]+$/;
+  function applyTheme(ctx) {
+    var root = document.documentElement;
+    if (ctx.theme === 'dark' || ctx.theme === 'light') root.setAttribute('data-theme', ctx.theme);
+    if (typeof ctx.themeId === 'string' && /^[\w-]+$/.test(ctx.themeId)) {
+      root.setAttribute('data-theme-id', ctx.themeId);
+    }
+    var tokens = ctx.tokens;
+    if (!tokens || typeof tokens !== 'object') return;
+    Object.keys(tokens).forEach(function (name) {
+      var value = tokens[name];
+      if (TOKEN_NAME.test(name) && typeof value === 'string' && TOKEN_VALUE.test(value)) {
+        root.style.setProperty(name, value);
+      }
+    });
+  }
+
   window.addEventListener('message', function (event) {
     var data = event.data;
     // Only the hosting page speaks for the parent: a frame this page embeds
@@ -53,10 +72,11 @@
     // Hosted: the WebUI shows the question as the form's title, so the
     // page's restated title (<h2 data-ah-title>) hides (feedback-kit.css).
     document.documentElement.setAttribute('data-ah-hosted', '');
-    // The kit's tokens follow the theme the parent sends.
-    if (context.theme === 'dark' || context.theme === 'light') {
-      document.documentElement.setAttribute('data-theme', context.theme);
-    }
+    // The kit's tokens follow the theme the parent sends: its base (dark or
+    // light, the kit's own two token sets) and, from a WebUI that sends them,
+    // the theme's id and its resolved `--ah-*` tokens, so the page matches
+    // every theme (Fjord, Daylight, ...), not only the two bases.
+    applyTheme(context);
     // ... and its face: the parent hands over the font's bytes (this page's
     // opaque origin cannot fetch the parent's font), the first of --ah-font.
     var font = context.font;

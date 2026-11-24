@@ -28,17 +28,23 @@ import type {
   SessionOrigin,
 } from '../lib/api';
 import { apiClient } from '../lib/api';
+import { createRestComposerAutocomplete } from '../lib/composer-autocomplete';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { useFocus } from './FocusContext';
-import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
+import { useDraftPromptAutoSave } from '@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave';
 import type {
   LaunchAccountChoice,
   LaunchAccountSource,
   LaunchExtraOption,
   LaunchFleetSource,
   LaunchOptions,
-} from '../components/task-feed/draft/LaunchOptionsModal';
-import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
-import type { DraftCardInteraction, SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
+  LaunchSchedulingSource,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import { SpecSuggestionsVM } from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
+import type {
+  DraftCardInteraction,
+  SpecSuggestionsProps,
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -50,11 +56,22 @@ import {
   type AgentSelection,
   type DraftFleetTarget,
   type DraftRepository,
-} from '../components/task-feed/draft/draftCardUtils';
-import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
+import type { SaveStatusType } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
 import { getLiveClock } from '~/services/clock';
 import { getLiveStore } from '~/state/live-store';
 import { Effect } from 'effect';
+import { useNavigate } from '@solidjs/router';
+import {
+  SchedulingVM,
+  resolveBrowserTimezone,
+} from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
+import { ScheduledTasksClient } from '~/services/scheduled-tasks-client';
+import { API_BASE_URL } from '~/lib/scheduled-tasks-base-url';
+import {
+  buildScheduledTaskBody,
+  scheduledTaskIdOf,
+} from '@agent-harbor/webui-shared/viewmodel/scheduled-launch';
 
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
@@ -102,6 +119,8 @@ interface DraftContextValue {
    * (Self-Hosted-Fleet M14); empty when this machine is the only target.
    */
   fleetServers: () => FleetServer[];
+  /** Why the connected servers could not be read; undefined when they were (or the route is older). */
+  fleetServersError: () => string | undefined;
   /**
    * The sessions launched on the fleet from this page, with where each runs
    * (server and executor), newest first.
@@ -207,13 +226,23 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   // Self-Hosted-Fleet M14: the connected servers (client-only). A server
   // connected to no other answers an empty list; an older one a 404, which
   // reads the same: this machine is the only target.
+  // Any other failure is said in the launch dialog's Fleet section (POP-29's
+  // designed error state), which then offers this machine alone.
+  const [fleetServersError, setFleetServersError] = createSignal<string | undefined>();
   const [connectedServers] = createResource(async () => {
     if (isServer) {
       return [] as FleetServer[];
     }
     try {
-      return (await apiClient.listFleetServers()).servers ?? [];
-    } catch {
+      const servers = (await apiClient.listFleetServers()).servers ?? [];
+      setFleetServersError(undefined);
+      return servers;
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      const olderServer = status === 404 || status === 405 || status === 501;
+      setFleetServersError(
+        olderServer ? undefined : error instanceof Error ? error.message : String(error),
+      );
       return [] as FleetServer[];
     }
   });
@@ -408,6 +437,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     drafts,
     availableExtras,
     fleetServers,
+    fleetServersError,
     fleetLaunches,
     recordFleetLaunches,
     setInitialDrafts,
@@ -471,13 +501,27 @@ export type DraftCardState = {
    */
   launchAccounts: () => LaunchAccountSource | undefined;
   /**
+   * The launch dialog's Scheduling section (POP-29): Schedule stores the task
+   * the dialog would launch as a scheduled task (`POST /api/v1/scheduled-tasks`)
+   * and opens its page. Absent during server rendering.
+   */
+  launchScheduling: LaunchSchedulingSource | undefined;
+  /**
    * Applies the launch dialog: stashes the per-task Extras request the dialog
    * assembled (EX13/EX17) then submits, so the created task's `CreateTaskRequest`
    * carries `extras` through the standard create path.
    */
   applyLaunchOptions: (options: LaunchOptions) => void;
   specSuggestionsProps: () => SpecSuggestionsProps;
+  /**
+   * The prompt's autocomplete (WAC-AREQ1): a new task's, completing against
+   * the draft's repository at its branch.
+   */
+  autocomplete: AutocompleteVM;
 };
+
+/** One completion service for every draft card (its repository list is read once). */
+let draftAutocompleteService: ReturnType<typeof createRestComposerAutocomplete> | undefined;
 
 const DraftCardStateContext = createContext<DraftCardState>();
 
@@ -487,6 +531,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     drafts,
     availableExtras,
     fleetServers,
+    fleetServersError,
     recordFleetLaunches,
     updateDraft,
     removeDraft,
@@ -521,12 +566,14 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   // What the launch dialog's Account rows chose (ACCP-AREQ2), stashed by
   // applyLaunchOptions so submit() threads it onto each agent's settings.
   const [pendingAccountChoices, setPendingAccountChoices] = createSignal<LaunchAccountChoice[]>([]);
+  // Self-Hosted-Fleet M14 / POP-29: the Fleet section is always offered; with
+  // no connected server it says the task runs on this machine.
   const launchFleet = createMemo((): LaunchFleetSource | undefined => {
-    const servers = fleetServers();
-    if (servers.length === 0) return undefined;
+    const error = fleetServersError();
     return {
-      servers,
+      servers: fleetServers(),
       loadExecutors: async server => (await apiClient.listFleetServerExecutors(server)).items ?? [],
+      ...(error ? { error } : {}),
     };
   });
   let textareaRef: HTMLTextAreaElement | undefined;
@@ -605,6 +652,22 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const selectedBranch = createMemo(() => draft().repo?.branch || '');
 
+  draftAutocompleteService ??= createRestComposerAutocomplete(apiClient);
+  const autocomplete = new AutocompleteVM({
+    service: draftAutocompleteService,
+    context: () => {
+      const repository = selectedRepository();
+      const url = repository?.mode === 'none' ? undefined : repository?.url;
+      const branch = selectedBranch();
+      return {
+        mode: 'new-task' as const,
+        ...(url ? { repositoryUrl: url } : {}),
+        ...(url && branch ? { branch } : {}),
+      };
+    },
+  });
+  onCleanup(() => autocomplete.dispose());
+
   const changeBranch = (branch: string | null) => {
     void updateDraft(draft().id, {
       repo: buildBranchUpdate(draft(), branch),
@@ -629,34 +692,8 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
     setIsSubmitting(true);
     try {
-      const selections = AgentSelections();
-      const agents = selections.length > 0 ? selectionsToAgents(selections) : draft().agents;
-      const repository = selectedRepository();
-      if (!repository) {
-        throw new Error('No repository selected');
-      }
-      const launchExtras = pendingLaunchExtras();
       const fleet = pendingLaunchFleet();
-      const taskData = buildDraftTaskRequest({
-        prompt: autoSave.prompt(),
-        repository,
-        branch: selectedBranch(),
-        agents,
-        // Per-task Extras from the launch dialog (EX13/EX17), threaded onto the
-        // standard create request. buildDraftTaskRequest drops it when empty.
-        ...(launchExtras !== undefined ? { extras: launchExtras } : {}),
-        // The launch dialog's Account rows (ACCP-AREQ2), per agent.
-        accountChoices: pendingAccountChoices(),
-        // Self-Hosted-Fleet M14: the server (and executor or required
-        // features) the local daemon creates the task on.
-        ...(fleet !== undefined ? { fleet } : {}),
-      });
-
-      // Include selected spec file paths as context files
-      const contextFiles = specSuggestionsVm.selectedFilePaths;
-      if (contextFiles.length > 0) {
-        taskData.contextFiles = contextFiles;
-      }
+      const taskData = buildTaskData();
 
       const response = await createTaskFromDraft(draft().id, taskData);
       if (response) {
@@ -684,11 +721,43 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   };
 
   /**
-   * Apply the launch dialog: capture the per-task Extras request the dialog
-   * assembled (EX13/EX17), then run the standard submit so the created task's
-   * `CreateTaskRequest` carries `extras` through the real create path.
+   * The task request the draft launches, with what the launch dialog chose
+   * (Extras, Account rows, fleet target) and the selected spec files.
    */
-  const applyLaunchOptions = (options: LaunchOptions) => {
+  const buildTaskData = (): CreateTaskRequest => {
+    const selections = AgentSelections();
+    const agents = selections.length > 0 ? selectionsToAgents(selections) : draft().agents;
+    const repository = selectedRepository();
+    if (!repository) {
+      throw new Error('No repository selected');
+    }
+    const launchExtras = pendingLaunchExtras();
+    const fleet = pendingLaunchFleet();
+    const taskData = buildDraftTaskRequest({
+      prompt: autoSave.prompt(),
+      repository,
+      branch: selectedBranch(),
+      agents,
+      // Per-task Extras from the launch dialog (EX13/EX17), threaded onto the
+      // standard create request. buildDraftTaskRequest drops it when empty.
+      ...(launchExtras !== undefined ? { extras: launchExtras } : {}),
+      // The launch dialog's Account rows (ACCP-AREQ2), per agent.
+      accountChoices: pendingAccountChoices(),
+      // Self-Hosted-Fleet M14: the server (and executor or required
+      // features) the local daemon creates the task on.
+      ...(fleet !== undefined ? { fleet } : {}),
+    });
+
+    // Include selected spec file paths as context files
+    const contextFiles = specSuggestionsVm.selectedFilePaths;
+    if (contextFiles.length > 0) {
+      taskData.contextFiles = contextFiles;
+    }
+    return taskData;
+  };
+
+  /** Stashes what the launch dialog chose, for the next launch or schedule. */
+  const stashLaunchOptions = (options: LaunchOptions) => {
     setPendingLaunchExtras(options.extras);
     setPendingAccountChoices(options.accountChoices);
     setPendingLaunchFleet(
@@ -700,17 +769,77 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
           }
         : undefined,
     );
+  };
+
+  // POP-29 / PRD § Scheduling sub-section: the Scheduling section's VM (its
+  // preview reads `POST /scheduled-tasks/validate-schedule`), and Schedule,
+  // which keeps the task the dialog would launch as a scheduled task.
+  let navigate: ((path: string) => void) | undefined;
+  try {
+    navigate = useNavigate();
+  } catch {
+    navigate = undefined;
+  }
+  const scheduledTasks = isServer ? undefined : new ScheduledTasksClient({ baseUrl: API_BASE_URL });
+  const schedulingVM = scheduledTasks
+    ? new SchedulingVM({
+        validateSchedule: (req, signal) => scheduledTasks.validateSchedule(req, signal),
+        initialTimezone: resolveBrowserTimezone(),
+      })
+    : undefined;
+  const scheduleLaunch = async (options: LaunchOptions): Promise<void> => {
+    if (!scheduledTasks || !schedulingVM) throw new Error('Scheduling is not available here.');
+    if (!canSubmit()) {
+      markSubmitAttempted();
+      throw new Error('Give the task a prompt, a repository, a branch and an agent first.');
+    }
+    stashLaunchOptions(options);
+    const body = buildScheduledTaskBody({
+      prompt: autoSave.prompt(),
+      task: buildTaskData(),
+      state: schedulingVM.state,
+    });
+    let created: Record<string, unknown>;
+    try {
+      created = await scheduledTasks.createScheduledTask(
+        body as unknown as Record<string, unknown>,
+      );
+    } catch (error) {
+      const said = (error as { body?: { message?: string; detail?: string; error?: string } })
+        ?.body;
+      throw new Error(
+        said?.message ??
+          said?.detail ??
+          said?.error ??
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+    // The draft became the scheduled task: it leaves the feed, and its page opens.
+    await removeDraft(draft().id);
+    const id = scheduledTaskIdOf(created);
+    const path = id ? `/scheduled-tasks/${encodeURIComponent(id)}` : '/scheduled-tasks';
+    if (navigate) navigate(path);
+    else if (typeof window !== 'undefined') window.location.assign(path);
+  };
+  const launchScheduling: LaunchSchedulingSource | undefined = schedulingVM
+    ? { vm: schedulingVM, onSchedule: scheduleLaunch }
+    : undefined;
+
+  /**
+   * Apply the launch dialog: capture the per-task Extras request the dialog
+   * assembled (EX13/EX17), then run the standard submit so the created task's
+   * `CreateTaskRequest` carries `extras` through the real create path.
+   */
+  const applyLaunchOptions = (options: LaunchOptions) => {
+    stashLaunchOptions(options);
     void submit();
   };
 
-  const handlePromptKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      // Enter launches (PRD "Task Launch Keyboard Shortcuts"); on a form that
-      // cannot launch yet it is a submit attempt that reveals what is missing.
-      event.preventDefault();
-      void submit();
-    }
-  };
+  // Enter launches through the composer's field (ComposerField's `onSend`,
+  // the card's `onSubmit`: PRD "Task Launch Keyboard Shortcuts"); on a form
+  // that cannot launch yet it is a submit attempt that reveals what is
+  // missing. The keys the field leaves (none the draft needs) end here.
+  const handlePromptKeyDown = (_event: KeyboardEvent) => undefined;
 
   // ===========================================================================
   // Spec suggestions — debounced semantic search
@@ -855,8 +984,10 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     launchExtras: availableExtras,
     launchFleet,
     launchAccounts,
+    launchScheduling,
     applyLaunchOptions,
     specSuggestionsProps,
+    autocomplete,
   };
 };
 

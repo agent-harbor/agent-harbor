@@ -19,7 +19,7 @@ import {
   getThinkingLevelDescription,
   getResultLabel,
   formatBattleAge,
-} from '../arena-vm';
+} from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 
 // =============================================================================
 // Arena Mode Label Tests

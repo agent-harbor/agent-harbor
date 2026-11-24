@@ -2441,6 +2441,9 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     if strip_cmdtrace_skip_guard {
         child.env_remove("AH_CMDTRACE_SKIP_REWRITE");
     }
+    // As in the local launch: the telemetry vendors' credentials stop at this
+    // wrapper, whose exporter read them.
+    crate::otel::withhold_telemetry_credentials_from_the_agent(child.as_std_mut());
     for (key, value) in child_env(relay_addr)? {
         child.env(key, value);
     }
