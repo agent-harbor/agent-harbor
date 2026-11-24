@@ -5355,7 +5355,9 @@ impl ViewModel {
             OpenTarget::Portal { page } => {
                 // `OpenTarget::validate` admits only pages the TUI has; a page
                 // added to the table without a branch here lands here.
-                self.report_open_target_problem(format!("This dashboard cannot show the {page} page"));
+                self.report_open_target_problem(format!(
+                    "This dashboard cannot show the {page} page"
+                ));
             }
             OpenTarget::Shared { .. } => {
                 let Some(link) = target.joiner_link() else {

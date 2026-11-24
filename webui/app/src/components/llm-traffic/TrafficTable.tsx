@@ -31,9 +31,20 @@ import {
   type TrafficSort,
 } from '~/viewmodel/llm-traffic-table';
 
-/** Lane colours, cycled (the terminal view uses the same order). */
-export const LANE_COLORS = ['#06b6d4', '#d946ef', '#eab308', '#22c55e', '#3b82f6', '#f87171'];
+/**
+ * Lane colours, cycled: the theme's categorical `--lane-*` tokens, each
+ * >= 3:1 on the section in both themes (VIEW-51, VIEW-52).
+ */
+export const LANE_COLORS = [1, 2, 3, 4, 5, 6].map(n => `var(--lane-${n})`);
 export const laneColor = (lane: number) => LANE_COLORS[lane % LANE_COLORS.length]!;
+/**
+ * A thread chip in its lane's colour: a tint, and text mixed toward the
+ * primary text (as the `.chip`'s tone) so it is AA on the tint in both themes.
+ */
+export const laneChipStyle = (lane: number): JSX.CSSProperties => ({
+  color: `color-mix(in oklab, ${laneColor(lane)} 55%, var(--text-primary))`,
+  'background-color': `color-mix(in oklab, ${laneColor(lane)} 14%, transparent)`,
+});
 
 export const ROW_HEIGHT = 24;
 
@@ -71,29 +82,28 @@ export function LaneGutter(props: {
                     y1="0"
                     x2={x()}
                     y2={ROW_HEIGHT}
-                    stroke={color}
-                    stroke-width="1.5"
-                    opacity="0.6"
+                    style={{ stroke: color }}
+                    stroke-width="2"
                   />
                 </Show>
                 <Show when={cell.glyph === 'fork'}>
                   <path
                     d={`M ${x() - 10} ${mid} Q ${x()} ${mid} ${x()} ${ROW_HEIGHT}`}
-                    stroke={color}
-                    stroke-width="1.5"
+                    style={{ stroke: color }}
+                    stroke-width="2"
                     fill="none"
                   />
                 </Show>
                 <Show when={cell.glyph === 'join'}>
                   <path
                     d={`M ${x()} 0 Q ${x()} ${mid} ${x() - 10} ${mid}`}
-                    stroke={color}
-                    stroke-width="1.5"
+                    style={{ stroke: color }}
+                    stroke-width="2"
                     fill="none"
                   />
                 </Show>
                 <Show when={cell.glyph === 'dot'}>
-                  <circle cx={x()} cy={mid} r="3.5" fill={color} />
+                  <circle cx={x()} cy={mid} r="3.5" style={{ fill: color }} />
                 </Show>
               </>
             );
@@ -103,7 +113,7 @@ export function LaneGutter(props: {
       <Show when={props.related}>
         {related => (
           <span
-            class="absolute -left-0.5 text-[10px] text-brand"
+            class="absolute -left-0.5 text-[11px] text-brand"
             title={
               related() === 'results'
                 ? 'Carries the tool results of the selected exchange'
@@ -160,13 +170,29 @@ function statusClass(row: TrafficRowModel): string {
       return 'text-secondary';
     case 'partial':
     case 'incomplete':
-      return 'text-status-warning';
+      return 'text-status-warning-text';
     default:
-      return 'text-status-error';
+      return 'text-status-error-text';
   }
 }
 
-function rowTint(row: TrafficRowModel): string {
+/** The status cell's glyph: never colour alone for a failed or partial exchange (VIEW-23). */
+function statusGlyph(row: TrafficRowModel): string {
+  switch (row.summary.state) {
+    case 'complete':
+      return '';
+    case 'partial':
+      return '◐';
+    case 'incomplete':
+      return row.summary.endedAtMs === undefined ? '' : '◐';
+    default:
+      return '⚠';
+  }
+}
+
+function rowTint(row: TrafficRowModel, selected: boolean): string {
+  // A selected row keeps the selected fill; its status cell still says the state.
+  if (selected) return 'bg-brand/15 shadow-[inset_0_0_0_1px_var(--brand-primary)]';
   if (row.summary.state === 'error') return 'bg-status-error/10';
   if (row.summary.state === 'partial' || row.summary.state === 'incomplete')
     return 'bg-status-warning/10';
@@ -205,6 +231,24 @@ export interface TrafficRowProps {
   onContextMenu?: ((at: { x: number; y: number }) => void) | undefined;
 }
 
+/**
+ * A badge (slow first byte, max_tokens, cache miss, retried): a labelled
+ * warning chip (VIEW-23). `compact` (no summary column to hold the label)
+ * keeps the glyph, its label in the title and for screen readers.
+ */
+function TrafficBadgeChip(props: {
+  badge: TrafficRowModel['badges'][number];
+  compact?: boolean;
+}): JSX.Element {
+  const spec = () => BADGE_LABELS[props.badge];
+  return (
+    <span class="chip chip-warning flex-none" title={spec().title} data-badge={props.badge}>
+      <span aria-hidden="true">{spec().glyph}</span>
+      <span class={props.compact ? 'sr-only' : ''}>{spec().label}</span>
+    </span>
+  );
+}
+
 const cellClass = (id: TrafficColumn) => {
   const spec = TRAFFIC_COLUMNS.find(column => column.id === id)!;
   return `${spec.align === 'right' ? 'justify-end text-right' : ''} flex flex-none items-center overflow-hidden whitespace-nowrap`;
@@ -227,9 +271,8 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
       role="row"
       aria-selected={props.selected}
       tabindex={props.selected ? 0 : -1}
-      class={`relative flex h-6 cursor-pointer items-center gap-1.5 border-l-2 px-1 text-xs ${rowTint(props.row)}`}
+      class={`relative flex h-6 cursor-pointer items-center gap-1.5 px-1 text-xs ${rowTint(props.row, props.selected)}`}
       classList={{
-        'border-brand bg-brand/15': props.selected,
         'border-transparent hover:bg-surface-hover': !props.selected,
         'opacity-60': !s().inference || props.row.thread?.kind === 'other',
       }}
@@ -270,12 +313,9 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
         <span role="cell" class={cellClass('thread')} style={cellStyle('thread')}>
           <Show when={showThread(props.row, props.above)}>
             <span
-              class="truncate rounded px-1 text-[10px]"
+              class="truncate rounded px-1 text-[11px] font-medium"
               title={props.row.thread?.label}
-              style={{
-                color: laneColor(props.row.thread?.lane ?? 0),
-                'background-color': `${laneColor(props.row.thread?.lane ?? 0)}1f`,
-              }}
+              style={laneChipStyle(props.row.thread?.lane ?? 0)}
             >
               {shortThread(props.row.thread?.label)}
             </span>
@@ -300,6 +340,13 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           style={cellStyle('status')}
           title={stateLabel(s())}
         >
+          <Show when={statusGlyph(props.row)}>
+            {glyph => (
+              <span class="mr-0.5" aria-hidden="true">
+                {glyph()}
+              </span>
+            )}
+          </Show>
           {statusText(props.row)}
         </span>
       </Show>
@@ -356,19 +403,11 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           />
         </span>
       </Show>
+      {/* Without the summary column the badges take the rest of the row,
+          after the last cell, never over it. */}
       <Show when={!has('summary') && props.row.badges.length > 0}>
-        <span class="absolute right-1 flex gap-0.5 rounded bg-surface-section px-0.5">
-          <For each={props.row.badges}>
-            {badge => (
-              <span
-                class="text-status-warning"
-                title={BADGE_LABELS[badge].title}
-                data-badge={badge}
-              >
-                {BADGE_LABELS[badge].glyph}
-              </span>
-            )}
-          </For>
+        <span role="cell" class="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
+          <For each={props.row.badges}>{badge => <TrafficBadgeChip badge={badge} compact />}</For>
         </span>
       </Show>
       <Show when={has('summary')}>
@@ -376,26 +415,16 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           role="cell"
           class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden whitespace-nowrap"
         >
-          <For each={props.row.badges}>
-            {badge => (
-              <span
-                class="flex-none text-status-warning"
-                title={BADGE_LABELS[badge].title}
-                data-badge={badge}
-              >
-                {BADGE_LABELS[badge].glyph}
-              </span>
-            )}
-          </For>
+          <For each={props.row.badges}>{badge => <TrafficBadgeChip badge={badge} />}</For>
           <For each={tools().slice(0, 3)}>
             {tool => (
-              <span class="flex-none rounded bg-surface-hover px-1 font-mono text-[10px] text-secondary">
+              <span class="flex-none rounded bg-surface-hover px-1 font-mono text-[11px] text-secondary">
                 {tool}
               </span>
             )}
           </For>
           <Show when={tools().length > 3}>
-            <span class="flex-none text-[10px] text-muted">+{tools().length - 3}</span>
+            <span class="flex-none text-[11px] text-muted">+{tools().length - 3}</span>
           </Show>
           <span class="truncate text-muted">{s().preview}</span>
         </span>
@@ -448,19 +477,22 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
     for (let i = start; i <= end; i++) out.push(i);
     return out;
   });
-  // The selection stays in view as it moves (keys, a seek, a live follow).
+  // The selection stays in view as it moves (keys, a seek, a live follow),
+  // and is brought into view when the list opens on it. It lands mid-list on
+  // a whole-row offset, so the top row is never half under the header.
   createEffect(
     on(
-      () => props.selectedId,
-      id => {
+      () => [props.selectedId, props.rows.length > 0] as const,
+      ([id]) => {
         const index = props.rows.findIndex(row => row.summary.id === id);
         if (index < 0 || !scroller) return;
         const top = virtual.offsetOf(index);
         const bottom = top + ROW_HEIGHT;
-        if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight)
-          virtual.scrollToIndex(index, { align: 'center' });
+        if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight) {
+          const above = Math.floor(scroller.clientHeight / ROW_HEIGHT / 2);
+          virtual.scrollToIndex(index, { align: 'start', delta: -above * ROW_HEIGHT });
+        }
       },
-      { defer: true },
     ),
   );
   const header = (id: TrafficColumn) => TRAFFIC_COLUMNS.find(column => column.id === id)!;
@@ -474,7 +506,7 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
     >
       <div
         role="row"
-        class="flex h-6 flex-none items-center gap-1.5 border-b border-bdr-subtle px-1 text-[10px] uppercase tracking-wide text-muted"
+        class="flex h-6 flex-none items-center gap-1.5 border-b border-bdr-subtle px-1 text-[11px] font-medium uppercase tracking-wide text-secondary"
       >
         <span class="flex-none" style={{ width: `${laneGutterWidth(lanes())}px` }} />
         <For each={props.columns.filter(id => id !== 'lane')}>

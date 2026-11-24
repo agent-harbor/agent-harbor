@@ -2,153 +2,63 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for the Email Verification page.
+ * Email-verification page stories (WTA-AREQ5): the production
+ * VerifyEmailPageView over createVerifyEmailPageVM and the stand-in auth
+ * services (`stand-ins/auth.ts`), on a hosted deployment. A story is the
+ * link's token and the server's answer.
  *
- * The route component reads ?token= from the URL and calls
- * POST /api/v1/auth/verify-email. Stories use MemoryRouter to
- * provide search params and mock fetch() for the API call.
- *
- * States covered:
- * - Loading: spinner while verification is in progress
- * - Success: email verified successfully
- * - Error: verification failed (expired token)
- * - MissingToken: no token in URL
+ * States covered: Loading (the request in flight), Success, Error (an
+ * expired token), MissingToken (no token in the link).
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import VerifyEmailRoute from '../../routes/auth/verify-email';
-import { PlatformProvider } from '../../contexts/PlatformContext';
 
-// =============================================================================
-// Helpers
-// =============================================================================
+import { VerifyEmailPageView } from '../../pages/auth/VerifyEmailPageView';
+import { createVerifyEmailPageVM } from '../../pages/auth/verify-email-page-vm';
+import { standInServices } from '../../stand-ins';
+import { createStandInAuthPageServices, type StandInAuthOptions } from '../../stand-ins/auth';
+import { AuthPageFrame } from './auth-page';
 
-/** Create a MemoryHistory pre-seeded at the given path. */
-function historyAt(path: string) {
-  const h = createMemoryHistory();
-  h.set({ value: path, scroll: false, replace: true });
-  return h;
+function page(token: string, options: StandInAuthOptions = {}) {
+  const vm = createVerifyEmailPageVM(
+    standInServices(createStandInAuthPageServices(options)),
+    () => token,
+  );
+  return (
+    <AuthPageFrame>
+      <VerifyEmailPageView vm={vm} />
+    </AuthPageFrame>
+  );
 }
 
-/**
- * Auth-enabled capabilities payload. The auth route shells are gated behind
- * `PlatformOnly feature="auth"`, so these stories run with a PlatformProvider
- * whose /api/v1/platform/capabilities response enables auth (the commercial
- * rendering path). The local-mode degradation is covered by the unit tests.
- */
-const AUTH_ENABLED_CAPABILITIES = {
-  mode: 'hosted',
-  auth: true,
-  billing: true,
-  teams: true,
-  managedExecutors: true,
-  pdfExport: true,
-};
-
-/**
- * Decorator that provides a MemoryRouter at a given URL and mocks fetch()
- * for the verify-email endpoint.
- */
-function withVerifyEmail(opts: {
-  path?: string;
-  fetchResponse?: { ok: boolean; status?: number; body?: unknown };
-}) {
-  return (_Story: () => any) => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.includes('/api/v1/platform/capabilities')) {
-        return new Response(JSON.stringify(AUTH_ENABLED_CAPABILITIES), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.includes('/api/v1/auth/verify-email')) {
-        if (opts.fetchResponse) {
-          return new Response(JSON.stringify(opts.fetchResponse.body ?? {}), {
-            status: opts.fetchResponse.status ?? (opts.fetchResponse.ok ? 200 : 400),
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        // Never resolve -- stays in loading state
-        return new Promise<Response>(() => {});
-      }
-      return originalFetch(input, init);
-    };
-
-    const url = opts.path ?? '/auth/verify-email';
-
-    return (
-      <PlatformProvider>
-        <MemoryRouter history={historyAt(url)}>
-          <Route path="*" component={VerifyEmailRoute} />
-        </MemoryRouter>
-      </PlatformProvider>
-    );
-  };
-}
-
-// =============================================================================
-// Meta
-// =============================================================================
-
-const PageComponent = () => null;
-
-export default {
+const meta = {
   title: 'Pages/Auth/VerifyEmail',
-  component: PageComponent,
-  parameters: {
-    layout: 'fullscreen',
-  },
-} satisfies Meta<typeof PageComponent>;
+  component: VerifyEmailPageView,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof VerifyEmailPageView>;
 
-type Story = StoryObj<typeof PageComponent>;
+export default meta;
+type Story = StoryObj<typeof meta>;
 
-// =============================================================================
-// Stories
-// =============================================================================
-
-/** Loading state: token present, verification in progress (fetch never resolves). */
-export const Loading: Story = {
-  decorators: [
-    withVerifyEmail({
-      path: '/auth/verify-email?token=abc123',
-    }),
-  ],
-};
+/** Loading state: token present, verification in progress (the request never answers). */
+export const Loading: Story = { render: () => page('abc123', { verifyEmail: 'pending' }) };
 
 /** Success state: token verified successfully. */
 export const Success: Story = {
-  decorators: [
-    withVerifyEmail({
-      path: '/auth/verify-email?token=valid-token-123',
-      fetchResponse: { ok: true, body: { message: 'Email verified' } },
-    }),
-  ],
+  render: () =>
+    page('valid-token-123', { verifyEmail: { ok: true, result: { message: 'Email verified' } } }),
 };
 
-/** Error state: verification failed (e.g., expired token). */
+/** Error state: verification failed (an expired token). */
 export const Error: Story = {
-  decorators: [
-    withVerifyEmail({
-      path: '/auth/verify-email?token=expired-token',
-      fetchResponse: {
+  render: () =>
+    page('expired-token', {
+      verifyEmail: {
         ok: false,
-        status: 400,
-        body: {
-          message: 'Verification token has expired. Please request a new verification email.',
-        },
+        error: 'Verification token has expired. Please request a new verification email.',
       },
     }),
-  ],
 };
 
-/** Missing token: no ?token= in the URL. */
-export const MissingToken: Story = {
-  decorators: [
-    withVerifyEmail({
-      path: '/auth/verify-email',
-    }),
-  ],
-};
+/** Missing token: no ?token= in the link. */
+export const MissingToken: Story = { render: () => page('') };

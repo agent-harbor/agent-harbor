@@ -1,0 +1,255 @@
+#+TITLE: Configuration Key Scopes Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: CKS-M0: the operator reviews Configuration.md § "Key scopes: daemon-wide and task-scoped keys" (drafted 2026-11-24, uncommitted on badges-launchers), answers its open questions 1 to 3 at least (database org/team layers for host keys, the daemon's environment, keys a task may narrow), and approves or amends the scope names, layer sets and reporting. Nothing is built before that approval. Then CKS-M1 (declarations and classification of every key, enforced at load, --explain-security from the declarations, the [repository-fetcher] filter replaced), CKS-M2 (one per-task resolver in the daemon and the launched process), CKS-M3 (database layers, the REST server's TOML file, the remaining open questions).
+  :last_updated: 2026-11-24
+  :current_milestone: CKS-M0
+  :executive_summary: Proposed, not started. Every configuration key declares a scope: host (daemon-wide, read only from system, managed and user files), task (resolved per task from that task's workspace and repository) or invocation (the foreground ah process). One declaration feeds the loader, the daemon, the per-task resolver and ah config --explain-security, so they cannot disagree.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the operator's direction of 2026-11-24 (relayed by fm-mgr): the daemon, started from any directory and knowing several workspaces, applies workspace and repository configuration per task; the configuration system defines each key's scope; daemon-wide keys are not loadable from workspace settings; task keys may be set in the workspace; ah config --explain-security reports from the same declarations the daemon and the per-task resolver read.
+  :related_specs: [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/configuration-keys-inventory.md][configuration-keys-inventory.md]], [[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Local-Mode.md][Local-Mode.md]], [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]]
+  :END:
+
+  Direction approved 2026-11-24 by operator (relayed by fm-mgr), in the
+  operator's words: "The daemon can be started from any directory and it can
+  know about multiple workspaces. It should apply the configuration of
+  workspaces and repositories more dynamically on a per-task basis. The
+  configuration system should define the scope of each configuration
+  variable. Configuration variables that affect the behavior of the daemon
+  regardless of the workspace should not be loadable from workspace
+  settings. Other configuration variables affect started tasks, etc., and
+  these can be specified in the workspace." fm-mgr's restatement adds that
+  the =[repository-fetcher]= keys are daemon-wide and that
+  =ah config --explain-security= reports from the same declarations. Every
+  milestone below, and every design choice in the spec section beyond those
+  statements, is a proposal: approval pending.
+
+  Trigger: =ah config --explain-security= reports an enrolled workspace
+  file's =[repository-fetcher]= value as honoured, while the daemon reads the
+  section only from the host files
+  (=issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org=).
+
+  What the code does today (read 2026-11-24 on branch badges-launchers at
+  6b258cd045, not run):
+  - Two resolutions exist. =load_config= (=crates/ah-cli/src/config.rs:632=)
+    detects a workspace from the given path or the process's working
+    directory (=:655-667=). =load_host_config= (=:675-677=) resolves with no
+    workspace and no repository. Neither consults a per-key scope.
+  - Daemon readers are split. =load_host_config= serves the
+    =[repository-fetcher]= reader (=crates/ah-cli/src/repository_fetcher_config.rs:94-99=,
+    which also filters by =DAEMON_SCOPE_TAGS=,
+    =crates/ah-config-types/src/repository_fetcher.rs:52=, =:434-457=), idle
+    shutdown (=crates/ah-cli/src/daemon/idle.rs:132=), =[inbox]= ordering and
+    =[manager]= (=crates/ah-cli/src/daemon/serve.rs:327=, =:369=). The
+    daemon's working directory is resolved, with =load_config(None, …)=, by
+    the autostart self-heal, fleet and remote-server resolution
+    (=crates/ah-cli/src/daemon/runtime.rs:3203=), =daemon.accept-remote-tasks=
+    (=:3344=), the account limits scheduler
+    (=crates/ah-cli/src/daemon/account_limits_scheduler.rs:108=), its hub
+    relay (=account_limits_sync.rs:185=) and its importer
+    (=account_limits_import.rs:57=, =:72=, =:105=).
+  - Per task, two resolvers over different layers. The daemon's executor
+    resolves a session's =[telemetry.otel]= with =resolve_session_config=
+    (=crates/ah-rest-server/src/executor.rs:2814-2828=;
+    =crates/ah-rest-server/src/config.rs:2074-2084=): the file layers of the
+    session's workspace path plus the database org/team/workspace/repo layers
+    the session selects, through =config_core::load_all_with_injected=, which
+    loads no workspace file (=crates/config-core/src/lib.rs:637-644=). The
+    launched process gets =--cwd <workspace>=
+    (=crates/ah-core/src/agent_executor.rs:784-786=;
+    =crates/ah-rest-server/src/executor.rs:4787-4805=), and =ah agent start=
+    resolves itself with =load_config= at the repository discovered from
+    =--cwd= (=crates/ah-cli/src/agent/start.rs:8831-8834=), which includes
+    that workspace's file and its database workspace layer. Its environment
+    layer is the daemon's inherited environment, minus scrubbed secrets
+    (=crates/ah-core/src/agent_executor.rs:1312-1318=).
+  - =ah config --explain-security= resolves =load_config= at the discovered
+    repository (=crates/ah-cli/src/config_commands.rs:201-209=, =:985=) and
+    judges each key by its lattice. For =TrustedScopesOnly= keys, every
+    layer whose loaded tier is not =Untrusted= is honoured
+    (=crates/ah-config-types/src/policy_floor.rs:2525-2548=). An enrolled
+    workspace file is =Configured= per loaded layer
+    (=crates/config-core/src/provenance.rs:411-413=).
+
+  Ownership check (fm-mgr, 2026-11-24, re-verified here the same day): no
+  other plan owns per-key scope declarations.
+  =milestones/Configuration-System-Reform.milestones.org= CFG1 to CFG7 are
+  all =completed=. No open issue in =issues/= covers it. No unlanded origin
+  branch touches =specs/Configuration.md=,
+  =crates/ah-config-types/src/policy_floor.rs= or =crates/config-core=
+  except =cld-registry=, which adds a section for its own keys. The re-check
+  grepped =milestones/= and =issues/= for "scope of a key", "daemon-wide",
+  "per-task configuration", "key scope", "load_host_config", "started from
+  any directory" and "regardless of workspace". It found no owner, and found
+  related completed work this plan builds on:
+  - OpenTelemetry-Observability-Export M6
+    (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=)
+    split the daemon's own telemetry table (host layers, =load_host_config=)
+    from each session's (resolved per session, no fallback to the daemon's).
+    It is the precedent for both halves of this plan, but for one section.
+  - RSF-M1 amendments 27 and 34
+    (=milestones/2026-11-19-Repository-State-Fetcher.milestones.org=) gave
+    =[repository-fetcher]= its own host-only filter; CKS-M1 replaces it.
+  - The "daemon-wide" hits in
+    =issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org=,
+    =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=
+    and =milestones/2026-10-23-Halt-Discovery.milestones.org= concern daemon
+    RPC state (=SetMcpConfigPath=, =daemon_state.*=), not configuration keys.
+
+* Milestones
+
+** CKS-M0: Spec section reviewed and approved
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+   Drafted 2026-11-24 in the working tree of =badges-launchers=, uncommitted;
+   the operator reviews and commits.
+
+*** Deliverables
+    - [X] =specs/Configuration.md= § "Key scopes: daemon-wide and task-scoped keys" (☐ Planned): CKS-AREQ1 to CKS-AREQ5 restating the direction; the proposed scopes (=host=, =task=, =invocation=), the declaration, enforcement at load, per-task resolution, reporting, the default and migration rule, and the open questions.
+    - [X] Cross-references: Configuration.md "[repository-fetcher] Section" and Repository-State-Fetcher.md § "Configuration" ("Where the daemon reads it") point at the new section as the replacement of amendment 27's filter (proposed).
+    - [X] This plan file and the triggering issue.
+    - [ ] Operator review: open questions 1 to 3 answered; scope names, layer sets and the reporting format approved or amended; approval recorded here with the approver's name.
+
+*** Verification
+    - test_name: milestone-lint and markdown hooks on the changed files
+      description: prek run --files on Configuration.md, Repository-State-Fetcher.md, this plan and the issue file passes (cspell, markdownlint, prettier, the milestone and issue linters).
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: new section "Key scopes: daemon-wide and task-scoped keys" (before "Non-overridable pins (generalized)"); "[repository-fetcher] Section" (one proposed sentence after the daemon's scope filter)
+      summary: Every key declares one scope. host keys are read by the daemon and other host-wide processes from built-in defaults and the system, managed and user files only; the environment and command line only where a key declares it. task keys are resolved per task at its workspace and repository. invocation keys are read by the foreground ah process. One table in ah_config_types holds the declarations; config-core removes a host key from a non-admitted layer at load (reported once per layer and key, not an error), refuses pins on it, then applies pins, the ordinary merge and the policy floor; config set refuses to write it there. One per-task resolver serves the daemon and the launched process. --explain-security and --explain print each key's scope and every refused layer, and the host value for a host key. Unclassified keys default to task until CKS-M1's completeness tests; first host set listed; seven open questions. CKS-AREQ1 to CKS-AREQ5 restate the direction approved 2026-11-24 by operator (relayed by fm-mgr); the rest of the section, and so this entry, awaits approval.
+      commits: uncommitted (working tree)
+      approval: pending
+    - spec: specs/Repository-State-Fetcher.md
+      sections: "Configuration" ("Where the daemon reads it" bullet)
+      summary: One sentence: amendment 27's scope filter is to be replaced by the daemon-wide (host) key scope, Configuration.md § Key scopes, proposed.
+      commits: uncommitted (working tree)
+      approval: pending
+
+*** Outstanding Tasks
+    - [ ] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them.
+
+** CKS-M1: Declarations, enforcement at load and reporting
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CKS-M0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The scope table in =ah_config_types= (beside =policy_floor=): dotted key or section prefix, scope, and process-input admission for host keys; longest prefix wins.
+    - [ ] Every key the schema describes (=config_core::schema::SchemaRoot=) and every =SecurityCriticalKey= has an explicit entry; the classification table published in =specs/configuration-keys-inventory.md=.
+    - [ ] =config-core=: scope admission applied per layer before pin masking and the policy floor; scope refusals recorded in =Provenance=; pins on a key a layer may not set refused through =PinRefusal=; a once-per-process warning per refused (layer, key), naming key and layer, never the value.
+    - [ ] =load_host_config= admits only the host layers (plus declared process input); every daemon reader of a host key uses it. The readers that resolve the daemon's working directory today move to it: =daemon/runtime.rs= (autostart self-heal, fleet inputs, remote-server resolution; =daemon.accept-remote-tasks=), =account_limits_scheduler.rs=, =account_limits_sync.rs=, =account_limits_import.rs=, each listed with its keys.
+    - [ ] =DAEMON_SCOPE_TAGS= and the filter in =resolve_repository_fetcher= removed; the =[repository-fetcher]= keys declared host, process input not admitted; the daemon's "ignoring …" log replaced by the loader's scope-refusal warning.
+    - [ ] =ah config set= refuses a host key into a repo, repo-user, workspace-file or database scope, naming =--scope user=; the REST fragment write path refuses the same.
+    - [ ] =ah config --explain-security= and =ah config <key> --explain= print =key scope:= and one =refused:= line per scope refusal, and report a host key's host value as effective; =ah config --explain= prints per-layer refusal counts.
+    - [ ] Spec: the sections of the host keys say "host scope" and drop their own layer lists where the scope states them; the Key scopes section moves from ☐ to ✓ for what landed.
+
+*** Verification
+    - test_name: every_schema_key_has_a_declared_scope
+      description: Walks the JSON schema of config_core::schema::SchemaRoot and fails naming each key or section with no explicit scope entry (no fallback to the default).
+      status: pending
+    - test_name: every_security_critical_key_has_a_declared_scope
+      description: Every SecurityCriticalKey::ALL entry resolves to an explicit scope entry.
+      status: pending
+    - test_name: a_workspace_files_daemon_wide_value_is_refused_at_every_revision
+      description: Real config-core loader over temp system, user and workspace files (enrolled and unenrolled revisions, as the existing workspace-file tests build them). A workspace file setting repository-fetcher.interval = "1m" leaves the resolved value at the user file's (or unset), records a scope refusal naming workspace-file and its tier, and loads the file's task keys.
+      status: pending
+    - test_name: a_database_or_repository_pin_cannot_mask_a_host_key
+      description: Real loader with an injected database workspace layer and a repository file each pinning repository-fetcher.exclude; the user file's exclude is the resolved value and both pins appear as refused.
+      status: pending
+    - test_name: explain_security_reports_the_value_the_daemon_uses
+      description: The triggering defect. In a checkout whose enrolled workspace file sets repository-fetcher.interval = "1m", the rendered --explain-security entry shows key scope host, a refused line for workspace-file (enrolled revision), and an effective value equal to what repository_fetcher_config::configured_fetcher_config yields from the same files.
+      status: pending
+    - test_name: a_host_key_resolves_the_same_in_every_directory
+      description: config get of each host key from the host resolution, from a workspace with a workspace file, from a repository with .agents/config.toml and from a directory with neither: four identical values.
+      status: pending
+    - test_name: config_set_refuses_a_host_key_into_a_workspace_scope
+      description: ah config set repository-fetcher.enabled false --scope repo fails naming --scope user and writes nothing (file bytes unchanged).
+      status: pending
+    - test_name: daemon_readers_never_resolve_the_working_directory
+      description: Each moved daemon reader (autostart self-heal, accept-remote-tasks, account limits scheduler, relay and importer) run with its working directory in a workspace whose file sets its key; the reader sees the host value.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md, specs/Repository-State-Fetcher.md
+      sections: "Key scopes: daemon-wide and task-scoped keys"; the sections of each key classified host; inventory: a scope per key; Repository-State-Fetcher.md "Configuration"
+      summary: No amendment yet. The classification table and any change implementation forces are recorded here with the code they govern.
+      commits: none yet
+      approval: pending
+
+*** Outstanding Tasks
+    - [ ] Decide, with CKS-M0's answers, the scope of each key named in open question 3 before classifying them.
+
+** CKS-M2: Per-task resolution in the daemon
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CKS-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] One resolver of a task's configuration, taking the task's inputs explicitly (workspace root and its selected configuration source, repository root by Repository discovery, organization, team, workspace identity and catalog repository for the database layers, the launch request's flags); the daemon's working directory is never an input.
+    - [ ] The daemon's executor uses it for every task key it reads (the session's =[telemetry.otel]=, its Extras scope, its credential projection inputs), replacing =resolve_session_config='s file-layers-without-workspace-file resolution.
+    - [ ] The daemon passes the inputs to the launched =ah agent start=, which resolves with the same function and inputs instead of rediscovering them from =--cwd=.
+    - [ ] A running task keeps the resolution it launched with, except keys whose section says they are re-read.
+
+*** Verification
+    - test_name: one_daemon_two_workspaces_each_task_gets_its_own_configuration
+      description: A daemon started in a third directory launches one task in each of two workspaces whose workspace files and repository files set different task keys (an Extras option, a sandbox narrowing); each launch sees its own values and identical host values. Real daemon executor and loader; the agent is the existing test agent the executor tests launch.
+      status: pending
+    - test_name: the_daemon_and_the_launched_process_resolve_the_same_layers
+      description: For one task, the provenance the executor's resolution records and the one the launched ah agent start records list the same layers, tiers and winners.
+      status: pending
+    - test_name: a_task_resolution_includes_the_workspace_file
+      description: A task key set only in the enrolled workspace file reaches the daemon's own per-task reader (today's resolve_session_config misses it).
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: "Key scopes" § "Per-task resolution"; "Repository discovery" (the daemon and REST server bullet)
+      summary: No amendment yet.
+      commits: none yet
+      approval: pending
+
+*** Outstanding Tasks
+    - [ ] Open question 6 (a task's environment layer is the daemon's inherited environment) decided or left as is, recorded here.
+
+** CKS-M3: Database layers, the REST server's file, remaining questions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CKS-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Database organization and team layers handled for host keys as CKS-M0 decides (open question 1), on the device daemon and on a multi-organization server.
+    - [ ] The REST server's TOML sections declared in the same table (open question 5); =ah server start= reads the keys it shares with =ah-rest-server= from host-admitted layers only, replacing the per-key rule of =llm-proxy.allow-plain-http=.
+    - [ ] =ah config --explain-security --session <id>= if CKS-M0 keeps open question 7.
+
+*** Verification
+    - test_name: an_org_layer_host_key_follows_the_decided_rule
+      description: An injected database org layer setting a host key on a daemon signed in to one organization and on a server serving two; the resolved value follows CKS-M0's decision in both and the report names the layer.
+      status: pending
+    - test_name: rest_server_toml_sections_are_host_scoped
+      description: Every section of the REST server's TomlConfig has a host entry in the scope table; ah server start ignores and reports a workspace file's llm-proxy.allow-plain-http.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "Key scopes" (open questions 1, 5, 7 resolved); "[llm-proxy] Section (server)"; inventory "REST Server TOML"
+      summary: No amendment yet.
+      commits: none yet
+      approval: pending
+
+*** Outstanding Tasks

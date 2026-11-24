@@ -27,6 +27,8 @@ export interface MarkdownProps {
   source: string;
   /** Extra classes for the container. */
   class?: string;
+  /** Reflow hard-wrapped paragraphs (a single line break is a space); default false. */
+  reflow?: boolean;
   /** Test id for the container (defaults to `markdown`). */
   testId?: string;
 }
@@ -37,7 +39,7 @@ const PLAIN_LANGUAGES = new Set(['', 'text', 'plain', 'plaintext', 'txt', 'outpu
 /**
  * Sanitize Shiki's output before inserting it. Shiki escapes the code it
  * highlights, so this is defence in depth; inline `style` is kept because the
- * dual-theme colours are carried as CSS custom properties.
+ * theme's syntax colours are carried as CSS custom properties.
  */
 function sanitizeHighlighted(html: string): string | null {
   if (typeof window === 'undefined') return null;
@@ -106,7 +108,9 @@ function scrollToFragment(root: HTMLElement, href: string): void {
 export function Markdown(props: MarkdownProps): JSX.Element {
   // Footnote ids must be unique per document on a page with many turns.
   const idPrefix = `md${createUniqueId()}-`.replace(/[^\w-]/g, '');
-  const html = createMemo(() => renderMarkdownToSafeHtml(props.source, { idPrefix }));
+  const html = createMemo(() =>
+    renderMarkdownToSafeHtml(props.source, { idPrefix, reflow: props.reflow ?? false }),
+  );
   let container: HTMLDivElement | undefined;
   let generation = 0;
 

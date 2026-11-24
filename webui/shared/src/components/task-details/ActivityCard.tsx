@@ -14,19 +14,15 @@
  * **M0.6 Implementation**: Base card component for activity timeline.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-surface-page)
- * - Background Tertiary: #111827 (bg-surface-overlay)
- * - Surface: #1f2937 (bg-gray-850)
- * - Borders: #1f2937 (gray-800)
- * - Text Primary: #ffffff
- * - Text Secondary: #d1d5db (gray-300)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Cards: bg-surface-overlay, border border-bdr, rounded-lg
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
 
 import { createSignal, Show, type JSX, type ParentComponent } from 'solid-js';
+
+import { AVATAR_DISC_CLASS, avatarDiscStyle } from './AgentAvatar.js';
 
 // =============================================================================
 // Types
@@ -78,7 +74,7 @@ export interface ActivityCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
-  /** Index in the timeline (used for alternating backgrounds) */
+  /** Index in the timeline (a speaker's rows alternate a tint) */
   index?: number | undefined;
   /** Children content for the card body */
   children: JSX.Element;
@@ -97,66 +93,103 @@ export interface ActivityCardProps {
 // =============================================================================
 
 /** Tailwind class for subtle file-list separators (used by ReadCard and EditedCard). */
-export const FILE_LIST_SEPARATOR = 'border-b border-white/[0.1] last:border-b-0';
+export const FILE_LIST_SEPARATOR = 'border-b border-bdr last:border-b-0';
 
 // =============================================================================
 // Helper Functions
 // =============================================================================
 
 /**
- * Gets the icon for a card type.
- *
- * @param type - The card type
- * @returns Icon string for the card type
+ * The kind's line icon: lucide's 24 px outlines (ISC), drawn in the label's
+ * colour, so the card headers read like the feed rows' line icons (no emoji).
  */
-function getCardIcon(type: ActivityCardTypeLabel): string {
-  const icons: Record<ActivityCardTypeLabel, string> = {
-    thought: '💭',
-    ran: '▶',
-    edited: '✏️',
-    read: '📖',
-    deleted: '🗑️',
-    plan: '📋',
-    user: '👤',
-    completed: '✅',
-    feedback: '💬',
-    'agent-question': '⚠',
-    'sub-agent': '🤖',
-    delegation: '📡',
-    orchestration: '🎯',
-    'llm-request': '🔮',
-    started: '⚑',
-  };
-  return icons[type] ?? '📝';
+const CARD_ICON_PATHS: Record<ActivityCardTypeLabel, string> = {
+  thought:
+    'M9.94 15.5a2 2 0 0 0-1.44-1.44l-6.13-1.58a.5.5 0 0 1 0-.96L8.5 9.94A2 2 0 0 0 9.94 8.5l1.58-6.14a.5.5 0 0 1 .96 0l1.58 6.14a2 2 0 0 0 1.44 1.44l6.14 1.58a.5.5 0 0 1 0 .96l-6.14 1.58a2 2 0 0 0-1.44 1.44l-1.58 6.14a.5.5 0 0 1-.96 0z',
+  ran: 'm4 17 6-6-6-6M12 19h8',
+  edited:
+    'M21.17 6.81a1 1 0 0 0-3.98-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z',
+  read: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8',
+  deleted: 'M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2',
+  plan: 'm3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8',
+  user: 'M12 3a5 5 0 1 0 0 10 5 5 0 0 0 0-10ZM20 21a8 8 0 0 0-16 0',
+  completed: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-3 10 2 2 4-4',
+  feedback: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',
+  'agent-question': 'M7.9 20A9 9 0 1 0 4 16.1L2 22ZM9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01',
+  'sub-agent':
+    'M12 8V4H8M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM2 14h2M20 14h2M15 13v2M9 13v2',
+  delegation:
+    'M17 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM3 16h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1ZM10 2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8',
+  orchestration:
+    'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12ZM12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z',
+  'llm-request':
+    'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
+  started: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7',
+};
+
+/** The kind's name in the header, in sentence case (one grammar with the feed's rows). */
+const CARD_KIND_LABELS: Record<ActivityCardTypeLabel, string> = {
+  thought: 'Thought',
+  ran: 'Command',
+  edited: 'Edit',
+  read: 'Read',
+  deleted: 'Deleted',
+  plan: 'Plan',
+  user: 'Message',
+  completed: 'Completed',
+  feedback: 'Feedback',
+  'agent-question': 'Question',
+  'sub-agent': 'Sub-agent',
+  delegation: 'Delegation',
+  orchestration: 'Harbor',
+  'llm-request': 'LLM request',
+  started: 'Started',
+};
+
+/** The kind's line icon (14 px, `currentColor`). */
+export function CardKindIcon(props: { type: ActivityCardTypeLabel; class?: string }): JSX.Element {
+  return (
+    <svg
+      class={props.class ?? 'size-3.5 flex-none'}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      data-card-icon={props.type}
+    >
+      <path d={CARD_ICON_PATHS[props.type]} />
+    </svg>
+  );
 }
 
 /**
- * Gets the accent color class for a card type.
- *
- * @param type - The card type
- * @returns Tailwind color class for the card type accent
+ * Gets the accent color class for a card type (the kind label and its icon).
+ * A status kind takes its status token; a question the question accent.
  */
 function getCardAccentColor(type: ActivityCardTypeLabel): string {
   const colors: Record<ActivityCardTypeLabel, string> = {
-    thought: 'text-purple-400 border-purple-400/30',
-    ran: 'text-cyan-400 border-cyan-400/30',
-    edited: 'text-green-400 border-green-400/30',
-    read: 'text-blue-400 border-blue-400/30',
-    deleted: 'text-red-400 border-red-400/30',
-    plan: 'text-yellow-400 border-yellow-400/30',
-    user: 'text-orange-400 border-orange-400/30',
-    completed: 'text-emerald-400 border-emerald-400/30',
-    feedback: 'text-teal-400 border-teal-400/30',
-    // Blocked treatment: the agent is STOPPED on this question (amber/red),
-    // visually distinct from an async feedback card (teal).
-    'agent-question': 'text-amber-400 border-amber-500/40',
-    'sub-agent': 'text-indigo-400 border-indigo-400/30',
-    delegation: 'text-teal-400 border-teal-400/30',
-    orchestration: 'text-amber-400 border-amber-400/30',
-    'llm-request': 'text-sky-400 border-sky-400/30',
-    started: 'text-brand border-brand/30',
+    thought: 'text-[var(--lane-7)]',
+    ran: 'text-[var(--lane-1)]',
+    edited: 'text-[var(--lane-4)]',
+    read: 'text-[var(--lane-5)]',
+    deleted: 'text-status-error-text',
+    plan: 'text-[var(--lane-3)]',
+    user: 'text-[var(--lane-8)]',
+    completed: 'text-status-success-text',
+    feedback: 'text-[var(--lane-9)]',
+    // The agent is STOPPED on this question: the question accent, apart
+    // from an async feedback card (teal).
+    'agent-question': 'text-question-fg',
+    'sub-agent': 'text-[var(--lane-10)]',
+    delegation: 'text-[var(--lane-9)]',
+    orchestration: 'text-[var(--lane-3)]',
+    'llm-request': 'text-[var(--lane-11)]',
+    started: 'text-brand',
   };
-  return colors[type] ?? 'text-secondary border-gray-400/30';
+  return colors[type] ?? 'text-secondary';
 }
 
 // =============================================================================
@@ -193,16 +226,21 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   };
 
   const accentColor = () => getCardAccentColor(props.type);
-  const icon = () => getCardIcon(props.type);
-
-  // Alternating backgrounds for visual rhythm
-  const bgClass = () => ((props.index ?? 0) % 2 === 0 ? 'bg-surface-hover/20' : '');
+  // A kind card (no sender) is one framed box, its edge >= 3:1 (WUI-HF-5);
+  // a speaker's row (a turn, Harbor's note) is a feed row: no frame, the
+  // alternating tint for rhythm.
+  const frameClass = () =>
+    props.senderName
+      ? (props.index ?? 0) % 2 === 0
+        ? 'bg-surface-hover/20'
+        : ''
+      : 'rounded-lg border border-bdr-interactive';
 
   return (
     <article
       class={`
         relative group/card
-        ${bgClass()}
+        ${frameClass()}
         transition-colors duration-150
         ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}
       `}
@@ -215,16 +253,18 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
         <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           {/* Avatar */}
           <Show when={props.senderName}>
-            <div
-              class={`
-                w-5 h-5 rounded-full flex-shrink-0
-                flex items-center justify-center
-                text-[9px] font-bold
-                ${props.type === 'user' ? 'bg-orange-500/20 text-orange-400' : 'bg-brand/20 text-brand'}
-              `}
+            {/* The one avatar disc (AgentAvatar's): the operator in the
+                user colour, an agent in the brand colour. */}
+            <span
+              class={AVATAR_DISC_CLASS}
+              style={avatarDiscStyle(
+                props.type === 'user' ? 'var(--lane-8)' : 'var(--brand-primary)',
+                'xs',
+              )}
+              aria-hidden="true"
             >
               {props.senderName!.charAt(0).toUpperCase()}
-            </div>
+            </span>
           </Show>
 
           <Show
@@ -232,20 +272,25 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
             fallback={
               <>
                 <span
-                  class={`text-[10px] font-bold uppercase tracking-wider whitespace-nowrap flex-shrink-0 ${accentColor().split(' ')[0]}`}
+                  class={`inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold ${accentColor()}`}
+                  data-testid="card-kind"
                 >
-                  {icon()} {props.type}
+                  <CardKindIcon type={props.type} />
+                  {CARD_KIND_LABELS[props.type]}
                 </span>
                 <Show when={props.title && !props.titleInBody}>
-                  <span class="text-muted text-[10px]">·</span>
+                  <span class="text-muted text-xs" aria-hidden="true">
+                    ·
+                  </span>
                   <h4
-                    class="text-xs text-secondary truncate"
+                    class="min-w-0 text-xs text-secondary truncate"
                     title={props.title}
                     data-testid="card-title"
                   >
                     {props.title}
                   </h4>
                 </Show>
+                <DimmedChip when={props.isDimmed} />
               </>
             }
           >
@@ -257,14 +302,17 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               {props.senderName}
             </span>
             <Show when={props.actionLabel && !props.titleInBody}>
-              <span class="text-muted/50 text-[10px]">·</span>
-              <span class="min-w-0 text-[10px] text-muted/50 break-words" title={props.actionTitle}>
+              <span class="text-muted text-xs" aria-hidden="true">
+                ·
+              </span>
+              <span class="min-w-0 text-xs text-muted break-words" title={props.actionTitle}>
                 {props.actionLabel}
               </span>
             </Show>
             <Show when={props.meta}>
-              <span class="min-w-0 text-[10px] text-muted">{props.meta}</span>
+              <span class="min-w-0 text-[11px] text-muted">{props.meta}</span>
             </Show>
+            <DimmedChip when={props.isDimmed} />
           </Show>
         </div>
 
@@ -328,7 +376,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </svg>
             </button>
           </Show>
-          <time class="text-[10px] text-muted font-mono" data-testid="card-timestamp">
+          <time class="text-[11px] text-muted font-mono" data-testid="card-timestamp">
             {props.timestamp}
           </time>
         </div>
@@ -341,19 +389,23 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       >
         {props.children}
       </div>
-
-      {/* Dimmed indicator */}
-      <Show when={props.isDimmed}>
-        <div
-          class="absolute top-1 left-1 px-1 py-0.5 rounded text-[9px] text-muted bg-surface-hover/80"
-          data-testid="dimmed-indicator"
-        >
-          Forked
-        </div>
-      </Show>
     </article>
   );
 };
+
+/** The fork-point mark: a chip in the header row, after the title (never over it). */
+function DimmedChip(props: { when: boolean | undefined }): JSX.Element {
+  return (
+    <Show when={props.when}>
+      <span
+        class="flex-shrink-0 rounded border border-bdr-interactive px-1.5 text-[11px] leading-4 text-secondary"
+        data-testid="dimmed-indicator"
+      >
+        Forked
+      </span>
+    </Show>
+  );
+}
 
 // =============================================================================
 // Exports

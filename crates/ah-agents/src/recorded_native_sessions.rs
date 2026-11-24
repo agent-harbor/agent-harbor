@@ -89,7 +89,10 @@ pub fn ledger_agent_name(agent: &AgentType) -> Option<&'static str> {
         AgentType::Windsurf => "windsurf",
         AgentType::Zed => "zed",
         AgentType::Muse => "muse",
-        AgentType::MockAgent | AgentType::Unknown(_) => return None,
+        AgentType::Zcode => "zcode",
+        // `ah session import` reads no MiniMax Code store until its
+        // campaign's M8 (session watcher).
+        AgentType::MinimaxCode | AgentType::MockAgent | AgentType::Unknown(_) => return None,
     })
 }
 

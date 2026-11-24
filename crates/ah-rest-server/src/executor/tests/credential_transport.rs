@@ -47,6 +47,10 @@ fn every_agent_software_has_an_explicit_credential_transport_category() {
     assert_eq!(
         compatibility,
         HashSet::from([
+            // ZCode's REST launch contract arrives with its campaign's M19.
+            AgentSoftware::Zcode,
+            // MiniMax Code's arrives with its campaign's M19.
+            AgentSoftware::MinimaxCode,
             AgentSoftware::Cursor,
             AgentSoftware::Antigravity,
             AgentSoftware::Acp,

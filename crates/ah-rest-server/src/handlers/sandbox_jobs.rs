@@ -130,6 +130,7 @@ pub async fn create(
             gate.admit(ah_local_db::OperationClass::NewWork),
             ah_local_db::AdmissionDecision::Shed
         ) {
+            crate::perf::count_admission_shed("new_work");
             return problem(&SandboxJobError::AdmissionShed);
         }
     }

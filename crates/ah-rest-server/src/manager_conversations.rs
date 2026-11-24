@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use ah_config_types::duration::parse_config_duration;
 use ah_rest_api_contract::areq_ledger::{
-    Conversation, ConversationLastTurn, ConversationOrigin, ConversationState, ConversationSummary,
-    ConversationTurn, ConversationWaiting, CreateConversationRequest, TurnAuthor,
+    Conversation, ConversationLastTurn, ConversationOrigin, ConversationOriginEvent,
+    ConversationState, ConversationSummary, ConversationTurn, ConversationWaiting,
+    CreateConversationRequest, TurnAuthor,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,9 @@ struct Stored {
     title: String,
     origin: ConversationOrigin,
     origin_reason: Option<String>,
+    /// HOME-22: the event an `event` conversation was started on.
+    #[serde(default)]
+    origin_event: Option<ConversationOriginEvent>,
     split_from: Option<String>,
     created_at: DateTime<Utc>,
     settled_at: Option<DateTime<Utc>>,
@@ -218,6 +222,7 @@ impl ConversationStore {
             title: stored.title.clone(),
             origin: stored.origin,
             origin_reason: stored.origin_reason.clone(),
+            origin_event: stored.origin_event.clone(),
             split_from: stored.split_from.clone(),
             state,
             created_at: stored.created_at,
@@ -338,6 +343,25 @@ impl ConversationStore {
             }
             (_, None) => {}
         }
+        let origin_event = match request.origin_event {
+            Some(_) if origin != ConversationOrigin::Event => {
+                return Err(ServerError::BadRequest(
+                    "`originEvent` is only for origin `event`".into(),
+                ));
+            }
+            Some(event) if event.title.trim().is_empty() || event.kind.trim().is_empty() => {
+                return Err(ServerError::BadRequest(
+                    "`originEvent` names its `kind` and `title`".into(),
+                ));
+            }
+            Some(event) => Some(ConversationOriginEvent {
+                kind: event.kind.trim().to_string(),
+                title: first_chars(event.title.trim(), TITLE_MAX_CHARS * 2),
+                url: event.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+                at: event.at,
+            }),
+            None => None,
+        };
         let title = request
             .title
             .map(|t| t.trim().to_string())
@@ -353,6 +377,7 @@ impl ConversationStore {
             title,
             origin,
             origin_reason: request.origin_reason.filter(|r| !r.trim().is_empty()),
+            origin_event,
             split_from: request.split_from,
             created_at: now,
             settled_at: None,
@@ -536,6 +561,7 @@ mod tests {
                     origin: None,
                     split_from: None,
                     origin_reason: None,
+                    origin_event: None,
                 },
                 TurnAuthor::Operator,
                 now,
@@ -592,6 +618,69 @@ mod tests {
     }
 
     #[test]
+    fn an_event_conversation_keeps_its_origin_event_and_others_refuse_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(Some(dir.path().to_path_buf()));
+        let event = ConversationOriginEvent {
+            kind: " release-gate ".into(),
+            title: "Release gate failed on macOS · 0.6.17".into(),
+            url: Some("https://ci.example.test/run/1".into()),
+            at: Some(at(1)),
+        };
+        let request = |origin, origin_event| CreateConversationRequest {
+            message: "The gate failed.".into(),
+            title: None,
+            origin: Some(origin),
+            split_from: None,
+            origin_reason: Some("The release gate failed.".into()),
+            origin_event,
+        };
+        let created = store
+            .create(
+                request(ConversationOrigin::Event, Some(event.clone())),
+                TurnAuthor::Manager,
+                at(0),
+            )
+            .unwrap();
+        let kept = created.summary.origin_event.clone().unwrap();
+        assert_eq!(kept.kind, "release-gate");
+        assert_eq!(kept.url.as_deref(), Some("https://ci.example.test/run/1"));
+        // It survives a restart, and the wire form is camelCase `originEvent`.
+        let reopened = ConversationStore::open(ConversationSettings {
+            dir: Some(dir.path().to_path_buf()),
+            ..ConversationSettings::default()
+        });
+        let read = reopened.get(&created.summary.id, &|_| 0, at(2)).unwrap();
+        assert_eq!(read.summary.origin_event, Some(kept));
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            json["originEvent"]["title"],
+            "Release gate failed on macOS · 0.6.17"
+        );
+
+        assert!(matches!(
+            store.create(
+                request(ConversationOrigin::Schedule, Some(event.clone())),
+                TurnAuthor::Manager,
+                at(0)
+            ),
+            Err(ServerError::BadRequest(_))
+        ));
+        let untitled = ConversationOriginEvent {
+            title: " ".into(),
+            ..event
+        };
+        assert!(matches!(
+            store.create(
+                request(ConversationOrigin::Event, Some(untitled)),
+                TurnAuthor::Manager,
+                at(0)
+            ),
+            Err(ServerError::BadRequest(_))
+        ));
+    }
+
+    #[test]
     fn settle_is_refused_while_a_proposed_areq_waits() {
         let store = store(None);
         let a = create(&store, "x", at(0));
@@ -617,6 +706,7 @@ mod tests {
             origin: Some(ConversationOrigin::Split),
             split_from,
             origin_reason: None,
+            origin_event: None,
         };
         assert!(store.create(request(None), TurnAuthor::Manager, at(1)).is_err());
         assert!(

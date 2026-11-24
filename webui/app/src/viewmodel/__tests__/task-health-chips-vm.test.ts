@@ -18,7 +18,7 @@ import {
   formatHaltsPreventedLabel,
   formatChangesRecordedLabel,
   type PreventedHaltSourceEvent,
-} from '../task-health-chips-vm';
+} from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 
 const MB = 1024 * 1024;
 

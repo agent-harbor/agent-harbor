@@ -77,8 +77,8 @@ use ah_manager_agent::delivery::{
     DeliveredDecision, DeliveryError, FeedbackAnswerError, FeedbackAnswerSink, ManagerDelivery,
 };
 use ah_rest_api_contract::{
-    ContextInjectionTag, Participant, ParticipantState, SessionEvent, SessionLogLevel,
-    SessionRoster, SessionStatus,
+    ContextInjectionTag, Participant, ParticipantState, SessionAgentQuestionOption, SessionEvent,
+    SessionLogLevel, SessionRoster, SessionStatus,
 };
 use ah_running_agent::{
     AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult, Session,
@@ -2871,6 +2871,21 @@ pub async fn deliver_manager_decision(
             "session status changed before manager delivery; routing on current state"
         );
     }
+    // A question a native TUI session's recorder parked is held under the
+    // agent's own id for it, not a feedback request's: its answer goes to
+    // that recorder's question pipe (`specs/Agent-Question-Automation.md`
+    // § Delivering to a held question).
+    if let Some(delivered) = deliver_native_question_answer(
+        controller.as_ref(),
+        session_id,
+        &current.events,
+        decision_point,
+        outcome,
+    )
+    .await?
+    {
+        return Ok(delivered);
+    }
     let completion = match (&decision_point.implementer_state, &outcome.consent) {
         (ImplementerState::ParkedOnQuestion { request_id, .. }, ConsentDecision::Act(action))
             if action.kind() == ManagerActionKind::AnswerBlockingQuestion =>
@@ -2961,6 +2976,108 @@ pub async fn deliver_manager_decision(
     }
 
     Ok(delivered)
+}
+
+/// Whether `request_id`, the id a held question parked under, names a
+/// feedback request (an SDK or ACP question, answered through the feedback
+/// table) rather than a question a native TUI recorder parked (the agent's
+/// tool-use id, or the recorder's own `<session>:native-question:<n>`).
+fn is_feedback_request_id(request_id: &str) -> bool {
+    request_id.parse::<i64>().is_ok()
+}
+
+/// Deliver the Manager's answer to a question a native TUI session's recorder
+/// parked, when that is what `decision_point` holds the session on and the
+/// boundary allowed an answer. `None` for every other decision, which the
+/// caller delivers.
+///
+/// The answer travels to the recorder as `DeliverManagerQuestionAnswer`,
+/// which its question pipe drives into the agent's question as it does a
+/// human's answer (recognize, drive, confirm). Nothing acknowledges it here:
+/// the wait ends when the recorder reports `SessionResumed { Manager }`, and
+/// a recorder with no such question leaves it parked for the operator.
+///
+/// A tool-approval dialog the recorder parked is a permission gate (its
+/// options carry permission kinds, read from the session's `events`). Its
+/// answer is mapped onto the option it chooses, as an ACP gate's is
+/// ([`crate::blocking_question_bridge::gate_option_for`]), and that option's
+/// label is what the pipe drives. An answer that chooses none is refused and
+/// the gate stays open for the operator
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+async fn deliver_native_question_answer(
+    controller: &dyn TaskController,
+    session_id: &str,
+    events: &[SessionEvent],
+    decision_point: &DecisionPoint,
+    outcome: &DecisionOutcome,
+) -> ServerResult<Option<DeliveredDecision>> {
+    let (ImplementerState::ParkedOnQuestion { request_id, .. }, ConsentDecision::Act(action)) =
+        (&decision_point.implementer_state, &outcome.consent)
+    else {
+        return Ok(None);
+    };
+    if action.kind() != ManagerActionKind::AnswerBlockingQuestion
+        || is_feedback_request_id(request_id)
+    {
+        return Ok(None);
+    }
+    let answer = action
+        .answer
+        .as_deref()
+        .ok_or_else(|| ServerError::BadRequest("manager answer action has no answer".into()))?;
+    let options = held_question_options(events, request_id);
+    let driven = if SessionAgentQuestionOption::is_permission_gate(&options) {
+        crate::blocking_question_bridge::gate_option_for(&options, answer)
+            .map(|option| option.label.as_str())
+            .ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "the answer {answer:?} neither names an option of permission gate \
+                     {request_id} nor approves or refuses it"
+                ))
+            })?
+    } else {
+        answer
+    };
+    controller
+        .deliver_manager_question_answer(session_id, driven)
+        .await
+        .map_err(|error| {
+            ServerError::Conflict(format!(
+                "the Manager's answer to {request_id} could not reach session {session_id}'s \
+                 recorder: {error}"
+            ))
+        })?;
+    tracing::info!(
+        %session_id,
+        %request_id,
+        %driven,
+        "the Manager's answer was handed to the recorder's question pipe"
+    );
+    Ok(Some(DeliveredDecision {
+        kind: ah_manager_agent::delivery::DecisionKind::Answer,
+        action: action.action,
+        message: answer.to_string(),
+        answered_request_id: Some(request_id.clone()),
+        outcome: SessionDeliveryOutcome::PushedToLive,
+    }))
+}
+
+/// The options of the question `request_id` parked on, from the latest
+/// question event `events` hold for it; none when no event describes it.
+fn held_question_options(
+    events: &[SessionEvent],
+    request_id: &str,
+) -> Vec<SessionAgentQuestionOption> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::AgentQuestion(question) if question.request == request_id.as_bytes() => {
+                Some(serde_json::from_slice(&question.options_json).unwrap_or_default())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Map a [`DeliveryError`] onto the REST server error surface.

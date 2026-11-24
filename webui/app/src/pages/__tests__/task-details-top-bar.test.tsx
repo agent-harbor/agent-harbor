@@ -28,7 +28,7 @@ import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import {
   createTaskDetailsPageVM,
   terminalTranscriptText,
@@ -36,7 +36,7 @@ import {
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
-import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
 
 beforeEach(() => {
@@ -123,10 +123,17 @@ describe('the task details top bar', () => {
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    // The ring counts deliverables (9 of 17 checked), its tooltip and name
+    // give both ratios (the operator, 2026-11-24; TOP-12).
+    expect(progress.getAttribute('aria-label')).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions',
+    );
+    expect(progress.getAttribute('title')).toMatch(
+      /^9 of 17 deliverables · 2 of 5 milestones · now M2: Refresh tokens with rotation/,
+    );
     expect(
-      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
-    ).toBe('0.4');
+      Number(within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction')),
+    ).toBeCloseTo(9 / 17);
     expect(progress.textContent).not.toContain('2/5');
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
@@ -183,17 +190,26 @@ describe('the task details top bar', () => {
     const progress = await within(header).findByTestId('breadcrumb-progress');
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
-    // A popup in the pie's box, no full-screen backdrop.
+    // The shared anchored popup: portalled, fixed under the pie by the
+    // popup-position helper, no full-screen backdrop.
     expect(viewer.hasAttribute('data-anchored')).toBe(true);
-    expect(viewer.className).toContain('absolute');
+    expect(viewer.className.split(/\s+/)).toContain('fixed');
     expect(viewer.className).not.toContain('inset-0');
-    expect(progress.parentElement!.contains(viewer)).toBe(true);
+    expect(viewer.style.top).not.toBe('');
+    expect(viewer.style.left).not.toBe('');
+    expect(viewer.parentElement).not.toBe(progress.parentElement);
+    expect(header.contains(viewer)).toBe(false);
     expect(progress.getAttribute('aria-expanded')).toBe('true');
     // The top row: the switch and the branch, not the task's title.
     expect(within(viewer).getByTestId('task-progress-branch-name').textContent).toBe(
       'feature/oauth2',
     );
     expect(viewer.textContent).not.toContain('Implement OAuth2');
+    // Its overall progress is the ring's, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('53%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones',
+    );
     const copy = within(viewer).getByTestId('task-progress-branch-copy');
     fireEvent.click(copy);
     await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
@@ -292,10 +308,11 @@ describe('the task details top bar', () => {
       ).toBeTruthy();
     }
     for (const control of order) expect(control.className).toContain('h-6');
-    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    // The priority trigger is styled as the other crumb icons (the bar's icon
+    // button): same box, hover, ring and pressed fill.
     for (const cls of [
-      'rounded',
-      'text-muted',
+      'rounded-md',
+      'text-secondary',
       'hover:bg-surface-hover',
       'focus-visible:ring-brand/60',
     ]) {
@@ -452,11 +469,11 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(context.textContent).toBe('');
     // Squeezed, the changes recorded go first (below 960 px of card), then
     // the halts (740 px), the spending rate (600 px) and the whole group
-    // (540 px): container queries, each where the group's next item no longer
-    // fits beside the view switch and the composer's buttons (measured with
-    // the default story's figures).
+    // (440 px, CARD-10: shown at 1280 with both sidebars, the model name
+    // truncating): container queries, each where the group's next item no
+    // longer fits beside the view switch and the composer's buttons.
     expect(center.className).toContain('hidden');
-    expect(center.className).toContain('@min-[540px]:flex');
+    expect(center.className).toContain('@min-[440px]:flex');
     expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
       expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
     );
@@ -524,7 +541,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     }
   });
 
-  it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
+  it('opens the spend popup from the spend, with the spend per model from the usage stream', async () => {
     const base = defaultTaskDetailsFixture();
     renderPage({ ...base, models: { multiModelSpend: true } });
     const card = await screen.findByTestId('instructions-card');
@@ -533,13 +550,19 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     );
     fireEvent.click(within(card).getByTestId('status-chip-cost'));
     const popup = await screen.findByTestId('cost-popup');
+    // One row per model of the recorded session's usage summary (the
+    // status row's stream, session-models.ts spendByModelFromSummary), each
+    // with its API-equivalent total.
     const rows = await within(popup).findAllByTestId('spend-by-model-row');
     expect(rows.map(row => row.textContent)).toEqual([
-      expect.stringContaining('GPT 5.1 Codex'),
       expect.stringContaining('Haiku 4.5'),
-      expect.stringContaining('Sonnet 4.6'),
+      expect.stringContaining('Opus 5.5'),
+      expect.stringContaining('Sonnet 5.5'),
     ]);
-    expect(rows[1]!.textContent).toContain('Explore: token storage');
+    for (const row of rows) expect(row.textContent).toMatch(/\$\d+\.\d{2}$/);
+    // The summary does not split a model's cost between the main session and
+    // the sub-agents, so no per-agent parts are made up.
+    expect(popup.textContent).not.toContain('↳');
     // One per-model table: the summary's own "By model" section is not drawn too.
     expect(within(popup).getAllByText(/^By model/)).toHaveLength(1);
     // The choice of agents left the spend popup for the model dialog.
@@ -1102,7 +1125,16 @@ describe('the LLM view (TDP-AREQ24)', () => {
     expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
   });
   it('selects a clicked row and steps with the detail header arrows (S2, S4)', async () => {
-    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
+    // The selection lives in the page URL (`?x=`, LTV-AREQ7): a router that
+    // keeps its query, as the live one does (the stand-in's drops writes).
+    const [params, setParams] = createSignal<Record<string, string | undefined>>({});
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'), services => {
+      services.router = {
+        ...services.router,
+        searchParams: () => params(),
+        setSearchParams: next => setParams(current => ({ ...current, ...next })),
+      };
+    });
     const tab = await screen.findByTestId('center-view-tab-raw-llm');
     await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
     fireEvent.click(tab);

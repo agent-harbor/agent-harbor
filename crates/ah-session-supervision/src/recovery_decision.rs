@@ -25,15 +25,17 @@
 //!    accepted after it. Nothing else closes the obligation: every other
 //!    outcome keeps the desired state open (SS-2, SS-3, SS-6).
 //! 3. Awaiting-input and suspended sessions stay dormant and receive no
-//!    automatic continuation prompt (§4 step 1).
+//!    automatic continuation prompt (§4 step 1). Evidence that is a wait for
+//!    the operator keeps the session dormant awaiting input: a turn end
+//!    (SS-11) and an exit with status 0 without a completion proof (SS-15,
+//!    operator decision 2026-11-23), which is neither completed nor
+//!    restarted; the manager or the operator resumes or closes it.
 //! 4. A live recovery claim held by another supervisor is respected: this
 //!    supervisor preserves and reconciles (§4 step 5).
 //! 5. A surviving execution is adopted only when it is the current epoch's and
 //!    is not observed gone (§4 step 3); a provider-proven active remote job is
 //!    reconnected only by its recorded identity (SS-9).
-//! 6. A zero exit without proof is held: its classification is an open
-//!    question of the specification, so it neither completes nor recovers.
-//! 7. Everything else is classified (a boot change makes a lost local
+//! 6. Everything else is classified (a boot change makes a lost local
 //!    execution a system restart, never an OOM; a maintenance stop counts only
 //!    with a committed intent or checkpoint event) and then
 //!    - a remote or attach-only strategy acts only on the provider's state of
@@ -42,7 +44,11 @@
 //!      alive against the evidence, is preserved and reconciled; nothing
 //!      replaces it before exclusivity is confirmed;
 //!    - a local loss is fenced, restored and resumed with its cause, not
-//!      before its backoff or (for a vanished process) its salvage window ends.
+//!      before its backoff or (for a vanished process) its salvage window ends;
+//!    - but no generation resumes while an earlier generation's instruction
+//!      was reconciled as ambiguous: the recovery is blocked
+//!      ([`BlockReason::AmbiguousInstructionDelivery`], SS-12, operator
+//!      decision 2026-11-23) until someone resolves the ambiguity.
 //!
 //! The continuation input of a restore-and-resume follows the capability's
 //! [`WakeBehavior`] and the restart capture (§5, SS-10): a `ResumeWithPrompt`
@@ -162,6 +168,11 @@ pub struct SupervisionObservations {
     /// Whether authorized input was durably accepted after the evidence was
     /// recorded (§8: newer accepted input makes a terminal proof stale).
     pub input_accepted_after_evidence: bool,
+    /// The earliest earlier recovery generation whose consumed instruction
+    /// was reconciled as ambiguous, if any (the session's attempt ledger,
+    /// `InstructionDeliveryState::blocks_next_generation`). While one is,
+    /// the next generation is blocked (SS-12).
+    pub ambiguous_instruction_generation: Option<u64>,
 }
 
 /// Everything [`decide_recovery`] reads.
@@ -237,6 +248,11 @@ pub enum BlockReason {
     },
     /// The instruction could not be built from the evidence.
     InstructionInvalid { reason: String },
+    /// An earlier generation's instruction was consumed and its delivery
+    /// reconciled as ambiguous: the agent may or may not have received it.
+    /// The next generation is blocked until someone resolves the ambiguity
+    /// (SS-12, operator decision 2026-11-23); no automatic retry resolves it.
+    AmbiguousInstructionDelivery { generation: u64 },
 }
 
 impl BlockReason {
@@ -276,11 +292,21 @@ impl BlockReason {
                 BlockedRecoveryKind::CorruptNativeState,
                 format!("the recovery instruction could not be built: {reason}"),
             ),
+            Self::AmbiguousInstructionDelivery { generation } => (
+                BlockedRecoveryKind::AmbiguousInstructionDelivery,
+                format!(
+                    "it is not known whether the agent received the recovery instruction of \
+                     generation {generation}; recovery waits until someone resolves that"
+                ),
+            ),
         };
         BlockedRecovery {
             kind,
             public_reason,
-            retryable: true,
+            // Only a resolution of the ambiguity releases the block, never an
+            // automatic retry (SS-12), so the obligation is no automatic
+            // recovery candidate while it holds.
+            retryable: !matches!(self, Self::AmbiguousInstructionDelivery { .. }),
             automatic_attempts_exhausted: false,
         }
     }
@@ -291,9 +317,6 @@ impl BlockReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenSpecDecision {
-    /// §5: "Zero exit without proof … Its recovery classification is not yet
-    /// specified." (milestone M3, Outstanding Tasks).
-    ZeroExitWithoutProof,
     /// A remote session continued without a proven recovery cause, while the
     /// restart capture is not empty: §5 requires the generation's one
     /// instruction, and no §5 template states no cause.
@@ -304,9 +327,6 @@ impl OpenSpecDecision {
     /// The open question, as the operator reads it.
     pub fn question(self) -> &'static str {
         match self {
-            Self::ZeroExitWithoutProof => {
-                "how is an execution that exited with status 0 and no completion proof recovered?"
-            }
             Self::CaptureSummaryWithoutRecoveryCause => {
                 "which instruction carries a non-empty restart capture when a remote session \
                  is continued without a proven recovery cause?"
@@ -569,10 +589,14 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
     ) {
         return dormant(desired);
     }
-    match evidence.class() {
-        RecoveryEvidenceClass::AwaitingInput => return dormant(DesiredProgress::AwaitingInput),
-        RecoveryEvidenceClass::Suspended => return dormant(DesiredProgress::Suspended),
-        _ => {}
+    // A turn end (SS-11) and an exit 0 without a completion proof (SS-15)
+    // are waits for the operator or the main manager: dormant awaiting
+    // input, never completed and never restarted automatically.
+    if evidence.class().waits_for_operator() {
+        return dormant(DesiredProgress::AwaitingInput);
+    }
+    if evidence.class() == RecoveryEvidenceClass::Suspended {
+        return dormant(DesiredProgress::Suspended);
     }
 
     // 4. Exclusive recovery: a live claim of another supervisor wins.
@@ -667,17 +691,7 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
         _ => {}
     }
 
-    // 6. The open question: neither completion nor a recovery cause.
-    if evidence.class() == RecoveryEvidenceClass::ZeroExitWithoutProof {
-        return unresolved(
-            RecoveryAction::Held {
-                open_decision: OpenSpecDecision::ZeroExitWithoutProof,
-            },
-            desired,
-        );
-    }
-
-    // 7. Classify a loss, then act on it.
+    // 6. Classify a loss, then act on it.
     let classified = classify_with_observations(evidence, observations, remote);
     if remote {
         return decide_remote(
@@ -709,6 +723,9 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
     if observations.liveness == ExecutionLiveness::Alive {
         return reconcile(ReconcileReason::LivenessContradictsEvidence, desired);
     }
+    if let Some(reason) = ambiguous_predecessor(observations) {
+        return blocked(reason, desired);
+    }
     if capability.wake == WakeBehavior::AttachOnly {
         return blocked(BlockReason::AttachOnlyCannotRestart, desired);
     }
@@ -736,6 +753,14 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
         continuation,
         desired,
     )
+}
+
+/// The block of a new generation while an earlier generation's instruction
+/// was reconciled as ambiguous (SS-12, operator decision 2026-11-23).
+fn ambiguous_predecessor(observations: &SupervisionObservations) -> Option<BlockReason> {
+    observations
+        .ambiguous_instruction_generation
+        .map(|generation| BlockReason::AmbiguousInstructionDelivery { generation })
 }
 
 fn dormant(desired: DesiredProgress) -> RecoveryDecision {
@@ -840,6 +865,11 @@ fn decide_remote(
             desired,
         ),
         RemoteAction::ContinueSame => {
+            // Continuing the session starts a new generation, which an
+            // ambiguous predecessor blocks (SS-12).
+            if let Some(reason) = ambiguous_predecessor(observations) {
+                return blocked(reason, desired);
+            }
             let cause = classified.recovery_cause();
             let continuation = match cause {
                 Some(_) => {

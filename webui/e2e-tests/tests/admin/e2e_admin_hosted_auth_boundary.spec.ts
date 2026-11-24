@@ -41,8 +41,10 @@ async function expectAdminAccessDenied(page: Page) {
   await expect(page.getByTestId('hosted-auth-denied')).toBeVisible();
   await expect(page.getByText('Administrator access required')).toBeVisible();
   await expect(page.locator('#admin-main')).toHaveCount(0);
-  await expect(page.locator('aside a[href="/admin"]')).toHaveCount(0);
-  await expect(page.locator('aside a[href="/admin/tenants"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="section-tabs"] a[href="/admin"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="section-tabs"] a[href="/admin/tenants"]')).toHaveCount(
+    0,
+  );
 }
 
 test.describe('Hosted admin auth boundary', () => {

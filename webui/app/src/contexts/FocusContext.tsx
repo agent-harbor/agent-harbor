@@ -15,7 +15,7 @@ import {
 
 import type { DraftTask, Session } from '../lib/api';
 import { getLiveStore, type LiveStore } from '~/state/live-store';
-import type { FocusState } from '~/state/types';
+import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
 
 const DEFAULT_FOCUS_STATE: FocusState = {
   focusedElement: 'none',

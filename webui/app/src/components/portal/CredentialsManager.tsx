@@ -28,7 +28,10 @@ import type {
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
-import { toLimitsSummaryModel, type LimitTone } from '../../viewmodel/account-limits-vm';
+import {
+  toLimitsSummaryModel,
+  type LimitTone,
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 import {
   toCredentialRenderModel,
   toFactorRenderModel,
@@ -36,7 +39,8 @@ import {
   migratabilityLabel,
   isSessionMigratable,
   type UrgencySeverity,
-} from '../../viewmodel/credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -81,17 +85,17 @@ export interface CredentialsManagerProps {
 // =============================================================================
 
 const SEVERITY_BADGE: Record<UrgencySeverity, string> = {
-  ok: 'bg-green-500/10 text-green-400 border-green-500/20',
-  info: 'bg-sky-500/10 text-sky-400 border-sky-500/20',
-  warn: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-  critical: 'bg-red-500/10 text-red-400 border-red-500/20',
+  ok: 'bg-status-success/10 text-primary border-status-success/40',
+  info: 'bg-brand/10 text-primary border-brand/40',
+  warn: 'bg-status-warning/10 text-primary border-status-warning/40',
+  critical: 'bg-status-error/10 text-primary border-status-error/40',
 };
 
 const SEVERITY_DOT: Record<UrgencySeverity, string> = {
-  ok: 'bg-green-400',
-  info: 'bg-sky-400',
-  warn: 'bg-amber-400',
-  critical: 'bg-red-400',
+  ok: 'bg-status-success',
+  info: 'bg-brand',
+  warn: 'bg-status-warning',
+  critical: 'bg-status-error',
 };
 
 const ICON_PATHS: Record<string, string> = {
@@ -119,9 +123,9 @@ const AUTONOMY_LEVELS: Array<{ value: string; label: string }> = [
 type Tab = 'status' | 'factors' | 'sessions';
 
 const LIMIT_TONE_BADGE: Record<LimitTone, string> = {
-  ok: 'border-status-success/40 bg-status-success/10 text-status-success',
-  warning: 'border-status-warning/40 bg-status-warning/10 text-status-warning',
-  limited: 'border-status-error/40 bg-status-error/10 text-status-error',
+  ok: 'border-status-success/40 bg-status-success/10 text-status-success-text',
+  warning: 'border-status-warning/40 bg-status-warning/10 text-status-warning-text',
+  limited: 'border-status-error/40 bg-status-error/10 text-status-error-text',
   unknown: 'border-bdr bg-surface-inset text-secondary',
 };
 
@@ -169,11 +173,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       role="tab"
       aria-selected={tab() === id}
       data-testid={`credentials-tab-${id}`}
-      class={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-        tab() === id
-          ? 'bg-brand-primary text-black'
-          : 'text-secondary hover:bg-surface-hover hover:text-heading'
-      }`}
+      class="segmented-item"
       onClick={() => setTab(id)}
     >
       {label}
@@ -185,12 +185,12 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       {/* Header + tabs */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="font-mono text-sm font-semibold text-heading">Credentials &amp; Sessions</h3>
+          <h3 class="text-base font-semibold text-heading">Credentials &amp; Sessions</h3>
           <p class="mt-0.5 text-xs text-muted">
             Per-executor health, 2FA factors, and browser sessions for agent authentication.
           </p>
         </div>
-        <div class="flex items-center gap-1" role="tablist">
+        <div class="segmented" role="tablist">
           {tabButton('status', 'Status')}
           {tabButton('factors', '2FA Factors')}
           {tabButton('sessions', 'Browser Sessions')}
@@ -202,11 +202,11 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
         when={props.credentials.length > 0}
         fallback={
           <div
-            class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center"
+            class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-12 text-center`}
             data-testid="credentials-empty"
           >
             <p class="text-sm text-muted">No credentials stored</p>
-            <p class="mt-1 text-xs text-muted opacity-60">
+            <p class="mt-1 text-xs text-secondary">
               Add an agent account to see its per-executor health here.
             </p>
           </div>
@@ -239,9 +239,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </svg>
                       <span class="font-medium text-heading">{model.agent}</span>
                       <span class="text-xs text-secondary">{model.account}</span>
-                      <span class="rounded border border-bdr-subtle px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted">
-                        {model.kindLabel}
-                      </span>
+                      <span class="chip chip-neutral">{model.kindLabel}</span>
                       <Show when={credById(model.id)?.limits_summary}>
                         {summary => (
                           <LimitsSummaryLink summary={summary()} credentialId={model.id} />
@@ -251,7 +249,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                     <div class="flex items-center gap-1">
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                        class="btn btn-ghost btn-sm"
                         data-testid={`verify-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -262,7 +260,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </button>
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                        class="btn btn-ghost btn-sm"
                         data-testid={`refresh-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -273,7 +271,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </button>
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                        class="btn btn-ghost btn-sm"
                         data-testid={`rotate-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -284,7 +282,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </button>
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                        class="btn btn-ghost btn-sm"
                         data-testid={`share-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -295,7 +293,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </button>
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-red-400 transition-colors hover:bg-red-500/10"
+                        class="btn btn-danger btn-sm"
                         data-testid={`delete-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -310,7 +308,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   {/* Planner recommendation */}
                   <Show when={model.recommendation.action !== 'none'}>
                     <div
-                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-amber-500/5 px-4 py-2 text-xs"
+                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-status-warning/10 px-4 py-2 text-xs"
                       data-testid={`recommendation-${model.id}`}
                     >
                       <span class="text-secondary">
@@ -323,13 +321,13 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   {/* Reset recommendation */}
                   <Show when={model.reset.recommended}>
                     <div
-                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-sky-500/5 px-4 py-2 text-xs"
+                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-status-active/5 px-4 py-2 text-xs"
                       data-testid={`reset-recommendation-${model.id}`}
                     >
                       <span class="text-secondary">{model.reset.reason}</span>
                       <button
                         type="button"
-                        class="rounded bg-sky-500/10 px-2 py-1 text-sky-300 transition-colors hover:bg-sky-500/20"
+                        class="btn btn-secondary btn-sm"
                         data-testid={`use-reset-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -398,7 +396,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                             <td class="px-4 py-2.5 text-right">
                               <button
                                 type="button"
-                                class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+                                class="btn btn-ghost btn-sm"
                                 data-testid={`refresh-executor-${model.id}`}
                                 onClick={() => {
                                   const c = credById(model.id);
@@ -428,7 +426,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
         {/* ================= 2FA FACTORS ================= */}
         <Show when={tab() === 'factors'}>
           <div class="space-y-4" data-testid="credentials-factors">
-            <p class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-2 text-xs text-muted">
+            <p class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-2 text-xs text-muted`}>
               AH holds the factor material. A seed or one-time code is never displayed here.
             </p>
             <For each={props.credentials}>
@@ -501,7 +499,7 @@ const FactorsCard = (props: FactorsCardProps) => {
             <For each={props.factors.map(toFactorRenderModel)}>
               {factor => (
                 <li
-                  class="flex items-center justify-between rounded border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm"
+                  class="flex items-center justify-between rounded bg-surface-hover px-3 py-1.5 text-sm"
                   data-testid={`factor-${props.credential.id}-${factor.id}`}
                 >
                   <span class="text-heading">
@@ -510,7 +508,7 @@ const FactorsCard = (props: FactorsCardProps) => {
                   </span>
                   <button
                     type="button"
-                    class="rounded px-2 py-1 text-xs text-red-400 transition-colors hover:bg-red-500/10"
+                    class="btn btn-danger btn-sm"
                     onClick={() => props.onDelete(factor.id)}
                   >
                     Remove
@@ -553,7 +551,7 @@ const FactorsCard = (props: FactorsCardProps) => {
           </label>
           <button
             type="submit"
-            class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+            class="btn btn-primary"
             data-testid={`enroll-submit-${props.credential.id}`}
           >
             Enroll factor
@@ -590,7 +588,7 @@ const SessionCard = (props: SessionCardProps) => {
         <div class="flex items-center gap-1">
           <button
             type="button"
-            class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+            class="btn btn-ghost btn-sm"
             data-testid={`capture-session-${props.credential.id}`}
             onClick={() => props.onCapture()}
           >
@@ -598,7 +596,7 @@ const SessionCard = (props: SessionCardProps) => {
           </button>
           <button
             type="button"
-            class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading disabled:opacity-40"
+            class="btn btn-ghost btn-sm"
             data-testid={`migrate-session-${props.credential.id}`}
             disabled={!props.session || !isSessionMigratable(props.session)}
             onClick={() => props.onMigrate()}
@@ -607,7 +605,7 @@ const SessionCard = (props: SessionCardProps) => {
           </button>
           <button
             type="button"
-            class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading"
+            class="btn btn-ghost btn-sm"
             data-testid={`relogin-session-${props.credential.id}`}
             onClick={() => props.onReLogin()}
           >

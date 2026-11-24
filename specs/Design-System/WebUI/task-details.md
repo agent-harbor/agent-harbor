@@ -228,13 +228,15 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 ## 5. Colour and contrast (across regions)
 
 - **TDP-32** One calm background for the four regions
-  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)),
+  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
   separated by one 1 px border token that is visible (≥ 1.15:1) but quiet
   (≤ 1.6:1); tonal separation of a whole region is allowed only if the
   master brief adopts it for every page.
 - **TDP-33** Accent roles are page-wide and exclusive: brand (cyan dark /
   blue light) for selection, focus and primary actions; amber for questions;
-  green running; yellow waiting; red errors; orange active spend. No region
+  the semantic status tokens for states (`--status-active` running,
+  `--status-waiting` waiting, `--status-warning` stuck, `--status-error`
+  errors; Design-System.md → Status). No region
   uses an accent for another meaning (e.g. the title painted in brand cyan
   competes with the selected tab and the primary button).
 - **TDP-34** All text ≥ 4.5:1 and UI boundaries ≥ 3:1 in both themes (dark

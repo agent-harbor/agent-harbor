@@ -301,8 +301,8 @@ impl PlatformConfig {
         {
             self.executor_svid_ca_cert_path = Some(path.into());
         }
-        if let Some(path) =
-            std::env::var_os("AH_EXECUTOR_SVID_CA_KEY_FILE").filter(|value| !value.is_empty())
+        if let Some(path) = ah_proc_contain::server_secrets::var_os("AH_EXECUTOR_SVID_CA_KEY_FILE")
+            .filter(|value| !value.is_empty())
         {
             self.executor_svid_ca_key_path = Some(path.into());
         }
@@ -488,6 +488,13 @@ pub struct ServerConfig {
     /// the embedding daemon binds one (`BoundServer::with_session_listener`).
     /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
     pub session_listener_addr: Option<SocketAddr>,
+
+    /// Where to serve `GET /metrics` (Prometheus text format), on a listener
+    /// of its own; `None` (the default) serves no metrics. It carries no
+    /// credential and no per-session label, and has no authentication: bind
+    /// it to loopback or a network only the metrics collector reaches
+    /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
+    pub metrics_listen: Option<SocketAddr>,
 
     /// Path to SQLite database
     pub database_path: String,
@@ -1544,6 +1551,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
+            metrics_listen: None,
             database_path,
             single_owner_postgres: false,
             enable_cors: false,
@@ -2643,8 +2651,13 @@ impl ApiKeySources {
     /// Read `AH_API_KEY`, [`API_KEY_FILE_ENV`] and [`API_KEYS_DIR_ENV`];
     /// empty values count as unset.
     pub fn from_process_env() -> Self {
-        let nonempty =
-            |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        // Through `server_secrets::var`: a daemon took these out of its
+        // environment at start-up.
+        let nonempty = |name: &str| {
+            ah_proc_contain::server_secrets::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        };
         Self {
             api_key: nonempty("AH_API_KEY"),
             api_key_file: nonempty(API_KEY_FILE_ENV).map(PathBuf::from),
@@ -2721,14 +2734,16 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
         // Placing the file resolves its path again: the canonical path must
         // still name the file that was opened, and the directory must be
         // protected like systemd's, whose files only root can replace.
-        let in_credentials_dir =
-            credential_in_directory(path, std::env::var_os("CREDENTIALS_DIRECTORY").as_deref())
-                .is_some_and(|(file, dir)| {
-                    credentials_directory_is_protected(dir.mode(), dir.uid())
-                        && std::fs::metadata(file).is_ok_and(|placed| {
-                            placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
-                        })
-                });
+        let in_credentials_dir = credential_in_directory(
+            path,
+            ah_proc_contain::server_secrets::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+        )
+        .is_some_and(|(file, dir)| {
+            credentials_directory_is_protected(dir.mode(), dir.uid())
+                && std::fs::metadata(file).is_ok_and(|placed| {
+                    placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
+                })
+        });
         if let Some(problem) = key_file_access_problem(
             metadata.mode(),
             metadata.uid(),
@@ -3041,9 +3056,10 @@ impl ServerConfig {
         self.inbound_email_relay = crate::inbound_email::relay::RelaySecrets::from_process_env()?;
         self.inbound_email_imap_password =
             crate::inbound_email::imap::ImapPassword::from_process_env();
-        let login_mail_key = std::env::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
-            .ok()
-            .map(zeroize::Zeroizing::new);
+        let login_mail_key =
+            ah_proc_contain::server_secrets::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
+                .ok()
+                .map(zeroize::Zeroizing::new);
         self.with_inbound_login_mail_key(login_mail_key.as_deref().map(String::as_str))
     }
 

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { Component, Index, Show, For, createMemo, createSignal } from 'solid-js';
 import {
   FeedbackAnnotationVM,
@@ -15,6 +15,7 @@ import {
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
 import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { feedbackKindTextClass } from './QuestionStrip';
 import {
   feedbackPresentedItems,
   resolveFeedbackContentSrc,
@@ -55,14 +56,14 @@ const AnnotationPanel: Component<{ annotation: AnnotationContext }> = props => {
     return [...props.annotation.vm.all];
   });
   return (
-    <div class="mt-3 rounded border border-gray-700 p-2" data-testid="feedback-annotation-panel">
+    <div class="mt-3 rounded-md border border-bdr p-2" data-testid="feedback-annotation-panel">
       <AnnotationTools annotation={props.annotation} />
       <Show when={items().length > 0}>
         <ol class="mt-2 space-y-1 pl-0" data-testid="feedback-annotation-list">
           <Index each={items()}>
             {(item, index) => (
               <li
-                class="flex list-none items-center gap-2 text-xs text-gray-300"
+                class="flex list-none items-center gap-2 text-xs text-secondary"
                 data-testid="feedback-annotation-item"
                 data-kind={item().mark.kind}
               >
@@ -78,14 +79,14 @@ const AnnotationPanel: Component<{ annotation: AnnotationContext }> = props => {
                   placeholder="Comment on this mark"
                   aria-label={`Comment on mark ${index + 1}`}
                   data-testid="feedback-annotation-comment"
-                  class="min-w-0 flex-1 rounded border border-gray-700 bg-gray-800 px-1.5 py-0.5 text-gray-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                  class="h-7 min-w-0 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 />
                 <button
                   type="button"
                   onClick={() => props.annotation.vm.remove(index)}
                   aria-label={`Remove mark ${index + 1}`}
                   data-testid="feedback-annotation-remove"
-                  class="cursor-pointer text-gray-400 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                  class="btn btn-ghost btn-sm"
                 >
                   Remove
                 </button>
@@ -115,7 +116,7 @@ const MockupDisclaimerBanner: Component<{
     aria-label="Mockup disclaimer"
     data-testid="mockup-disclaimer"
     data-attachment-id={props.attachmentId}
-    class="mb-2 rounded border-2 border-amber-400 bg-amber-950 px-3 py-2 text-sm text-amber-100"
+    class="mb-2 max-w-[72ch] rounded-md border-2 border-status-warning bg-status-warning/10 px-3 py-2 text-sm text-primary"
   >
     <p class="m-0 font-semibold">{props.disclaimer.mockup}</p>
     <p class="m-0 mt-0.5">{props.disclaimer.differences}</p>
@@ -134,7 +135,7 @@ const FullScreenButton: Component<{
 }> = props => (
   <button
     type="button"
-    class="mt-1 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-cyan-400 hover:bg-cyan-500/10 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+    class="mt-1 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-brand hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
     aria-label={`View ${props.label} full screen`}
     data-testid={props.testId ?? 'feedback-attachment-fullscreen'}
     onClick={() => props.onClick()}
@@ -172,7 +173,7 @@ const AttachmentList: Component<{
                 alt={attachment.caption ?? ''}
                 width={attachment.width}
                 height={attachment.height}
-                class="max-w-full rounded border border-gray-700 bg-gray-950"
+                class="max-w-full rounded border border-bdr bg-surface-inset"
               />
             </Show>
             <Present when={isAnnotatableAttachment(attachment) && props.annotation}>
@@ -190,7 +191,7 @@ const AttachmentList: Component<{
                 src={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                 width={attachment.width}
                 height={attachment.height}
-                class="max-w-full rounded border border-gray-700 bg-gray-950"
+                class="max-w-full rounded border border-bdr bg-surface-inset"
               />
             </Show>
             <Show when={attachment.type === 'url'}>
@@ -198,7 +199,7 @@ const AttachmentList: Component<{
                 href={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                 target="_blank"
                 rel="noopener noreferrer"
-                class="text-cyan-400 text-sm hover:text-cyan-300 break-all"
+                class="break-all text-sm text-brand hover:underline"
               >
                 {attachment.caption ?? attachment.src}
               </a>
@@ -217,7 +218,7 @@ const AttachmentList: Component<{
               )}
             </Show>
             <Show when={attachment.caption && attachment.type !== 'url'}>
-              <figcaption class="text-xs text-gray-400 mt-1">{attachment.caption}</figcaption>
+              <figcaption class="mt-1 text-xs text-secondary">{attachment.caption}</figcaption>
             </Show>
           </figure>
         )}
@@ -315,25 +316,43 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
     }
   };
 
+  // The form's own buttons, in the sticky action row: every type but the
+  // agent's form (which has its own) and a request that cannot be shown.
+  const hostActions = () =>
+    !disclaimerRefusal() &&
+    ['confirmation', 'options', 'question', 'information'].includes(feedbackType());
+
   const handleTextSubmit = () => {
     respond({ text: textResponse() });
   };
 
   return (
-    <div class="bg-gray-900 border border-amber-500/30 rounded-lg p-4">
+    <div
+      class="px-4 pt-4"
+      classList={{
+        'pb-4': !hostActions(),
+        // The agent's form shrinks to the room the open form has, so its own
+        // submit row stays in view (FeedbackFormFrame, FB-28).
+        'flex min-h-0 flex-col items-start': feedbackType() === 'custom_form',
+      }}
+    >
       {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
           2026-11-19, later): the user's side of a feedback request. */}
-      <p class="m-0 text-xs text-gray-400" data-testid="feedback-response-kind">
-        <span class="font-semibold text-amber-300">
+      <p class="m-0 text-xs text-secondary" data-testid="feedback-response-kind">
+        <span class={`font-semibold ${feedbackKindTextClass(props.feedbackType)}`}>
           {feedbackRequestKindLabel(props.feedbackType)}
         </span>
         <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>
       </p>
-      <p class="text-gray-200 font-semibold mt-1">{props.question}</p>
+      <p class="mb-0 mt-1 text-base font-semibold leading-[1.35] text-heading">{props.question}</p>
       <Show
         when={!disclaimerRefusal()}
         fallback={
-          <p class="mt-2 text-sm text-red-400" role="alert" data-testid="mockup-disclaimer-refusal">
+          <p
+            class="mt-2 text-sm text-status-error"
+            role="alert"
+            data-testid="mockup-disclaimer-refusal"
+          >
             This request cannot be shown: {disclaimerRefusal()}
           </p>
         }
@@ -382,7 +401,11 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           <AnnotationPanel annotation={annotation} />
         </Show>
         <Show when={annotationError()}>
-          <p class="mt-2 text-xs text-red-400" role="alert" data-testid="feedback-annotation-error">
+          <p
+            class="mt-2 text-xs text-status-error"
+            role="alert"
+            data-testid="feedback-annotation-error"
+          >
             {annotationError()}
           </p>
         </Show>
@@ -409,24 +432,6 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           )}
         </Show>
 
-        {/* Confirmation: Approve / Reject */}
-        <Show when={feedbackType() === 'confirmation'}>
-          <div class="flex gap-2 mt-2">
-            <button
-              onClick={() => handleConfirm(true)}
-              class="bg-green-600 hover:bg-green-500 text-white rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
-            >
-              Approve
-            </button>
-            <button
-              onClick={() => handleConfirm(false)}
-              class="bg-red-600 hover:bg-red-500 text-white rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
-            >
-              Reject
-            </button>
-          </div>
-        </Show>
-
         {/* Options: Radio buttons */}
         <Show when={feedbackType() === 'options' && props.options}>
           <div class="mt-2">
@@ -442,21 +447,22 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             <For each={props.options}>
               {opt => (
                 <div class="py-1">
-                  <label class="block text-gray-300 text-sm cursor-pointer">
+                  <label class="flex cursor-pointer items-center gap-2 text-sm text-primary">
                     <input
                       type="radio"
                       name={`feedback-${props.feedbackId}`}
                       value={opt.id}
                       checked={selectedOption() === opt.id}
                       onChange={() => setSelectedOption(opt.id)}
-                      class="mr-1"
-                    />{' '}
+                    />
                     {opt.label}
                   </label>
                   <Show when={opt.description}>
-                    <p class="ml-5 mt-0.5 mb-0 text-xs text-gray-400">{opt.description}</p>
+                    <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
+                      {opt.description}
+                    </p>
                   </Show>
-                  <div class="ml-5">
+                  <div class="ml-6">
                     <AttachmentList
                       attachments={opt.attachments}
                       contentUrl={props.contentUrl}
@@ -467,46 +473,77 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                 </div>
               )}
             </For>
-            <button
-              onClick={handleOptionSelect}
-              disabled={!selectedOption()}
-              class="mt-2 bg-cyan-500 hover:bg-cyan-400 text-gray-950 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
-            >
-              Submit
-            </button>
           </div>
         </Show>
 
-        {/* Question: Text area */}
+        {/* Question: a labelled multi-line field (FB-10). */}
         <Show when={feedbackType() === 'question'}>
-          <div class="mt-2">
+          <div class="mt-3">
+            <label
+              for={`feedback-answer-${props.feedbackId}`}
+              class="mb-1 block text-xs font-medium text-secondary"
+            >
+              Your answer
+            </label>
             <textarea
+              id={`feedback-answer-${props.feedbackId}`}
               value={textResponse()}
               onInput={e => setTextResponse(e.currentTarget.value)}
-              placeholder="Type your response..."
-              class="bg-gray-800 border border-gray-700 text-gray-200 rounded p-2 text-sm w-full min-h-[80px] font-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              placeholder="Type your answer…"
+              rows={3}
+              class="block min-h-[5.5rem] w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
               data-testid="feedback-response-textarea"
             />
+          </div>
+        </Show>
+      </Show>
+      {/* The host's actions, in a row that stays at the overlay's bottom
+          edge while a long form scrolls under it (FB-28): one primary. */}
+      <Show when={hostActions()}>
+        <div
+          class="sticky bottom-0 -mx-4 mt-4 flex items-center justify-end gap-2 border-t border-bdr-subtle bg-surface-popup px-4 py-2.5"
+          data-testid="feedback-response-actions"
+        >
+          <Show when={feedbackType() === 'confirmation'}>
+            <button type="button" class="btn btn-secondary" onClick={() => handleConfirm(false)}>
+              Reject
+            </button>
+            <button type="button" class="btn btn-primary" onClick={() => handleConfirm(true)}>
+              Approve
+            </button>
+          </Show>
+          <Show when={feedbackType() === 'options'}>
             <button
-              onClick={handleTextSubmit}
-              disabled={!textResponse()}
-              class="mt-1 bg-cyan-500 hover:bg-cyan-400 text-gray-950 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
+              type="button"
+              class="btn btn-primary"
+              onClick={handleOptionSelect}
+              disabled={!selectedOption()}
               data-testid="feedback-response-submit"
             >
               Submit
             </button>
-          </div>
-        </Show>
-
-        {/* Information: Acknowledge */}
-        <Show when={feedbackType() === 'information'}>
-          <button
-            onClick={() => respond({ acknowledged: true })}
-            class="mt-2 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
-          >
-            Acknowledged
-          </button>
-        </Show>
+          </Show>
+          <Show when={feedbackType() === 'question'}>
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={handleTextSubmit}
+              disabled={!textResponse()}
+              data-testid="feedback-response-submit"
+            >
+              Submit
+            </button>
+          </Show>
+          <Show when={feedbackType() === 'information'}>
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={() => respond({ acknowledged: true })}
+            >
+              Acknowledge
+            </button>
+          </Show>
+        </div>
       </Show>
     </div>
   );

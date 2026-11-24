@@ -1,11 +1,27 @@
+<!-- cspell:words braket -->
+
 # Agent Harbor Design System
 
 ## Purpose
 
 This document is the canonical design system reference for all Agent Harbor products. It defines structural patterns, semantic tokens, typography, spacing, and component conventions that are **theme-agnostic**. Concrete color values live in theme-specific files:
 
-- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (current default)
-- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean)
+- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
+- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
+- [Themes.md](Themes.md) — every WebUI theme: the nine added ones inspired by
+  editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
+  Dark and Solar Light/Solarized, Daylight/GitHub Light, and the neutral grey
+  Graphite/VS Code Dark Modern, Charcoal/JetBrains New UI Dark, Dusk/GitHub
+  Dark Dimmed; MIT, Charcoal Apache-2.0), their token
+  values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
+  rules every theme must pass
+
+A theme is a set of values for the tokens below and nothing else: no
+component has styles of its own for a theme. The user picks one in the top
+bar's hamburger menu or in Settings; "System (dark/light)", the default,
+follows the OS between Neon Cyan and Figma Clean ([Themes.md](Themes.md)
+THM-4, THM-5). Every theme meets the same contrast rules (THM-6), checked by
+a test for every theme.
 
 Visual review sub-agents read this file plus the active theme file to evaluate screenshots.
 
@@ -49,11 +65,103 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 ### Borders
 
-| Token              | Purpose                      |
-| ------------------ | ---------------------------- |
-| `--border-default` | Standard card/table borders  |
-| `--border-subtle`  | Lighter separators, dividers |
-| `--border-active`  | Active/selected state border |
+The operator (2026-11-24): "All in all, the current design feels a bit too
+heavy on high-contrast borders. these look particularly bad when they are
+close to each other, but not aligned".
+
+**The border rule.**
+
+1. **One boundary per separation.** A region is separated from its
+   neighbour by one edge, never by two. Nested or doubled frames are
+   removed: a framed card does not sit in a framed panel with its own edge
+   a few px away, a rule does not repeat the edge of the field above it, and
+   a popover attached to a row shares the row's edge instead of floating
+   below it with its own.
+2. **Group by fill and space first.** Grouping is shown with tonal fills
+   (`bg-surface-elevated`, `bg-surface-hover`, `bg-surface-inset`) and
+   spacing; a border is added only where those do not separate.
+3. **Strong edges (≥ 3:1) only where the edge is the affordance:**
+   inputs, textareas, selects, checkboxes and other focusable fields;
+   buttons without a fill (`.btn-secondary`); and popups, menus and modals
+   (`.popup-surface`), which also carry the popup shadow.
+4. **Cards and panels use the structural hairline or no border.** Cards,
+   panels, tables, grouped lists and section rules use `--border-default`
+   (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
+   badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
+   card's state (waiting, failed, proposed) is a chip, not a full-colour
+   frame and not a left-edge bar (rule 7). The one segmented control (`.segmented`: the composer's
+   GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
+   think levels, the raw-LLM view) reads as a switch with one edge: its
+   track is an edgeless fill (12 % of the primary text over the surface it
+   sits on, ≥ 1.2:1 against every surface in every theme), and its selected
+   segment is a brand-tinted fill with heading text and weight, edged by a
+   1 px brand hairline (≥ 3:1 against the track) with a soft shadow. The
+   track never has an edge of its own, so no two edges run side by side;
+   keyboard focus shows the focus ring.
+5. **Close edges align exactly, or one goes.** Two parallel edges within
+   12 px of each other share the same coordinate, taken from the same inset
+   or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
+   cannot, one of them is removed.
+6. **A ghost control keeps a ≥ 3:1 indicator.** A control drawn without an
+   edge (a ghost button, a borderless select inside a framed field such as
+   the launcher's Repository and Branch selects) is identified by its icon
+   or chevron and by a fill on hover and keyboard focus
+   (`bg-surface-hover`). Every select, native or TomSelect, draws the one
+   chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
+   never a fixed colour.
+7. **No left-edge accent bars.** The operator (2026-11-24): "I don't quite
+   like the braket-like left border highlight on the Areqs cards in the
+   right sidebar. This is very commonly used design techniques by agents
+   which is turning into a cliche. Can we avoid it?" (earlier the feature
+   catalog's left-edge brackets were removed too,
+   [Specialized-Spec-Renderers.md](../Specialized-Spec-Renderers.md)). No card, row,
+   callout, toast or selected item carries a coloured bar, rule, stripe or
+   inset shadow on its left edge, in any state. The cues are the ones the
+   system already has:
+   - a state or stage (proposed, waiting, failed, paused, running, a
+     question, an error) is the status or stage **chip** (or the status dot
+     and word), plus an **icon** where the chip alone is too quiet;
+   - an alert or error message is a **tinted fill** (`--status-<state>-bg`)
+     with its text in the state's text tone;
+   - **selection** is a brand-tinted fill (with heading-coloured text) edged
+     all round by the brand: a card's brand border (`SESSION_CARD_SELECTED`),
+     a list or table row's 1 px inset brand outline (≥ 3:1); a
+     collapsed row holding the selection is a fainter brand tint; a menu
+     row's keyboard highlight is the hover fill with a 1 px brand outline;
+     keyboard focus is the focus ring. A selected row is never marked by a
+     bar;
+   - who wrote a message (a role, an author) is told by its label, name or
+     avatar in that colour, not a coloured rail.
+
+   Allowed: **neutral structural lines** in the border tokens
+   (`--border-default`, `--border-subtle`, `--border-interactive`, the
+   feed's `--af-guide` / `--af-edge`): thread and tree guides, the rail of
+   nested or expanded content, column dividers and splitters, and the rule
+   of a **genuine quote** (a markdown `blockquote` in rendered content, a
+   quoted selection or excerpt). Data graphs (the LLM view's thread lanes,
+   timelines) are not accents. `webui/app/src/__tests__/no-left-accent-bars.test.ts`
+   fails on a coloured left border, an inset left shadow or a thin left
+   strip in the app and shared sources.
+
+WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
+information needed to _identify_ a component or its state. A container is
+not a component; a control whose fill already contrasts with its
+surroundings (a filled button, a chip) is identified by that fill. So the
+3:1 edge is required on a component's identifying boundary only when nothing
+else (its fill contrast) identifies it.
+
+| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface   |
+| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ------------------------- |
+| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1                 |
+| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline   |
+| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                     |
+| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1, ≥ the control edge |
+| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                     |
+
+The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
+bg-surface-elevated`) is the one card look: session, AREQ, approval,
+settings, portal and admin cards all use it. `webui/app/src/__tests__/theme-contrast.test.ts`
+holds every theme to the bands above.
 
 ### Brand
 
@@ -66,13 +174,23 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 ### Status
 
-| Token              | Purpose                     |
-| ------------------ | --------------------------- |
-| `--status-success` | Completed, paid, healthy    |
-| `--status-active`  | Running, in-progress        |
-| `--status-warning` | Paused, pending, caution    |
-| `--status-error`   | Failed, overdue, danger     |
-| `--status-neutral` | Stopped, inactive, disabled |
+Each state has a dot/ring colour (`--status-<state>`), a text colour
+(`--status-<state>-text`, ≥ 4.5:1) and a chip tint; components map a
+state to them through one shared map
+(`webui/shared/src/components/common/status-tone.ts`), never through
+palette classes.
+
+| Token              | Purpose                                       |
+| ------------------ | --------------------------------------------- |
+| `--status-active`  | Running, working, in progress (blue)          |
+| `--status-queued`  | Queued, provisioning, starting (violet)       |
+| `--status-waiting` | Waiting for input, review or approval (amber) |
+| `--status-warning` | Stuck, stalled, caution (orange)              |
+| `--status-error`   | Failed, overdue, danger (red)                 |
+| `--status-success` | Completed, paid, healthy (green)              |
+| `--status-paused`  | Paused (slate)                                |
+| `--status-skipped` | Cancelled, stopped, skipped (grey)            |
+| `--status-neutral` | Idle, planned, inactive, disabled (grey)      |
 
 ### Scrollbar
 
@@ -126,17 +244,25 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 ### Cards & Surfaces
 
 - Border radius: `rounded-lg` (8px) standard, `rounded-xl` (12px) for main cards
-- Border: `border border-default`
-- Shadow: theme-dependent (see theme files)
-- Background: `bg-surface-card` or `bg-surface-overlay`
+- Border: the structural hairline (`border border-bdr`, via
+  `SESSION_CARD_SURFACE`), or none when a fill or the space around it
+  already separates it. Never the control edge.
+- A card holds controls one level deep at most: a bordered input inside a
+  hairline card is fine; a bordered card inside a bordered card is not.
+- Shadow: theme-dependent (see theme files); popups only.
+- Background: `bg-surface-elevated` (cards), `bg-surface-section` (panels)
 
 ### Buttons
 
-- Primary: `bg-brand-primary text-inverse hover:bg-brand-hover` — filled brand color
-- Secondary: `border border-default text-primary hover:bg-surface-hover`
-- Danger: `bg-red-600 hover:bg-red-700 text-white`
+- Primary (`.btn-primary`): the brand fill, no separate edge.
+- Secondary (`.btn-secondary`): no fill, so the control edge
+  (`--border-interactive`, ≥ 3:1) is its affordance.
+- Ghost (`.btn-ghost`): no edge, a hover fill; for dense rows and for
+  actions inside a framed field. A ghost select (inside the launcher) is
+  the same: no edge, the `--text-secondary` chevron, the hover fill on hover
+  and focus.
+- Danger (`.btn-danger`): the error tone as edge and text.
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
-- Rounded: `rounded-md` or `rounded-lg`
 
 ### Focus States
 
@@ -146,6 +272,32 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 - Width: 10px standard, 8px for code blocks
 - Colors: use scrollbar semantic tokens
+
+## Insets and gutters
+
+One token per distance, so edges that are close line up exactly (the border
+rule, point 5). Tailwind spacing tokens (`@theme` in `webui/app/src/app.css`):
+
+| Token         | Value | Utility examples                  | Used by                                                                                                                        |
+| ------------- | ----- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids; the workspace index's toolbar and card grid |
+| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold                                           |
+| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content                                          |
+| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns                                      |
+
+Bordered controls side by side (a button beside the search box in the top
+bar) are 8 px apart or merged into one group. A popup edge settles onto a
+nearby parallel edge or 8 px from it (the shared popup helper,
+[modals-and-popups.md POP-54](WebUI/modals-and-popups.md)).
+
+A tab bar starts its first tab's underline at the same gutter as the
+content under it. A nested block (a diff inside a changed-files panel, a
+select above it) uses one inset for both, so their edges coincide; a framed
+block inside a card keeps that inset under it too (the diff box sits 12 px
+inside the changed-files card on its sides and its bottom), never a second
+line a few px under its own. A view in the centre column (the raw-LLM
+toolbar and filter) takes the centre's 12 px gutter, the composer's, and a
+filter box has no rule of its own a few px under it.
 
 ## Responsive Breakpoints
 

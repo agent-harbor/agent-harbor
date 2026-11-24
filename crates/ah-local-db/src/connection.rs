@@ -546,22 +546,294 @@ const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Whether `path` is a plaintext SQLite database: a file whose header is the
 /// plain SQLite magic. A missing or empty file is not (a keyed open creates it
 /// encrypted), and neither is a SQLCipher file.
+///
+/// Safe to call while this process has the database open: the header is read
+/// through SQLite's own file layer ([`read_sqlite_file_prefix`]).
 pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let mut header = [0u8; 16];
+    let read = match read_sqlite_file_prefix(path, &mut header) {
+        Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let mut header = [0u8; 16];
-    let mut read = 0;
-    while read < header.len() {
-        match file.read(&mut header[read..])? {
-            0 => break,
-            n => read += n,
+    Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+}
+
+/// Read the first `buffer.len()` bytes of the SQLite database file at `path`
+/// without disturbing the locks this process's connections hold on it, and
+/// return how many were read: `buffer.len()`, or fewer when the file is
+/// shorter. A missing file is [`std::io::ErrorKind::NotFound`].
+///
+/// SQLite's locks on Unix are POSIX advisory (`fcntl`) locks. They belong to
+/// the process and the file, not to a descriptor, so closing *any* descriptor
+/// of the file drops every lock the process holds on it
+/// (<https://www.sqlite.org/howtocorrupt.html>, § 2.2). Reading the header
+/// with `std::fs::File` and closing it again therefore silently released the
+/// shared lock that every connection to a WAL database holds for as long as it
+/// is open. Another process closing its last connection then took the
+/// exclusive lock, judged itself the last user and deleted `-wal` and `-shm`
+/// under this process's connections, which went on to read a stale snapshot,
+/// fail with `SQLITE_IOERR_SHORT_READ`, or checkpoint a second log into the
+/// file and corrupt it (issue
+/// `2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic`).
+/// The daemon opens its `daemon.sqlite` many times in one process, and each
+/// open looked at the header first ([`refuse_unkeyed_open_of_encrypted_file`]).
+///
+/// The read therefore goes through SQLite's default VFS
+/// (<https://www.sqlite.org/c3ref/vfs.html>, <https://www.sqlite.org/c3ref/io_methods.html>).
+/// Its Unix implementation tracks every descriptor of a file in the process
+/// and, when one is closed while locks are held, keeps it open until the
+/// last lock is released (`unixClose`, "If there are outstanding locks, do
+/// not actually close the file just yet"), which is exactly what a plain
+/// `close` cannot do. Windows locks belong to the handle that took them, so
+/// there a plain read is already harmless and is what is used.
+pub(crate) fn read_sqlite_file_prefix(path: &Path, buffer: &mut [u8]) -> std::io::Result<usize> {
+    // Not opened by SQLite at all: the error a plain open would report.
+    let length = std::fs::metadata(path)?.len();
+    let wanted = buffer.len().min(usize::try_from(length).unwrap_or(usize::MAX));
+    if wanted == 0 {
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    {
+        read_through_sqlite_vfs(path, &mut buffer[..wanted])?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read as _;
+        std::fs::File::open(path)?.read_exact(&mut buffer[..wanted])?;
+    }
+    Ok(wanted)
+}
+
+/// Read exactly `buffer.len()` bytes from the start of `path` through SQLite's
+/// default VFS ([`read_sqlite_file_prefix`] says why).
+#[cfg(unix)]
+fn read_through_sqlite_vfs(path: &Path, buffer: &mut [u8]) -> std::io::Result<()> {
+    let amount = std::os::raw::c_int::try_from(buffer.len())
+        .map_err(|_| std::io::Error::other("SQLite header read is too large"))?;
+    with_sqlite_vfs_main_file(path, |file, methods| {
+        // SAFETY: `file` is open with `methods`; `buffer` holds `amount`
+        // writable bytes.
+        let Some(read) = (unsafe { (*methods).xRead }) else {
+            return Err(std::io::Error::other("the SQLite VFS cannot read files"));
+        };
+        match unsafe { read(file, buffer.as_mut_ptr().cast(), amount, 0) } {
+            libsqlite3_sys::SQLITE_OK => Ok(()),
+            // Fewer bytes than the length just read: the file shrank.
+            libsqlite3_sys::SQLITE_IOERR_SHORT_READ => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{} is shorter than its header", path.display()),
+            )),
+            code => Err(sqlite_vfs_error(path, "read", code)),
+        }
+    })
+}
+
+/// Copy the SQLite database file `from` (the main file only, not its `-wal`
+/// or `-shm`) to a new file `to`, and return the bytes copied, without
+/// dropping the locks this process's connections hold on `from`: on Unix it
+/// is read through SQLite's default VFS, for the reason
+/// [`read_sqlite_file_prefix`] gives (`std::fs::copy` opens and closes the
+/// source). `to` must not exist.
+pub(crate) fn copy_sqlite_main_file(from: &Path, to: &Path) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        let copied = with_sqlite_vfs_main_file(from, |file, methods| {
+            // SAFETY: `file` is open with `methods`.
+            let (Some(size_of), Some(read)) = (unsafe { ((*methods).xFileSize, (*methods).xRead) })
+            else {
+                return Err(std::io::Error::other("the SQLite VFS cannot read files"));
+            };
+            let mut size: libsqlite3_sys::sqlite3_int64 = 0;
+            // SAFETY: `size` is a valid out-pointer.
+            match unsafe { size_of(file, &mut size) } {
+                libsqlite3_sys::SQLITE_OK => {}
+                code => return Err(sqlite_vfs_error(from, "size", code)),
+            }
+            let size = u64::try_from(size).unwrap_or(0);
+            let mut chunk = vec![0u8; 1 << 16];
+            let mut offset = 0u64;
+            while offset < size {
+                let amount =
+                    usize::try_from((size - offset).min(chunk.len() as u64)).unwrap_or(chunk.len());
+                let start = libsqlite3_sys::sqlite3_int64::try_from(offset)
+                    .map_err(|_| std::io::Error::other("SQLite file offset overflows"))?;
+                // SAFETY: `chunk` holds at least `amount` writable bytes, and
+                // `amount` fits a `c_int` (at most 64 KiB).
+                let rc = unsafe { read(file, chunk.as_mut_ptr().cast(), amount as _, start) };
+                match rc {
+                    libsqlite3_sys::SQLITE_OK => {}
+                    libsqlite3_sys::SQLITE_IOERR_SHORT_READ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("{} shrank while it was copied", from.display()),
+                        ));
+                    }
+                    code => return Err(sqlite_vfs_error(from, "read", code)),
+                }
+                output.write_all(&chunk[..amount])?;
+                offset += amount as u64;
+            }
+            Ok(offset)
+        })
+        .and_then(|copied| output.sync_all().map(|()| copied));
+        if copied.is_err() {
+            // No half-written copy is left to pass for a complete one.
+            drop(output);
+            let _ = std::fs::remove_file(to);
+        }
+        copied
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows locks belong to the handle that took them
+        // ([`read_sqlite_file_prefix`]).
+        if to.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", to.display()),
+            ));
+        }
+        std::fs::copy(from, to)
+    }
+}
+
+#[cfg(unix)]
+fn sqlite_vfs_error(path: &Path, what: &str, code: std::os::raw::c_int) -> std::io::Error {
+    std::io::Error::other(format!(
+        "SQLite could not {what} {}: error code {code}",
+        path.display()
+    ))
+}
+
+/// Open `path` through SQLite's default VFS as a read-only main database
+/// file, run `use_file` on it, and close it through the VFS, which keeps the
+/// descriptor open while this process holds locks on the file
+/// ([`read_sqlite_file_prefix`]). No lock is taken: the file object is used
+/// for reads only.
+#[cfg(unix)]
+fn with_sqlite_vfs_main_file<R>(
+    path: &Path,
+    use_file: impl FnOnce(
+        *mut libsqlite3_sys::sqlite3_file,
+        *const libsqlite3_sys::sqlite3_io_methods,
+    ) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    use libsqlite3_sys as ffi;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let sqlite_error = |what: &str, code: std::os::raw::c_int| sqlite_vfs_error(path, what, code);
+    // A NUL inside the path cannot name a file.
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a SQLite path cannot contain NUL",
+        ));
+    }
+    let mut given = Vec::with_capacity(bytes.len() + 1);
+    given.extend_from_slice(bytes);
+    given.push(0);
+
+    // SAFETY: `sqlite3_vfs_find(NULL)` returns the default VFS (it initializes
+    // the library itself) or NULL; the VFS is static for the process.
+    let vfs = unsafe { ffi::sqlite3_vfs_find(std::ptr::null()) };
+    if vfs.is_null() {
+        return Err(std::io::Error::other("SQLite has no default VFS"));
+    }
+    // SAFETY: `vfs` is non-null and points to a registered VFS.
+    let (size, max_pathname, full_pathname, open) = unsafe {
+        (
+            (*vfs).szOsFile,
+            (*vfs).mxPathname,
+            (*vfs).xFullPathname,
+            (*vfs).xOpen,
+        )
+    };
+    let full_pathname = full_pathname
+        .ok_or_else(|| std::io::Error::other("the SQLite VFS cannot resolve paths"))?;
+    let open = open.ok_or_else(|| std::io::Error::other("the SQLite VFS cannot open files"))?;
+
+    // SQLite never hands `xOpen` a main database's name as the caller spelled
+    // it: the pager passes what `xFullPathname` makes of it (`sqlite3PagerOpen`),
+    // an absolute path with symbolic links resolved, and the Unix `xOpen`
+    // relies on that (it opens with `O_NOFOLLOW` and asserts an absolute
+    // path). So resolve the name the same way; a `daemon.sqlite` reached
+    // through a symbolic link then reads the file SQLite's connections lock
+    // instead of failing to open. `SQLITE_OK_SYMLINK` is success with links
+    // followed (<https://www.sqlite.org/rescode.html#ok_symlink>).
+    let capacity = usize::try_from(max_pathname).unwrap_or(0).saturating_add(1);
+    let capacity_arg = std::os::raw::c_int::try_from(capacity)
+        .map_err(|_| std::io::Error::other("the SQLite VFS path limit is too large"))?;
+    // Room for the URI parameter list's terminating NULs after the name.
+    let mut name = vec![0u8; capacity + 4];
+    // SAFETY: `given` is NUL-terminated; `name` has `capacity` writable bytes.
+    let rc = unsafe {
+        full_pathname(
+            vfs,
+            given.as_ptr().cast(),
+            capacity_arg,
+            name.as_mut_ptr().cast(),
+        )
+    };
+    if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_OK_SYMLINK {
+        return Err(sqlite_error("resolve", rc));
+    }
+    // A main-database filename may be followed by URI parameters, which SQLite
+    // reads up to an empty key (<https://www.sqlite.org/c3ref/create_filename.html>);
+    // the NULs after the name say there are none.
+    let length = name[..capacity].iter().position(|byte| *byte == 0).unwrap_or(capacity);
+    name.truncate(length);
+    name.extend_from_slice(&[0, 0, 0, 0]);
+
+    // The VFS's file object: `szOsFile` bytes, which begin with a
+    // `sqlite3_file`. `u64` words give it the alignment SQLite's structs need.
+    let words = usize::try_from(size).unwrap_or(0).div_ceil(8).max(1);
+    let mut storage = vec![0u64; words];
+    let file = storage.as_mut_ptr().cast::<ffi::sqlite3_file>();
+    let mut out_flags: std::os::raw::c_int = 0;
+    // SAFETY: `name` is NUL-terminated (with an empty URI parameter list) and
+    // outlives the file object; `file` points to `szOsFile` zeroed, aligned
+    // bytes; a read-only main-database open writes nothing to the file.
+    let rc = unsafe {
+        open(
+            vfs,
+            name.as_ptr().cast(),
+            file,
+            ffi::SQLITE_OPEN_READONLY | ffi::SQLITE_OPEN_MAIN_DB,
+            &mut out_flags,
+        )
+    };
+    // SAFETY: xOpen sets `pMethods` to a valid method table or NULL, whether
+    // or not it succeeded (<https://www.sqlite.org/c3ref/io_methods.html>).
+    let methods = unsafe { (*file).pMethods };
+    let result = if rc & 0xff == ffi::SQLITE_CANTOPEN && matches!(path.try_exists(), Ok(false)) {
+        // Removed since the length was read: the error a plain open reports,
+        // which callers take for "no database yet".
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} no longer exists", path.display()),
+        ))
+    } else if rc != ffi::SQLITE_OK {
+        Err(sqlite_error("open", rc))
+    } else if methods.is_null() {
+        Err(std::io::Error::other("the SQLite VFS opened no file"))
+    } else {
+        use_file(file, methods)
+    };
+    if !methods.is_null() {
+        // SAFETY: an opened file is closed exactly once, through its own
+        // method table. `unixClose` keeps the descriptor open while this
+        // process holds locks on the file, so no lock is dropped.
+        if let Some(close) = unsafe { (*methods).xClose } {
+            unsafe { close(file) };
         }
     }
-    Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+    drop(storage);
+    result
 }
 
 /// `options` keyed with `key`, when there is one.
@@ -1439,6 +1711,16 @@ async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::R
     Ok(())
 }
 
+/// A `sqlx` pool log level (a `log::LevelFilter`) by name. `log` is not a
+/// dependency of this crate, whose dependency list the platform workspace's
+/// lock also records, so the type is inferred from the setter it is passed to.
+fn sqlx_level<L: std::str::FromStr>(name: &str) -> L
+where
+    L::Err: std::fmt::Debug,
+{
+    name.parse().expect("a valid log level name")
+}
+
 /// Connections in [`Database::read_pool`] of a SQLite file database. A few
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
@@ -1454,6 +1736,11 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
+        // WARN with that threshold, mark this pool's acquisitions as the read
+        // pool's (`ah_logging::hub_perf::pool_of_acquire`).
+        .acquire_time_level(sqlx_level("debug"))
+        .acquire_slow_threshold(Duration::from_secs(1))
         .idle_timeout(Duration::from_secs(600))
         .after_connect(move |conn, _meta| {
             let key = key.clone();
@@ -1937,7 +2224,12 @@ impl Database {
             let mut pool_options = AnyPoolOptions::new()
                 .min_connections(config.min_connections)
                 .max_connections(config.max_connections)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout));
+                .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                // HHP-M1: report every acquisition at TRACE, which marks this
+                // pool's acquisitions as the main pool's
+                // (`ah_logging::hub_perf::pool_of_acquire`); nothing logs them
+                // unless the subscriber's metrics layer or `RUST_LOG` asks.
+                .acquire_time_level(sqlx_level("trace"));
 
             if let Some(max_lifetime) = config.max_lifetime {
                 pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -2061,7 +2353,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
         if let Some(max_lifetime) = config.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
         }
@@ -2575,7 +2869,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.pool.min_connections)
             .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
 
         if let Some(max_lifetime) = config.pool.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -4218,5 +4514,39 @@ mod tests {
         assert_eq!(sum, 3, "a read after the commit sees it");
         drop(held);
         db.close().await;
+    }
+
+    /// The header read goes through SQLite's VFS, which opens a main database
+    /// with `O_NOFOLLOW` and so must be given the resolved path, as SQLite's
+    /// pager gives it. A plaintext database reached through a symbolic link is
+    /// read (a plain `std::fs::File` followed the link, and so must this); a
+    /// missing, empty or short file is not plaintext and is no error.
+    #[cfg(unix)]
+    #[test]
+    fn the_header_read_follows_links_and_takes_short_files_for_not_plaintext() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let real = directory.path().join("real.sqlite");
+        rusqlite::Connection::open(&real)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x INTEGER);"))
+            .expect("create a plaintext database");
+        let link = directory.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(sqlite_file_is_plaintext(&real).expect("direct header"));
+        assert!(sqlite_file_is_plaintext(&link).expect("header through a symlink"));
+
+        let missing = directory.path().join("missing.sqlite");
+        assert!(!sqlite_file_is_plaintext(&missing).expect("missing file"));
+        let empty = directory.path().join("empty.sqlite");
+        std::fs::write(&empty, b"").expect("empty file");
+        assert!(!sqlite_file_is_plaintext(&empty).expect("empty file"));
+        let short = directory.path().join("short.sqlite");
+        std::fs::write(&short, b"SQLite").expect("short file");
+        assert!(!sqlite_file_is_plaintext(&short).expect("short file"));
+        let mut prefix = [0u8; 16];
+        assert_eq!(
+            read_sqlite_file_prefix(&short, &mut prefix).expect("short prefix"),
+            6
+        );
+        assert_eq!(&prefix[..6], b"SQLite");
     }
 }

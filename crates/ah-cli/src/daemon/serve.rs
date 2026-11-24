@@ -231,6 +231,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         fleet_server_leaf: Default::default(),
         // No fleet listener in this process waits for the PID file.
         pid_file_written: None,
+        // The per-user daemon serves no metrics; a hub does
+        // (`ah server start --metrics-listen`).
+        metrics_listen: None,
     };
 
     run_unified_server(config).await

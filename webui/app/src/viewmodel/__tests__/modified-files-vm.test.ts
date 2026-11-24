@@ -26,7 +26,7 @@ import {
   type FileStatus,
   type StatusFilter,
   type SortOrder,
-} from '../modified-files-vm';
+} from '@agent-harbor/webui-shared/viewmodel/modified-files-vm';
 
 // =============================================================================
 // Test Fixtures

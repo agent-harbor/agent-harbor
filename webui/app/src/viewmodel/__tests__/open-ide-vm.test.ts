@@ -9,7 +9,7 @@ import {
   buildOpenIdeTaskUrl,
   buildRemoteIdeInstructions,
   normalizeOpenIdePreference,
-} from '../open-ide-vm';
+} from '@agent-harbor/webui-shared/viewmodel/open-ide-vm';
 
 describe('test_open_ide_deep_link_synthesis', () => {
   it('builds local task URLs with supported IDE and workspace hints', () => {

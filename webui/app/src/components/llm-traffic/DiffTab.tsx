@@ -48,8 +48,8 @@ function DiffBlock(props: { entry: DiffEntry }): JSX.Element {
     ({
       same: 'text-muted',
       added: 'text-status-success',
-      removed: 'text-status-error',
-      changed: 'text-status-warning',
+      removed: 'text-status-error-text',
+      changed: 'text-status-warning-text',
     })[e().kind];
   const firstLine = () => {
     const x = e();
@@ -85,7 +85,7 @@ function DiffBlock(props: { entry: DiffEntry }): JSX.Element {
                   class="whitespace-pre-wrap break-words"
                   classList={{
                     'bg-status-success/10 text-status-success': line.op === 'add',
-                    'bg-status-error/10 text-status-error': line.op === 'del',
+                    'bg-status-error/10 text-status-error-text': line.op === 'del',
                   }}
                 >
                   {line.op === 'add' ? '+ ' : line.op === 'del' ? '− ' : '  '}
@@ -191,7 +191,7 @@ export function DiffTab(props: {
             <Show when={unchanged() > 0}>
               <button
                 type="button"
-                class="self-start text-[10px] text-brand hover:underline"
+                class="self-start text-[11px] text-brand hover:underline"
                 onClick={() => setShowSame(v => !v)}
               >
                 {showSame() ? 'hide' : 'show'} {unchanged()} unchanged message

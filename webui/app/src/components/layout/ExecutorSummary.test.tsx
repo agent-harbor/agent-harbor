@@ -6,26 +6,19 @@
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const getExecutorSummary = vi.hoisted(() => vi.fn());
-const setActiveTeam = vi.hoisted(() => vi.fn());
-
-vi.mock('~/lib/api', () => ({
-  apiClient: {
-    getExecutorSummary,
-    setActiveTeam,
-  },
-}));
-
 vi.mock('~/contexts/PlatformContext', () => ({
   usePlatform: () => ({ activeTeam: () => '11111111-1111-4111-8111-111111111111' }),
 }));
 
+import type { ExecutorSummaryService } from '~/services/executor-summary';
+
 import { ExecutorSummary } from './ExecutorSummary';
 
 describe('ExecutorSummary', () => {
+  const read = vi.fn<ExecutorSummaryService>();
+
   beforeEach(() => {
-    getExecutorSummary.mockReset();
-    setActiveTeam.mockReset();
+    read.mockReset();
   });
 
   afterEach(() => {
@@ -33,9 +26,9 @@ describe('ExecutorSummary', () => {
   });
 
   it('renders the empty fallback when the executor summary endpoint is unavailable', async () => {
-    getExecutorSummary.mockRejectedValue(new Error('backend unavailable'));
+    read.mockRejectedValue(new Error('backend unavailable'));
 
-    render(() => <ExecutorSummary />);
+    render(() => <ExecutorSummary read={read} />);
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /no executors/i })).toBeInTheDocument();
@@ -43,7 +36,7 @@ describe('ExecutorSummary', () => {
   });
 
   it('renders the loaded executor count when the endpoint responds', async () => {
-    getExecutorSummary.mockResolvedValue({
+    read.mockResolvedValue({
       total: 3,
       available: 2,
       byOs: {
@@ -51,11 +44,11 @@ describe('ExecutorSummary', () => {
       },
     });
 
-    render(() => <ExecutorSummary />);
+    render(() => <ExecutorSummary read={read} />);
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /2\/3 executors/i })).toBeInTheDocument();
     });
-    expect(setActiveTeam).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111');
+    expect(read).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111');
   });
 });

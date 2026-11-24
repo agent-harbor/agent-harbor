@@ -205,7 +205,7 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
                           data-time-bucket={cell.timeBucket}
                           title={`t+${cell.timeBucket}s · occupancy ${cell.occupancy.toFixed(2)}`}
                           style={{
-                            'background-color': `rgba(0, 200, 180, ${intensity(cell.occupancy).toFixed(3)})`,
+                            'background-color': `color-mix(in oklab, var(--brand-primary) ${(intensity(cell.occupancy) * 100).toFixed(1)}%, transparent)`,
                           }}
                         />
                       )}

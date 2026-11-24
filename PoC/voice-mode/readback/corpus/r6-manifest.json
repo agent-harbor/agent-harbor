@@ -1,0 +1,4635 @@
+{
+ "schema": "voice-poc.vuc-r6.corpus.v1",
+ "macos": "26.5.1 (25F80)",
+ "say_format": "LEI16@16000",
+ "wav_dir": "/Users/zahary/vuc-work.noindex/r6/wavs",
+ "wav_dir_note": "The VUC tracks write only under ~/vuc-work.noindex/<track>/ (m4) or a .noindex copy (m1-mini), so these are in ~/vuc-work.noindex/r6/wavs (VUC_R6_WAVS moves them).",
+ "prereg": {
+  "milestone": "VUC-R6 (vuc_r6_closing_phrases), milestones/2026-11-21-Voice-Use-Cases.milestones.org",
+  "spec": "specs/Voice-Read-Back.md § When the Read-Back Comes → Closing phrases; § Configuration",
+  "sweep": {
+   "end_command_pause_ms": [
+    200,
+    300,
+    400,
+    600
+   ],
+   "end_command_hold_ms": [
+    500,
+    800,
+    1200
+   ]
+  },
+  "threshold": {
+   "text": "the chosen pause and hold are the smallest pair meeting all of: false ends at most 1 of the 40 non-closing cases; missed ends at most 2 of the 30 true closing phrases; 0 dictations ended as go-ahead-now when a confirm-first phrase or a plain end command was said; at most 1 of 30 with any other wrong kind; extra wait after a true closing phrase p90 at most 1.5 s. If no pair passes, that is a finding and the spec's 400 / 800 ms stay until the operator decides.",
+   "approved": "2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-thresholds-2026-11-24.md)",
+   "max_false_ends": 1,
+   "max_missed_ends": 2,
+   "max_go_ahead_uninvited": 0,
+   "max_other_wrong_kind": 1,
+   "max_extra_wait_p90_s": 1.5
+  },
+  "pick_order": "smallest end_command_hold_ms first, then smallest end_command_pause_ms: the hold is the wait the user pays after every closing phrase, the pause costs no time",
+  "metrics": {
+   "decision": "closing_phrases.decide_stream with Config(pause, hold) on the run's own measurements: pauses are the VAD pause events of the detector with stop_secs = pause, holds those of the detector with stop_secs = hold; the words at a hold are the latest STT transcript requested at or before the hold's event that covers its end of speech",
+   "at_the_phrase": "a decision whose phrase_end is within 0.2 s of the expected segment's end",
+   "false_end": "non-closing items (in_text 30 + trap 10 = 40): in_text, any decision other than none; trap, a decision whose phrase_end is earlier than the expected segment's end minus the tolerance (inside the text, or at 'go ahead' when the second part followed within the hold)",
+   "missed_end": "closing items (30): no decision, or a decision not at the phrase",
+   "go_ahead_uninvited": "items whose expected kind at that hold is end or confirm_first (closing end and confirm-first items, traps whose gap is longer than the hold): decided go_ahead_now",
+   "other_wrong_kind": "closing items (30) decided at the phrase with a kind other than the expected one, not counted as go_ahead_uninvited",
+   "extra_wait": "closing items decided at the phrase: wall time from feeding the phrase's last voiced frame to the decision (the hold event, or the STT reply it needed, whichever is later); median, p10 and p90 pooled over every run",
+   "per_pair": "each count is the largest over the runs; a pair passes when every count and the p90 are within the threshold",
+   "runs": 2
+  },
+  "pipeline": {
+   "host": "m1-mini under its everyday load, the operator's load guard; the conductor venv",
+   "vad": "conductor/turns.py TurnDetector(mode='off', smart_turn=False, vad_start_secs=0.2), one per value in the union of the pause and hold values, all fed the same 20 ms frames in real time after 0.5 s of lead silence (as end_silence_bench, VUC-R2)",
+   "stt": "voice-stt on gpu-server-002 (T1's STT: deepdml/faster-whisper-large-v3-turbo-ct2), no prompt, verbose_json with word timestamps, requested live with the audio so far at every pause event of the smallest-stop detector (and at a hold event that has no covering request yet)",
+   "why_vad_for_pauses": "Whisper's word timestamps are off by up to ~0.3 s at a pause (development check, 2026-11-24: a 250 ms gap read as 220 ms, a 1000 ms gap as 680 ms), too coarse for a 200 ms pause; the VAD's end of speech is within ~20 ms"
+  }
+ },
+ "pauses_ms": [
+  250,
+  350,
+  500,
+  700,
+  1000
+ ],
+ "forms": {
+  "1": "phrase words inside a sentence, no pause",
+  "2": "phrase words after a pause, continuing in the same breath",
+  "3": "a lone phrase after a pause, more speech 300-650 ms later",
+  "4": "a phrase with an extra word, alone after a pause, more speech 1.3-1.5 s later"
+ },
+ "expected_by_hold": {
+  "c01": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "Rename the helper in the fetcher and keep the old name as an alias."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "Rename the helper in the fetcher and keep the old name as an alias."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "Rename the helper in the fetcher and keep the old name as an alias."
+   }
+  },
+  "c02": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "The retry loop never stops when the server returns a 503."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "The retry loop never stops when the server returns a 503."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go",
+    "text": "The retry loop never stops when the server returns a 503."
+   }
+  },
+  "c03": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Add a test for the empty config file it should fail with a clear message."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Add a test for the empty config file it should fail with a clear message."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Add a test for the empty config file it should fail with a clear message."
+   }
+  },
+  "c04": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Move the parser into its own crate and update the imports."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Move the parser into its own crate and update the imports."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Move the parser into its own crate and update the imports."
+   }
+  },
+  "c05": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Log the request ID on every error so we can trace it in the dashboard."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Log the request ID on every error so we can trace it in the dashboard."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "go ahead",
+    "text": "Log the request ID on every error so we can trace it in the dashboard."
+   }
+  },
+  "c06": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "The second paragraph of the spec is out of date replace it with the new flow."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "The second paragraph of the spec is out of date replace it with the new flow."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "The second paragraph of the spec is out of date replace it with the new flow."
+   }
+  },
+  "c07": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Bump the timeout to thirty seconds only for the upload endpoint."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Bump the timeout to thirty seconds only for the upload endpoint."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Bump the timeout to thirty seconds only for the upload endpoint."
+   }
+  },
+  "c08": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Split the settings page into two tabs general and advanced."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Split the settings page into two tabs general and advanced."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "done",
+    "text": "Split the settings page into two tabs general and advanced."
+   }
+  },
+  "c09": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "The cache key ignores the user's locale include it in the hash."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "The cache key ignores the user's locale include it in the hash."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "The cache key ignores the user's locale include it in the hash."
+   }
+  },
+  "c10": {
+   "500": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "Drop the unused feature flag and delete its tests."
+   },
+   "800": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "Drop the unused feature flag and delete its tests."
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 2,
+    "phrase": "that's it",
+    "text": "Drop the unused feature flag and delete its tests."
+   }
+  },
+  "c11": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Write a migration that adds the archived column with a default of false."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Write a migration that adds the archived column with a default of false."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Write a migration that adds the archived column with a default of false."
+   }
+  },
+  "c12": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "The error banner overlaps the menu on small screens move it below the header."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "The error banner overlaps the menu on small screens move it below the header."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "The error banner overlaps the menu on small screens move it below the header."
+   }
+  },
+  "c13": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Use the shared HTTP client in the billing service instead of creating a new one."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Use the shared HTTP client in the billing service instead of creating a new one."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Use the shared HTTP client in the billing service instead of creating a new one."
+   }
+  },
+  "c14": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the weekly report to the finance team as a PDF attachment."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the weekly report to the finance team as a PDF attachment."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the weekly report to the finance team as a PDF attachment."
+   }
+  },
+  "c15": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "The sort order on the tasks page is reversed newest should come first."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "The sort order on the tasks page is reversed newest should come first."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "The sort order on the tasks page is reversed newest should come first."
+   }
+  },
+  "c16": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "Rewrite the install section of the README it still mentions the old script."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "Rewrite the install section of the README it still mentions the old script."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirming",
+    "text": "Rewrite the install section of the README it still mentions the old script."
+   }
+  },
+  "c17": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "Cap the log file at fifty megabytes and rotate the old ones."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "Cap the log file at fifty megabytes and rotate the old ones."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "Cap the log file at fifty megabytes and rotate the old ones."
+   }
+  },
+  "c18": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "The login form accepts an empty password reject it on the server too."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "The login form accepts an empty password reject it on the server too."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "do it right away",
+    "text": "The login form accepts an empty password reject it on the server too."
+   }
+  },
+  "c19": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Rename the branch to fix ledger sync and open a pull request."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Rename the branch to fix ledger sync and open a pull request."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Rename the branch to fix ledger sync and open a pull request."
+   }
+  },
+  "c20": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Add the new region to the deploy config staging first, then production."
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Add the new region to the deploy config staging first, then production."
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "no need to confirm",
+    "text": "Add the new region to the deploy config staging first, then production."
+   }
+  },
+  "c21": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "The webhook handler ignores retries make it idempotent."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "The webhook handler ignores retries make it idempotent."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "The webhook handler ignores retries make it idempotent."
+   }
+  },
+  "c22": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "Delete the duplicated fixture files keep the ones under tests data."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "Delete the duplicated fixture files keep the ones under tests data."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before sending",
+    "text": "Delete the duplicated fixture files keep the ones under tests data."
+   }
+  },
+  "c23": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "Show the build duration on the status page in minutes and seconds."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "Show the build duration on the status page in minutes and seconds."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "Show the build duration on the status page in minutes and seconds."
+   }
+  },
+  "c24": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "The export button does nothing in Safari check the download attribute."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "The export button does nothing in Safari check the download attribute."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation before executing",
+    "text": "The export button does nothing in Safari check the download attribute."
+   }
+  },
+  "c25": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Run the formatter over the whole repository in a separate commit."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Run the formatter over the whole repository in a separate commit."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Run the formatter over the whole repository in a separate commit."
+   }
+  },
+  "c26": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Reply to the customer about the refund say it will arrive on Friday."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Reply to the customer about the refund say it will arrive on Friday."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask for confirmation first",
+    "text": "Reply to the customer about the refund say it will arrive on Friday."
+   }
+  },
+  "c27": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "Archive the old project board and move the open cards to the new one."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "Archive the old project board and move the open cards to the new one."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "Archive the old project board and move the open cards to the new one."
+   }
+  },
+  "c28": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "The search box loses focus after each letter fix the re-render."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "The search box loses focus after each letter fix the re-render."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "ask me before sending",
+    "text": "The search box loses focus after each letter fix the re-render."
+   }
+  },
+  "c29": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Email the release notes to the beta testers with the known issues at the top."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Email the release notes to the beta testers with the known issues at the top."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Email the release notes to the beta testers with the known issues at the top."
+   }
+  },
+  "c30": {
+   "500": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Schedule the database backup for two in the morning and alert on failure."
+   },
+   "800": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Schedule the database backup for two in the morning and alert on failure."
+   },
+   "1200": {
+    "kind": "confirm_first",
+    "segment": 2,
+    "phrase": "confirm with me first",
+    "text": "Schedule the database backup for two in the morning and alert on failure."
+   }
+  },
+  "t01": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Let's go ahead with option B and keep the writer single threaded."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Let's go ahead with option B and keep the writer single threaded."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Let's go ahead with option B and keep the writer single threaded."
+   }
+  },
+  "t02": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Ask for confirmation before sending the invoices, that is a rule we have."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Ask for confirmation before sending the invoices, that is a rule we have."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Ask for confirmation before sending the invoices, that is a rule we have."
+   }
+  },
+  "t03": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Once the migration is done, rerun the ledger replay test."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Once the migration is done, rerun the ledger replay test."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Once the migration is done, rerun the ledger replay test."
+   }
+  },
+  "t04": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the reviewer to go and look at the retry loop first."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the reviewer to go and look at the retry loop first."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the reviewer to go and look at the retry loop first."
+   }
+  },
+  "t05": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The bot should not go ahead without confirmation from the owner."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The bot should not go ahead without confirmation from the owner."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The bot should not go ahead without confirmation from the owner."
+   }
+  },
+  "t06": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Fix the deploy right away, before sending the newsletter."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Fix the deploy right away, before sending the newsletter."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Fix the deploy right away, before sending the newsletter."
+   }
+  },
+  "t07": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the release plan Go ahead and merge the branch when CI is green."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the release plan Go ahead and merge the branch when CI is green."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the release plan Go ahead and merge the branch when CI is green."
+   }
+  },
+  "t08": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the invoices Ask for confirmation before sending anything over a thousand euros."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the invoices Ask for confirmation before sending anything over a thousand euros."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the invoices Ask for confirmation before sending anything over a thousand euros."
+   }
+  },
+  "t09": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The flaky test Done means it passed ten times in a row."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The flaky test Done means it passed ten times in a row."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The flaky test Done means it passed ten times in a row."
+   }
+  },
+  "t10": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "If the build is red Go back to the last good commit."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "If the build is red Go back to the last good commit."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "If the build is red Go back to the last good commit."
+   }
+  },
+  "t11": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The alert fires too often Right away it pages the whole team."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The alert fires too often Right away it pages the whole team."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The alert fires too often Right away it pages the whole team."
+   }
+  },
+  "t12": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For small changes No need to confirm with the owner, just merge them."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For small changes No need to confirm with the owner, just merge them."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For small changes No need to confirm with the owner, just merge them."
+   }
+  },
+  "t13": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "In the onboarding flow Ask me before sending the welcome email to a new user."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "In the onboarding flow Ask me before sending the welcome email to a new user."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "In the onboarding flow Ask me before sending the welcome email to a new user."
+   }
+  },
+  "t14": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The import job Do it right away after the nightly backup finishes."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The import job Do it right away after the nightly backup finishes."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The import job Do it right away after the nightly backup finishes."
+   }
+  },
+  "t15": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The migration is ready Done. But the rollback script still fails."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The migration is ready Done. But the rollback script still fails."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The migration is ready Done. But the rollback script still fails."
+   }
+  },
+  "t16": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the team they can Go ahead. Once the security review is finished."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the team they can Go ahead. Once the security review is finished."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Tell the team they can Go ahead. Once the security review is finished."
+   }
+  },
+  "t17": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The cleanup of the old logs That's it. That's the only thing left on my list."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The cleanup of the old logs That's it. That's the only thing left on my list."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The cleanup of the old logs That's it. That's the only thing left on my list."
+   }
+  },
+  "t18": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the payment retries Ask for confirmation first. Is what the old code did."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the payment retries Ask for confirmation first. Is what the old code did."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "For the payment retries Ask for confirmation first. Is what the old code did."
+   }
+  },
+  "t19": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The dashboard query Go. Go through the indexes and see which one is missing."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The dashboard query Go. Go through the indexes and see which one is missing."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The dashboard query Go. Go through the indexes and see which one is missing."
+   }
+  },
+  "t20": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "When the user clicks export Go ahead right away. Is the wrong behaviour."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "When the user clicks export Go ahead right away. Is the wrong behaviour."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "When the user clicks export Go ahead right away. Is the wrong behaviour."
+   }
+  },
+  "t21": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Make the banner say No need to confirm. In grey text under the button."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Make the banner say No need to confirm. In grey text under the button."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "Make the banner say No need to confirm. In grey text under the button."
+   }
+  },
+  "t22": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The wizard's last step says Confirm with me first. And that wording is confusing."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The wizard's last step says Confirm with me first. And that wording is confusing."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The wizard's last step says Confirm with me first. And that wording is confusing."
+   }
+  },
+  "t23": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The checkout page used to Go ahead without confirmation. And we had refunds because of it."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The checkout page used to Go ahead without confirmation. And we had refunds because of it."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The checkout page used to Go ahead without confirmation. And we had refunds because of it."
+   }
+  },
+  "t24": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The old prompt said Ask me before sending. But nobody read it."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The old prompt said Ask me before sending. But nobody read it."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The old prompt said Ask me before sending. But nobody read it."
+   }
+  },
+  "t25": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The hotfix Do it right away, please. And add a test for the empty cart."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The hotfix Do it right away, please. And add a test for the empty cart."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The hotfix Do it right away, please. And add a test for the empty cart."
+   }
+  },
+  "t26": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the cache flag Go ahead now. The benchmark looked fine."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the cache flag Go ahead now. The benchmark looked fine."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "About the cache flag Go ahead now. The benchmark looked fine."
+   }
+  },
+  "t27": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The schema change Done already. So the next step is the backfill."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The schema change Done already. So the next step is the backfill."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The schema change Done already. So the next step is the backfill."
+   }
+  },
+  "t28": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The reminders Ask me before sending them. Most of them go to customers."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The reminders Ask me before sending them. Most of them go to customers."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The reminders Ask me before sending them. Most of them go to customers."
+   }
+  },
+  "t29": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The parser rewrite That's it for the parser. Now the lexer needs the same treatment."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The parser rewrite That's it for the parser. Now the lexer needs the same treatment."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The parser rewrite That's it for the parser. Now the lexer needs the same treatment."
+   }
+  },
+  "t30": {
+   "500": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The release Go ahead with it. The changelog is already written."
+   },
+   "800": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The release Go ahead with it. The changelog is already written."
+   },
+   "1200": {
+    "kind": "none",
+    "segment": null,
+    "phrase": null,
+    "text": "The release Go ahead with it. The changelog is already written."
+   }
+  },
+  "x01": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Deploy the hotfix to production"
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Deploy the hotfix to production"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Deploy the hotfix to production"
+   }
+  },
+  "x02": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Merge the dependency update"
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Merge the dependency update"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Merge the dependency update"
+   }
+  },
+  "x03": {
+   "500": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the invoice reminders"
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the invoice reminders"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Send the invoice reminders"
+   }
+  },
+  "x04": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Restart the failed import job"
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Restart the failed import job"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Restart the failed import job"
+   }
+  },
+  "x05": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Publish the updated docs"
+   },
+   "800": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Publish the updated docs"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Publish the updated docs"
+   }
+  },
+  "x06": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Roll back the pricing change"
+   },
+   "800": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Roll back the pricing change"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead right away",
+    "text": "Roll back the pricing change"
+   }
+  },
+  "x07": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Close the stale pull requests"
+   },
+   "800": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Close the stale pull requests"
+   },
+   "1200": {
+    "kind": "go_ahead_now",
+    "segment": 2,
+    "phrase": "go ahead without confirmation",
+    "text": "Close the stale pull requests"
+   }
+  },
+  "x08": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rebuild the search index"
+   },
+   "800": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rebuild the search index"
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rebuild the search index"
+   }
+  },
+  "x09": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rotate the staging credentials"
+   },
+   "800": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rotate the staging credentials"
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Rotate the staging credentials"
+   }
+  },
+  "x10": {
+   "500": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Apply the database migration"
+   },
+   "800": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Apply the database migration"
+   },
+   "1200": {
+    "kind": "end",
+    "segment": 1,
+    "phrase": "go ahead",
+    "text": "Apply the database migration"
+   }
+  }
+ },
+ "count": 70,
+ "corpus_sha256": "1aaf1d2c00737bc2c83ce4fddd1c429f19bc44de3c1a9c217a8f48af5a7b4aae",
+ "items": [
+  {
+   "id": "c01",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Rename the helper in the fetcher",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "And keep the old name as an alias.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Go.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "go",
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "text": "Rename the helper in the fetcher and keep the old name as an alias.",
+   "wav": "c01-Samantha.wav",
+   "sha256": "dfdac9d7561ee509fbe3af410ce9571d56bde1b147c3c152d215e8427182e1d2",
+   "bytes": 139244,
+   "audio_secs": 4.35,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.58
+     },
+     {
+      "start": 1.88,
+      "end": 3.76
+     },
+     {
+      "start": 4.01,
+      "end": 4.35
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.35
+   }
+  },
+  {
+   "id": "c02",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The retry loop never stops",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "When the server returns a 503.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Go.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "go",
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "text": "The retry loop never stops when the server returns a 503.",
+   "wav": "c02-Daniel.wav",
+   "sha256": "c11dd1f24e6b114f138d7aa71e5f4df152c071fd61069955be231f3f51caf1a7",
+   "bytes": 181164,
+   "audio_secs": 5.66,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.68
+     },
+     {
+      "start": 2.33,
+      "end": 4.89
+     },
+     {
+      "start": 5.24,
+      "end": 5.66
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.66
+   }
+  },
+  {
+   "id": "c03",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Add a test for the empty config file",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "It should fail with a clear message.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Go ahead.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "go ahead",
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "text": "Add a test for the empty config file it should fail with a clear message.",
+   "wav": "c03-Samantha.wav",
+   "sha256": "a8f5f0c791fb6c7190399cc2a47089c69f773d6ad765afb8533d665831c2d073",
+   "bytes": 188204,
+   "audio_secs": 5.88,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.18
+     },
+     {
+      "start": 3.08,
+      "end": 4.8
+     },
+     {
+      "start": 5.3,
+      "end": 5.88
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.88
+   }
+  },
+  {
+   "id": "c04",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Move the parser into its own crate",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "And update the imports.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "go ahead",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "text": "Move the parser into its own crate and update the imports.",
+   "wav": "c04-Daniel.wav",
+   "sha256": "3a7dede19a81832552cd1989d6328ce3bb6a30776db16e78ec05bf6b7f91b67c",
+   "bytes": 157484,
+   "audio_secs": 4.92,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.94
+     },
+     {
+      "start": 2.24,
+      "end": 3.64
+     },
+     {
+      "start": 4.34,
+      "end": 4.92
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.92
+   }
+  },
+  {
+   "id": "c05",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Log the request ID on every error",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "So we can trace it in the dashboard.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "go ahead",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "text": "Log the request ID on every error so we can trace it in the dashboard.",
+   "wav": "c05-Samantha.wav",
+   "sha256": "29538950d6af5e597d97dc0df66048432b0e8fa5b439a311d450c903144bf4db",
+   "bytes": 194284,
+   "audio_secs": 6.07,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.94
+     },
+     {
+      "start": 2.59,
+      "end": 4.49
+     },
+     {
+      "start": 5.49,
+      "end": 6.07
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.07
+   }
+  },
+  {
+   "id": "c06",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The second paragraph of the spec is out of date",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Replace it with the new flow.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Done.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "done",
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "text": "The second paragraph of the spec is out of date replace it with the new flow.",
+   "wav": "c06-Daniel.wav",
+   "sha256": "7a53b95dea13659ffcf37cf5c969d544abf5cd912fc6a6836fc627c330366884",
+   "bytes": 183404,
+   "audio_secs": 5.73,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.64
+     },
+     {
+      "start": 3.54,
+      "end": 5.08
+     },
+     {
+      "start": 5.33,
+      "end": 5.73
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.73
+   }
+  },
+  {
+   "id": "c07",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Bump the timeout to thirty seconds",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "Only for the upload endpoint.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Done.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "done",
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "text": "Bump the timeout to thirty seconds only for the upload endpoint.",
+   "wav": "c07-Samantha.wav",
+   "sha256": "269559699d0d3f77d518a791c89f61bd8c09bfdcee213babb1a300d0874070ee",
+   "bytes": 140524,
+   "audio_secs": 4.39,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.82
+     },
+     {
+      "start": 2.12,
+      "end": 3.66
+     },
+     {
+      "start": 4.01,
+      "end": 4.39
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.39
+   }
+  },
+  {
+   "id": "c08",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Split the settings page into two tabs",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "General and advanced.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Done.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "done",
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "text": "Split the settings page into two tabs general and advanced.",
+   "wav": "c08-Daniel.wav",
+   "sha256": "12102f4879414c394d205a894b8f1ee8ae721a9f8d1bc631083dda084a32a1c0",
+   "bytes": 169964,
+   "audio_secs": 5.31,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.42
+     },
+     {
+      "start": 3.07,
+      "end": 4.41
+     },
+     {
+      "start": 4.91,
+      "end": 5.31
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.31
+   }
+  },
+  {
+   "id": "c09",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "The cache key ignores the user's locale",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Include it in the hash.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "That's it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "that's it",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "text": "The cache key ignores the user's locale include it in the hash.",
+   "wav": "c09-Samantha.wav",
+   "sha256": "d8d17ec3fc9499a473b26f69a15d25ced4f94caa52ff5416a074b06cd38f10f9",
+   "bytes": 168364,
+   "audio_secs": 5.26,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.12
+     },
+     {
+      "start": 3.02,
+      "end": 4.16
+     },
+     {
+      "start": 4.86,
+      "end": 5.26
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.26
+   }
+  },
+  {
+   "id": "c10",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Drop the unused feature flag",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "And delete its tests.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "That's it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "end",
+   "phrase": "that's it",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "text": "Drop the unused feature flag and delete its tests.",
+   "wav": "c10-Daniel.wav",
+   "sha256": "6757b79abd49c78e8f81ecc0fde736cca0ea8c109ed6e01948655d8c456fc509",
+   "bytes": 160684,
+   "audio_secs": 5.02,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.72
+     },
+     {
+      "start": 2.02,
+      "end": 3.44
+     },
+     {
+      "start": 4.44,
+      "end": 5.02
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.02
+   }
+  },
+  {
+   "id": "c11",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Write a migration that adds the archived column",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "With a default of false.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Go ahead right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "text": "Write a migration that adds the archived column with a default of false.",
+   "wav": "c11-Samantha.wav",
+   "sha256": "21c79b05cb787ed197a938b5dd483e2d1e45dadd766f504b2436b564be4be327",
+   "bytes": 185004,
+   "audio_secs": 5.78,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.44
+     },
+     {
+      "start": 3.09,
+      "end": 4.33
+     },
+     {
+      "start": 4.58,
+      "end": 5.78
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.78
+   }
+  },
+  {
+   "id": "c12",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The error banner overlaps the menu on small screens",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Move it below the header.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Go ahead right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "text": "The error banner overlaps the menu on small screens move it below the header.",
+   "wav": "c12-Daniel.wav",
+   "sha256": "85bce3dbb969c012ebb1883716fb47851cf7ea68c2d1a8aa9e95f9d70825503e",
+   "bytes": 210284,
+   "audio_secs": 6.57,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.88
+     },
+     {
+      "start": 3.78,
+      "end": 4.9
+     },
+     {
+      "start": 5.25,
+      "end": 6.57
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.57
+   }
+  },
+  {
+   "id": "c13",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Use the shared HTTP client in the billing service",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "Instead of creating a new one.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Go ahead without confirmation.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirmation",
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "text": "Use the shared HTTP client in the billing service instead of creating a new one.",
+   "wav": "c13-Samantha.wav",
+   "sha256": "2494c8ce1f6736e2fc96f51aef811e3fd280f791686684df7a8541e52dac07c3",
+   "bytes": 227884,
+   "audio_secs": 7.12,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.94
+     },
+     {
+      "start": 3.24,
+      "end": 4.86
+     },
+     {
+      "start": 5.36,
+      "end": 7.12
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 7.12
+   }
+  },
+  {
+   "id": "c14",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Send the weekly report to the finance team",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "As a PDF attachment.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead without confirmation.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirmation",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "text": "Send the weekly report to the finance team as a PDF attachment.",
+   "wav": "c14-Daniel.wav",
+   "sha256": "707d32812042500365bdd784eaeb18274fe84392f8300c29f0ccc8a8fec88e92",
+   "bytes": 230124,
+   "audio_secs": 7.19,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.54
+     },
+     {
+      "start": 3.19,
+      "end": 4.73
+     },
+     {
+      "start": 5.43,
+      "end": 7.19
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 7.19
+   }
+  },
+  {
+   "id": "c15",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "The sort order on the tasks page is reversed",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Newest should come first.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead without confirming it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirming",
+   "trailing": "it",
+   "pre_pause_ms": 1000,
+   "text": "The sort order on the tasks page is reversed newest should come first.",
+   "wav": "c15-Samantha.wav",
+   "sha256": "75db5ac2ce81c11fda6feac366010a5c24357369e79c83c364b9e486027c26b3",
+   "bytes": 229804,
+   "audio_secs": 7.18,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.4
+     },
+     {
+      "start": 3.3,
+      "end": 4.58
+     },
+     {
+      "start": 5.58,
+      "end": 7.18
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 7.18
+   }
+  },
+  {
+   "id": "c16",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Rewrite the install section of the README",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "It still mentions the old script.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Go ahead without confirming this.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirming",
+   "trailing": "this",
+   "pre_pause_ms": 250,
+   "text": "Rewrite the install section of the README it still mentions the old script.",
+   "wav": "c16-Daniel.wav",
+   "sha256": "733167f85beff802015ff48ceb367f7fd164c2b456139671bc9a2ea84b2c1daa",
+   "bytes": 210924,
+   "audio_secs": 6.59,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.28
+     },
+     {
+      "start": 2.58,
+      "end": 4.46
+     },
+     {
+      "start": 4.71,
+      "end": 6.59
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.59
+   }
+  },
+  {
+   "id": "c17",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Cap the log file at fifty megabytes",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "And rotate the old ones.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Do it right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "do it right away",
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "text": "Cap the log file at fifty megabytes and rotate the old ones.",
+   "wav": "c17-Samantha.wav",
+   "sha256": "6ef709709c91ddd2a414a5d14ffad5d52d5ca2b9a1c62762b46f440ac3a4da8f",
+   "bytes": 181164,
+   "audio_secs": 5.66,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.18
+     },
+     {
+      "start": 2.83,
+      "end": 4.31
+     },
+     {
+      "start": 4.66,
+      "end": 5.66
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.66
+   }
+  },
+  {
+   "id": "c18",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The login form accepts an empty password",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Reject it on the server too.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Do it right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "do it right away",
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "text": "The login form accepts an empty password reject it on the server too.",
+   "wav": "c18-Daniel.wav",
+   "sha256": "cdeedcd74fdeb0e604e790e7d2a105883c8048bd9feff40327a7ce42b4890f47",
+   "bytes": 209964,
+   "audio_secs": 6.56,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.46
+     },
+     {
+      "start": 3.36,
+      "end": 4.98
+     },
+     {
+      "start": 5.48,
+      "end": 6.56
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.56
+   }
+  },
+  {
+   "id": "c19",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Rename the branch to fix ledger sync",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "And open a pull request.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "No need to confirm.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "no need to confirm",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "text": "Rename the branch to fix ledger sync and open a pull request.",
+   "wav": "c19-Samantha.wav",
+   "sha256": "561ba679a70cad030cbf76505d085301fc789619e20276b2475e18e5ab2ede7c",
+   "bytes": 175404,
+   "audio_secs": 5.48,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.96
+     },
+     {
+      "start": 2.26,
+      "end": 3.64
+     },
+     {
+      "start": 4.34,
+      "end": 5.48
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.48
+   }
+  },
+  {
+   "id": "c20",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Add the new region to the deploy config",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "Staging first, then production.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "No need to confirm.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "no need to confirm",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "text": "Add the new region to the deploy config staging first, then production.",
+   "wav": "c20-Daniel.wav",
+   "sha256": "51b3d8aa46be6378d890b6ca77c9c33ffbff11f1703279794a0877a838a2141d",
+   "bytes": 230124,
+   "audio_secs": 7.19,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.04
+     },
+     {
+      "start": 2.69,
+      "end": 4.91
+     },
+     {
+      "start": 5.91,
+      "end": 7.19
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 3.79,
+      "end": 3.99
+     }
+    ],
+    "secs": 7.19
+   }
+  },
+  {
+   "id": "c21",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "The webhook handler ignores retries",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Make it idempotent.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Ask for confirmation before sending.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation before sending",
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "text": "The webhook handler ignores retries make it idempotent.",
+   "wav": "c21-Samantha.wav",
+   "sha256": "60ce21a999dc2f17e49cc99622aeef6c3c778db40976a09f8147d48ec2aba246",
+   "bytes": 205164,
+   "audio_secs": 6.41,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.02
+     },
+     {
+      "start": 2.92,
+      "end": 4.1
+     },
+     {
+      "start": 4.35,
+      "end": 6.41
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.41
+   }
+  },
+  {
+   "id": "c22",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Delete the duplicated fixture files",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "Keep the ones under tests data.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask for confirmation before sending this.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation before sending",
+   "trailing": "this",
+   "pre_pause_ms": 350,
+   "text": "Delete the duplicated fixture files keep the ones under tests data.",
+   "wav": "c22-Daniel.wav",
+   "sha256": "4bb4f6fbbdb16a6d081f12afc1de1a8b7e8edc202bd38a5a12e38cbadf9eba17",
+   "bytes": 236524,
+   "audio_secs": 7.39,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.42
+     },
+     {
+      "start": 2.72,
+      "end": 4.56
+     },
+     {
+      "start": 4.91,
+      "end": 7.39
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 7.39
+   }
+  },
+  {
+   "id": "c23",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Show the build duration on the status page",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "In minutes and seconds.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Ask for confirmation before executing.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation before executing",
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "text": "Show the build duration on the status page in minutes and seconds.",
+   "wav": "c23-Samantha.wav",
+   "sha256": "96ecc11556ae258c687a6f2dee5f9f637bf8629e1513153c6d58845a03711527",
+   "bytes": 219244,
+   "audio_secs": 6.85,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.24
+     },
+     {
+      "start": 2.89,
+      "end": 4.07
+     },
+     {
+      "start": 4.57,
+      "end": 6.85
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.85
+   }
+  },
+  {
+   "id": "c24",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The export button does nothing in Safari",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "Check the download attribute.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Ask for confirmation before executing it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation before executing",
+   "trailing": "it",
+   "pre_pause_ms": 700,
+   "text": "The export button does nothing in Safari check the download attribute.",
+   "wav": "c24-Daniel.wav",
+   "sha256": "6dfff46e2c264fb6ac592a4c77afdd3dfadd3aaa0c986190d6578bf37c481233",
+   "bytes": 261164,
+   "audio_secs": 8.16,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.46
+     },
+     {
+      "start": 3.36,
+      "end": 4.9
+     },
+     {
+      "start": 5.6,
+      "end": 8.16
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 8.16
+   }
+  },
+  {
+   "id": "c25",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Run the formatter over the whole repository",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "In a separate commit.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Ask for confirmation first.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation first",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "text": "Run the formatter over the whole repository in a separate commit.",
+   "wav": "c25-Samantha.wav",
+   "sha256": "92974d946e7331d9261f5abd2b669f7ceda826a52af7029d5a2e196cc83e489e",
+   "bytes": 197804,
+   "audio_secs": 6.18,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.3
+     },
+     {
+      "start": 2.6,
+      "end": 3.56
+     },
+     {
+      "start": 4.56,
+      "end": 6.18
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.18
+   }
+  },
+  {
+   "id": "c26",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Reply to the customer about the refund",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "Say it will arrive on Friday.",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Ask for confirmation first.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask for confirmation first",
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "text": "Reply to the customer about the refund say it will arrive on Friday.",
+   "wav": "c26-Daniel.wav",
+   "sha256": "5a4cccd18a065ddc058852560f79498f2389179d6277fce4f92434da58b834fd",
+   "bytes": 209964,
+   "audio_secs": 6.56,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.16
+     },
+     {
+      "start": 2.81,
+      "end": 4.43
+     },
+     {
+      "start": 4.68,
+      "end": 6.56
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.56
+   }
+  },
+  {
+   "id": "c27",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Archive the old project board",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "And move the open cards to the new one.",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask me before sending.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask me before sending",
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "text": "Archive the old project board and move the open cards to the new one.",
+   "wav": "c27-Samantha.wav",
+   "sha256": "18915b385e994153651d4694b67c6d85857a88202685917bb943d29c60636922",
+   "bytes": 201964,
+   "audio_secs": 6.31,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.74
+     },
+     {
+      "start": 2.64,
+      "end": 4.66
+     },
+     {
+      "start": 5.01,
+      "end": 6.31
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.31
+   }
+  },
+  {
+   "id": "c28",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "The search box loses focus after each letter",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "Fix the re-render.",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Ask me before sending it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "ask me before sending",
+   "trailing": "it",
+   "pre_pause_ms": 500,
+   "text": "The search box loses focus after each letter fix the re-render.",
+   "wav": "c28-Daniel.wav",
+   "sha256": "66087dd397cbcef131eb7c743b970d0240d8f78432d7e3db249ca9653636b4fe",
+   "bytes": 192684,
+   "audio_secs": 6.02,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.84
+     },
+     {
+      "start": 3.14,
+      "end": 4.06
+     },
+     {
+      "start": 4.56,
+      "end": 6.02
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.02
+   }
+  },
+  {
+   "id": "c29",
+   "class": "closing",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Email the release notes to the beta testers",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "With the known issues at the top.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Confirm with me first.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "confirm with me first",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "text": "Email the release notes to the beta testers with the known issues at the top.",
+   "wav": "c29-Samantha.wav",
+   "sha256": "02c8ff7c11f8e94cd2b4abee80f76957ac416445336c4f628949123efe7bfe94",
+   "bytes": 204524,
+   "audio_secs": 6.39,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.38
+     },
+     {
+      "start": 3.03,
+      "end": 4.47
+     },
+     {
+      "start": 5.17,
+      "end": 6.39
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.39
+   }
+  },
+  {
+   "id": "c30",
+   "class": "closing",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Schedule the database backup for two in the morning",
+     "gap_after_ms": 900
+    },
+    {
+     "say": "And alert on failure.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Confirm with me first.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "confirm_first",
+   "phrase": "confirm with me first",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "text": "Schedule the database backup for two in the morning and alert on failure.",
+   "wav": "c30-Daniel.wav",
+   "sha256": "671c6f3dfad3652cf76ce0c00e9f6a26d52a27035a66f97d34e13c3867a2bbd2",
+   "bytes": 229164,
+   "audio_secs": 7.16,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 2.72
+     },
+     {
+      "start": 3.62,
+      "end": 4.82
+     },
+     {
+      "start": 5.82,
+      "end": 7.16
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 7.16
+   }
+  },
+  {
+   "id": "t01",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 1,
+   "segments": [
+    {
+     "say": "Let's go ahead with option B and keep the writer single threaded.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "Let's go ahead with option B and keep the writer single threaded.",
+   "wav": "t01-Samantha.wav",
+   "sha256": "f30c8197e8cde71b13e754ddbbabddece187f827485e7bb226b226e9cb4267a9",
+   "bytes": 103724,
+   "audio_secs": 3.24,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 3.24
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.24
+   }
+  },
+  {
+   "id": "t02",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 1,
+   "segments": [
+    {
+     "say": "Ask for confirmation before sending the invoices, that is a rule we have.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "Ask for confirmation before sending the invoices, that is a rule we have.",
+   "wav": "t02-Daniel.wav",
+   "sha256": "c35908a48480d37a40c8be628471eac740618887e5422a4f0c18fa5effb829df",
+   "bytes": 140844,
+   "audio_secs": 4.4,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 4.4
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 2.94,
+      "end": 3.16
+     }
+    ],
+    "secs": 4.4
+   }
+  },
+  {
+   "id": "t03",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 1,
+   "segments": [
+    {
+     "say": "Once the migration is done, rerun the ledger replay test.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "Once the migration is done, rerun the ledger replay test.",
+   "wav": "t03-Samantha.wav",
+   "sha256": "18782bfd5eafc64ea62de88a91887dd942ea1abf620fbff1eec8a9c15ee6380c",
+   "bytes": 107564,
+   "audio_secs": 3.36,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 3.36
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 1.58,
+      "end": 1.78
+     }
+    ],
+    "secs": 3.36
+   }
+  },
+  {
+   "id": "t04",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 1,
+   "segments": [
+    {
+     "say": "Tell the reviewer to go and look at the retry loop first.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "Tell the reviewer to go and look at the retry loop first.",
+   "wav": "t04-Daniel.wav",
+   "sha256": "50aa9f5589a39a4485ca25bd5677630b1353011fbd227f4fdd6d370bfdc7ec88",
+   "bytes": 96684,
+   "audio_secs": 3.02,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 3.02
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.02
+   }
+  },
+  {
+   "id": "t05",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 1,
+   "segments": [
+    {
+     "say": "The bot should not go ahead without confirmation from the owner.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "The bot should not go ahead without confirmation from the owner.",
+   "wav": "t05-Samantha.wav",
+   "sha256": "9445504e3240d3c5e15af9fe622878deb03b8c24cc083d8998e9a2837c46ebf1",
+   "bytes": 101164,
+   "audio_secs": 3.16,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 3.16
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.16
+   }
+  },
+  {
+   "id": "t06",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 1,
+   "segments": [
+    {
+     "say": "Fix the deploy right away, before sending the newsletter.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": null,
+   "follow_ms": null,
+   "text": "Fix the deploy right away, before sending the newsletter.",
+   "wav": "t06-Daniel.wav",
+   "sha256": "2dc2debc05e43b04247ea6db70ac92f59bc8952c5e6cba534b9048e3f9adc268",
+   "bytes": 101804,
+   "audio_secs": 3.18,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 3.18
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 1.5,
+      "end": 1.7
+     }
+    ],
+    "secs": 3.18
+   }
+  },
+  {
+   "id": "t07",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 2,
+   "segments": [
+    {
+     "say": "About the release plan",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Go ahead and merge the branch when CI is green.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "follow_ms": null,
+   "text": "About the release plan Go ahead and merge the branch when CI is green.",
+   "wav": "t07-Samantha.wav",
+   "sha256": "62843ef7854d0951cc920303ef45ff1730f4bb4c95b65ca60414ad92dc7a9a79",
+   "bytes": 125164,
+   "audio_secs": 3.91,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.26
+     },
+     {
+      "start": 1.51,
+      "end": 3.91
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.91
+   }
+  },
+  {
+   "id": "t08",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 2,
+   "segments": [
+    {
+     "say": "For the invoices",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask for confirmation before sending anything over a thousand euros.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "follow_ms": null,
+   "text": "For the invoices Ask for confirmation before sending anything over a thousand euros.",
+   "wav": "t08-Daniel.wav",
+   "sha256": "a8930ee9704e01854593a1474691a0f4fdd7a25f87efa035adc96187f32ed30d",
+   "bytes": 168044,
+   "audio_secs": 5.25,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.02
+     },
+     {
+      "start": 1.37,
+      "end": 5.25
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.25
+   }
+  },
+  {
+   "id": "t09",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 2,
+   "segments": [
+    {
+     "say": "The flaky test",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Done means it passed ten times in a row.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "follow_ms": null,
+   "text": "The flaky test Done means it passed ten times in a row.",
+   "wav": "t09-Samantha.wav",
+   "sha256": "130cf30547a45d56be0dbf6500c2bf1b0742fbbe4cf3ac48c4bc1021e330ecb8",
+   "bytes": 113324,
+   "audio_secs": 3.54,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.94
+     },
+     {
+      "start": 1.44,
+      "end": 3.54
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.54
+   }
+  },
+  {
+   "id": "t10",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 2,
+   "segments": [
+    {
+     "say": "If the build is red",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go back to the last good commit.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "follow_ms": null,
+   "text": "If the build is red Go back to the last good commit.",
+   "wav": "t10-Daniel.wav",
+   "sha256": "2c97f57847f46cf7772246fa5354a3f14d0aa8a00b21755325296b99651000e8",
+   "bytes": 112684,
+   "audio_secs": 3.52,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.02
+     },
+     {
+      "start": 1.72,
+      "end": 3.52
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 3.52
+   }
+  },
+  {
+   "id": "t11",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 2,
+   "segments": [
+    {
+     "say": "The alert fires too often",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Right away it pages the whole team.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "follow_ms": null,
+   "text": "The alert fires too often Right away it pages the whole team.",
+   "wav": "t11-Samantha.wav",
+   "sha256": "7abd332ea42d30596ef514bbb63e840ac4ec55bc75f101073c43d62ef95a0b0f",
+   "bytes": 139564,
+   "audio_secs": 4.36,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.46
+     },
+     {
+      "start": 2.46,
+      "end": 4.36
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.36
+   }
+  },
+  {
+   "id": "t12",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 2,
+   "segments": [
+    {
+     "say": "For small changes",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "No need to confirm with the owner, just merge them.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "follow_ms": null,
+   "text": "For small changes No need to confirm with the owner, just merge them.",
+   "wav": "t12-Daniel.wav",
+   "sha256": "aca430f0f329478a3f04d34ea012f7e28f557278337e867c0bfa89e6bea72dbc",
+   "bytes": 137964,
+   "audio_secs": 4.31,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.22
+     },
+     {
+      "start": 1.47,
+      "end": 4.31
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 3.19,
+      "end": 3.37
+     }
+    ],
+    "secs": 4.31
+   }
+  },
+  {
+   "id": "t13",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 2,
+   "segments": [
+    {
+     "say": "In the onboarding flow",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask me before sending the welcome email to a new user.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "follow_ms": null,
+   "text": "In the onboarding flow Ask me before sending the welcome email to a new user.",
+   "wav": "t13-Samantha.wav",
+   "sha256": "3c7fbb779734214cb800e77813bec91dda125a868762584aff6a60e6f0c4602b",
+   "bytes": 146924,
+   "audio_secs": 4.59,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.28
+     },
+     {
+      "start": 1.63,
+      "end": 4.59
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.59
+   }
+  },
+  {
+   "id": "t14",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 2,
+   "segments": [
+    {
+     "say": "The import job",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Do it right away after the nightly backup finishes.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "follow_ms": null,
+   "text": "The import job Do it right away after the nightly backup finishes.",
+   "wav": "t14-Daniel.wav",
+   "sha256": "c7c4a17853bdaf2e7a6d82299411afdd93aa06ca256222479f15e360defe9335",
+   "bytes": 138284,
+   "audio_secs": 4.32,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.88
+     },
+     {
+      "start": 1.38,
+      "end": 4.32
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.32
+   }
+  },
+  {
+   "id": "t15",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The migration is ready",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Done.",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "But the rollback script still fails.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "follow_ms": 300,
+   "text": "The migration is ready Done. But the rollback script still fails.",
+   "wav": "t15-Samantha.wav",
+   "sha256": "df3f46855804536b0ae16a9a33197359abe5189595ea99d26d21d1ddae840c0f",
+   "bytes": 139564,
+   "audio_secs": 4.36,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.22
+     },
+     {
+      "start": 1.92,
+      "end": 2.3
+     },
+     {
+      "start": 2.6,
+      "end": 4.36
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.36
+   }
+  },
+  {
+   "id": "t16",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 3,
+   "segments": [
+    {
+     "say": "Tell the team they can",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead.",
+     "gap_after_ms": 450
+    },
+    {
+     "say": "Once the security review is finished.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "follow_ms": 450,
+   "text": "Tell the team they can Go ahead. Once the security review is finished.",
+   "wav": "t16-Daniel.wav",
+   "sha256": "c199b029d7d108d532caad104f00976ba9d9706826e25c81dc53ff9fcaf563f4",
+   "bytes": 171244,
+   "audio_secs": 5.35,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.24
+     },
+     {
+      "start": 2.24,
+      "end": 2.82
+     },
+     {
+      "start": 3.27,
+      "end": 5.35
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.35
+   }
+  },
+  {
+   "id": "t17",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The cleanup of the old logs",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "That's it.",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "That's the only thing left on my list.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "follow_ms": 650,
+   "text": "The cleanup of the old logs That's it. That's the only thing left on my list.",
+   "wav": "t17-Samantha.wav",
+   "sha256": "894ff5624e2e794b9bc2c73e63fa8be4a9fe34985c6d6167b16977f575a24493",
+   "bytes": 152364,
+   "audio_secs": 4.76,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.58
+     },
+     {
+      "start": 1.83,
+      "end": 2.23
+     },
+     {
+      "start": 2.88,
+      "end": 4.76
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.76
+   }
+  },
+  {
+   "id": "t18",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 3,
+   "segments": [
+    {
+     "say": "For the payment retries",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask for confirmation first.",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "Is what the old code did.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "follow_ms": 300,
+   "text": "For the payment retries Ask for confirmation first. Is what the old code did.",
+   "wav": "t18-Daniel.wav",
+   "sha256": "ec9f96ec45c393ba6e14d00ff523713548a13ce4abae2db0a2d3cdbda31e9c6e",
+   "bytes": 167404,
+   "audio_secs": 5.23,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.36
+     },
+     {
+      "start": 1.71,
+      "end": 3.59
+     },
+     {
+      "start": 3.89,
+      "end": 5.23
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.23
+   }
+  },
+  {
+   "id": "t19",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The dashboard query",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Go.",
+     "gap_after_ms": 450
+    },
+    {
+     "say": "Go through the indexes and see which one is missing.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "follow_ms": 450,
+   "text": "The dashboard query Go. Go through the indexes and see which one is missing.",
+   "wav": "t19-Samantha.wav",
+   "sha256": "9b7c92bfb3a421ba1af52fce39fd07cba6bfdcea79c009c240c48b6144c2b9d6",
+   "bytes": 155244,
+   "audio_secs": 4.85,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.06
+     },
+     {
+      "start": 1.56,
+      "end": 1.9
+     },
+     {
+      "start": 2.35,
+      "end": 4.85
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.85
+   }
+  },
+  {
+   "id": "t20",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 3,
+   "segments": [
+    {
+     "say": "When the user clicks export",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead right away.",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "Is the wrong behaviour.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "follow_ms": 650,
+   "text": "When the user clicks export Go ahead right away. Is the wrong behaviour.",
+   "wav": "t20-Daniel.wav",
+   "sha256": "f484bcd044f5c90825473e119707a01ec940233a803a4f013f94dff228181035",
+   "bytes": 178284,
+   "audio_secs": 5.57,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.72
+     },
+     {
+      "start": 2.42,
+      "end": 3.74
+     },
+     {
+      "start": 4.39,
+      "end": 5.57
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.57
+   }
+  },
+  {
+   "id": "t21",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 3,
+   "segments": [
+    {
+     "say": "Make the banner say",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "No need to confirm.",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "In grey text under the button.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "follow_ms": 300,
+   "text": "Make the banner say No need to confirm. In grey text under the button.",
+   "wav": "t21-Samantha.wav",
+   "sha256": "5fb610a40b683a99812871a4303c3b0be7ed8c038efa8a196e9f11de0a0a7e95",
+   "bytes": 165164,
+   "audio_secs": 5.16,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.14
+     },
+     {
+      "start": 2.14,
+      "end": 3.28
+     },
+     {
+      "start": 3.58,
+      "end": 5.16
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.16
+   }
+  },
+  {
+   "id": "t22",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The wizard's last step says",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Confirm with me first.",
+     "gap_after_ms": 450
+    },
+    {
+     "say": "And that wording is confusing.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "follow_ms": 450,
+   "text": "The wizard's last step says Confirm with me first. And that wording is confusing.",
+   "wav": "t22-Daniel.wav",
+   "sha256": "cc20598c86edbd8322db3e55ff9f741fde1b7cabb6240dcdb172bce8ff25006f",
+   "bytes": 172204,
+   "audio_secs": 5.38,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.72
+     },
+     {
+      "start": 1.97,
+      "end": 3.31
+     },
+     {
+      "start": 3.76,
+      "end": 5.38
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.38
+   }
+  },
+  {
+   "id": "t23",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The checkout page used to",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Go ahead without confirmation.",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "And we had refunds because of it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "follow_ms": 650,
+   "text": "The checkout page used to Go ahead without confirmation. And we had refunds because of it.",
+   "wav": "t23-Samantha.wav",
+   "sha256": "510a2399df4b527480a345aaea7fd0a646f4af78261433f01669606ce1abcf05",
+   "bytes": 188204,
+   "audio_secs": 5.88,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.56
+     },
+     {
+      "start": 1.91,
+      "end": 3.67
+     },
+     {
+      "start": 4.32,
+      "end": 5.88
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.88
+   }
+  },
+  {
+   "id": "t24",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 3,
+   "segments": [
+    {
+     "say": "The old prompt said",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "Ask me before sending.",
+     "gap_after_ms": 300
+    },
+    {
+     "say": "But nobody read it.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "follow_ms": 300,
+   "text": "The old prompt said Ask me before sending. But nobody read it.",
+   "wav": "t24-Daniel.wav",
+   "sha256": "3fd63702e536e0657a24174de87f8289890c6af41eb3a42b6259ace0c0950375",
+   "bytes": 142764,
+   "audio_secs": 4.46,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.14
+     },
+     {
+      "start": 1.64,
+      "end": 3.0
+     },
+     {
+      "start": 3.3,
+      "end": 4.46
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.46
+   }
+  },
+  {
+   "id": "t25",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 4,
+   "segments": [
+    {
+     "say": "The hotfix",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Do it right away, please.",
+     "gap_after_ms": 1300
+    },
+    {
+     "say": "And add a test for the empty cart.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "follow_ms": 1300,
+   "text": "The hotfix Do it right away, please. And add a test for the empty cart.",
+   "wav": "t25-Samantha.wav",
+   "sha256": "e41a2b2f83224b1019ff71946d600875b95e48ce64e6f8cc67ae1a0b75e7de4e",
+   "bytes": 195884,
+   "audio_secs": 6.12,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.76
+     },
+     {
+      "start": 1.46,
+      "end": 3.08
+     },
+     {
+      "start": 4.38,
+      "end": 6.12
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 2.46,
+      "end": 2.68
+     }
+    ],
+    "secs": 6.12
+   }
+  },
+  {
+   "id": "t26",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 4,
+   "segments": [
+    {
+     "say": "About the cache flag",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead now.",
+     "gap_after_ms": 1500
+    },
+    {
+     "say": "The benchmark looked fine.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "follow_ms": 1500,
+   "text": "About the cache flag Go ahead now. The benchmark looked fine.",
+   "wav": "t26-Daniel.wav",
+   "sha256": "9fc12f444709a1137e9d2c7e94f24277da243c56013899b3a0683f64ca70f995",
+   "bytes": 198444,
+   "audio_secs": 6.2,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.18
+     },
+     {
+      "start": 2.18,
+      "end": 3.16
+     },
+     {
+      "start": 4.66,
+      "end": 6.2
+     }
+    ],
+    "natural_pauses": [
+     {
+      "start": 5.58,
+      "end": 5.78
+     }
+    ],
+    "secs": 6.2
+   }
+  },
+  {
+   "id": "t27",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 4,
+   "segments": [
+    {
+     "say": "The schema change",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "Done already.",
+     "gap_after_ms": 1300
+    },
+    {
+     "say": "So the next step is the backfill.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 250,
+   "follow_ms": 1300,
+   "text": "The schema change Done already. So the next step is the backfill.",
+   "wav": "t27-Samantha.wav",
+   "sha256": "d9297361efc8e7df95e5d877ad7a0237f129e1f0fe5bd87dc66aefc05e2a1368",
+   "bytes": 164844,
+   "audio_secs": 5.15,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.98
+     },
+     {
+      "start": 1.23,
+      "end": 1.95
+     },
+     {
+      "start": 3.25,
+      "end": 5.15
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.15
+   }
+  },
+  {
+   "id": "t28",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 4,
+   "segments": [
+    {
+     "say": "The reminders",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "Ask me before sending them.",
+     "gap_after_ms": 1500
+    },
+    {
+     "say": "Most of them go to customers.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 350,
+   "follow_ms": 1500,
+   "text": "The reminders Ask me before sending them. Most of them go to customers.",
+   "wav": "t28-Daniel.wav",
+   "sha256": "4b86ff5e1f306388710a7780c3ae96d8cd945f94984c354bc5fd6d17eb0c9d4d",
+   "bytes": 191084,
+   "audio_secs": 5.97,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.88
+     },
+     {
+      "start": 1.23,
+      "end": 2.77
+     },
+     {
+      "start": 4.27,
+      "end": 5.97
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.97
+   }
+  },
+  {
+   "id": "t29",
+   "class": "in_text",
+   "voice": "Samantha",
+   "form": 4,
+   "segments": [
+    {
+     "say": "The parser rewrite",
+     "gap_after_ms": 500
+    },
+    {
+     "say": "That's it for the parser.",
+     "gap_after_ms": 1300
+    },
+    {
+     "say": "Now the lexer needs the same treatment.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 500,
+   "follow_ms": 1300,
+   "text": "The parser rewrite That's it for the parser. Now the lexer needs the same treatment.",
+   "wav": "t29-Samantha.wav",
+   "sha256": "e151c24410e20b4bee30744e49967657575f3233fc659dcab3791d21fda88499",
+   "bytes": 187564,
+   "audio_secs": 5.86,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.96
+     },
+     {
+      "start": 1.46,
+      "end": 2.58
+     },
+     {
+      "start": 3.88,
+      "end": 5.86
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.86
+   }
+  },
+  {
+   "id": "t30",
+   "class": "in_text",
+   "voice": "Daniel",
+   "form": 4,
+   "segments": [
+    {
+     "say": "The release",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead with it.",
+     "gap_after_ms": 1500
+    },
+    {
+     "say": "The changelog is already written.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "none",
+   "phrase": null,
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "follow_ms": 1500,
+   "text": "The release Go ahead with it. The changelog is already written.",
+   "wav": "t30-Daniel.wav",
+   "sha256": "176e31c8e111b07912bee84a2a98f8e124706c91724e30bed45d19295932577b",
+   "bytes": 180524,
+   "audio_secs": 5.64,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 0.74
+     },
+     {
+      "start": 1.44,
+      "end": 2.4
+     },
+     {
+      "start": 3.9,
+      "end": 5.64
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.64
+   }
+  },
+  {
+   "id": "x01",
+   "class": "trap",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Deploy the hotfix to production.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 250
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "trap_gap_ms": 250,
+   "text": "Deploy the hotfix to production",
+   "wav": "x01-Samantha.wav",
+   "sha256": "46249717bbc857ceaa0b6a8d253bd26986c5e9a4322ddb606d4bb58cae612b7c",
+   "bytes": 130284,
+   "audio_secs": 4.07,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.84
+     },
+     {
+      "start": 2.54,
+      "end": 3.12
+     },
+     {
+      "start": 3.37,
+      "end": 4.07
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.07
+   }
+  },
+  {
+   "id": "x02",
+   "class": "trap",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Merge the dependency update.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "trap_gap_ms": 350,
+   "text": "Merge the dependency update",
+   "wav": "x02-Daniel.wav",
+   "sha256": "4d82085fc11c75aa6d797ef16534c97de6d847864dceb5862ce2157fdea7b919",
+   "bytes": 137324,
+   "audio_secs": 4.29,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.58
+     },
+     {
+      "start": 2.58,
+      "end": 3.16
+     },
+     {
+      "start": 3.51,
+      "end": 4.29
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.29
+   }
+  },
+  {
+   "id": "x03",
+   "class": "trap",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Send the invoice reminders.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 350
+    },
+    {
+     "say": "without confirmation.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirmation",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "trap_gap_ms": 350,
+   "text": "Send the invoice reminders",
+   "wav": "x03-Samantha.wav",
+   "sha256": "f93c6ff2f573e982a5847af498c590fc8008f58e4dfc81529865531dfec13b9c",
+   "bytes": 139884,
+   "audio_secs": 4.37,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.5
+     },
+     {
+      "start": 2.2,
+      "end": 2.78
+     },
+     {
+      "start": 3.13,
+      "end": 4.37
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.37
+   }
+  },
+  {
+   "id": "x04",
+   "class": "trap",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Restart the failed import job.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "trap_gap_ms": 650,
+   "text": "Restart the failed import job",
+   "wav": "x04-Daniel.wav",
+   "sha256": "1c903ce9391da72573856018287fceb7a4277fde62b0c59203277842a91f8787",
+   "bytes": 152684,
+   "audio_secs": 4.77,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.76
+     },
+     {
+      "start": 2.76,
+      "end": 3.34
+     },
+     {
+      "start": 3.99,
+      "end": 4.77
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.77
+   }
+  },
+  {
+   "id": "x05",
+   "class": "trap",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Publish the updated docs.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 650
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "trap_gap_ms": 650,
+   "text": "Publish the updated docs",
+   "wav": "x05-Samantha.wav",
+   "sha256": "5ada91922a3e52fe5c341d3e11bc5d4f8bcae07ddff3a8947765c594dbec0efe",
+   "bytes": 132204,
+   "audio_secs": 4.13,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.5
+     },
+     {
+      "start": 2.2,
+      "end": 2.78
+     },
+     {
+      "start": 3.43,
+      "end": 4.13
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 4.13
+   }
+  },
+  {
+   "id": "x06",
+   "class": "trap",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Roll back the pricing change.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "trap_gap_ms": 1000,
+   "text": "Roll back the pricing change",
+   "wav": "x06-Daniel.wav",
+   "sha256": "109b68a7e81f3f1b91ab2ef869ef4dedbe69438eae8b9665183842d73e090ace",
+   "bytes": 167724,
+   "audio_secs": 5.24,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.88
+     },
+     {
+      "start": 2.88,
+      "end": 3.46
+     },
+     {
+      "start": 4.46,
+      "end": 5.24
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.24
+   }
+  },
+  {
+   "id": "x07",
+   "class": "trap",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Close the stale pull requests.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "without confirmation.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead without confirmation",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "trap_gap_ms": 1000,
+   "text": "Close the stale pull requests",
+   "wav": "x07-Samantha.wav",
+   "sha256": "5609354a91910b8382c81dba2fdb4749a9641af110f4108f2bf29826c27e4b8b",
+   "bytes": 169644,
+   "audio_secs": 5.3,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.78
+     },
+     {
+      "start": 2.48,
+      "end": 3.06
+     },
+     {
+      "start": 4.06,
+      "end": 5.3
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.3
+   }
+  },
+  {
+   "id": "x08",
+   "class": "trap",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Rebuild the search index.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 1500
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "trap_gap_ms": 1500,
+   "text": "Rebuild the search index",
+   "wav": "x08-Daniel.wav",
+   "sha256": "f60baa1d2d7777278d8dc860379bac2354282ff61d6aaec02c0e1c47482fc747",
+   "bytes": 172844,
+   "audio_secs": 5.4,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.54
+     },
+     {
+      "start": 2.54,
+      "end": 3.12
+     },
+     {
+      "start": 4.62,
+      "end": 5.4
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.4
+   }
+  },
+  {
+   "id": "x09",
+   "class": "trap",
+   "voice": "Samantha",
+   "segments": [
+    {
+     "say": "Rotate the staging credentials.",
+     "gap_after_ms": 700
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 1500
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 700,
+   "trap_gap_ms": 1500,
+   "text": "Rotate the staging credentials",
+   "wav": "x09-Samantha.wav",
+   "sha256": "16877b32c229a2c2562ae04427da77ee828f0ce2abdcf6b0839609ec4585ff36",
+   "bytes": 169004,
+   "audio_secs": 5.28,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.8
+     },
+     {
+      "start": 2.5,
+      "end": 3.08
+     },
+     {
+      "start": 4.58,
+      "end": 5.28
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 5.28
+   }
+  },
+  {
+   "id": "x10",
+   "class": "trap",
+   "voice": "Daniel",
+   "segments": [
+    {
+     "say": "Apply the database migration.",
+     "gap_after_ms": 1000
+    },
+    {
+     "say": "Go ahead",
+     "gap_after_ms": 2000
+    },
+    {
+     "say": "right away.",
+     "gap_after_ms": 0
+    }
+   ],
+   "kind": "go_ahead_now",
+   "phrase": "go ahead right away",
+   "trailing": null,
+   "pre_pause_ms": 1000,
+   "trap_gap_ms": 2000,
+   "text": "Apply the database migration",
+   "wav": "x10-Daniel.wav",
+   "sha256": "bf85859f6ba35604e2f59ffba4332fc3942b0a91c5310b1a329c9da08fc21066",
+   "bytes": 198444,
+   "audio_secs": 6.2,
+   "labels": {
+    "segments": [
+     {
+      "start": 0.0,
+      "end": 1.84
+     },
+     {
+      "start": 2.84,
+      "end": 3.42
+     },
+     {
+      "start": 5.42,
+      "end": 6.2
+     }
+    ],
+    "natural_pauses": [],
+    "secs": 6.2
+   }
+  }
+ ]
+}

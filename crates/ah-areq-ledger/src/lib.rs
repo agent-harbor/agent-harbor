@@ -18,8 +18,8 @@
 //! The REST server recomputes on a timer and after every write; the
 //! `ah agent areq` commands compute it directly from the workspace.
 
+pub mod active_branches;
 pub mod card;
-pub mod initiatives;
 pub mod landing;
 pub mod ledger;
 pub mod milestones;

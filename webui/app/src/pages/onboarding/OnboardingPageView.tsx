@@ -1,0 +1,29 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The onboarding page: the multi-step wizard shown after first sign-up when
+ * the user has no organization (Create Organization, Choose Plan, Invite
+ * Team, optional). It needs the platform's `auth` capability; in local or
+ * open-source mode the page is the upgrade card. The wizard is the platform
+ * submodule's, through the `@agent-harbor/platform-contract/onboarding`
+ * seam (without the submodule, the contract's notice).
+ */
+
+import type { JSX } from 'solid-js';
+import { OnboardingWizard } from '@agent-harbor/platform-contract/onboarding';
+
+import { PlatformOnly } from '../../components/platform/PlatformOnly';
+import type { OnboardingPageVM } from './onboarding-page-vm';
+
+export function OnboardingPageView(props: { vm: OnboardingPageVM }): JSX.Element {
+  return (
+    <PlatformOnly feature="auth" featureLabel="Onboarding">
+      <OnboardingWizard
+        api={props.vm.api}
+        navigate={props.vm.navigate}
+        successPath={props.vm.successPath}
+      />
+    </PlatformOnly>
+  );
+}

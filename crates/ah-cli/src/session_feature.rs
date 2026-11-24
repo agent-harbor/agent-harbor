@@ -51,6 +51,12 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         // Muse's question capability axis (MSP `request_user_input`) joins
         // `QuestionAgent` with its campaign's M8.
         AgentSoftware::Muse => return None,
+        // ZCode's (its `AskUserQuestion` tool and `--mode plan`) joins
+        // `QuestionAgent` with its campaign's M12.
+        AgentSoftware::Zcode => return None,
+        // MiniMax Code's (its `ask_user` tool and Plan Mode) joins
+        // `QuestionAgent` with its campaign's M12.
+        AgentSoftware::MinimaxCode => return None,
     })
 }
 

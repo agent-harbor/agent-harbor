@@ -203,10 +203,16 @@ pub struct ListArgs {
     /// Only the undelivered inventory (FM-AREQ44)
     #[arg(long)]
     pub undelivered: bool,
+    /// Only agent-added AREQs awaiting the operator's post-hoc review (FM-AREQ50)
+    #[arg(long)]
+    pub approved_by_policy: bool,
     #[arg(long)]
     pub stuck: bool,
     #[arg(long)]
     pub repo: Option<String>,
+    /// Only AREQs whose card is on this branch
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -285,7 +291,8 @@ fn require_manager_session(command: &str) -> Result<String> {
                 "{SESSION_ID_ENV} is not set, so this is not a session"
             ))
         })?;
-    if std::env::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty()) {
+    if ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty())
+    {
         return Err(refuse(format!(
             "{SESSION_TOKEN_ENV} is not set, so the daemon cannot tell which session this is"
         )));
@@ -309,7 +316,9 @@ enum Daemon {
 
 impl Daemon {
     async fn connect(rest: &RestTargetArgs, config: &Config) -> Result<Self> {
-        let token = std::env::var(SESSION_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty());
+        let token = ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let Some(token) = token else {
             return Ok(Daemon::Rest(Box::new(
                 rest.client_or_observe_local_daemon(config).await?,
@@ -419,15 +428,54 @@ async fn refresh_daemon(rest: &RestTargetArgs, config: &Config) {
     }
 }
 
+/// `zahary/founder`, `zahary`, or `policy:judgement`.
+fn approver_text(approver: &ah_rest_api_contract::areq_ledger::AreqApprover) -> String {
+    use ah_rest_api_contract::areq_ledger::AreqApprover;
+    match approver {
+        AreqApprover::Person(p) => person_text(p),
+        AreqApprover::Policy { policy } => format!("policy:{policy}"),
+    }
+}
+
+fn person_text(p: &ah_rest_api_contract::areq_ledger::AreqPerson) -> String {
+    match &p.role {
+        Some(role) => format!("{}/{role}", p.person),
+        None => p.person.clone(),
+    }
+}
+
+/// One override as its card writes it.
+fn override_text(o: &ah_rest_api_contract::areq_ledger::AreqOverride) -> String {
+    match (&o.by, &o.over, &o.at) {
+        (Some(by), Some(over), Some(at)) => format!(
+            "{} over {}, {at}: {}",
+            person_text(by),
+            person_text(over),
+            o.message
+        ),
+        _ => o.message.clone(),
+    }
+}
+
 fn entry_line(entry: &AreqEntry) -> String {
     let id = entry.id.clone().unwrap_or_else(|| entry.key.clone());
     let stuck = if entry.stuck { " STUCK" } else { "" };
+    // An agent-added AREQ carries its own badge (FM-AREQ50).
+    let by_policy = match &entry.approved_by {
+        Some(ah_rest_api_contract::areq_ledger::AreqApprover::Policy { policy }) => {
+            format!(" (by policy:{policy})")
+        }
+        _ => String::new(),
+    };
+    let place = match &entry.active_branch {
+        Some(branch) => format!("{}@{branch}", entry.repo),
+        None => entry.repo.clone(),
+    };
     format!(
-        "{:<20} {:<24} {}{stuck}  [{}]",
+        "{:<20} {:<24} {}{by_policy}{stuck}  [{place}]",
         entry.stage.as_str(),
         id,
         entry.title,
-        entry.repo
     )
 }
 
@@ -447,6 +495,8 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                 stages: args.stages,
                 repo: args.repo,
                 undelivered: args.undelivered,
+                approved_by_policy: args.approved_by_policy,
+                branch: args.branch,
                 stuck: args.stuck,
                 ..AreqFilter::default()
             };
@@ -489,6 +539,18 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             }
             if !entry.sessions.is_empty() {
                 write_stdout_line(format!("sessions: {}", entry.sessions.join(", ")))?;
+            }
+            if let Some(branch) = &entry.active_branch {
+                write_stdout_line(format!("active branch: {branch}"))?;
+            }
+            if let Some(approver) = &entry.approved_by {
+                write_stdout_line(format!("approved by: {}", approver_text(approver)))?;
+            }
+            for o in &entry.overrides {
+                write_stdout_line(format!("overridden: {}", override_text(o)))?;
+            }
+            if let Some(origin) = &entry.origin {
+                write_stdout_line(format!("origin: {origin}"))?;
             }
             write_stdout_line("")?;
             write_stdout_line(&entry.text)
@@ -729,6 +791,7 @@ pub async fn run_conversation(
                 origin: Some(origin),
                 split_from,
                 origin_reason: why,
+                origin_event: None,
             };
             let created: Conversation =
                 Daemon::connect(&rest, config).await?.post_json(BASE, &request).await?;

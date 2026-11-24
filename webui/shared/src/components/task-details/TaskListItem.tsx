@@ -15,7 +15,7 @@ import { Show, type JSX } from 'solid-js';
 
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
 import type { CompactCostChip } from '../../viewmodel/watch-stream-vm.js';
-import { ProgressDot, type ProgressDotTone } from './ProgressDot.js';
+import { ProgressDot, progressDotTone, type ProgressDotTone } from './ProgressDot.js';
 
 export interface TaskListItemProps {
   /** Unique session identifier */
@@ -57,21 +57,23 @@ interface StatusStyle {
   label: string;
 }
 
-const DEFAULT_STYLE: StatusStyle = { tone: 'idle', label: 'Queued' };
-
-const STATUS_STYLES: Record<string, StatusStyle> = {
-  running: { tone: 'running', pulse: true, label: 'Running' },
-  completed: { tone: 'done', label: 'Done' },
-  failed: { tone: 'failed', label: 'Failed' },
-  queued: DEFAULT_STYLE,
-  paused: { tone: 'waiting', label: 'Paused' },
-  stopping: { tone: 'waiting', label: 'Stopping' },
-  cancelled: { tone: 'idle', label: 'Cancelled' },
-  provisioning: { tone: 'starting', pulse: true, label: 'Starting' },
+/** The label and pulse of a status; its colour is the shared status tone's. */
+const STATUS_STYLES: Record<string, Omit<StatusStyle, 'tone'>> = {
+  running: { pulse: true, label: 'Running' },
+  completed: { label: 'Done' },
+  failed: { label: 'Failed' },
+  queued: { label: 'Queued' },
+  paused: { label: 'Paused' },
+  stopping: { label: 'Stopping' },
+  cancelled: { label: 'Cancelled' },
+  provisioning: { pulse: true, label: 'Starting' },
 };
 
 export function TaskListItem(props: TaskListItemProps): JSX.Element {
-  const statusStyle = () => STATUS_STYLES[props.status] ?? DEFAULT_STYLE;
+  const statusStyle = (): StatusStyle => ({
+    ...(STATUS_STYLES[props.status] ?? { label: 'Queued' }),
+    tone: progressDotTone(props.status),
+  });
 
   return (
     <button
@@ -111,10 +113,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
           {props.prompt}
         </span>
         <Show when={props.agentName}>
-          <span
-            class="flex-shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted"
-            data-testid={`task-list-item-agent-${props.sessionId}`}
-          >
+          <span class="chip chip-neutral" data-testid={`task-list-item-agent-${props.sessionId}`}>
             {props.agentName}
           </span>
         </Show>

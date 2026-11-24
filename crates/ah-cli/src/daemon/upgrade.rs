@@ -864,7 +864,8 @@ pub(crate) fn runner_reference_process_gone(
 /// cannot signal readiness must still serve, and an older launcher that never set
 /// the token must still be able to discover us via the PID file.
 pub(crate) fn signal_readiness_if_requested() {
-    let Some(token) = std::env::var_os(ah_server::client::READY_TOKEN_ENV) else {
+    let Some(token) = ah_proc_contain::server_secrets::var_os(ah_server::client::READY_TOKEN_ENV)
+    else {
         return;
     };
     let token = token.to_string_lossy();

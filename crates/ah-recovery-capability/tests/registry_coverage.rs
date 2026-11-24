@@ -17,11 +17,14 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use ah_domain_types::{AgentSoftware, AgentSoftwareAliasMatch, AhrImportMode, WakeBehavior};
+use ah_domain_types::session_supervision::TerminalObservation;
+use ah_domain_types::{
+    AgentSoftware, AgentSoftwareAliasMatch, AhrImportMode, CompletionProof, WakeBehavior,
+};
 use ah_recovery_capability::{
-    Backend, COMPATIBLE_MIGRATIONS, CompatibleMigration, CompletionProofKind, Declared,
-    LiveUpgradeDeclaration, Operation, ProbeOutcome, ProbeSpec, RecoveryCapability, Refusal,
-    Registry, TestDisposition, VersionRange, registry,
+    Backend, COMPATIBLE_MIGRATIONS, CompatibleMigration, CompletionProofKind, CompletionRefusal,
+    CompletionVerdict, Declared, LiveUpgradeDeclaration, Operation, ProbeOutcome, ProbeSpec,
+    RecoveryCapability, Refusal, Registry, TestDisposition, VersionRange, registry,
 };
 use common::{TestLog, repository_root};
 
@@ -41,6 +44,8 @@ fn agent_spec(software: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::CursorCli => "Cursor-CLI.md",
         AgentSoftware::Goose => "Goose.md",
         AgentSoftware::Muse => "Muse.md",
+        AgentSoftware::Zcode => "Zai-ZCode.md",
+        AgentSoftware::MinimaxCode => "MiniMax-Code.md",
         AgentSoftware::Qwen => "Qwen-Code.md",
         _ => return None,
     })
@@ -240,6 +245,7 @@ fn test_session_supervision_registry_covers_agent_software() {
     let test_names = repository_test_names();
     let mut revisions = BTreeSet::new();
     let mut supported = BTreeSet::new();
+    let mut acp_entries = 0usize;
     for entry in registry.entries() {
         let key = entry.key.to_string();
         log.line(format!(
@@ -257,6 +263,36 @@ fn test_session_supervision_registry_covers_agent_software() {
             || proofs.iter().collect::<BTreeSet<_>>().len() != proofs.len()
         {
             fail(format!("{key}: completion predicate {proofs:?}"));
+        }
+        // SS-16 (operator decision 2026-11-23): an ACP session has no
+        // self-completion path. Its entries accept only an authorized
+        // terminal action, and a protocol terminal proof that names the
+        // session is refused as a kind the revision does not accept.
+        if entry.key.backend == Backend::AcpAdapter {
+            acp_entries += 1;
+            let protocol = entry.evaluate_completion(&TerminalObservation::CompletionProof {
+                proof: CompletionProof::ProtocolTerminal {
+                    proof_id: "acp-proof".to_string(),
+                    session_identity: "acp-session".to_string(),
+                    execution_epoch: 0,
+                },
+            });
+            if proofs != &[CompletionProofKind::AuthorizedTerminalDecision]
+                || !matches!(
+                    protocol,
+                    CompletionVerdict::Refused {
+                        refusal: CompletionRefusal::ProofKindNotAccepted {
+                            kind: CompletionProofKind::ProtocolTerminal,
+                            ..
+                        }
+                    }
+                )
+            {
+                fail(format!(
+                    "{key}: an ACP entry completes only by an authorized terminal action \
+                     (accepts {proofs:?}; a protocol terminal proof: {protocol:?})"
+                ));
+            }
         }
         match &entry.disposition {
             TestDisposition::Supported { evidence_test } => {
@@ -335,6 +371,12 @@ fn test_session_supervision_registry_covers_agent_software() {
 
         check_live_upgrade(entry, &mut fail);
     }
+    // Vacuity guard of the ACP completion check: the registry has ACP
+    // adapter entries for it to judge.
+    if acp_entries == 0 {
+        fail("no ACP adapter entry was judged".to_string());
+    }
+    log.line(format!("acp_entries={acp_entries}"));
     // Exactly the entries the native resume history matrix proved on the dev
     // shell's binaries are Supported (M2 P5, 2026-11-14; Copilot's native-id
     // cell, M2 P6, 2026-11-15; Grok Build's native import and the native-id

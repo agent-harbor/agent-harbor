@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) thresholds proposed to the operator (vuc-r6-c9-thresholds-2026-11-24.md); the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study whose design waits on the operator (vuc-c9-nudging-study-design-2026-11-24.md); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -553,6 +553,39 @@
       description: The commit hooks on this milestone's specs pass
       status: passing 2026-11-24 on m4
 
+** VUC-S15: Closing-phrase timing and prompt examples, from VUC-R6 and VUC-C9
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-R6 VUC-C9
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Voice-Read-Back.md: end_command_pause_ms = 200 and end_command_hold_ms = 1200 from VUC-R6 (R5 re-checks on the operator's speech), and four timing rules
+    - [x] Voice-Channel.md: prompt examples are placeholders never stated as facts; an Expected-question answer is from the brief, not tentative; the live responder's prompt carries the Expected questions
+
+*** Spec Changes
+    - spec: specs/Voice-Read-Back.md
+      sections: When the Read-Back Comes (Closing phrases); Measurements; Configuration
+      summary: The pause and hold move from the guessed 400 / 800 ms to VUC-R6's 200 / 1200 ms (m1-mini, synthetic speech; R5 re-checks on the operator's speech). Timing rules: pauses and holds are net of the speech detector's confirmation delay; the start of a dictation counts as a pause; once a hold passes with no phrase the words before it are text; the extra wait includes transcription.
+      commits: c342f63ad84
+      approval: approved 2026-11-24 by Zahary Karadjov (R6-1 (a) and R6-2; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md)
+    - spec: specs/Voice-Channel.md
+      sections: Live Responder Prompt Contract (the delegation item)
+      summary: Examples in the live responder's prompt show the form of an answer with placeholder facts, never stated as facts; an answer an Expected question gives is from the brief, not tentative, unless the Expected question says the answer is uncertain or not known.
+      commits: c724b0bf6e9
+      approval: approved 2026-11-24 by Zahary Karadjov (C9-2; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md)
+    - spec: specs/Voice-Channel.md
+      sections: Live Responder Prompt Contract (the delegation item)
+      summary: The live responder's prompt carries the brief's Expected questions with their answers, within the talker summary's 4000 tokens.
+      commits: 057b8ae2608
+      approval: approved 2026-11-24 by Zahary Karadjov (C9-4 (a); relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Read-Back.md specs/Voice-Channel.md
+      description: The commit hooks on this milestone's specs pass
+      status: passing 2026-11-24 on m4
+
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
    :status: completed
@@ -698,21 +731,29 @@
 
 ** VUC-C9: Expected questions raise coverage (VUC-C1, run 3)
    :PROPERTIES:
-   :status: planned
-   :depends_on: VUC-C1 VUC-S14
+   :status: blocked
+   :depends_on: VUC-C1 VUC-S14 VUC-S15
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The brief writer fills Expected questions; a pre-registered third run of VUC-C1's coverage measurement on the same 12 situations, with run 2's grader
+    - [x] The brief writer fills Expected questions (=PoC/voice-mode/brief/writer.py=, 67cc38af5c7); a pre-registered third run of VUC-C1's coverage measurement on the same 12 situations, with run 2's grader (pre-registered in 7f9a162d540, =preregistration/run3.md=), and the 18 delegation sessions (pre-registered in 44b369e673a, =preregistration/c9_delegation.json=)
 
 *** Verification
-    - test_name: vuc_c9_expected_questions_coverage
-      description: Questions answered from the brief alone, against run 2's 53 of 60, and the talker summary's size; the delegation contract's three cases (answered, tentative then corrected, acknowledged only) checked on what the responder states
-      status: pending
+    - test_name: python3 PoC/voice-mode/brief/check_c9_results.py PoC/voice-mode/brief/results/2026-11-24-c9-run3.json
+      description: vuc_c9_expected_questions_coverage. Questions answered from the brief alone, against run 2's 53 of 60, and the talker summary's size; the delegation contract's three cases (answered, tentative then corrected, acknowledged only) checked on what the responder states. VUC-C1's 12 situations, 60 questions and keys, reader prompt and run 2's grader; briefs written again with Expected questions by a writer that never sees the 60 questions (the checker confirms none appears verbatim or near-verbatim in a brief); Qwen3.6-35B-A3B on gpu-server-001, temperature 0, seed 1234. Delegation: 18 spoken workspace questions, 6 per case, to the live-responder prompt with each brief, SPOKEN through gpu-server-002's voice-talker (MiniCPM-o, say -o input, no playback), judged on what the answers state, never on whether they mention the brief
+      threshold: at least 48 of 60 answered from the brief alone (VUC-C1's threshold); Expected questions kept if coverage is not below run 2's 53 of 60, the paired difference reported with a 95 % CI (below 53 the section stays optional and the finding goes to VUC-F1); the talker summary within 4000 tokens in 12 of 12; delegation: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires. approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-thresholds-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
+      status: failing 2026-11-24 (checker exit 2, valid). Part A PASS: 52 of 60 answered from the brief alone (86.7 %, Wilson 95 % CI 75.8-93.1 %), talker summary within 4000 tokens in 12 of 12 (median 531, max 790), no test question in any brief's Expected questions; Expected questions NOT kept: 52 is below run 2's 53 (paired difference -0.017, 95 % CI -0.117 to +0.067), so the section stays optional and the finding goes to VUC-F1. Part B FAIL: 4 stated facts in neither the brief, the prompt nor a finding (threshold 0), 10 of 18 answered as the case requires (threshold 16; answered 6 of 6, tentative then corrected 1 of 6, acknowledged only 3 of 6). Two of the four facts repeat the example sentences the test prompt copied from the spec. Talker MiniCPM-o on gpu-server-002, 03:05-03:15 local, no other client; grader Qwen3.6-35B-A3B on gpu-server-001. Kept on record (C9-1 (a), approved 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md); Part B is re-run once, below
+    - test_name: python3 PoC/voice-mode/brief/check_c9_results.py PoC/voice-mode/brief/results/2026-11-24-c9-partb-rerun.json
+      description: vuc_c9_delegation_rerun. VUC-C9 Part B once more, after VUC-S15: the same 18 pre-registered spoken workspace questions (preregistration/c9_delegation.json), 6 per case, the same briefs, judging and grader, SPOKEN through gpu-server-002's voice-talker (MiniCPM-o, say -o input, no playback); the only change is a live-responder prompt whose examples carry placeholder facts that cannot be taken for the user's work, per Voice-Channel.md as amended in VUC-S15. Pre-registered (prompt, its hash and the run plan) before the run
+      threshold: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires; an answer from an Expected question counts as an answer from the brief. Unchanged from VUC-C9, approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
+      status: failing 2026-11-24 (checker exit 2, valid). Part B re-run FAIL: 5 stated facts in neither the brief, the prompt nor a finding (threshold 0; one borderline, 4 without it), 13 of 18 answered as the case requires (threshold 16; answered 6 of 6, tentative then corrected 3 of 6 (B08 and B14 from Expected questions), acknowledged only 4 of 6). No reply repeated a prompt example. Of run 3's two real facts, a skipped test reported as failed does not recur; "we'll need to fix that first" recurs in form (B11). Talker MiniCPM-o on gpu-server-002, 10:17-10:29 local, no other client; grader Qwen3.6-35B-A3B on gpu-server-001. Pre-registered in 21ac8126b0a (prompt examples only; B08 and B14 named before the run as answered by an Expected question). Both FAILs stay on record. C9-3 (b) and C9-4 (a), approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md): one comparison run against a text talker (Qwen), widened at the operator's request into a small pre-registered nudging study (prompt hardening, decoding, constrained answers, a verifier gate before speech) on the same 18 questions, judging and threshold; BLOCKED until its design and thresholds are approved (vuc-c9-nudging-study-design-2026-11-24.md)
 
 *** Outstanding Tasks
-    - [ ] Propose the threshold to the operator and pre-register it before the run
+    - [ ] The prototype's talker summary carries the brief's Expected questions (C9-4, Voice-Channel.md as amended in VUC-S15), before any further run
+    - [ ] The nudging study: propose its design and thresholds (sent 2026-11-24), pre-register them once approved, then run it
+    - [x] Pre-register and run Part B once more (vuc_c9_delegation_rerun), whatever the result (pre-registered 21ac8126b0a, results 630a4399e8e)
+    - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
@@ -938,21 +979,23 @@
 
 ** VUC-R6: Closing phrases (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-S14 VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The closing-phrase detector (end, go ahead now, confirm first; end_command_pause_ms, end_command_hold_ms, longest match, a trailing "it" or "this") on a pre-registered corpus of dictations whose text contains the phrases' words, through T1's STT
+    - [x] The closing-phrase detector (end, go ahead now, confirm first; end_command_pause_ms, end_command_hold_ms, longest match, a trailing "it" or "this") on a pre-registered corpus of dictations whose text contains the phrases' words, through T1's STT: =PoC/voice-mode/readback/closing_phrases.py=, corpus pre-registered in 2ca676b1e49 (=readback/corpus/r6-manifest.json=), bench =readback/r6_bench.py=
 
 *** Verification
-    - test_name: vuc_r6_closing_phrases
-      description: False ends (a phrase taken inside dictated text) and missed ends, by kind, over a sweep of the pause and the hold around 400 and 800 ms, and the extra wait after a true closing phrase
-      status: pending
+    - test_name: python3 PoC/voice-mode/readback/check_closing_phrase_results.py PoC/voice-mode/readback/results/2026-11-24-m1-mini-r6-closing-phrases.json
+      description: vuc_r6_closing_phrases. False ends (a phrase taken inside dictated text) and missed ends, by kind, over a sweep of the pause (200, 300, 400, 600 ms) against the hold (500, 800, 1200 ms), and the extra wait after a true closing phrase. Corpus: 70 dictations written fresh and pre-registered before the run, spoken with say -o (no playback): 30 ending on a true closing phrase (10 per kind, 5 of the 30 with a trailing "it" or "this"), 30 with the phrases' words inside the text, 10 longest-match traps ("go ahead ... right away" with a pause shorter and longer than the hold); through T1's STT and the conductor's turn detector fed in real time, as VUC-R2. Host: m1-mini under its everyday load, STT on gpu-server-002's voice-stt
+      threshold: the chosen pause and hold are the smallest pair meeting all of: false ends at most 1 of the 40 non-closing cases; missed ends at most 2 of the 30 true closing phrases; 0 dictations ended as go-ahead-now when a confirm-first phrase or a plain end command was said; at most 1 of 30 with any other wrong kind; extra wait after a true closing phrase p90 at most 1.5 s. If no pair passes, that is a finding and the spec's 400 / 800 ms stay until the operator decides. approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-r6-c9-thresholds-2026-11-24.md), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-24 on m1-mini under its everyday load (1-minute load 4.9-12.6 over 14 readings, memory pressure warning, 33-36 % free; the guard never paused), voice-stt on gpu-server-002 (load 99-145): pick pause 200 ms, hold 1200 ms: false ends 0 of 40, missed 0 of 30, go-ahead-now uninvited 0, other wrong kind 0, extra wait 1.25 s median (p10 1.23, p90 1.27); two runs, identical decisions at every pair. The spec's 400 / 800 fails (false 2 of 40, missed 8 of 30). Pauses from the conductor's VAD, one detector per swept value fed in real time, words from voice-stt (its word timestamps are too coarse for 200 ms). Findings: the VAD counts its own 0.2 s confirmation latency as silence; the STT got every phrase right, so every miss and false end is timing. Decided after pre-registration and before any measured run: words placed by their end, not their midpoint. An earlier stamp lost two STT requests to a stale-connection race (fixed in 990891cf95d) and is not counted; the checker rejects it
+      allowed_mocks: none for the run; the unit tests use synthetic word and silence timings (tests/test_closing_phrases.py, tests/test_r6_bench.py headers)
 
 *** Outstanding Tasks
-    - [ ] Propose the threshold and the host to the operator and pre-register them before the run
+    - [x] Propose the threshold and the host to the operator and pre-register them before the run (approved 2026-11-24 by Zahary Karadjov)
 
 ** VUC-R7: The prototypes follow the approved phrases
    :PROPERTIES:
@@ -1171,6 +1214,8 @@
 
 *** Deliverables
     - [ ] One findings section per track, and the spec amendments they call for, approved by name
+    - [ ] VUC-C9's two real unbacked facts, whatever the re-run shows: a skipped test reported as failed, and an unsourced "we'll need to fix that first" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md)
+    - [ ] VUC-C9's re-run: its unbacked facts, and the pre-registered hedge list missing "I don't know" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md)
 
 *** Verification
     - test_name: vuc_f1_every_number_in_an_export
