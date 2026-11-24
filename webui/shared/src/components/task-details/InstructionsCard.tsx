@@ -9,7 +9,7 @@
  * Features (all optional, controlled by props):
  * - Text area for user input with auto-save indicator
  * - TomSelect-based repository and branch selectors
- * - ModelMultiSelect with instance counters
+ * - ModelsDropdown (the one agent picker) with instance counters
  * - Arena mode toggle
  * - Validation error badges
  * - Spec suggestions panel

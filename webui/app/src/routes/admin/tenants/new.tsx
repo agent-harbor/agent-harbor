@@ -14,6 +14,7 @@ import { useNavigate, A } from '@solidjs/router';
 import { createSignal, Show } from 'solid-js';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
 import type { CreateTenantRequest } from '~/services/admin/types';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function CreateTenantPage() {
   const navigate = useNavigate();
@@ -179,7 +180,7 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Create New Tenant</h1>
+          <h2 class="text-xl font-semibold text-heading">Create New Tenant</h2>
           <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
@@ -196,7 +197,7 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>

@@ -17,6 +17,7 @@ import type { JSX } from 'solid-js';
 import { Show } from 'solid-js';
 
 import { AgentHarborMark } from './AgentHarborMark.js';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 
 export interface SignInShellProps {
   /** The card's heading, "Sign in". */
@@ -44,11 +45,11 @@ export function SignInShell(props: SignInShellProps): JSX.Element {
           </span>
         </div>
         <section
-          // The raised card surface the session cards use (white in light),
-          // with a hairline and, in light, a shadow: not the grey
-          // `--surface-card` that read as an inverted layer on the white
-          // page. Its code and device details are the inset sections in it.
-          class="rounded-lg border border-bdr bg-surface-elevated p-6 shadow-sm sm:p-8 [:root.light_&]:shadow-md"
+          // The one card surface (the session cards'), its edge visible in
+          // both themes, and in light a shadow: not the grey `--surface-card`
+          // that read as an inverted layer on the white page. Its code and
+          // device details are the inset sections in it.
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 shadow-sm sm:p-8 [:root.light_&]:shadow-md`}
           aria-labelledby="sign-in-heading"
         >
           <h1 id="sign-in-heading" class="text-xl font-semibold text-text-heading">

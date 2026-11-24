@@ -18,7 +18,7 @@ import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client
 
 import { WorkspaceSwitcher } from '../WorkspaceSwitcher';
 import { PageTitleCrumbs } from '../PageWorkspaceSwitcher';
-import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stand-ins/workspace-index';
 
 const ws = (id: string, name: string, isDefault = false): Workspace => ({
   id,

@@ -34,9 +34,6 @@ export interface LeaderboardPageViewProps {
   onTimeRangeChange: (range: LeaderboardTimeRange) => void;
 }
 
-const SELECT_CLASS =
-  'h-8 cursor-pointer rounded-lg border border-bdr-interactive bg-surface-input px-2 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none';
-
 /** Trend tones as static classes (a class built at runtime is never generated). */
 const TREND_CLASS: Record<string, string> = {
   'status-success': 'text-status-success-text',
@@ -74,16 +71,12 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
           Leaderboard
         </h2>
-        <nav class="flex gap-0" aria-label="Leaderboard category tabs" role="tablist">
+        <nav class="-ml-2 flex gap-1" aria-label="Leaderboard category tabs" role="tablist">
           <For each={LEADERBOARD_CATEGORIES}>
             {cat => (
               <button
                 onClick={() => props.onCategoryChange(cat)}
-                class={`border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-                  props.category === cat
-                    ? 'border-brand text-brand'
-                    : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
-                }`}
+                class="tab"
                 aria-selected={props.category === cat}
                 role="tab"
               >
@@ -102,7 +95,6 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
             <select
               value={props.language}
               onChange={e => props.onLanguageChange(e.currentTarget.value)}
-              class={SELECT_CLASS}
             >
               <For each={[...CODING_LANGUAGES]}>
                 {lang => <option value={lang}>{languageLabel(lang)}</option>}
@@ -115,7 +107,6 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
           <select
             value={props.timeRange}
             onChange={e => props.onTimeRangeChange(e.currentTarget.value as LeaderboardTimeRange)}
-            class={SELECT_CLASS}
           >
             <option value="all">All time</option>
             <option value="30d">Last 30 days</option>

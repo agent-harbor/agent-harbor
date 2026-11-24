@@ -348,7 +348,9 @@ The prompt must contain:
 - A delegation contract: immediately assign any exploration, repository inspection, active
   task discovery, project/session discovery, or context gathering to asynchronous Manager
   Thinking Assistants instead of blocking the spoken turn. The live responder may answer
-  from the call brief, including its Expected questions. Anything beyond the brief's Facts,
+  from the call brief, including its Expected questions. The live responder's prompt carries
+  the brief's Expected questions with their answers, within the talker summary's 4000 tokens.
+  Anything beyond the brief's Facts,
   or anything that needs analysis, research or verification, it hands to the thinking
   assistant. It may still say something at once:
   - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
@@ -375,7 +377,8 @@ The prompt must contain:
 
   The tests check what the responder states, not whether it mentions the brief.
   _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
-  Zahary Karadjov, from VUC-C9.)_
+  Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
+  2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
 
   _Approved 2026-11-24 by Zahary Karadjov._
 

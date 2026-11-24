@@ -1501,7 +1501,8 @@ async fn serve_follower_inner<S>(
                                 .to_string()
                         });
                     }
-                    TaskManagerMessage::DeliverQuestionAnswer(_) => {
+                    TaskManagerMessage::DeliverQuestionAnswer(_)
+                    | TaskManagerMessage::DeliverManagerQuestionAnswer(_) => {
                         not_applied.get_or_insert_with(|| {
                             "a passthrough recording takes no question answers over its session socket"
                                 .to_string()

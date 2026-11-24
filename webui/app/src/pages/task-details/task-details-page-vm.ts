@@ -108,7 +108,7 @@ import {
 } from '../../viewmodel/llm-traffic-page-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
-import type { Milestone } from '../../viewmodel/milestone-vm';
+import { progressFraction, progressText, type Milestone } from '../../viewmodel/milestone-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
@@ -1209,16 +1209,16 @@ export function createTaskDetailsPageVM(
   const milestoneProgress = createMemo(() => new MilestoneProgressVM(milestoneData.latest ?? null));
 
   /**
-   * The breadcrumb's progress button ("2/5", the April design): the primary
-   * milestone file's completed and total milestones; null without a plan.
+   * The top bar's pie (TOP-12): the primary milestone file's share done (its
+   * deliverables, else its milestones) and both ratios for the tooltip
+   * ("9 of 19 deliverables · 0 of 3 milestones"); null without a plan.
    */
   const breadcrumbProgress = createMemo(() => {
-    const file = milestoneProgress().files[0];
-    if (!file || file.summary.totalMilestones <= 0) return null;
+    const progress = milestoneProgress().planProgress;
+    if (!progress || progress.milestones.total <= 0) return null;
     return {
-      completed: file.summary.completedMilestones,
-      total: file.summary.totalMilestones,
-      percent: file.summary.progressPercent,
+      fraction: progressFraction(progress),
+      text: progressText(progress),
       current: milestoneProgress().currentMilestoneLabel,
     };
   });
@@ -2374,8 +2374,10 @@ export function createTaskDetailsPageVM(
     return sessionFilesData.loading || diffData.loading;
   });
 
+  // Whether any file changed at all: an empty list is then the filters' doing.
+  const anyChangedFiles = () => hasLiveFiles() || (diffModifiedFiles()?.length ?? 0) > 0;
   const modifiedFilesEmptyState = createMemo(() =>
-    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading()),
+    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles()),
   );
 
   const handleFileClick = (filePath: string) => {

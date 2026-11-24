@@ -3433,6 +3433,7 @@ impl DaemonState {
                                             | TaskManagerMessage::SessionEventSeq(_)
                                             | TaskManagerMessage::SendPrompt(_)
                                             | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                            | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
                                             | TaskManagerMessage::BacklogFloor(_)
                                             | TaskManagerMessage::RegisterPromptSubscriber(_)
                                             | TaskManagerMessage::SendPromptOperation(_)

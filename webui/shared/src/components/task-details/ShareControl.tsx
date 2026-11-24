@@ -571,7 +571,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 <div class="mb-3">
                   <label class="popup-section-label mb-1 px-0 pt-0 block">What code state</label>
                   <select
-                    class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                    class="w-full"
                     value={branchScope()}
                     onInput={e => setBranchScope(e.currentTarget.value as 'branch' | 'snapshot')}
                     data-testid="share-branch-scope-select"
@@ -591,7 +591,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               <div class="mb-3">
                 <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
                 <select
-                  class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                  class="w-full"
                   value={branchTtl()}
                   onInput={e => setBranchTtl(e.currentTarget.value as ShareTtl)}
                   data-testid="share-branch-ttl-select"
@@ -655,7 +655,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <div class="mb-3">
               <label class="popup-section-label mb-1 px-0 pt-0 block">Who can open the link</label>
               <select
-                class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                class="w-full"
                 value={scope()}
                 onInput={e => {
                   setScope(e.currentTarget.value as ShareScope);
@@ -673,7 +673,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <div class="mb-3">
               <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
               <select
-                class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                class="w-full"
                 value={ttl()}
                 onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
                 data-testid="share-ttl-select"

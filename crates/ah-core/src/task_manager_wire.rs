@@ -291,6 +291,18 @@ pub enum TaskManagerMessage {
     /// ignores a payload whose `version` it does not know. Appended last to
     /// keep every prior SSZ union selector stable.
     PtyExitSignal(PtyExitSignalPayload),
+    /// Task manager → recorder: the Manager's answer (UTF-8 option label or
+    /// free-form text) to the currently PARKED native-TUI question, which the
+    /// recorder drives through `RecorderQuestionPipe` exactly as it does a
+    /// human's [`Self::DeliverQuestionAnswer`]
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    /// A separate frame because the two must not be confused: a human answer
+    /// marks the session attended (HD-AREQ2) and resumes it as `Human`; this
+    /// one does neither and resumes it as `Manager`, which the Prevented-Halts
+    /// metric counts. A recorder that predates it fails to decode it, and the
+    /// question stays parked for a person. Appended last to keep every prior
+    /// SSZ union selector stable.
+    DeliverManagerQuestionAnswer(Vec<u8>),
     /// Follower → recorder, on the session socket: acknowledge every frame
     /// this connection sent before this one, with
     /// [`Self::SessionControlAck`] carrying the same id. A command-only client

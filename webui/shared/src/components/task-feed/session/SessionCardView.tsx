@@ -53,27 +53,135 @@ export const SESSION_CARD_FRAME =
   'relative rounded-lg border px-4 py-3 text-xs leading-relaxed transition-colors';
 
 /**
+ * The card grid, one rule for every grid of these cards (the dashboard's tasks
+ * and sessions, the widened left sidebar): masonry columns of at least 20 rem
+ * (320 px), as many as fit and stretched to the width, so a wide window gets a
+ * further column instead of an empty band at its right. CSS `columns`: a short
+ * card sits right under the card above it, so a tall card leaves no void
+ * beside it, and the cards read (and tab) down one column, then the next.
+ * Gutters of 8 px both ways.
+ */
+export const CARD_GRID = 'columns-[20rem] gap-2 *:mb-2 *:break-inside-avoid';
+
+/**
  * The frame's surface for a card in no particular state: the raised surface
  * inside a boundary of at least 3:1 in both themes (DASH-54/56/66).
  */
 export const SESSION_CARD_SURFACE = 'border-bdr-interactive bg-surface-elevated';
 
 /**
+ * The selected card's cue, the selected sidebar row's (LSB-20): a 3 px brand
+ * bar on the left edge over a faint brand tint, with the brand edge (DASH-24).
+ * No ring: a ring is keyboard focus (`CARD_FOCUS`), so the two never look
+ * alike.
+ */
+export const SESSION_CARD_SELECTED =
+  'border-brand bg-brand/[0.06] shadow-[inset_3px_0_0_var(--brand-primary)]';
+
+/** A card's keyboard focus: the 2 px brand ring, only on `:focus-visible`. */
+export const CARD_FOCUS =
+  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page';
+
+/**
  * The frame's surface by what the person has to do about the card, shared
- * with the `TaskCard`: selected (a brand border and ring, no glow; DASH-24),
- * waiting on the person (the waiting tone), failed (a red left accent) or
- * done (no fill), else `SESSION_CARD_SURFACE`.
+ * with the `TaskCard`, the draft card and the left sidebar's cards: selected
+ * (`SESSION_CARD_SELECTED`), waiting on the person (an amber left accent),
+ * failed (a red left accent), else `SESSION_CARD_SURFACE`. A waiting, paused
+ * or done card keeps the neutral surface: its status pill and the "Needs
+ * input" banner say so; a page-coloured card read as a hole, an amber-filled
+ * one as an alert.
  */
 export function sessionCardSurface(state: {
   selected?: boolean;
   waiting?: boolean;
   status?: string;
 }): string {
-  if (state.selected) return 'border-brand ring-1 ring-brand bg-brand/[0.06]';
-  if (state.waiting) return 'border-status-waiting bg-status-waiting/[0.06]';
+  if (state.selected) return SESSION_CARD_SELECTED;
+  if (state.waiting) return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-waiting`;
   if (state.status === 'failed') return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-error`;
-  if (state.status === 'completed') return 'border-bdr-interactive bg-transparent';
   return SESSION_CARD_SURFACE;
+}
+
+/**
+ * The "Needs input" banner of a card whose agent waits for the person, shared
+ * by the session card and the `TaskCard`: the waiting tone's tinted strip with
+ * a pulsing dot, and what the agent asks when the card has it.
+ */
+export function CardNeedsInput(props: {
+  preview?: string | undefined;
+  /** The type size of the card's meta rows (13 px on a hero card). */
+  textClass?: string;
+}): JSX.Element {
+  const text = () => props.textClass ?? 'text-xs';
+  return (
+    <div
+      class="mb-1.5 ml-6 flex items-center gap-1.5 rounded border border-status-waiting/25 bg-status-waiting-bg px-2 py-1"
+      data-testid="card-needs-input"
+    >
+      <span class="h-1.5 w-1.5 flex-shrink-0 animate-pulse rounded-full bg-status-waiting motion-reduce:animate-none" />
+      <span class={`${text()} font-medium text-status-waiting-text`}>Needs input</span>
+      <Show when={props.preview}>
+        <span class={`${text()} min-w-0 flex-1 truncate text-status-waiting-text`}>
+          — {props.preview}
+        </span>
+      </Show>
+    </div>
+  );
+}
+
+/**
+ * A card's actions, right-aligned under it, shared by the session card and the
+ * `TaskCard`: Share, Stop, Cancel in that order, each where the card offers it
+ * (WebUI-PRD "Quick actions: Stop, Cancel (contextual)"; DASH-19).
+ */
+export function CardActions(props: {
+  onShare?: (() => void) | undefined;
+  onStop?: (() => void) | undefined;
+  onCancel?: (() => void) | undefined;
+  /** The gap above the row (more on a hero card). */
+  class?: string;
+}): JSX.Element {
+  const run = (event: MouseEvent, action: (() => void) | undefined) => {
+    event.stopPropagation();
+    action?.();
+  };
+  return (
+    <Show when={props.onShare || props.onStop || props.onCancel}>
+      <div class={`flex justify-end gap-2 ${props.class ?? 'mt-1.5'}`}>
+        <Show when={props.onShare}>
+          <button
+            type="button"
+            onClick={e => run(e, props.onShare)}
+            class={SESSION_CARD_ACTION}
+            aria-label="Share task"
+            data-testid="task-share-button"
+          >
+            Share
+          </button>
+        </Show>
+        <Show when={props.onStop}>
+          <button
+            type="button"
+            onClick={e => run(e, props.onStop)}
+            class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
+            aria-label="Stop session"
+          >
+            Stop
+          </button>
+        </Show>
+        <Show when={props.onCancel}>
+          <button
+            type="button"
+            onClick={e => run(e, props.onCancel)}
+            class={SESSION_CARD_ACTION}
+            aria-label="Cancel session"
+          >
+            Cancel
+          </button>
+        </Show>
+      </div>
+    </Show>
+  );
 }
 
 /**
@@ -178,6 +286,8 @@ export function CardProgressRow(props: {
   label?: string | null | undefined;
   state: 'active' | 'done' | 'blocked';
   wide?: boolean;
+  /** Both ratios ("9 of 19 deliverables · 0 of 3 milestones"), the row's tooltip. */
+  summary?: string | undefined;
   /** Opens the milestones (the bar and the count become one button). */
   onClick?: (() => void) | undefined;
 }): JSX.Element {
@@ -204,11 +314,22 @@ export function CardProgressRow(props: {
   );
   return (
     <div class="flex min-w-0 items-center gap-2 text-xs" data-testid="card-progress-row">
-      <Show when={props.onClick} fallback={<span class="flex items-center gap-1.5">{bar()}</span>}>
+      <Show
+        when={props.onClick}
+        fallback={
+          <span class="flex items-center gap-1.5" title={props.summary}>
+            {bar()}
+          </span>
+        }
+      >
         <button
           type="button"
           class="group flex cursor-pointer items-center gap-1.5"
-          title="View milestones & sessions"
+          title={
+            props.summary
+              ? `${props.summary} — view milestones & sessions`
+              : 'View milestones & sessions'
+          }
           onClick={event => {
             event.stopPropagation();
             props.onClick?.();
@@ -269,7 +390,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
   const surfaceClass = () =>
     sessionCardSurface({
       selected: Boolean(props.isSelected),
-      waiting: Boolean(props.awaitingInput) || isPaused(),
+      waiting: Boolean(props.awaitingInput),
       status: props.sessionStatus,
     });
 
@@ -281,7 +402,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       data-task-id={props.sessionId}
       aria-labelledby={`session-heading-${props.sessionId}`}
       aria-selected={props.isSelected}
-      class={`${SESSION_CARD_FRAME} cursor-pointer ${surfaceClass()}`}
+      class={`${SESSION_CARD_FRAME} cursor-pointer ${CARD_FOCUS} ${surfaceClass()}`}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
       onContextMenu={event => {
@@ -319,11 +440,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-xs"
         data-testid="session-card-status-line"
       >
-        <span
-          class={`rounded border px-1.5 py-0.5 font-medium ${statusPillClass(props.sessionStatus)}`}
-        >
-          {statusLabel(props.sessionStatus)}
-        </span>
+        <span class={statusPillClass(props.sessionStatus)}>{statusLabel(props.sessionStatus)}</span>
         <span class="min-w-0 truncate text-secondary">{props.agentType} (x1)</span>
 
         <Show when={props.awaitingInput}>
@@ -483,15 +600,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
 
       {/* Needs follow-up: a paused session waits for the person */}
       <Show when={isPaused()}>
-        <div
-          class={`
-            mb-1.5 ml-6 flex items-center gap-1.5 rounded border border-status-waiting/25
-            bg-status-waiting-bg px-2 py-1
-          `}
-        >
-          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-status-waiting" />
-          <span class="text-xs font-medium text-status-waiting-text">Needs input</span>
-        </div>
+        <CardNeedsInput />
       </Show>
 
       {/* Milestone progress bar (for running/completed sessions with milestone data) */}
@@ -506,6 +615,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             <CardProgressRow
               percent={progress().progressPercent}
               count={progress().progressText}
+              summary={progress().progressSummary}
               label={progress().currentMilestoneLabel}
               state={progress().barState}
             />
@@ -543,47 +653,11 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       </Show>
 
       {/* Actions, right-aligned under the card */}
-      <Show when={(props.canShare && props.onShare) || props.canStop || props.canCancel}>
-        <div class="mt-1.5 flex justify-end gap-2">
-          <Show when={props.canShare && props.onShare}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onShare?.();
-              }}
-              class={SESSION_CARD_ACTION}
-              aria-label="Share task"
-              data-testid="task-share-button"
-            >
-              Share
-            </button>
-          </Show>
-          <Show when={props.canStop}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onStop();
-              }}
-              class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
-              aria-label="Stop session"
-            >
-              Stop
-            </button>
-          </Show>
-          <Show when={props.canCancel}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onCancel();
-              }}
-              class={SESSION_CARD_ACTION}
-              aria-label="Cancel session"
-            >
-              Cancel
-            </button>
-          </Show>
-        </div>
-      </Show>
+      <CardActions
+        onShare={props.canShare && props.onShare ? () => props.onShare?.() : undefined}
+        onStop={props.canStop ? () => props.onStop() : undefined}
+        onCancel={props.canCancel ? () => props.onCancel() : undefined}
+      />
       <Show when={props.footer}>
         {/* Its rows open what they show, not the card. */}
         <div

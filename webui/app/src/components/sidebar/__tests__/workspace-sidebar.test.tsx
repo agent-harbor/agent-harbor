@@ -13,13 +13,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
-import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
-import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
+import { CARD_GRID, SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,
   type StandInSidebarOptions,
-} from '../stand-in';
+} from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
   CARD_MIN_WIDTH,
@@ -112,14 +112,24 @@ describe('the workspace tree reads', () => {
           state: 'running',
           completed: 1,
           total: 4,
+          deliverables: { done: 5, total: 20 },
+          currentMilestone: 'M2: Routing',
           sessions: [],
         },
       ],
     });
+    // A campaign's milestones are counted, not listed as its deliverables.
     expect(plan.milestones.map(m => [m.title, m.status, m.deliverables.length])).toEqual([
-      ['A', 'completed', 3],
-      ['B', 'in_progress', 4],
+      ['A', 'completed', 0],
+      ['B', 'in_progress', 0],
     ]);
+    expect(plan.milestones[0]!.progress).toEqual({ milestones: { done: 3, total: 3 } });
+    expect(plan.milestones[0]!.current).toBeUndefined();
+    expect(plan.milestones[1]!.progress).toEqual({
+      milestones: { done: 1, total: 4 },
+      deliverables: { done: 5, total: 20 },
+    });
+    expect(plan.milestones[1]!.current).toBe('M2: Routing');
     expect(plan.currentMilestone).toBe('b');
   });
 });
@@ -168,7 +178,7 @@ describe('the left sidebar', () => {
     // The pill ends the row; the pie leads it.
     expect(pill.parentElement!.lastElementChild).toBe(pill);
     expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
-      '9 of 19 milestones',
+      '71 of 132 deliverables · 9 of 19 milestones',
     );
     // The whole tree, finished sessions included, indented by depth.
     for (const id of [
@@ -333,10 +343,31 @@ describe('the left sidebar', () => {
     const { row, loaded } = setup();
     await loaded();
     const initiativePie = row('initiative:Manager UX')!.querySelector('button[aria-label]')!;
-    expect(initiativePie.getAttribute('aria-label')).toBe('21 of 35 milestones');
+    // The pie counts deliverables and names both ratios (the operator, 2026-11-24).
+    expect(initiativePie.getAttribute('aria-label')).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
+    expect(
+      Number(
+        initiativePie
+          .querySelector('[data-testid="initiative-progress-dot"]')!
+          .getAttribute('data-fraction'),
+      ),
+    ).toBeCloseTo(129 / 202);
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    // Its overall progress is the pie's: the deliverables, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('64%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
+    // Each campaign's card words its counts as the summary does.
+    expect(
+      within(viewer)
+        .getAllByTestId('milestone-progress')
+        .map(el => el.textContent),
+    ).toContain('71 of 132 deliverables · 9 of 19 milestones · now FM18: WebUI Home');
     // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
     fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
@@ -345,11 +376,14 @@ describe('the left sidebar', () => {
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
+    // A session whose deliverables are not known: its milestones.
     expect(sessionPie.getAttribute('aria-label')).toBe('2 of 5 milestones');
     fireEvent.click(sessionPie);
     await waitFor(() =>
       expect(screen.getByTestId('task-progress-viewer').textContent).toContain('M11: priorities'),
     );
+    expect(screen.getByTestId('progress-percent').textContent).toBe('40%');
+    expect(screen.getByTestId('progress-ratios').textContent).toBe('2 of 5 milestones');
   });
 
   it('lists finished sessions and history entries in History, which the search filters', async () => {
@@ -520,17 +554,17 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in as many 20 rem masonry columns as fit, 8 px apart', async () => {
-    const { sidebar, loaded } = setup();
+  it('lays the cards out on the dashboard masonry grid (20 rem columns, 8 px apart) only as cards', async () => {
+    const { vm, sidebar, loaded } = setup();
     await loaded();
-    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
-    for (const cls of [
-      '@min-[600px]:columns-[20rem]',
-      '@min-[600px]:gap-2',
-      '@min-[600px]:*:mb-2',
-      '@min-[600px]:*:break-inside-avoid',
-    ])
-      expect(grid.classList).toContain(cls);
+    const grid = () => sidebar.querySelector('[data-group="conversations"] > div')!;
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(CARD_GRID.split(' ')).toEqual(
+      expect.arrayContaining(['columns-[20rem]', 'gap-2', '*:mb-2', '*:break-inside-avoid']),
+    );
+    for (const cls of CARD_GRID.split(' ')) expect(grid().classList).toContain(cls);
+    vm.setWidth(320);
+    expect(grid().classList).not.toContain('columns-[20rem]');
   });
 
   it('shows cards at the full width whatever was measured', async () => {

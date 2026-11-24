@@ -36,6 +36,25 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { Present } from '../../lib/Present';
 
+/**
+ * The kind word's colour: a question is the question amber, a notice (an
+ * `information` request, nothing to answer) the informational blue, so the
+ * two never read alike. Shared with the opened form's eyebrow
+ * (FeedbackResponse).
+ */
+export function feedbackKindTextClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'text-status-active-text'
+    : 'text-question-fg';
+}
+
+/** The kind word as a chip (the strip's rows): its colour on its own tint. */
+function feedbackKindChipClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'bg-status-active/15 text-status-active-text'
+    : 'bg-question-chip-bg text-question-fg';
+}
+
 /** The form's least height before it falls back to a share of the window. */
 const MIN_FORM_HEIGHT_PX = 160;
 /** The space the open form leaves at the column's bottom edge (FB-28). */
@@ -81,6 +100,11 @@ export interface QuestionStripProps {
   form: (item: () => FeedbackResponseItem) => JSX.Element;
   /** Rows per page (the default three). */
   perPage?: number;
+  /**
+   * The element below the strip the open form stops above (the centre's dock:
+   * the composer and the request cards); none: the column's bottom edge.
+   */
+  bottomEdge?: () => Element | undefined;
 }
 
 export function QuestionStrip(props: QuestionStripProps): JSX.Element {
@@ -117,14 +141,14 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   );
 
   // The open form gets the rest of the column: from under the strip to the
-  // column's bottom edge.
+  // top of the column's bottom dock (the composer and the request cards, which
+  // it must not cover), else to the column's bottom edge.
   const measure = () => {
     const column = root?.parentElement;
     if (!root || !column) return;
-    const rest =
-      column.getBoundingClientRect().bottom -
-      root.getBoundingClientRect().bottom -
-      FORM_BOTTOM_GAP_PX;
+    const edge = props.bottomEdge?.();
+    const limit = edge ? edge.getBoundingClientRect().top : column.getBoundingClientRect().bottom;
+    const rest = limit - root.getBoundingClientRect().bottom - FORM_BOTTOM_GAP_PX;
     setFormHeight(rest >= MIN_FORM_HEIGHT_PX ? Math.floor(rest) : null);
   };
   createEffect(
@@ -151,6 +175,11 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     if (typeof ResizeObserver !== 'undefined' && root?.parentElement) {
       observer = new ResizeObserver(() => measure());
       observer.observe(root.parentElement);
+      // The dock grows with a multi-line instruction or a request card.
+      createEffect(() => {
+        const edge = props.bottomEdge?.();
+        if (edge) observer?.observe(edge);
+      });
     }
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
@@ -207,8 +236,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <button
             type="button"
-            class="btn btn-secondary btn-sm tabular-nums"
-            classList={{ 'bg-surface-hover': listOpen() }}
+            // Open is the fill alone, as on every other trigger: the focus
+            // ring only while it is closed (bar-icon-button's rule).
+            class="btn btn-secondary btn-sm tabular-nums aria-expanded:bg-surface-hover aria-expanded:focus-visible:outline-none"
             aria-expanded={listOpen()}
             aria-haspopup="menu"
             data-testid="feedback-requests-all"
@@ -248,7 +278,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                     <span class="w-6 flex-none text-right tabular-nums text-secondary">
                       {index() + 1}.
                     </span>
-                    <span class="w-16 flex-none font-medium text-question-fg">
+                    <span class={`w-16 flex-none font-medium ${feedbackKindTextClass(item.type)}`}>
                       {feedbackRequestKindLabel(item.type)}
                     </span>
                     {/* The asker only when the askers differ. */}
@@ -287,7 +317,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       agent (TDP-AREQ22, amended 2026-11-19, later):
                       "Question" ("Notice"), who asks, the title. */}
                   <span
-                    class="flex-none rounded bg-question-chip-bg px-1.5 py-px text-[11px] font-medium leading-4 text-question-fg"
+                    class={`flex-none rounded px-1.5 py-px text-[11px] font-medium leading-4 ${feedbackKindChipClass(item.type)}`}
                     data-testid={`feedback-request-kind-${item.id}`}
                   >
                     {feedbackRequestKindLabel(item.type)}

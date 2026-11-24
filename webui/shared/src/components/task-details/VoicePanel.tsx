@@ -34,6 +34,7 @@ import {
   type VoiceSpeaker,
   type VoiceTtsEngine,
 } from '../../viewmodel/voice-vm.js';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 
 // =============================================================================
 // Types
@@ -348,7 +349,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
   return (
     <section class="w-full space-y-3" data-testid="voice-panel" aria-label="Manager voice controls">
-      <div class="flex items-center gap-3 rounded-lg border border-bdr bg-surface-hover p-3">
+      <div class={`flex items-center gap-3 rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
         <MicrophoneIcon status={connectionStatus()} />
 
         <div class="min-w-0 flex-1">
@@ -381,7 +382,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
       <div class="grid gap-3 md:grid-cols-[1.2fr_1fr]">
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="audio-mode-controls"
         >
           <div class="mb-2 text-xs font-medium text-secondary">Audio mode</div>
@@ -470,7 +471,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           </div>
         </div>
 
-        <div class="rounded-lg border border-bdr bg-surface-card p-3" data-testid="tts-selection">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`} data-testid="tts-selection">
           <div class="mb-2 text-xs font-medium text-secondary">TTS output</div>
           {/* The warning on its own row, wrapping: its whole text is the remedy. */}
           <Show when={ttsSelection().degraded}>
@@ -562,7 +563,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
 
       <div class="grid gap-3 md:grid-cols-2">
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="permission-prompts"
         >
           <div class="mb-2 text-xs font-medium text-secondary">Permissions</div>
@@ -602,7 +603,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
 
         <div
-          class="rounded-lg border border-bdr bg-surface-card p-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="screen-context-controls"
         >
           <div class="mb-2 flex items-center justify-between gap-2">
@@ -639,7 +640,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
       </div>
 
-      <div class="rounded-lg border border-bdr bg-surface-card p-3">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
         <div class="segmented mb-3" role="tablist" aria-label="Voice conversation panes">
           <button
             type="button"

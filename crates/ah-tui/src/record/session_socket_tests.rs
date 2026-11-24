@@ -263,7 +263,13 @@ async fn a_sandboxed_follower_cannot_steer_the_session() {
         "only the unsandboxed input arrives, tagged as coming from outside this process"
     );
     let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
-    assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+    assert_eq!(
+        answer,
+        Some((
+            ah_rest_api_contract::SessionDeliverer::Human,
+            b"host".to_vec()
+        ))
+    );
     assert_eq!(
         timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
         Some(15)
@@ -347,7 +353,10 @@ async fn command_client_answer_is_not_blocked_by_unread_backlog() {
         .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
     assert_eq!(
         answer,
-        b"JWT",
+        (
+            ah_rest_api_contract::SessionDeliverer::Human,
+            b"JWT".to_vec()
+        ),
         "wrong answer payload; {}",
         socket_log_hint(&log_path)
     );
@@ -446,7 +455,10 @@ async fn command_client_answer_survives_an_immediate_disconnect() {
         .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
     assert_eq!(
         answer,
-        b"JWT",
+        (
+            ah_rest_api_contract::SessionDeliverer::Human,
+            b"JWT".to_vec()
+        ),
         "wrong answer payload; {}",
         socket_log_hint(&log_path)
     );

@@ -22,6 +22,7 @@ import { A } from '@solidjs/router';
 import { Show, type JSX } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface HostedOnlyRouteProps {
   /** What the route is, in a few words ("The admin dashboard"). */
@@ -34,7 +35,7 @@ export function HostedRouteUnavailable(props: { areaLabel: string }) {
   return (
     <div class="flex min-h-screen items-center justify-center bg-surface-page p-6">
       <section
-        class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm"
+        class={`w-full max-w-md rounded-lg border ${SESSION_CARD_SURFACE} p-6 text-center`}
         data-testid="hosted-route-unavailable"
         role="alert"
       >

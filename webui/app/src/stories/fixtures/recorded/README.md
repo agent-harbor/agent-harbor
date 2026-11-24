@@ -214,7 +214,7 @@ them needs a session launched through the daemon (`ah agent start` / the REST
 
 `index.ts` imports the three recordings above through the plugin and types them
 as `RecordedFixture`; `CODEX_ALL_EVENTS` is the default every page story with
-the GUI/TUI/LLM switch serves. `stories/pages/recorded-task-details.ts`
+the GUI/TUI/LLM switch serves. `stand-ins/recorded-task-details.ts`
 (`recordedTaskDetailsFixture(recording, view)`) turns one into the task page's
 stand-in fixture, and `stories/pages/scenario-picker.tsx` is the Storybook
 control (`argTypes` select over `ah-recording:index`) of the stories that show a

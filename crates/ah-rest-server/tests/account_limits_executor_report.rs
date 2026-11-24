@@ -693,6 +693,7 @@ fn report(
             facts: Vec::new(),
             roster: None,
             device_status: None,
+            bindings: Vec::new(),
         })
         .expect("encode the batch"),
     }
@@ -1293,6 +1294,7 @@ async fn an_executor_reports_its_credential_facts() {
             }],
         }),
         device_status: None,
+        bindings: Vec::new(),
     };
     let report = |batch: &AccountLimitObservationsBatch| ReportAccountLimitObservations {
         executor_id: executor_id.clone(),

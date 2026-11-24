@@ -19,6 +19,7 @@ import type {
   PortalCreateApiKeyResponse,
 } from '~/services/portal/types';
 import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
@@ -203,7 +204,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-xl font-semibold text-heading">API Keys</h1>
+          <h2 class="text-xl font-semibold text-heading">Your API keys</h2>
           <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
@@ -427,7 +428,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -501,7 +502,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:underline"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>

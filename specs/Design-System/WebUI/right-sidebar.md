@@ -201,6 +201,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   as small chips with their change kind. Wide-blast-radius files sort
   first. Below: the "Changed files" diffs of the scope groups (2.4), with a
   "Wide blast radius" notice band at the top of each affected group.
+  ☐ Amended 2026-11-24
+  ([Specialized-Spec-Renderers.md](../../Specialized-Spec-Renderers.md)
+  SSR-AREQ2, SSR-AREQ4): a card is one **document** (a feature catalog's
+  files are one card), carries its kind as a brand chip when a specialized
+  renderer exists, and opens the document — its renderer, its Diff, its
+  Source — in place of the card list, with "← Specs" back.
 - **RSB-25** **Implementation Details:** one card per milestone: id (mono,
   muted), title, status; the milestone's text as written (pre-wrapped,
   12 px / 1.6, measure 45–75 ch); a "Key source files" sub-heading
@@ -247,8 +253,9 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   a visible hover; disabled Previous/Next (first/last file) are visibly
   disabled but still legible (≥ 3:1).
 - **RSB-32** **Diff body:** unified diff, monospace 12–13 px, line height
-  1.5–1.6, Shiki dual-theme syntax highlighting (`github-dark` /
-  `github-light`) in both themes; word diff marks changed spans inside
+  1.5–1.6, Shiki syntax highlighting in the theme's own syntax colours
+  ([Themes.md THM-4](../Themes.md), `--syntax-token-*`, each >= 4.5:1 on
+  the diff rows); word diff marks changed spans inside
   changed lines with a stronger tint of the line's tint.
 - **RSB-33** **Gutters:** line numbers are legible (≥ 4.5:1; today
   `text-white/25` is 2.25:1 in dark and invisible in light, fails), right
@@ -609,30 +616,21 @@ side with the left-sidebar captures of [left-sidebar.md](left-sidebar.md)
 
 ### Review-adjacent panels (`components` group, family check)
 
-These panels are not mounted in the sidebar today (`CodeReviewPanel`,
-`MemoryBrowser`, `SemanticSearchPanel` are story-only; `SnapshotBrowser`
-is the Recorded-changes modal; `SpecSuggestionsPanel` lives in the
+These panels are not in the sidebar (`SnapshotBrowser` is the
+Recorded-changes modal; `SpecSuggestionsPanel` lives in the
 Instructions Card), but they show review content and must look like the
 sidebar's card family (RSB-12, RSB-14, RSB-61, RSB-65): one capture each at
 1600, dark and light:
-`task-details-codereviewpanel--with-findings`,
-`task-details-codereviewpanel--mixed-results`,
-`task-details-codereviewpanel--pending-review`,
-`components-taskdetails-memorybrowser--with-files`,
-`components-taskdetails-memorybrowser--single-file-open`,
-`components-taskdetails-memorybrowser--empty`,
-`components-taskdetails-semanticsearchpanel--with-results`,
-`components-taskdetails-semanticsearchpanel--searching`,
-`components-taskdetails-semanticsearchpanel--error`,
-`components-taskdetails-semanticsearchpanel--no-index`,
 `task-details-snapshotbrowser--default`,
 `task-details-snapshotbrowser--empty`,
 `task-details-snapshotbrowser--large-history`,
 `components-specsuggestionspanel--mixed-results`,
 `components-specsuggestionspanel--collapsed`,
 `components-specsuggestionspanel--error-state`. They fail if they use
-`gray-*`/`white/x` utilities (all but CodeReviewPanel and MemoryBrowser
-do today), sub-10 px text, or a card style unlike RSB-14.
+`gray-*`/`white/x` utilities, sub-10 px text, or a card style unlike
+RSB-14. (The story-only `CodeReviewPanel`, `MemoryBrowser` and
+`SemanticSearchPanel` were removed, 2026-11-24: review findings are the
+changes sidebar's, and no spec places the other two.)
 
 ### Missing stories (needed for this brief)
 
