@@ -66,6 +66,21 @@ pub fn under_test_harness_with(env: impl Fn(&str) -> Option<std::ffi::OsString>)
     set(NEXTEST_ENV) || set(AH_TEST_HARNESS_ENV)
 }
 
+/// The test-suite run identity `scripts/run-test-suite.sh` exports.
+pub const TEST_SUITE_RUN_ID_ENV: &str = "AH_TEST_SUITE_RUN_ID";
+
+/// Whether a process runs under a test harness or a test-suite run: the
+/// markers of [`under_test_harness_with`] (`NEXTEST`, `AH_TEST_HARNESS`) or a
+/// non-empty `AH_TEST_SUITE_RUN_ID`.
+///
+/// This is the predicate that decides whether a daemon refuses the user's own
+/// state (`ah_server::primary_state_guard`,
+/// `specs/Auto-Daemonization.md` § "Test-run binding").
+pub fn under_test_run_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    under_test_harness_with(&env)
+        || env(TEST_SUITE_RUN_ID_ENV).is_some_and(|value| !value.is_empty())
+}
+
 /// Whether `path` looks like a test executable cargo built: a file directly in
 /// a `deps` directory whose stem ends in cargo's `-<16 hex digits>` metadata
 /// hash (`target/debug/deps/onboard_modes_m6-0123456789abcdef`, with `.exe` on
@@ -264,6 +279,15 @@ mod tests {
         assert!(under_test_harness_with(env(&[("AH_TEST_HARNESS", "1")])));
         assert!(!under_test_harness_with(env(&[("AH_TEST_HARNESS", "0")])));
         assert!(!under_test_harness_with(env(&[])));
+    }
+
+    #[test]
+    fn any_harness_marker_or_a_run_id_is_a_test_run() {
+        assert!(!under_test_run_with(env(&[])));
+        assert!(under_test_run_with(env(&[("NEXTEST", "1")])));
+        assert!(under_test_run_with(env(&[("AH_TEST_HARNESS", "1")])));
+        assert!(under_test_run_with(env(&[(TEST_SUITE_RUN_ID_ENV, "abc")])));
+        assert!(!under_test_run_with(env(&[(TEST_SUITE_RUN_ID_ENV, "")])));
     }
 
     /// A cargo-built test executable is recognised by its location and hash

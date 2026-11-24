@@ -61,16 +61,9 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-/// The test-suite run identity `scripts/run-test-suite.sh` exports.
-pub const TEST_SUITE_RUN_ID_ENV: &str = "AH_TEST_SUITE_RUN_ID";
-
-/// Whether a process runs under a test harness or a test-suite run: the
-/// markers of [`ah_domain_types::test_harness::under_test_harness_with`]
-/// (`NEXTEST`, `AH_TEST_HARNESS`) or a non-empty `AH_TEST_SUITE_RUN_ID`.
-pub fn under_test_run_with(env: impl Fn(&str) -> Option<OsString>) -> bool {
-    ah_domain_types::test_harness::under_test_harness_with(&env)
-        || env(TEST_SUITE_RUN_ID_ENV).is_some_and(|value| !value.is_empty())
-}
+// Defined beside the other harness markers so a crate that cannot depend on
+// this one can ask the same question.
+pub use ah_domain_types::test_harness::{TEST_SUITE_RUN_ID_ENV, under_test_run_with};
 
 /// The user's own daemon's locations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -416,15 +409,6 @@ mod tests {
             ],
             ..primary()
         }
-    }
-
-    #[test]
-    fn any_harness_marker_or_a_run_id_is_a_test_run() {
-        assert!(!under_test_run_with(env(&[])));
-        assert!(under_test_run_with(env(&[("NEXTEST", "1")])));
-        assert!(under_test_run_with(env(&[("AH_TEST_HARNESS", "1")])));
-        assert!(under_test_run_with(env(&[(TEST_SUITE_RUN_ID_ENV, "abc")])));
-        assert!(!under_test_run_with(env(&[(TEST_SUITE_RUN_ID_ENV, "")])));
     }
 
     #[test]
