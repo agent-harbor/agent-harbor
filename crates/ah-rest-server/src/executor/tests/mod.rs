@@ -16219,9 +16219,12 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
     let (executor, _store, session_id) =
         create_executor_session_with_status(SessionStatus::Running).await?;
     executor.stop_task(&session_id).await?;
-    let expired = tokio::time::Instant::now()
-        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
-        .expect("the host has been up longer than the bound");
+    let expired = KeptRecorderStop {
+        made_at: tokio::time::Instant::now()
+            .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+            .expect("the host has been up longer than the bound"),
+        made_at_ms: 0,
+    };
     executor
         .undelivered_recorder_stops
         .lock()
@@ -16248,6 +16251,187 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
         !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
         "keeping a stop prunes the expired ones: {:?}",
         kept.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// A stop kept for a recorder that never attached reaches only the execution
+/// it was made for (issue
+/// `2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution`).
+///
+/// The operator stops a session whose recorder has not attached; that
+/// recorder never does. Within the stop's bound a resume starts a new
+/// execution: it records its start in the session's log (the reservation's
+/// `resuming`, a delivery's `session_resumed`, a local fork's attempt-started
+/// marker) and its recorder attaches while the row still reads `stopped`, because
+/// the resume writes the row after that. The new recorder is not asked to
+/// stop. The row's status alone, which was the only check, let the stop
+/// through.
+///
+/// The stopped execution's own recorder still is asked when it attaches,
+/// even after appending its own `running` (a recorder's first connection
+/// sends its status), and when a local fork's attempt-launched marker for an
+/// attempt started before the stop follows the stop: neither is a resume's
+/// record of its start.
+///
+/// The store is the real `DatabaseSessionStore` on an in-memory database, and
+/// the recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in
+/// `test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach`;
+/// no process is involved because the executor owns none for a CLI-launched
+/// session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_kept_stop_does_not_reach_a_resumed_execution_whose_recorder_attaches_first()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    // What a case appends to the log after the stop, at the given time.
+    type AppendedAt = fn(u64) -> Option<SessionEvent>;
+    // (case, what is appended after the stop, whether that is a resume)
+    let records: [(&str, AppendedAt, bool); 5] = [
+        (
+            "a reservation's resuming",
+            |at| Some(SessionEvent::status(SessionStatus::Resuming, at)),
+            true,
+        ),
+        (
+            "a delivery's session_resumed",
+            |at| {
+                Some(SessionEvent::session_resumed(
+                    ah_rest_api_contract::types::SessionDeliverer::System,
+                    at,
+                ))
+            },
+            true,
+        ),
+        (
+            "a local fork's attempt marker",
+            |at| {
+                Some(SessionEvent::orchestration(
+                    crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                    None,
+                    Some("generation-1".to_string()),
+                    None,
+                    at,
+                ))
+            },
+            true,
+        ),
+        // Not resumes: the stopped execution's recorder is still asked.
+        ("no resume", |_| None, false),
+        (
+            "the stopped execution's own running",
+            |at| Some(SessionEvent::status(SessionStatus::Running, at)),
+            false,
+        ),
+    ];
+    for (case, record, resumed) in records {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        executor.stop_task(&session_id).await?;
+        if let Some(event) = record(now()) {
+            store.add_session_event(&session_id, event).await?;
+        }
+        assert_eq!(
+            store.get_session(&session_id).await?.map(|session| session.session.status),
+            Some(SessionStatus::Stopped),
+            "vacuity: the row still holds the stop when the recorder attaches ({case})"
+        );
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        assert_eq!(
+            recorder.try_recv().ok(),
+            (!resumed).then(|| stop.clone()),
+            "the kept stop reaches the recorder only when no resume was recorded since ({case})"
+        );
+    }
+
+    // A resume recorded before the stop is an earlier execution's: the stop
+    // made after it is this execution's and is delivered.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, now().saturating_sub(5_000)),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop.clone()),
+        "a resume recorded before the stop does not keep it from its execution"
+    );
+
+    // A local fork's attempt-launched marker closes an attempt that started
+    // before the stop (its reservation and attempt-started marker precede
+    // it): appended when the launch returns, after a stop made while that
+    // execution was launching, it does not keep the stop from that
+    // execution's recorder.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let started_at = now().saturating_sub(5_000);
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, started_at),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                started_at,
+            ),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_LAUNCHED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                now(),
+            ),
+        )
+        .await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop),
+        "an attempt-launched marker after the stop is not a new execution's start"
     );
     Ok(())
 }
