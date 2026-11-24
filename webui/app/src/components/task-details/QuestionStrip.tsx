@@ -95,6 +95,8 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     return props.questions.slice(start, end);
   });
   const paged = () => total() > perPage();
+  const inBar = (id: string) => shown().some(item => item.id === id);
+  const askersDiffer = createMemo(() => new Set(props.questions.map(props.asker)).size > 1);
   const [listOpen, setListOpen] = createSignal(false);
   const [formHeight, setFormHeight] = createSignal<number | null>(null);
   let root: HTMLDivElement | undefined;
@@ -216,7 +218,8 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <Show when={listOpen()}>
             <div
-              class="popup-surface absolute right-3 top-7 z-40 max-h-[60vh] w-[28rem] max-w-[calc(100%-1.5rem)] overflow-auto p-1"
+              // As wide as the strip, so the titles keep their room.
+              class="popup-surface absolute inset-x-3 top-7 z-40 max-h-[60vh] overflow-auto p-1"
               role="menu"
               aria-label="All questions"
               data-testid="feedback-requests-list"
@@ -235,15 +238,25 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       props.onOpen(item.id);
                     }}
                   >
+                    {/* The rows the bar shows now: a leading dot. */}
+                    <span
+                      class="h-1.5 w-1.5 flex-none self-center rounded-full"
+                      classList={{ 'bg-brand-primary': inBar(item.id) }}
+                      title={inBar(item.id) ? 'In the bar' : undefined}
+                      data-testid={inBar(item.id) ? 'feedback-requests-list-in-bar' : undefined}
+                    />
                     <span class="w-6 flex-none text-right tabular-nums text-secondary">
                       {index() + 1}.
                     </span>
                     <span class="w-16 flex-none font-medium text-question-fg">
                       {feedbackRequestKindLabel(item.type)}
                     </span>
-                    <span class="max-w-[30%] flex-none truncate text-secondary">
-                      {props.asker(item)}
-                    </span>
+                    {/* The asker only when the askers differ. */}
+                    <Show when={askersDiffer()}>
+                      <span class="max-w-[30%] flex-none truncate text-secondary">
+                        {props.asker(item)}
+                      </span>
+                    </Show>
                     <span class="min-w-0 flex-1 truncate text-heading">{item.question}</span>
                   </button>
                 )}
