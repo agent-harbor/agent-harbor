@@ -4563,8 +4563,19 @@ mod tests {
             "native event feed must remain bounded"
         );
         let producer_payload = sentinel.clone();
+        // The producer only *observes* something that happens inside
+        // `recorder.run()`, so its wait must not be tighter than the budget
+        // the run itself is given below. It was 3 s against the run's 8 s,
+        // and on the x86_64-linux shard of run 45247424485 the cell failed
+        // with `recorder did not request native watcher shutdown:
+        // Elapsed(())` while the run still had five seconds in hand: the
+        // tighter wait measured the host's scheduling of a process spawn,
+        // not the feed coordination this test is about. One budget, used by
+        // both, cannot drift apart again -- and a recorder that never asks
+        // for shutdown is still bounded, by whichever of the two fires.
+        const RUN_BUDGET: Duration = Duration::from_secs(8);
         let producer = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(RUN_BUDGET, async {
                 while !source_stop.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -4586,7 +4597,7 @@ mod tests {
                 .expect("recorder finalized before late native event arrived");
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(8), recorder.run())
+        let result = tokio::time::timeout(RUN_BUDGET, recorder.run())
             .await
             .expect("recorder timed out")
             .expect("recorder run failed");
