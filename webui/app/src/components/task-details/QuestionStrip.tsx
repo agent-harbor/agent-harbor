@@ -166,14 +166,14 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   return (
     <div
       ref={root}
-      class="relative z-20 flex-none border-b border-bdr-subtle bg-surface-section px-3 py-1.5"
+      class="center-column relative z-20 flex-none border-b border-bdr-subtle bg-surface-section py-1.5 [--center-column-pad:0.75rem]"
       role="group"
       data-testid="feedback-requests"
       aria-label="Questions"
     >
       <Show when={paged()}>
         <div
-          class="mb-1 flex items-center gap-1 text-xs text-secondary"
+          class="relative mb-1 flex items-center gap-1 text-xs text-secondary"
           data-testid="feedback-requests-pager"
         >
           <span
@@ -216,7 +216,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <Show when={listOpen()}>
             <div
-              class="popup-surface absolute right-3 top-7 z-40 max-h-[60vh] w-[28rem] max-w-[calc(100%-1.5rem)] overflow-auto p-1"
+              class="popup-surface absolute right-0 top-full z-40 mt-1 max-h-[60vh] w-[28rem] max-w-full overflow-auto p-1"
               role="menu"
               aria-label="All questions"
               data-testid="feedback-requests-list"

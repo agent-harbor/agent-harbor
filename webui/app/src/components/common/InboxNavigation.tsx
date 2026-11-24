@@ -40,7 +40,10 @@ import {
   followAnchor,
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
-import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import {
+  barIconButtonClass,
+  barIconToneClass,
+} from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import {
   inboxSessionLabel,
   liveExplanation,
@@ -58,8 +61,28 @@ const onMac = () =>
 /** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
 export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
 
-// The top bar's text buttons: its 28 px control height, sans like the bar's other labels.
-const buttonClass = `inline-flex h-7 items-center rounded-md px-2 text-xs font-medium disabled:opacity-40 ${barIconToneClass()}`;
+// The top bar's Prev and Next: its 28 px icon buttons (TOP-34/35), a chevron each.
+const buttonClass = `${barIconButtonClass()} disabled:opacity-40`;
+
+/** Prev's and Next's chevron in the top bar. */
+function BarChevron(props: { direction: 'left' | 'right' }): JSX.Element {
+  return (
+    <svg
+      class="h-4 w-4"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <path
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        d={props.direction === 'left' ? 'M15 19l-7-7 7-7' : 'M9 5l7 7-7 7'}
+      />
+    </svg>
+  );
+}
 
 /** How long a re-read of an order already shown runs before the bell says so. */
 export const SLOW_READ_MS = 3_000;
@@ -217,7 +240,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
                 <Show when={line().kind === 'failed'}>
                   <button
                     type="button"
-                    class={button()}
+                    class={props.compact ? compactButtonClass : 'btn btn-secondary btn-sm'}
                     onClick={() => inbox().refresh()}
                     data-testid={`inbox-retry${where === 'list' ? '-list' : ''}`}
                   >
@@ -242,7 +265,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
             aria-keyshortcuts="Alt+["
             data-testid="inbox-prev"
           >
-            {props.compact ? 'Prev' : '‹ Prev'}
+            {props.compact ? 'Prev' : <BarChevron direction="left" />}
           </button>
         );
         const nextButton = () => (
@@ -256,7 +279,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
             aria-keyshortcuts="Alt+]"
             data-testid="inbox-next"
           >
-            {props.compact ? 'Next' : 'Next ›'}
+            {props.compact ? 'Next' : <BarChevron direction="right" />}
           </button>
         );
         const bell = () => (

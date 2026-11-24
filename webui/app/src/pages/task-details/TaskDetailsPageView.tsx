@@ -1602,7 +1602,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={loginRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="login-required-host"
                   >
                     <LoginRequiredCard
@@ -1615,7 +1615,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={approvalRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="approval-request-host"
                   >
                     <ApprovalRequestCard
@@ -1627,7 +1627,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={sudoApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="sudo-approval-host"
                   >
                     <SudoApprovalCard
@@ -1638,7 +1638,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={domainApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="domain-approval-host"
                   >
                     <DomainApprovalCard
@@ -1648,7 +1648,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={suggestions.hasPending()}>
-                  <div class="border-t border-bdr-subtle px-3 py-2" data-testid="suggestion-host">
+                  <div
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                    data-testid="suggestion-host"
+                  >
                     <SuggestionCard
                       vm={suggestions.vm}
                       revision={suggestions.suggestions}
@@ -1664,7 +1667,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
-                  class="border-t border-bdr-subtle"
+                  class="center-column border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
                   data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >

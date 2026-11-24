@@ -35,7 +35,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
 
-import { useDrafts } from '../../contexts/DraftContext';
+import { BLANK_DRAFT, useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 import { keyLabel } from '../common/InboxNavigation';
@@ -98,13 +98,7 @@ export const Footer = (props: FooterProps = {}) => {
       console.log('[Footer] New Task button clicked');
     }
 
-    const created = await createDraft({
-      prompt: '',
-      repo: { mode: 'none' },
-      agents: [],
-      runtime: { type: 'local' },
-      delivery: { mode: 'patch' },
-    });
+    const created = await createDraft(BLANK_DRAFT);
 
     if (!import.meta.env.PROD) {
       console.log('[Footer] Draft creation result:', created);
