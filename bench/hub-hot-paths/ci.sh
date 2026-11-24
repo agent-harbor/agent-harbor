@@ -9,8 +9,7 @@
 # Usage:
 #   bench/hub-hot-paths/ci.sh [--repeats N] [--update-baseline] [-- <ah-hub-loadgen args>]
 #
-# Needs the release binaries (cargo build --release -p ah-cli --bin ah -p
-# ah-hub-loadgen). The history is seeded once; each repeat starts a fresh hub
+# Needs the release binaries (`just hub-hot-paths-build`). The history is seeded once; each repeat starts a fresh hub
 # on it and measures for AH_HUB_PERF_CI_DURATION seconds (default 60).
 # Baselines live in AH_HUB_PERF_BASELINE_DIR (default
 # ~/.cache/agent-harbor/hub-hot-paths-baselines), one file per host.
