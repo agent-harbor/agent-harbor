@@ -152,6 +152,48 @@ pub struct AreqApproval {
     pub landing: Option<AreqLanding>,
 }
 
+/// Who stated an approved AREQ (`specs/Manager-Agent.md` `FM-AREQ50`):
+/// `developer` (operator-stated) or `agent` (agent-added under the policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AreqProvenance {
+    Developer,
+    Agent,
+}
+
+/// A person and their role in the organizational context; `role` is absent
+/// in a workspace with one user and no `[org]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqPerson {
+    pub person: String,
+    pub role: Option<String>,
+}
+
+/// Who approved a card: `{ "person", "role" }` or `{ "policy" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum AreqApprover {
+    Person(AreqPerson),
+    Policy { policy: String },
+}
+
+/// One `Overridden:` line of a card. `by`, `over` and `at` are absent when
+/// the line is not in the form the ledger reads; `message` then holds its
+/// words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqOverride {
+    pub by: Option<AreqPerson>,
+    pub over: Option<AreqPerson>,
+    pub at: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -190,6 +232,11 @@ pub struct AreqEntry {
     pub initiative: Option<String>,
     pub conversation_id: Option<String>,
     pub origin: Option<String>,
+    /// `None` while proposed.
+    pub provenance: Option<AreqProvenance>,
+    /// `None` while proposed.
+    pub approved_by: Option<AreqApprover>,
+    pub overrides: Vec<AreqOverride>,
     pub proposed_by: Option<String>,
     pub proposed_at: Option<DateTime<Utc>>,
     pub approval: Option<AreqApproval>,

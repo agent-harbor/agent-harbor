@@ -32,14 +32,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ah_rest_api_contract::areq_ledger::{
-    AreqApproval, AreqEntry, AreqLanding, AreqLandingState, AreqLandingVia, AreqLedgerError,
-    AreqListResponse, AreqMilestoneRef, AreqRejection, AreqStage,
+    AreqApproval, AreqApprover, AreqEntry, AreqLanding, AreqLandingState, AreqLandingVia,
+    AreqLedgerError, AreqListResponse, AreqMilestoneRef, AreqOverride, AreqPerson, AreqProvenance,
+    AreqRejection, AreqStage,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::card::{Card, StatusTag};
+use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag};
 use crate::milestones::Milestone;
 use crate::record::{AreqRecord, RecordKey, RecordLanding, RecordState};
 use crate::source::{RepoRoles, TreeSnapshot};
@@ -252,8 +253,15 @@ pub fn compute(
                 milestones: milestone_refs(cited),
                 sessions: meta.map(|r| r.sessions.clone()).unwrap_or_default(),
                 initiative: meta.and_then(|r| r.initiative.clone()),
-                conversation_id: meta.and_then(|r| r.conversation.clone()),
-                origin: meta.and_then(|r| r.origin.clone()),
+                conversation_id: card
+                    .marks
+                    .conversation
+                    .clone()
+                    .or_else(|| meta.and_then(|r| r.conversation.clone())),
+                origin: card.marks.origin.clone().or_else(|| meta.and_then(|r| r.origin.clone())),
+                provenance: card.marks.provenance.map(provenance_wire),
+                approved_by: card.marks.approved_by.as_ref().map(approver_wire),
+                overrides: card.marks.overrides.iter().map(override_wire).collect(),
                 proposed_by: proposal.and_then(|p| p.proposed_by.clone()),
                 proposed_at: proposal.and_then(|p| p.proposed_at),
                 // The card is on a branch the ledger reads: the edit has landed.
@@ -322,6 +330,9 @@ pub fn compute(
             initiative: record.initiative.clone(),
             conversation_id: record.conversation.clone(),
             origin: record.origin.clone(),
+            provenance: None,
+            approved_by: None,
+            overrides: Vec::new(),
             proposed_by: record.proposed_by.clone(),
             proposed_at: record.proposed_at,
             approval: approval_of(record),
@@ -496,6 +507,41 @@ fn number_of(entry: &AreqEntry) -> u64 {
         .map_or(u64::MAX, |(_, n)| n)
 }
 
+fn provenance_wire(provenance: Provenance) -> AreqProvenance {
+    match provenance {
+        Provenance::Developer => AreqProvenance::Developer,
+        Provenance::Agent => AreqProvenance::Agent,
+    }
+}
+
+fn person_wire(person: &Person) -> AreqPerson {
+    AreqPerson {
+        person: person.person.clone(),
+        role: person.role.clone(),
+    }
+}
+
+fn approver_wire(approver: &Approver) -> AreqApprover {
+    match approver {
+        Approver::Person { person, role } => AreqApprover::Person(AreqPerson {
+            person: person.clone(),
+            role: role.clone(),
+        }),
+        Approver::Policy(policy) => AreqApprover::Policy {
+            policy: policy.clone(),
+        },
+    }
+}
+
+fn override_wire(o: &Override) -> AreqOverride {
+    AreqOverride {
+        by: o.by.as_ref().map(person_wire),
+        over: o.over.as_ref().map(person_wire),
+        at: o.at.clone(),
+        message: o.message.clone(),
+    }
+}
+
 /// A digest of everything a client shows, so an unchanged ledger keeps its
 /// revision across recomputations. The computation time and `stageSince`
 /// are left out: a rebuild from scratch loses ages (the [`StageClock`]) but
@@ -544,9 +590,25 @@ pub struct AreqFilter {
     pub repo: Option<String>,
     pub conversation: Option<String>,
     pub undelivered: bool,
+    /// Agent-added AREQs awaiting the operator's post-hoc review
+    /// (`FM-AREQ50`, "Review stays possible").
+    pub approved_by_policy: bool,
+    /// AREQs whose card is on this branch.
+    pub branch: Option<String>,
     pub stuck: bool,
     pub global: bool,
     pub query: Option<String>,
+}
+
+/// An agent-added AREQ the operator has not yet confirmed, edited into an
+/// operator-stated one, or rejected: confirming rewrites it
+/// `[origin:developer]`.
+fn awaits_post_hoc_review(entry: &AreqEntry) -> bool {
+    entry.provenance == Some(AreqProvenance::Agent)
+        && !matches!(
+            entry.stage,
+            AreqStage::Rejected | AreqStage::Withdrawn | AreqStage::Superseded
+        )
 }
 
 impl AreqFilter {
@@ -558,6 +620,8 @@ impl AreqFilter {
                 .as_ref()
                 .is_none_or(|c| entry.conversation_id.as_ref() == Some(c))
             && (!self.undelivered || entry.stage.is_undelivered())
+            && (!self.approved_by_policy || awaits_post_hoc_review(entry))
+            && self.branch.as_ref().is_none_or(|b| entry.branches.contains(b))
             && (!self.stuck || entry.stuck)
             && (!self.global || entry.global)
             && self.query.as_ref().is_none_or(|q| {

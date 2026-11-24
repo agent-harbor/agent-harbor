@@ -203,10 +203,16 @@ pub struct ListArgs {
     /// Only the undelivered inventory (FM-AREQ44)
     #[arg(long)]
     pub undelivered: bool,
+    /// Only agent-added AREQs awaiting the operator's post-hoc review (FM-AREQ50)
+    #[arg(long)]
+    pub approved_by_policy: bool,
     #[arg(long)]
     pub stuck: bool,
     #[arg(long)]
     pub repo: Option<String>,
+    /// Only AREQs whose card is on this branch
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -447,6 +453,8 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                 stages: args.stages,
                 repo: args.repo,
                 undelivered: args.undelivered,
+                approved_by_policy: args.approved_by_policy,
+                branch: args.branch,
                 stuck: args.stuck,
                 ..AreqFilter::default()
             };

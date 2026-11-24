@@ -54,6 +54,8 @@ pub fn parse_filter(raw: Option<&str>) -> ServerResult<AreqFilter> {
             "repo" => filter.repo = Some(value.into_owned()),
             "conversation" => filter.conversation = Some(value.into_owned()),
             "undelivered" => filter.undelivered = flag("undelivered", &value)?,
+            "approvedByPolicy" => filter.approved_by_policy = flag("approvedByPolicy", &value)?,
+            "branch" => filter.branch = Some(value.into_owned()),
             "stuck" => filter.stuck = flag("stuck", &value)?,
             "global" => filter.global = flag("global", &value)?,
             "q" => filter.query = Some(value.into_owned()).filter(|q| !q.trim().is_empty()),
@@ -255,9 +257,11 @@ mod tests {
     #[test]
     fn filters_parse_repeated_and_comma_separated_stages() {
         let filter = parse_filter(Some(
-            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger",
+            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger&approvedByPolicy=true&branch=manager-ux",
         ))
         .unwrap();
+        assert!(filter.approved_by_policy);
+        assert_eq!(filter.branch.as_deref(), Some("manager-ux"));
         assert_eq!(
             filter.stages,
             vec![AreqStage::Proposed, AreqStage::Approved, AreqStage::Planned]
