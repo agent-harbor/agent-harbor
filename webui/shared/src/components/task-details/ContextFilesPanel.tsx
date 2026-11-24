@@ -90,14 +90,15 @@ export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
         onClick={() => setExpanded(prev => !prev)}
         aria-expanded={expanded()}
       >
+        {/* The sidebar's one block heading (11 px uppercase, RSB-12); the count
+            once, as "N files" on the right. */}
         <div class="flex items-center gap-2">
-          <span class="text-[10px] text-muted">{expanded() ? '\u25BC' : '\u25B6'}</span>
-          <span class="text-[13px] font-semibold text-heading">Context Files</span>
-          <Show when={props.totalCount > 0}>
-            <span class="rounded bg-surface-hover px-1 text-[11px] font-medium leading-4 tabular-nums text-secondary">
-              {props.totalCount}
-            </span>
-          </Show>
+          <span class="text-[11px] text-muted" aria-hidden="true">
+            {expanded() ? '\u25BE' : '\u25B8'}
+          </span>
+          <span class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            Context Files
+          </span>
         </div>
         <span class="text-xs text-muted">{formatFileCount(props.totalCount)}</span>
       </button>

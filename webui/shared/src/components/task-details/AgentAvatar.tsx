@@ -25,8 +25,10 @@ export interface AgentAvatarProps {
   onClick?: () => void;
 }
 
+export type AvatarSize = NonNullable<AgentAvatarProps['size']>;
+
 /** The disc's diameter and its letters' size: never under 11 px (WUI-HF-2). */
-const SIZE_PX: Record<NonNullable<AgentAvatarProps['size']>, { box: number; text: number }> = {
+const SIZE_PX: Record<AvatarSize, { box: number; text: number }> = {
   xs: { box: 20, text: 11 },
   sm: { box: 24, text: 11 },
   md: { box: 28, text: 12 },
@@ -42,6 +44,27 @@ const statusColor = (status: ActiveAgent['status']) =>
       : status === 'running'
         ? 'var(--status-active)'
         : 'var(--status-success)';
+
+/**
+ * The one avatar disc, for an agent (below) and for any other speaker (the
+ * feed's sender, "You"): a flat disc in `color` with its letter(s) in
+ * --text-inverse, AA on a palette 400 tone (light: its 700 tone) or the brand
+ * colour in both themes.
+ */
+export const AVATAR_DISC_CLASS =
+  'relative inline-flex flex-none items-center justify-center rounded-full font-sans font-semibold text-inverse';
+
+/** The disc's size and colour, for {@link AVATAR_DISC_CLASS}. */
+export function avatarDiscStyle(color: string, size: AvatarSize): JSX.CSSProperties {
+  const metrics = SIZE_PX[size];
+  return {
+    width: `${metrics.box}px`,
+    height: `${metrics.box}px`,
+    'background-color': color,
+    'font-size': `${metrics.text}px`,
+    'line-height': '1',
+  };
+}
 
 /**
  * The one avatar of an agent: a flat disc in the role's colour with its
@@ -73,19 +96,11 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       type="button"
       onClick={() => props.onClick?.()}
       class={`
-        relative inline-flex flex-none items-center justify-center
-        rounded-full font-sans font-semibold text-inverse cursor-pointer
-        transition-shadow duration-150
+        ${AVATAR_DISC_CLASS} cursor-pointer transition-shadow duration-150
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
         ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
-      style={{
-        width: `${metrics().box}px`,
-        height: `${metrics().box}px`,
-        'background-color': color(),
-        'font-size': `${metrics().text}px`,
-        'line-height': '1',
-      }}
+      style={avatarDiscStyle(color(), size())}
       title={`${label()} - ${props.agent.label}`}
       aria-label={`Switch to ${label()}: ${props.agent.label}`}
       data-testid={`agent-avatar-${props.agent.id}`}

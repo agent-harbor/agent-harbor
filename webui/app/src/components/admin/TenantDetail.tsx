@@ -17,6 +17,7 @@ import { createSignal, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { TENANT_STATUS_CHIP } from './TenantList';
 
 export interface TenantDetailProps {
   /** Tenant ID to display */
@@ -28,15 +29,6 @@ export interface TenantDetailProps {
   /** Callback when tab changes */
   onTabChange?: (tab: string) => void;
 }
-
-/**
- * Status badge colors for visual distinction.
- */
-const STATUS_COLORS: Record<TenantStatus, string> = {
-  active: 'bg-green-900/30 text-green-400 border-green-500/30',
-  suspended: 'bg-yellow-900/30 text-yellow-400 border-yellow-500/30',
-  deleted: 'bg-red-900/30 text-red-400 border-red-500/30',
-};
 
 /**
  * Status actions configuration.
@@ -304,7 +296,7 @@ export function TenantDetail(props: TenantDetailProps) {
                             type="text"
                             value={editName()}
                             onInput={e => setEditName(e.currentTarget.value)}
-                            class="rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                            class="input h-10 px-3 text-xl font-bold"
                             onKeyDown={e => {
                               if (e.key === 'Enter') void saveEdit();
                               if (e.key === 'Escape') cancelEdit();
@@ -362,9 +354,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
                 {/* Status Badge and Actions */}
                 <div class="flex items-center space-x-4">
-                  <span
-                    class={`inline-flex rounded-full border px-3 py-1 text-sm font-semibold ${STATUS_COLORS[currentTenant().status]}`}
-                  >
+                  <span class={`chip ${TENANT_STATUS_CHIP[currentTenant().status]}`}>
                     {currentTenant().status}
                   </span>
 

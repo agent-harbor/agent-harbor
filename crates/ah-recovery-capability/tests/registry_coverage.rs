@@ -41,6 +41,7 @@ fn agent_spec(software: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::CursorCli => "Cursor-CLI.md",
         AgentSoftware::Goose => "Goose.md",
         AgentSoftware::Muse => "Muse.md",
+        AgentSoftware::Zcode => "Zai-ZCode.md",
         AgentSoftware::Qwen => "Qwen-Code.md",
         _ => return None,
     })

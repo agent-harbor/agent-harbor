@@ -25,10 +25,11 @@ export interface TenantListProps {
 /**
  * Status badge colors for visual distinction.
  */
-const STATUS_COLORS: Record<TenantStatus, string> = {
-  active: 'bg-green-900/30 text-green-400',
-  suspended: 'bg-yellow-900/30 text-yellow-400',
-  deleted: 'bg-red-900/30 text-red-400',
+/** A tenant status's chip tone (TenantList and TenantDetail). */
+export const TENANT_STATUS_CHIP: Record<TenantStatus, string> = {
+  active: 'chip-success',
+  suspended: 'chip-warning',
+  deleted: 'chip-error',
 };
 
 export function TenantList(props: TenantListProps) {
@@ -153,7 +154,7 @@ export function TenantList(props: TenantListProps) {
               placeholder="Search tenants by name or slug..."
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted py-2 pl-10 pr-4 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input w-full pl-10 pr-4 text-sm"
               aria-label="Search tenants"
             />
             <svg
@@ -299,9 +300,7 @@ export function TenantList(props: TenantListProps) {
                       </code>
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <span
-                        class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${STATUS_COLORS[tenant.status]}`}
-                      >
+                      <span class={`chip ${TENANT_STATUS_CHIP[tenant.status]}`}>
                         {tenant.status}
                       </span>
                     </td>

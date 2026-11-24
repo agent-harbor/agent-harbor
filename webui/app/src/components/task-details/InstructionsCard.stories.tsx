@@ -237,6 +237,7 @@ export const SaveError: Story = {
     onModelsChange: noop,
     initialText: 'Work in progress...',
     saveStatus: 'error',
+    onSaveRetry: noop,
   },
 };
 
@@ -298,6 +299,7 @@ export const Disabled: Story = {
   args: {
     onSubmit: noop,
     disabled: true,
+    disabledReason: 'This session has ended. Fork it to continue.',
     initialText: 'This input is disabled.',
     contextUsagePercent: 42,
   },

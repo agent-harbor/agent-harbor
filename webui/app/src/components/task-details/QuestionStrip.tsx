@@ -34,10 +34,6 @@ import {
   questionPageSlice,
   questionStripHeader,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
-import {
-  barIconButtonClass,
-  barIconToneClass,
-} from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { Present } from '../../lib/Present';
 
 /** The form's least height before it falls back to a share of the window. */
@@ -162,7 +158,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     });
   });
 
-  const pageButton = barIconButtonClass({ size: 'sm' });
+  // The pager's controls are the shared bordered button at the 24 px
+  // minimum target (FB-47): ‹ › square icon buttons, disabled at the ends.
+  const pageButton = 'btn btn-secondary btn-sm w-6 px-0 disabled:text-muted';
   const opened = () => props.questions.find(item => item.id === props.openId);
 
   return (
@@ -207,7 +205,8 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <button
             type="button"
-            class={`h-6 rounded-md px-2 tabular-nums ${barIconToneClass(listOpen())}`}
+            class="btn btn-secondary btn-sm tabular-nums"
+            classList={{ 'bg-surface-hover': listOpen() }}
             aria-expanded={listOpen()}
             aria-haspopup="menu"
             data-testid="feedback-requests-all"
@@ -253,7 +252,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </Show>
         </div>
       </Show>
-      <div class="space-y-1">
+      <div class="@container space-y-1">
         <For each={shown()}>
           {item => {
             const open = () => props.openId === item.id;
@@ -280,29 +279,39 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                   >
                     {feedbackRequestKindLabel(item.type)}
                   </span>
+                  {/* A failed row in a narrow column gives the asker's room
+                      to the title (FB-30); the asker stays in the tooltip. */}
                   <span
-                    class="max-w-[25%] flex-none truncate text-xs text-secondary"
+                    class="max-w-[25%] min-w-0 shrink truncate text-xs text-secondary"
+                    classList={{ '@max-[35rem]:hidden': !!failed() }}
                     title={props.asker(item)}
                     data-testid={`feedback-request-asker-${item.id}`}
                   >
                     {props.asker(item)}
                   </span>
-                  <span class="min-w-0 flex-1 truncate text-heading">{item.question}</span>
+                  <span
+                    class="min-w-0 flex-1 truncate text-heading"
+                    classList={{ 'min-w-[30%]': !!failed() }}
+                  >
+                    {item.question}
+                  </span>
                   {/* An answer the server did not record, on the row itself
                       (not only in the form or a log). */}
                   <Present when={failed()}>
                     {error => (
                       <span
-                        class="max-w-[45%] flex-none truncate text-xs text-status-error"
-                        title={error().message}
+                        class="max-w-[45%] min-w-0 shrink truncate text-xs text-status-error-text"
+                        title={`Not sent: ${error().message}`}
                         role="alert"
                         data-testid={`feedback-request-row-error-${item.id}`}
                       >
-                        Not sent: {error().message}
+                        {/* Narrow: "Not sent" only; the reason is in the
+                            tooltip and the open form's alert band. */}
+                        Not sent<span class="@max-[35rem]:hidden">: {error().message}</span>
                       </span>
                     )}
                   </Present>
-                  <span class="flex-none text-secondary">
+                  <span class="ml-auto flex-none text-secondary">
                     <Chevron direction={open() ? 'up' : 'down'} />
                   </span>
                 </button>
@@ -325,7 +334,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
       <Present when={opened()}>
         {item => (
           <div
-            class="popup-surface absolute inset-x-3 top-full overflow-y-auto"
+            class="popup-surface absolute inset-x-3 top-full flex flex-col overflow-y-auto"
             classList={{ 'max-h-[70vh]': formHeight() === null }}
             style={formHeight() === null ? undefined : { 'max-height': `${formHeight()}px` }}
             data-testid={`feedback-request-form-${item().id}`}

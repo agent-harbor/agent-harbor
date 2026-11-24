@@ -30,15 +30,20 @@
 # key for the break-glass user `admin`.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
-# TLS Mode and Database; milestone M6, stage 2 of the selector): the hub
+# TLS Mode and Database; milestone M6, stages 2 to 4a of the selector): the hub
 # module's `runtimeSelection.enable` is on, so `ah-hub-selection.service` reads
 # `/etc/ah/hub-launcher.env` at every boot (or the record of the first choice on
 # the volume) and everything that depends on the choice requires it and runs
-# only for the choice made. Stage 2 realises the internal CA and SQLite; a
-# document that selects another mode or database makes the selection fail and
-# nothing listens (the other modes are later stages, see the milestone). The
-# PostgreSQL-profile configuration (nix/ah-oss-hub-images.nix) is the retired
-# build-time path and keeps `runtimeSelection.enable` off.
+# only for the choice made. The image realises the internal CA, the operator's
+# certificate (`custom`), SQLite and PostgreSQL (`AH_DATABASE_BACKEND`; the
+# PostgreSQL units are part of this one configuration, gated on the selection's
+# `db-postgresql` marker); a document that selects ACME makes the selection
+# fail and nothing listens (a later stage, see the milestone). The load balancer is nginx in its
+# `runtime` mode: it knows neither the domain nor the certificate, and reads
+# the certificate from the TLS slot `ah-hub-tls-slot.service` fills for the
+# selected mode. The PostgreSQL-profile configuration
+# (nix/ah-oss-hub-images.nix) is the retired build-time path and keeps
+# `runtimeSelection.enable` off.
 
 {
   config,

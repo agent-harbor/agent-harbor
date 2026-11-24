@@ -273,7 +273,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 onInput={e => setDescription(e.currentTarget.value)}
                 placeholder="e.g., Production API"
                 maxLength={255}
-                class="mt-1 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input mt-1 block w-full px-3 text-sm"
               />
             </div>
 
@@ -286,7 +286,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 value={expiresAt()}
                 onInput={e => setExpiresAt(e.currentTarget.value)}
                 min={new Date().toISOString().slice(0, 16)}
-                class="mt-1 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input mt-1 block w-full px-3 text-sm"
               />
               <p class="mt-1 text-xs text-muted">Leave empty for a non-expiring key.</p>
             </div>
@@ -321,7 +321,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 type="text"
                 value={newKey()!.key}
                 readonly
-                class="block w-full rounded-l-md border border-bdr bg-surface-hover text-primary px-3 py-2 font-mono text-sm"
+                class="input block w-full rounded-r-none px-3 font-mono text-sm"
               />
               <button
                 onClick={() => void copyKeyToClipboard()}

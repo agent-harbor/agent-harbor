@@ -228,13 +228,20 @@ export interface TrafficRowProps {
   onContextMenu?: ((at: { x: number; y: number }) => void) | undefined;
 }
 
-/** A badge (slow first byte, max_tokens, cache miss, retried): a labelled warning chip (VIEW-23). */
-function TrafficBadgeChip(props: { badge: TrafficRowModel['badges'][number] }): JSX.Element {
+/**
+ * A badge (slow first byte, max_tokens, cache miss, retried): a labelled
+ * warning chip (VIEW-23). `compact` (no summary column to hold the label)
+ * keeps the glyph, its label in the title and for screen readers.
+ */
+function TrafficBadgeChip(props: {
+  badge: TrafficRowModel['badges'][number];
+  compact?: boolean;
+}): JSX.Element {
   const spec = () => BADGE_LABELS[props.badge];
   return (
-    <span class="chip chip-warning" title={spec().title} data-badge={props.badge}>
+    <span class="chip chip-warning flex-none" title={spec().title} data-badge={props.badge}>
       <span aria-hidden="true">{spec().glyph}</span>
-      {spec().label}
+      <span class={props.compact ? 'sr-only' : ''}>{spec().label}</span>
     </span>
   );
 }
@@ -393,9 +400,11 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           />
         </span>
       </Show>
+      {/* Without the summary column the badges take the rest of the row,
+          after the last cell, never over it. */}
       <Show when={!has('summary') && props.row.badges.length > 0}>
-        <span class="absolute right-1 flex gap-0.5 rounded bg-surface-section px-0.5">
-          <For each={props.row.badges}>{badge => <TrafficBadgeChip badge={badge} />}</For>
+        <span role="cell" class="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
+          <For each={props.row.badges}>{badge => <TrafficBadgeChip badge={badge} compact />}</For>
         </span>
       </Show>
       <Show when={has('summary')}>
@@ -465,19 +474,22 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
     for (let i = start; i <= end; i++) out.push(i);
     return out;
   });
-  // The selection stays in view as it moves (keys, a seek, a live follow).
+  // The selection stays in view as it moves (keys, a seek, a live follow),
+  // and is brought into view when the list opens on it. It lands mid-list on
+  // a whole-row offset, so the top row is never half under the header.
   createEffect(
     on(
-      () => props.selectedId,
-      id => {
+      () => [props.selectedId, props.rows.length > 0] as const,
+      ([id]) => {
         const index = props.rows.findIndex(row => row.summary.id === id);
         if (index < 0 || !scroller) return;
         const top = virtual.offsetOf(index);
         const bottom = top + ROW_HEIGHT;
-        if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight)
-          virtual.scrollToIndex(index, { align: 'center' });
+        if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight) {
+          const above = Math.floor(scroller.clientHeight / ROW_HEIGHT / 2);
+          virtual.scrollToIndex(index, { align: 'start', delta: -above * ROW_HEIGHT });
+        }
       },
-      { defer: true },
     ),
   );
   const header = (id: TrafficColumn) => TRAFFIC_COLUMNS.find(column => column.id === id)!;

@@ -797,7 +797,7 @@ function VoiceSettings() {
   });
 
   return (
-    <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
+    <div class="max-w-2xl space-y-6" data-testid="voice-settings-tab">
       <div>
         <h2 class="text-lg font-bold text-heading">Voice Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
@@ -891,8 +891,7 @@ function VoiceSettings() {
  * keyboard and its menu) on the input surface with the interactive border, so
  * its edge reads on the row in both themes (WUI-HF-5, SET-11/15).
  */
-const SETTING_INPUT_CLASS =
-  'h-9 rounded-lg border border-bdr-interactive bg-surface-input px-3 text-sm text-primary placeholder-text-muted focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none';
+const SETTING_INPUT_CLASS = 'input h-9 px-3 text-sm';
 const SETTING_SELECT_CLASS =
   'h-9 rounded-lg border border-bdr-interactive bg-surface-input px-3 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none cursor-pointer';
 
@@ -933,13 +932,7 @@ function GeneralSettings() {
           label="Activity Lines"
           description="Number of activity lines shown on task cards"
         >
-          <input
-            type="number"
-            value="3"
-            min="1"
-            max="10"
-            class="w-20 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-          />
+          <input type="number" value="3" min="1" max="10" class={`w-20 ${SETTING_INPUT_CLASS}`} />
         </SettingRow>
       </div>
     </div>
@@ -1145,7 +1138,7 @@ function ExtrasSettings() {
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to add"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+          class={`flex-1 ${SETTING_INPUT_CLASS}`}
         />
         <button
           type="submit"

@@ -41,26 +41,18 @@ export function VerifyEmailView(props: VerifyEmailViewProps): JSX.Element {
           </p>
         </Match>
         <Match when={props.state === 'success'}>
-          <SignInMessage tone="success" role="status">
-            <p class="font-medium text-text-heading">Your email is verified.</p>
-            <p class="mt-0.5 text-text-secondary">You can now sign in to your account.</p>
+          <SignInMessage tone="success" role="status" title="Your email is verified.">
+            You can now sign in to your account.
           </SignInMessage>
           <a href={signInHref()} class="btn btn-primary h-10 w-full">
             Continue to sign in
           </a>
         </Match>
         <Match when={props.state === 'error'}>
-          <SignInMessage tone="error">
-            <p class="font-medium text-text-heading">
-              This verification link is invalid or has expired.
-            </p>
-            {props.message && !BARE_STATUS.test(props.message) ? (
-              <p class="mt-0.5 text-text-secondary">{props.message}</p>
-            ) : (
-              <p class="mt-0.5 text-text-secondary">
-                Use the link from your most recent verification email.
-              </p>
-            )}
+          <SignInMessage tone="error" title="This verification link is invalid or has expired.">
+            {props.message && !BARE_STATUS.test(props.message)
+              ? props.message
+              : 'Use the link from your most recent verification email.'}
           </SignInMessage>
           <a href={signInHref()} class="btn btn-secondary h-10 w-full">
             Back to sign in
