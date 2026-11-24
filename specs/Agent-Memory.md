@@ -23,6 +23,16 @@ Agent Memory is the persistence layer for experiential knowledge accumulated by 
 - Exposing memory management CLI commands (agents edit files directly).
 - Automatic decay/consolidation algorithms (agents tidy their own memory as part of regular task execution).
 
+## Relationship to the workspace knowledge base
+
+Proposed 2026-11-24. The
+[workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base)
+(`.ah/knowledge/`) holds workspace knowledge the operator has confirmed, in
+pages the manager maintains and links from its behavior files. Memory holds
+what agents noted for themselves. A memory note becomes knowledge only when
+an operator interview confirms it; dreaming sessions may read memory as
+evidence.
+
 ## Memory Directory Structure
 
 ```
