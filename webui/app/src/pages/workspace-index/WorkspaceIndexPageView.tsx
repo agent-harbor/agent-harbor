@@ -98,6 +98,18 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
+/**
+ * The spec's raw `[status:…]` heading tags, which the stage chip already
+ * shows: dropped from headings (and a line holding only a tag), so the stage
+ * reads once. A tag quoted in prose or a table stays.
+ */
+const STATUS_TAG = String.raw`\x60?\[status:[^\]\n]+\]\x60?`;
+const HEADING_TAG = new RegExp(String.raw`^(#{1,6}\s.*?)[ \t]*${STATUS_TAG}[ \t]*$`, 'gm');
+const LONE_TAG = new RegExp(String.raw`^[ \t]*${STATUS_TAG}[ \t]*$\n?`, 'gm');
+const TRAILING_TAG = new RegExp(String.raw`\s*${STATUS_TAG}\s*$`);
+const withoutStatusTags = (markdown: string) =>
+  markdown.replace(HEADING_TAG, '$1').replace(LONE_TAG, '');
+
 const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
 const SORT_CLASS =
@@ -243,9 +255,6 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         <div class="flex flex-wrap items-center gap-2">
           <StatusPill status={props.areq.status} />
           <span class="font-mono text-xs font-semibold text-secondary">{props.areq.id}</span>
-          <Show when={props.areq.statusTag}>
-            <span class="font-mono text-[11px] text-muted">[status:{props.areq.statusTag}]</span>
-          </Show>
         </div>
         <h2 class="text-base font-semibold leading-snug text-heading">{props.areq.title}</h2>
         <dl class="flex flex-col gap-1">
@@ -256,7 +265,7 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
       </header>
 
       <Markdown
-        source={prepareProse(props.areq.text) || '_No text under the heading._'}
+        source={prepareProse(withoutStatusTags(props.areq.text)) || '_No text under the heading._'}
         class="text-sm"
       />
 
@@ -281,11 +290,14 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
 
       <details class="rounded border border-bdr-subtle" open>
         <summary class="cursor-pointer select-none px-3 py-2 text-xs text-secondary">
-          Spec section: {props.areq.section.heading}{' '}
+          Spec section: {props.areq.section.heading.replace(TRAILING_TAG, '')}{' '}
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
         <div class="border-t border-bdr-subtle px-3 py-2">
-          <Markdown source={prepareProse(props.areq.section.text)} class="text-sm" />
+          <Markdown
+            source={prepareProse(withoutStatusTags(props.areq.section.text))}
+            class="text-sm"
+          />
           <Show when={props.areq.section.truncated}>
             <p class="mt-2 text-xs text-muted">The section continues in the spec file.</p>
           </Show>
