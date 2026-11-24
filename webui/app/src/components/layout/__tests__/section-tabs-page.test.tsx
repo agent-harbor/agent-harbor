@@ -77,6 +77,11 @@ describe('SectionTabsPage', () => {
     ]);
     // A titled section is a labelled group.
     expect(within(nav).getByRole('group', { name: 'Organization' })).toBeTruthy();
+    // Its title is an eyebrow, not a tab: muted small caps, no link.
+    const title = within(nav).getAllByTestId('section-tabs-group-title')[0]!;
+    expect(title.closest('a')).toBeNull();
+    for (const cls of ['uppercase', 'text-muted', 'text-[11px]'])
+      expect(title.classList).toContain(cls);
     expect(screen.getByText('page body').closest('#portal-main')).not.toBeNull();
   });
 });

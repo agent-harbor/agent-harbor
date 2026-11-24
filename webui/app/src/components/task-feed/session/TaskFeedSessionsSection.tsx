@@ -8,7 +8,7 @@ import type { Session } from '../../../lib/api.js';
 import type { SessionsResponse } from '../../../lib/server-data.js';
 
 import { SessionCard } from './SessionCard';
-import { CARD_GRID_COLUMNS } from './SessionCardView';
+import { CARD_GRID } from './SessionCardView';
 import { BLANK_DRAFT, useDrafts } from '../../../contexts/DraftContext';
 import { SESSIONS_MAX_LOADED, useSession } from '../../../contexts/SessionContext';
 import { useInbox } from '../../../contexts/InboxContext';
@@ -85,8 +85,8 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     <>
       <Show when={filteredSessions().length > 0}>
         <div class={draftsCount() > 0 ? 'mt-6' : ''}>
-          {/* The card grid (CARD_GRID_COLUMNS): as many 320 px columns as fit. */}
-          <ul role="listbox" class={`grid items-start gap-3 ${CARD_GRID_COLUMNS}`}>
+          {/* The masonry card grid (CARD_GRID): as many 320 px columns as fit. */}
+          <ul role="listbox" class={CARD_GRID}>
             <For each={filteredSessions()}>
               {session => (
                 <li role="option">

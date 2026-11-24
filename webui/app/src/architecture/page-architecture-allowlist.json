@@ -54,13 +54,13 @@
   "view": [],
   "vm": [],
   "story": [
-    "routes/(app)/arena.stories.tsx",
-    "routes/(app)/leaderboard.stories.tsx",
     "stories/Pages.stories.tsx",
     "stories/PortalApiKeysPage.stories.tsx",
     "stories/SettingsPage.stories.tsx",
     "stories/auth/DeviceVerificationPage.stories.tsx",
     "stories/auth/InviteAcceptPage.stories.tsx",
-    "stories/auth/VerifyEmailPage.stories.tsx"
+    "stories/auth/VerifyEmailPage.stories.tsx",
+    "stories/pages/Arena.stories.tsx",
+    "stories/pages/Leaderboard.stories.tsx"
   ]
 }

@@ -15,8 +15,8 @@ import type { JSX } from 'solid-js';
 
 import { AppFrame } from '../components/layout/AppFrame';
 import { Navbar } from '../components/layout/Navbar';
-import { FakeInboxProvider } from './fixtures/inbox';
-import { createFakeWorkspaceSwitcher } from './fixtures/workspaces';
+import { FakeInboxProvider } from '../stand-ins/inbox';
+import { createFakeWorkspaceSwitcher } from '../stand-ins/workspaces';
 
 export function AppPageFrame(props: {
   children: JSX.Element;

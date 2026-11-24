@@ -2451,6 +2451,7 @@ fn batch(
         facts: Vec::new(),
         roster: None,
         device_status: None,
+        bindings: Vec::new(),
     }
 }
 

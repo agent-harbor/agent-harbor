@@ -337,10 +337,16 @@ ViewModel object, a layout or a variant of a component.
 - _Rationale:_ the operator's clarification above. A story that supplies its
   own ViewModel state or layout is a second implementation of the UI, the drift
   WTA-AREQ3 to WTA-AREQ7 exist to prevent.
-- _Design:_ for a page, the stand-in is the page's `mock-services.ts`
-  (WTA-AREQ3, WTA-AREQ5; today `stories/pages/task-details-mock-services.ts`
-  and `stories/pages/dashboard-mock-services.ts`), its parameters the page
-  fixture. For a component with a ViewModel, the story builds the production
+- _Design:_ the stand-ins live in one place, `webui/app/src/stand-ins/`, one
+  module per service domain (the task details page, the dashboard, the home
+  API, the sidebar, the changes sidebar, the workspace index, workspaces,
+  inbox, search, the LLM traffic scenarios, the platform capabilities); its
+  `index.ts` names them and `standInServices` puts a page's bundle under the
+  selected network profile (WTA-AREQ12). For a page, the stand-in is the
+  page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
+  `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
+  synthetic data stay in `webui/app/src/stories/fixtures/`. No route or entry
+  reaches a stand-in (`webui/app/src/architecture/stand-in-imports.test.ts`). For a component with a ViewModel, the story builds the production
   ViewModel over the component's stand-in services. The component stories that
   pass a ViewModel literal as `args.vm` (§ Writing Storybook Stories) predate
   this requirement and migrate to it.
@@ -365,7 +371,7 @@ reads return), so a click or an edit behaves as it would in the product.
   reviewed.
 - _Design:_ a stand-in that rejects an operation as not provided is a defect to
   fix by implementing the operation, not an accepted gap. The rejection that
-  `stories/pages/task-details-mock-services.ts` raises for an unanswered call
+  `stand-ins/task-details.ts` raises for an unanswered call
   ("is not provided by this fixture") stays as the detector that makes such a
   defect loud.
   ☐ Amended (operator, 2026-11-19): "More of the stand-in services should be
@@ -387,7 +393,7 @@ reads return), so a click or an edit behaves as it would in the product.
   RS-AREQ18 to RS-AREQ20).
 
 - _Observed:_ today only on load:
-  `webui/app/src/pages/__tests__/task-details-mock-services.test.tsx`
+  `webui/app/src/stand-ins/__tests__/task-details.test.tsx`
   (`wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made`)
   fails when the page's first render reaches an unprovided call. Not yet
   checked for interactions.
@@ -462,7 +468,7 @@ ViewModel and measured before the server side exists.
   instant responses of a stand-in hides the waterfalls and oversized payloads
   that the product will meet on a real network.
 - _Design:_ the profiles and the wrapper (`withNetwork`, `streamOf`) are in
-  `webui/app/src/stories/stand-in-network.ts`, with the precedence of a
+  `webui/app/src/stand-ins/network.ts`, with the precedence of a
   story's default over the toolbar (`createNetworkSelection`); the toolbar
   item and the decorator that applies it and publishes the selected profile
   to the wrapper in

@@ -37,7 +37,7 @@ import {
   networkProfileId,
   setNetworkProfile,
   storyNetworkDefault,
-} from '../src/stories/stand-in-network';
+} from '../src/stand-ins/network';
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 
@@ -87,7 +87,7 @@ const withTheme = (Story: () => any, context: any) => {
 /**
  * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
- * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
+ * network wrapper (`withNetwork` in src/stand-ins/network.ts), which
  * reads it at each call. A story (or its meta) may declare a default profile
  * with `parameters: { network: { default: 'slow-3g' } }`: on arrival at the
  * story the toolbar's "Network" item is set to it and shows it, and the

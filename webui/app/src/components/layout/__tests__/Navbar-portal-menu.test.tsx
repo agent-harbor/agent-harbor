@@ -167,10 +167,10 @@ describe('Hamburger menu portal pages (AL47, TDP-AREQ6)', () => {
     // the callback.)
     await openMenu();
     await waitFor(() =>
-      expect(within(panel()!).queryByRole('link', { name: 'Team' })).not.toBeNull(),
+      expect(within(panel()!).queryByRole('link', { name: 'Members' })).not.toBeNull(),
     );
     expect(menuLinkNames()).toEqual(sidebarNames(SELF_HOSTED_TEAMS));
-    for (const hidden of ['Dashboard', 'API Keys', 'Usage', 'Support', 'Billing', 'Executors']) {
+    for (const hidden of ['Dashboard', 'API Keys', 'Usage', 'Support', 'Invoices', 'Executors']) {
       expect(menuLinkNames()).not.toContain(hidden);
     }
   });

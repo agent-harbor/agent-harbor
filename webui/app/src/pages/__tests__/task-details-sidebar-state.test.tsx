@@ -21,7 +21,7 @@ import { StorybookProviders } from '../../stories/MockProviders';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { createTaskDetailsPagesVM } from '../task-details/task-details-pages-vm';
 
 afterEach(() => cleanup());
