@@ -95,6 +95,13 @@
       description: the real ah binary against the fixture server (scrubbed live captures where they fit) prints the documented JSON for list, list --registry (local view, no hub), status, log (ascending pages, --since, NDJSON, --follow ending at an archived session) and send; send to an archived session exits 7 with nothing posted; a malformed id exits 2, a missing or expired login 3, an unknown session 4, an explicit --account that differs from the label already recorded 5 (a read without --account keeps the recorded label); every read is recorded locally and the token appears in no output or file
       status: passing
 
+*** Notes
+    - 2026-11-24, workspace finding for the fleet owner (no data loss, nothing repaired or deleted in any cache):
+      - The reprobuild clones caches =~/.cache/reprobuild/clones/github.com/agent-harbor/platform.git= and =…/agent-harbor.git= are blobless partial clones (=remote.origin.promisor true=, =partialclonefilter blob:none=, =extensions.partialclone origin=).
+      - On nixos-ci-bare-002, in workspace =~/ah/fixes/cld-registry=, the sibling =platform/= checkout has a promisor remote (=repro-pool=) and =git fsck --connectivity-only= finds no missing objects. The agent-harbor submodule git dir =agent-harbor/.git/modules/platform= alternates into that sibling's object store but has no promisor remote of its own, so its fsck reports =338 missing blob= (broken links from trees to never-fetched blobs), and =git submodule update= checked out the pinned platform commit with 5 tracked files silently missing (=.cspell.json= and four =specs/Third-Party-Web-Integration.*= files). The 5 blobs were written back from GitHub with =git hash-object -w=.
+      - On nixos-ci-bare-003, =git clone --reference …/agent-harbor.git= failed with =did not receive expected object= for the same reason; a =--filter=blob:none= clone works.
+      - Affected: any submodule or =--reference= clone that alternates into a partial-clone store without its own promisor remote (seen for =platform= and =agent-harbor=).
+
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
    :status: planned
