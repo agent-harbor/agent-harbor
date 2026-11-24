@@ -179,6 +179,14 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     const next = { start: scrollLeft > 1, end: scrollLeft + clientWidth < scrollWidth - 1 };
     const prev = tabOverflow();
     if (prev.start !== next.start || prev.end !== next.end) setTabOverflow(next);
+    // Only whole tabs show: one cut by a chevron (its room) fades out whole,
+    // so no label is ever half-hidden and no count orphaned (RSB-3).
+    const from = scrollLeft + (next.start ? TAB_EDGE : 0) - 1;
+    const to = scrollLeft + clientWidth - (next.end ? TAB_EDGE : 0) + 1;
+    tabBoxes().forEach((b, i) => {
+      const tab = tabList!.children[i] as HTMLElement;
+      tab.toggleAttribute('data-clipped', b.left < from || b.right > to);
+    });
   };
   const tabListFade = (): JSX.CSSProperties | undefined => {
     const { start, end } = tabOverflow();
@@ -458,7 +466,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                     aria-label={t.label}
                     title={t.label}
                     data-testid={`changes-tab-${t.id}`}
-                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[560px]:px-2 ${
+                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-[color,opacity] data-clipped:opacity-0 @[560px]:px-2 ${
                       currentTab() === t.id
                         ? 'border-brand font-medium text-heading'
                         : 'border-transparent text-secondary hover:text-heading'
@@ -1097,7 +1105,8 @@ function FilesTab(props: {
             return (
               <ChangedFilesPanel
                 testId={`scope-group-${g.key}`}
-                class="overflow-hidden rounded-lg border border-bdr-subtle"
+                // The card edge of the AREQ cards (one card style, >= 3:1 in both themes).
+                class="overflow-hidden rounded-lg border border-bdr-interactive"
                 title={g.label}
                 subtitle={g.subtitle}
                 {...(g.stageLabel ? { status: g.stageLabel } : {})}
