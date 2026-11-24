@@ -423,6 +423,12 @@
   --color-status-active: var(--status-active);
   --color-status-warning: var(--status-warning);
   --color-status-error: var(--status-error);
+  /* A status as text on a page or card (Connected, Expired, +12): the tone
+     mixed toward the primary text like .chip, so it reaches 4.5:1 in both
+     themes (the light 600 hues alone are ~3:1; WUI-HF-4). */
+  --color-status-success-text: color-mix(in oklab, var(--status-success) 62%, var(--text-primary));
+  --color-status-warning-text: color-mix(in oklab, var(--status-warning) 62%, var(--text-primary));
+  --color-status-error-text: color-mix(in oklab, var(--status-error) 62%, var(--text-primary));
   --color-question-fg: var(--question-fg);
   --color-question-bg: var(--question-bg);
   --color-question-bg-open: var(--question-bg-open);
