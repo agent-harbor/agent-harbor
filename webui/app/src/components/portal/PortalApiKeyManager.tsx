@@ -19,6 +19,7 @@ import type {
   PortalCreateApiKeyResponse,
 } from '~/services/portal/types';
 import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
@@ -427,7 +428,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>

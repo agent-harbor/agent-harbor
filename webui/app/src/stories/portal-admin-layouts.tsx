@@ -27,8 +27,8 @@ export const AdminPageLayout = (props: { children: JSX.Element; activeNav?: stri
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
-          <div class="window-titlebar flex h-16 items-center border-b border-bdr-subtle px-6 window-inset:pl-[var(--window-controls-inset-start)]">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
+          <div class="window-titlebar flex h-16 items-center border-b border-bdr px-6 window-inset:pl-[var(--window-controls-inset-start)]">
             <span class="text-lg font-semibold text-heading">Admin</span>
           </div>
           <nav class="mt-6 px-3">
@@ -37,9 +37,9 @@ export const AdminPageLayout = (props: { children: JSX.Element; activeNav?: stri
                 <li>
                   <a
                     href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
+                    class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
-                        ? 'bg-brand/10 text-brand'
+                        ? 'border-l-2 border-brand bg-brand-light font-semibold text-brand'
                         : 'text-secondary hover:bg-surface-hover hover:text-heading'
                     }`}
                   >
@@ -75,8 +75,8 @@ export const PortalPageLayout = (props: { children: JSX.Element; activeNav?: str
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
-          <div class="window-titlebar flex h-16 items-center border-b border-bdr-subtle px-6 window-inset:pl-[var(--window-controls-inset-start)]">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
+          <div class="window-titlebar flex h-16 items-center border-b border-bdr px-6 window-inset:pl-[var(--window-controls-inset-start)]">
             <span class="text-lg font-semibold text-heading">Portal</span>
           </div>
           <nav class="mt-6 px-3">
@@ -85,9 +85,9 @@ export const PortalPageLayout = (props: { children: JSX.Element; activeNav?: str
                 <li>
                   <a
                     href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
+                    class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
-                        ? 'bg-brand/10 text-brand'
+                        ? 'border-l-2 border-brand bg-brand-light font-semibold text-brand'
                         : 'text-secondary hover:bg-surface-hover hover:text-heading'
                     }`}
                   >

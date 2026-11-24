@@ -513,7 +513,7 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
       <For each={Array.from({ length: Math.min(5, props.lineCount) })}>
         {() => (
           <div
-            class={`h-5 bg-default rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
+            class={`h-5 bg-surface-skeleton rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
             style={{ width: `${60 + Math.random() * 30}%` }}
           />
         )}

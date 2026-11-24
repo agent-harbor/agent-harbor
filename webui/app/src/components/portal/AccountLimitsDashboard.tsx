@@ -92,6 +92,7 @@ import type {
 } from '../../viewmodel/account-limits-vm';
 import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
 import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -1606,7 +1607,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
             <Show when={props.sort === 'provider' && props.model.placeholder === null}>
               <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
             </Show>
-            <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
+            <div class={`overflow-x-auto rounded-lg border ${SESSION_CARD_SURFACE}`}>
               <table
                 class="w-full border-collapse text-xs"
                 data-testid={`account-limits-table-${testIdOf(group().provider)}`}

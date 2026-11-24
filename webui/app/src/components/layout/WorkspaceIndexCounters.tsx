@@ -102,10 +102,10 @@ function Counter(props: {
 
 export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.Element {
   // A counter's slot with a text-high pulsing bar: it reads as loading, not
-  // as an empty counter, and holds the counters' width (WSIX-AREQ2). The bar
-  // is the interactive border at 45%, about 1.6:1 on the popup in both themes.
+  // as an empty counter, and holds the counters' width (WSIX-AREQ2), in the
+  // app's one skeleton fill.
   const skeletonClass = () =>
-    `inline-flex h-6 flex-none items-center px-1 before:h-3 before:w-full before:animate-pulse before:rounded-full before:bg-bdr-interactive/45 before:content-[''] ${
+    `inline-flex h-6 flex-none items-center px-1 before:h-3 before:w-full before:animate-pulse before:rounded-full before:bg-surface-skeleton before:content-[''] ${
       props.dense ? 'w-9 lg:w-[3.25rem]' : COUNTER_WIDTH
     }`;
   return (

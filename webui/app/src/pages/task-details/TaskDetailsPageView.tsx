@@ -251,10 +251,7 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand"
-                data-testid="chat-session-provider-badge"
-              >
+              <span class="chip chip-brand" data-testid="chat-session-provider-badge">
                 {props.detail.provider}
               </span>
               <Show when={accountBadge()}>
@@ -1751,42 +1748,48 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={sessionOptions().length > 1}>
                   <StatusBarDivider />
-                  <select
-                    class="h-5 max-w-56 truncate rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none"
-                    value={focusedSessionId() ?? ''}
-                    title={focusedSessionId() ?? ''}
-                    onInput={event => handleSessionSelection(event.currentTarget.value)}
-                    onChange={event => handleSessionSelection(event.currentTarget.value)}
-                    data-testid="task-details-session-selector"
-                  >
-                    <For each={sessionOptions()}>
-                      {session => (
-                        <option value={session.id}>
-                          {buildTaskDetailsSessionOptionLabel({
-                            role: session.role,
-                            id: session.id,
-                          })}
-                        </option>
-                      )}
-                    </For>
-                  </select>
+                  {/* The shared select (app.css) at the bar's 24 px, with a visible label. */}
+                  <label class="flex items-center gap-1.5 text-xs text-muted">
+                    Session
+                    <select
+                      class="h-6 max-w-56 truncate text-xs"
+                      value={focusedSessionId() ?? ''}
+                      title={focusedSessionId() ?? ''}
+                      onInput={event => handleSessionSelection(event.currentTarget.value)}
+                      onChange={event => handleSessionSelection(event.currentTarget.value)}
+                      data-testid="task-details-session-selector"
+                    >
+                      <For each={sessionOptions()}>
+                        {session => (
+                          <option value={session.id}>
+                            {buildTaskDetailsSessionOptionLabel({
+                              role: session.role,
+                              id: session.id,
+                            })}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </label>
                 </Show>
                 <Show when={branchOptions().length > 0}>
-                  <select
-                    class="h-5 max-w-48 truncate rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none"
-                    value={selectedBranchId() ?? ''}
-                    onInput={event => handleBranchSelection(event.currentTarget.value)}
-                    onChange={event => handleBranchSelection(event.currentTarget.value)}
-                    // "Fork": a session-level branch ("branch" is the workspace's).
-                    aria-label="Fork"
-                    title="Fork: the session's diff, or one of its forks'"
-                    data-testid="task-details-branch-selector"
-                  >
-                    <option value="">Session diff</option>
-                    <For each={branchOptions()}>
-                      {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
-                    </For>
-                  </select>
+                  <label class="flex items-center gap-1.5 text-xs text-muted">
+                    Fork
+                    <select
+                      class="h-6 max-w-48 truncate text-xs"
+                      value={selectedBranchId() ?? ''}
+                      onInput={event => handleBranchSelection(event.currentTarget.value)}
+                      onChange={event => handleBranchSelection(event.currentTarget.value)}
+                      // "Fork": a session-level branch ("branch" is the workspace's).
+                      title="Fork: the session's diff, or one of its forks'"
+                      data-testid="task-details-branch-selector"
+                    >
+                      <option value="">Session diff</option>
+                      <For each={branchOptions()}>
+                        {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
+                      </For>
+                    </select>
+                  </label>
                 </Show>
               </>
             }

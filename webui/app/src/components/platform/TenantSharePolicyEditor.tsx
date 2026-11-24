@@ -22,6 +22,7 @@
 import { For, type JSX } from 'solid-js';
 import type { ShareScope } from '~/lib/api';
 import { PlatformOnly } from './PlatformOnly';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 const SCOPE_ORDER: ShareScope[] = ['org_members', 'signed_in', 'anyone_with_link'];
 
@@ -46,7 +47,7 @@ export function TenantSharePolicyEditor(props: TenantSharePolicyEditorProps): JS
   return (
     <PlatformOnly feature="sessionSharingPolicy" featureLabel="Tenant share policy">
       <div
-        class="rounded-lg border border-bdr bg-surface-card p-4"
+        class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
         data-testid="tenant-share-policy-editor"
       >
         <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">

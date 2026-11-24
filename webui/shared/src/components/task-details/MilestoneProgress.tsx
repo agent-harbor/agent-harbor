@@ -69,7 +69,10 @@ export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props 
   const vm = () => new MilestoneProgressVM(resolvedData());
 
   return (
-    <Show when={vm().hasData}>
+    <Show
+      when={vm().hasData}
+      fallback={<div class="text-xs text-muted">No milestone data available.</div>}
+    >
       <div class="milestone-progress-bar" data-state={vm().barState}>
         {/* The track and the part done, in the theme's tokens: brand while
             under way, success when done, error when a milestone is blocked. */}
@@ -134,7 +137,7 @@ export const MilestoneDetailView: Component<MilestoneDetailViewProps> = props =>
                 </div>
                 <For each={fileVM().milestoneItems}>
                   {item => (
-                    <div class={`rounded-r border-l-2 bg-surface-section p-2 ${item.statusColor}`}>
+                    <div class={`rounded-r border-l-2 bg-surface-hover p-2 ${item.statusColor}`}>
                       <div class="text-sm text-primary">
                         <span class="mr-1.5">{item.statusIcon}</span>
                         <span class="font-semibold">{item.id}</span>: {item.title}

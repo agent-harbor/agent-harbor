@@ -32,7 +32,8 @@ export interface TaskPhaseIndicatorProps {
 const PHASES: Array<{ phase: TaskPhase; label: string; icon: string }> = [
   { phase: 'research', label: 'Research', icon: '◎' },
   { phase: 'planning', label: 'Planning', icon: '▤' },
-  { phase: 'implementation', label: 'Implement', icon: '⚙' },
+  // U+FE0E: the gear as a text glyph, as its peers, never the colour emoji.
+  { phase: 'implementation', label: 'Implement', icon: '\u2699\uFE0E' },
   { phase: 'review', label: 'Review', icon: '⊘' },
   { phase: 'complete', label: 'Complete', icon: '✓' },
 ];

@@ -53,6 +53,7 @@ import {
   shouldPollEnrollment,
   toEnrollmentRenderModel,
 } from '~/viewmodel/enrollment-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export default function PortalCredentialsPage() {
   // Whether the daemon refused the list for want of a data credential (this
@@ -461,7 +462,7 @@ export default function PortalCredentialsPage() {
           <div
             role="status"
             data-testid="credentials-sign-in-required"
-            class="rounded-lg border border-bdr bg-surface-card px-4 py-3 text-sm text-secondary"
+            class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-3 text-sm text-secondary`}
           >
             <p class="font-medium text-primary">Sign in to see your accounts</p>
             <p class="mt-1">
@@ -582,9 +583,7 @@ export default function PortalCredentialsPage() {
                       <span class="text-sm font-medium text-heading">
                         Keep this account signed in automatically
                       </span>
-                      <span class="ml-2 rounded bg-brand-light px-1.5 py-0.5 text-[10px] font-semibold text-brand">
-                        recommended
-                      </span>
+                      <span class="chip chip-brand ml-2">recommended</span>
                       <span class="block text-xs text-secondary">
                         Agent Harbor renews access on its own when your session expires — your
                         agents won't stall waiting for you to log back in. You'll approve one quick
@@ -678,9 +677,7 @@ export default function PortalCredentialsPage() {
                           </span>
                         </Show>
                         <Show when={c().issuedToken.recommended}>
-                          <span class="ml-2 rounded bg-status-success/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                            recommended
-                          </span>
+                          <span class="chip chip-success ml-2">recommended</span>
                         </Show>
                       </span>
                       <span class="block text-xs text-secondary">

@@ -98,18 +98,45 @@ const plannedAreq = AGENT_HARBOR_INDEX.areqs.find(
 
 const never = <T,>() => new Promise<T>(() => {});
 
+/**
+ * A linked item (`?item=`) is brought into view once the list has loaded and
+ * laid out (WSI-28): wait for the selected card to sit whole in the list's
+ * scroll area.
+ */
+const selectedCardInView = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+  const list = await within(canvasElement).findByTestId('workspace-index-list');
+  await waitFor(
+    () => {
+      const card = list.querySelector<HTMLElement>('[aria-selected="true"]');
+      expect(card).not.toBeNull();
+      const view = list.parentElement!.getBoundingClientRect();
+      const box = card!.getBoundingClientRect();
+      expect(box.top).toBeGreaterThanOrEqual(view.top);
+      expect(box.bottom).toBeLessThanOrEqual(view.bottom);
+    },
+    { timeout: 10000 },
+  );
+};
+
 /** The issues tab, opened from the selector's issues counter: the open issue's file in the right sidebar. */
-export const Issues: Story = { render: () => page({ tab: 'issues', item: newestOpenIssue }) };
+export const Issues: Story = {
+  render: () => page({ tab: 'issues', item: newestOpenIssue }),
+  play: selectedCardInView,
+};
 
 /** The issues tab with nothing selected. */
 export const IssuesNothingSelected: Story = { render: () => page({ tab: 'issues' }) };
 
 /** The AREQs tab, opened from the selector's AREQs counter: a card with its spec section. */
-export const Areqs: Story = { render: () => page({ tab: 'areqs', item: ownAreq }) };
+export const Areqs: Story = {
+  render: () => page({ tab: 'areqs', item: ownAreq }),
+  play: selectedCardInView,
+};
 
 /** A planned AREQ: the milestone that cites it. */
 export const AreqPlanned: Story = {
   render: () => page({ tab: 'areqs', ...(plannedAreq ? { item: plannedAreq } : {}) }),
+  play: selectedCardInView,
 };
 
 /** Both sidebars hidden: the cards in as many columns as fit, the selected one marked. */

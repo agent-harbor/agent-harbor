@@ -195,7 +195,7 @@ const blockedMilestoneResponse: MilestoneProgressResponse = {
 
 /**
  * The one card the bar and the list sit in: a session card's surface (the
- * shared card surface, white in light with its rows as sections), not the
+ * shared card surface, its rows on the hover fill in both themes), not the
  * grey `--surface-card` that read as an inverted layer on a light page.
  */
 const CARD = `w-96 rounded-lg border p-4 ${SESSION_CARD_SURFACE}`;
@@ -219,7 +219,7 @@ export default {
 
 type BarStory = StoryObj<typeof MilestoneProgressBar>;
 
-/** No milestone data available. Nothing is rendered. */
+/** No milestone data available: the bar says so, as the detail view does. */
 export const Empty: BarStory = {
   args: {
     data: emptyResponse,

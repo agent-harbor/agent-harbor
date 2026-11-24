@@ -14,6 +14,7 @@ import { createSignal, For, Show, onMount } from 'solid-js';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 import type { ApiKey, ApiKeyListResponse, CreateApiKeyResponse } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface ApiKeyManagerProps {
   /** Tenant ID */
@@ -426,7 +427,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -480,23 +481,13 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                     <td class="whitespace-nowrap px-6 py-4">
                       <Show
                         when={key.is_active}
-                        fallback={
-                          <span class="inline-flex rounded-full bg-status-error-bg px-2 py-1 text-xs font-semibold text-status-error-text">
-                            Revoked
-                          </span>
-                        }
+                        fallback={<span class="chip chip-error">Revoked</span>}
                       >
                         <Show
                           when={!isExpired(key.expires_at)}
-                          fallback={
-                            <span class="inline-flex rounded-full bg-status-waiting-bg px-2 py-1 text-xs font-semibold text-status-waiting-text">
-                              Expired
-                            </span>
-                          }
+                          fallback={<span class="chip chip-warning">Expired</span>}
                         >
-                          <span class="inline-flex rounded-full bg-status-success-bg px-2 py-1 text-xs font-semibold text-status-success-text">
-                            Active
-                          </span>
+                          <span class="chip chip-success">Active</span>
                         </Show>
                       </Show>
                     </td>
