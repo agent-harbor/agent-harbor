@@ -22,6 +22,7 @@
 
 import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 
+import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
 import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { TimeSeriesChart } from '@agent-harbor/webui-shared/components/charts/TimeSeriesChart';
@@ -41,8 +42,10 @@ import {
   FACTORS,
   GAP_NEEDS,
   binds,
+  fmtDuration,
   fmtSessions,
   lossSeries,
+  operatorSupply,
   sessionHours,
   type BalancePool,
   type BalanceSnapshot,
@@ -56,12 +59,15 @@ import { ResponseIcon, burnGlyph } from './FleetPulseStrip';
 import type { FleetPulseVM } from './fleet-pulse-vm';
 
 const FACTOR_NAME: Record<Factor, string> = {
+  operator: 'Operator',
   inference: 'Inference',
   compute: 'Compute',
   backlog: 'Backlog',
 };
 
 const FACTOR_BLURB: Record<Factor, string> = {
+  operator:
+    'Your attention: the sessions you can keep answered over the next 5 hours, from how fast you answer and how much attention each session needs.',
   inference: 'LLM quota on your accounts, in sessions it can sustain for the next 5 hours.',
   compute: 'Room on your executors for more sessions, by CPU, memory and slots.',
   backlog: 'Ready work: running sessions plus milestones and issues ready to start.',
@@ -131,53 +137,45 @@ export function Unavailable(props: {
   );
 }
 
-/** One factor's bar on the common scale, with the throughput rule; a button that drills in. */
-function FactorBar(props: {
+/** A factor's supply in a pool, `null` when unknown or not reported. */
+function supplyOf(pool: BalancePool | undefined, factor: Factor): number | null {
+  if (!pool) return null;
+  if (factor === 'operator') return operatorSupply(pool);
+  return pool[factor];
+}
+
+/** One factor's row beside the square: its name, value and "limiting"; a button that drills in. */
+function FactorRow(props: {
   factor: Factor;
   pool: BalancePool | undefined;
-  max: number;
+  capped: boolean;
   onSelect: () => void;
 }): JSX.Element {
-  const supply = () => props.pool?.[props.factor] ?? null;
+  const supply = () => supplyOf(props.pool, props.factor);
   const binding = () => (props.pool ? binds(props.pool.state, props.factor) : false);
-  const pct = (v: number) => `${Math.min(100, (v / (props.max || 1)) * 100)}%`;
+  const unknown = () => props.pool !== undefined && supply() === null;
   return (
     <button
       type="button"
-      class="group grid w-full grid-cols-[5.5rem_1fr_3rem_1rem] items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+      class="group grid w-full grid-cols-[1fr_auto_1rem] items-baseline gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
       onClick={() => props.onSelect()}
-      aria-label={`${FACTOR_NAME[props.factor]}: ${supply() === null ? 'not reported' : `${fmtSessions(supply()!)} sessions`}${binding() ? ', limiting' : ''}. Show the ${FACTOR_NAME[props.factor].toLowerCase()} details`}
+      aria-label={`${FACTOR_NAME[props.factor]}: ${supply() === null ? (unknown() ? 'not known' : 'not reported') : `${fmtSessions(supply()!)} sessions`}${binding() ? ', limiting' : ''}. Show the ${FACTOR_NAME[props.factor].toLowerCase()} details`}
       data-testid={`fleet-factor-${props.factor}`}
       data-binding={binding() ? '' : undefined}
     >
-      <span class={`text-xs ${binding() ? 'font-semibold text-heading' : 'text-primary'}`}>
-        {FACTOR_NAME[props.factor]}
-      </span>
-      <span class="relative h-2.5 rounded-full bg-surface-inset" aria-hidden="true">
-        <Show
-          when={props.pool && supply() !== null}
-          fallback={
-            <span class="absolute inset-0 rounded-full border border-dashed border-bdr-interactive" />
-          }
-        >
-          {/* Up to the throughput: solid. Past it: the slack, light. */}
-          <span
-            class={`absolute inset-y-0 left-0 rounded-full ${binding() ? 'bg-brand-primary' : 'bg-status-neutral'} opacity-35`}
-            style={{ width: pct(supply()!) }}
-          />
-          <span
-            class={`absolute inset-y-0 left-0 rounded-full ${binding() ? 'bg-brand-primary' : 'bg-status-neutral'}`}
-            style={{ width: pct(Math.min(supply()!, props.pool!.throughput)) }}
-          />
-          <span
-            class="absolute -inset-y-1 w-0.5 rounded-full bg-heading"
-            style={{ left: `calc(${pct(props.pool!.throughput)} - 1px)` }}
-            data-rule=""
-          />
+      <span class="flex items-baseline gap-1.5">
+        <span class={`text-xs ${binding() ? 'font-semibold text-heading' : 'text-primary'}`}>
+          {FACTOR_NAME[props.factor]}
+        </span>
+        <Show when={binding()}>
+          <span class="text-[11px] font-medium text-brand">limiting</span>
         </Show>
       </span>
       <span class="text-right text-xs tabular-nums text-heading">
-        {supply() === null ? '–' : fmtSessions(supply()!)}
+        {supply() === null ? (unknown() ? '?' : '–') : fmtSessions(supply()!)}
+        <Show when={props.capped}>
+          <span class="text-secondary">+</span>
+        </Show>
       </span>
       <span class="text-secondary group-hover:text-heading" aria-hidden="true">
         ›
@@ -192,10 +190,20 @@ function BalanceSection(props: { vm: FleetPulseVM }): JSX.Element {
     const b = vm.balance();
     return b.state === 'ready' ? b.value : null;
   };
-  const max = () => {
+  const squareInput = createMemo(() => {
     const p = vm.pool();
-    return p ? Math.max(p.compute, p.inference, p.backlog) * 1.05 : 1;
-  };
+    if (!p) return null;
+    return {
+      supplies: {
+        operator: operatorSupply(p),
+        inference: p.inference,
+        compute: p.compute,
+        backlog: p.backlog,
+      },
+      state: p.state,
+      capped: { operator: snapshot()?.operator?.capped === true },
+    };
+  });
   const otherPools = createMemo(() =>
     (snapshot()?.pools ?? [])
       .filter(
@@ -232,25 +240,39 @@ function BalanceSection(props: { vm: FleetPulseVM }): JSX.Element {
           {vm.headline()}
         </p>
       </Show>
-      <div
-        class="-mx-2"
-        role="list"
-        aria-label="Inference, compute and backlog in sustainable sessions"
-      >
-        <For each={FACTORS}>
-          {f => (
-            <div role="listitem">
-              <FactorBar factor={f} pool={vm.pool()} max={max()} onSelect={() => vm.select(f)} />
-            </div>
-          )}
-        </For>
+      <div class="flex items-center gap-4">
+        <BalanceSquare
+          input={squareInput()}
+          size={152}
+          onSelect={f => vm.select(f)}
+          unavailableLabel="Balance square: not reported by this server"
+          testId="fleet-balance-square"
+        />
+        <div
+          class="min-w-0 flex-1"
+          role="list"
+          aria-label="Operator, inference, compute and backlog in sustainable sessions"
+        >
+          <For each={FACTORS}>
+            {f => (
+              <div role="listitem">
+                <FactorRow
+                  factor={f}
+                  pool={vm.pool()}
+                  capped={f === 'operator' && snapshot()?.operator?.capped === true}
+                  onSelect={() => vm.select(f)}
+                />
+              </div>
+            )}
+          </For>
+          <Show when={vm.pool()}>
+            <p class="px-2 pt-1 text-[11px] text-secondary">
+              The dashed square is the throughput, {fmtSessions(vm.pool()!.throughput)} sessions; a
+              corner past it is slack.
+            </p>
+          </Show>
+        </div>
       </div>
-      <Show when={vm.pool()}>
-        <p class="pl-[6.5rem] text-[11px] text-secondary">
-          The rule marks the throughput, {fmtSessions(vm.pool()!.throughput)} sessions; past it is
-          slack.
-        </p>
-      </Show>
       <For each={otherPools()}>
         {p => (
           <p class="text-xs text-primary" data-testid="fleet-other-pool">
@@ -494,7 +516,7 @@ function VitalSigns(props: { vm: FleetPulseVM }): JSX.Element {
                         title={stat().kind === 'oldest' ? GAP_NEEDS['response-times'] : undefined}
                       >
                         <ResponseIcon kind={stat().kind} />
-                        {stat().kind === 'median' ? 'You answer' : 'Waiting'}: {stat().detail}
+                        {stat().detail.charAt(0).toUpperCase() + stat().detail.slice(1)}
                       </span>
                     )}
                   </Show>
@@ -633,7 +655,7 @@ function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
     if (h.state !== 'ready') return null;
     const samples = h.value.samples;
     return {
-      supply: samples.map(s => ({ t: s.t, v: s[props.factor] })),
+      supply: samples.map(s => ({ t: s.t, v: s[props.factor] ?? null })),
       throughput: samples.map(s => ({ t: s.t, v: s.throughput })),
       bound: spansWhere(
         samples.map(s => ({ t: s.t, v: binds(s.state, props.factor) ? 1 : 0 })),
@@ -669,20 +691,26 @@ const LOSS_TEXT: Record<Factor, { title: string; blurb: string; figure: (h: stri
   compute: {
     title: 'CPU-induced inference loss',
     blurb:
-      'Sessions your quota and ready work could have run while the executors had no room: min(inference, backlog) − compute, in the hours compute bound.',
+      'Sessions your quota and ready work could have run while the executors had no room: min(inference, backlog, operator) − compute, in the hours compute bound.',
     figure: h => `${h} session-hours lost`,
   },
   inference: {
     title: 'Compute idle for want of accounts',
     blurb:
-      'Sessions the executors had room for and ready work to fill while no account could serve them: min(compute, backlog) − inference, in the hours inference bound.',
+      'Sessions the executors had room for and ready work to fill while no account could serve them: min(compute, backlog, operator) − inference, in the hours inference bound.',
     figure: h => `${h} session-hours idle`,
   },
   backlog: {
     title: 'Capacity starved of ready work',
     blurb:
-      'Sessions quota and executors could have run with nothing ready: min(compute, inference) − backlog, in the hours the backlog bound.',
+      'Sessions quota and executors could have run with nothing ready: min(compute, inference, operator) − backlog, in the hours the backlog bound.',
     figure: h => `${h} session-hours starved`,
+  },
+  operator: {
+    title: 'Capacity waiting on you',
+    blurb:
+      'Sessions quota, executors and ready work could have run while sessions waited on you: min(inference, compute, backlog) − operator, in the hours you were the limit.',
+    figure: h => `${h} session-hours waiting`,
   },
 };
 
@@ -920,6 +948,128 @@ function InferenceView(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
+const durationFmt = (seconds: number) => fmtDuration(seconds);
+
+function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
+  const vm = props.vm;
+  const op = createMemo(() => {
+    const h = vm.operatorHistory();
+    return h.state === 'ready' ? h.value : null;
+  });
+  const answeredTotal = () =>
+    (op()?.answered ?? []).reduce(
+      (acc, d) => ({
+        operator: acc.operator + d.operator,
+        manager: acc.manager + d.manager,
+        automatic: acc.automatic + d.automatic,
+      }),
+      { operator: 0, manager: 0, automatic: 0 },
+    );
+  return (
+    <>
+      <SupplyPlot vm={vm} factor="operator" />
+      <Plot
+        title="Response latency"
+        blurb="How long sessions waited for your answer: the median and the 90th percentile per hour; dashed, the median counted only while you were present. The thin line is your response target."
+        figure={(() => {
+          const s = vm.responseStat();
+          return s ? `${s.kind === 'median' ? 'median' : 'longest wait now'} ${s.text}` : null;
+        })()}
+        testId="fleet-plot-operator-latency"
+      >
+        <Show
+          when={op()}
+          fallback={<Unavailable feed={vm.operatorHistory()} what="Response latency" />}
+        >
+          <TimeSeriesChart
+            title="Operator response latency, median and present median, in minutes"
+            series={[
+              {
+                id: 'p50',
+                label: 'Median',
+                points: op()!.p50.map(p => ({ t: p.t, v: p.v === null ? null : p.v / 60 })),
+                area: true,
+              },
+              {
+                id: 'present',
+                label: 'Median while present',
+                points: op()!.present_p50.map(p => ({ t: p.t, v: p.v === null ? null : p.v / 60 })),
+              },
+            ]}
+            span={vm.rangeSpan()}
+            format={v => durationFmt(v * 60)}
+            formatTime={timeFormat(vm.range())}
+            reference={
+              op()!.target_seconds
+                ? {
+                    value: op()!.target_seconds! / 60,
+                    label: `Target ${durationFmt(op()!.target_seconds!)}`,
+                  }
+                : null
+            }
+            testId="fleet-chart-operator-latency"
+          />
+        </Show>
+      </Plot>
+      <Plot
+        title="Waiting for input"
+        blurb="Sessions waiting on you, over the last hour, from the inbox as this page recorded it."
+        figure={vm.waitingOnYou() !== null ? `${vm.waitingOnYou()} waiting now` : null}
+        testId="fleet-plot-operator-waiting"
+      >
+        <TimeSeriesChart
+          title="Sessions waiting for your input"
+          series={[
+            { id: 'waiting', label: 'Waiting', points: vm.waitingSeries(), step: true, area: true },
+          ]}
+          span={vm.span()}
+          format={sessionsFmt}
+          formatTime={clockTime}
+          height={80}
+          testId="fleet-chart-operator-waiting"
+        />
+      </Plot>
+      <LossPlot vm={vm} factor="operator" />
+      <Plot
+        title="Who answered"
+        blurb="Requests answered by you, by the fleet manager and automatically, over the range. Every request the manager or a rule answers is attention you keep."
+        testId="fleet-plot-operator-answered"
+      >
+        <Show
+          when={op()}
+          fallback={<Unavailable feed={vm.operatorHistory()} what="Who answered" height={48} />}
+        >
+          <dl class="grid grid-cols-3 gap-2 text-xs" data-testid="fleet-operator-answered">
+            <div class="rounded-md bg-surface-inset px-2 py-1.5">
+              <dt class="text-[11px] text-secondary">You</dt>
+              <dd class="tabular-nums text-heading">{answeredTotal().operator}</dd>
+            </div>
+            <div class="rounded-md bg-surface-inset px-2 py-1.5">
+              <dt class="text-[11px] text-secondary">Fleet manager</dt>
+              <dd class="tabular-nums text-heading">{answeredTotal().manager}</dd>
+            </div>
+            <div class="rounded-md bg-surface-inset px-2 py-1.5">
+              <dt class="text-[11px] text-secondary">Automatic</dt>
+              <dd class="tabular-nums text-heading">{answeredTotal().automatic}</dd>
+            </div>
+          </dl>
+        </Show>
+      </Plot>
+      <Plot
+        title="Attention"
+        blurb="Your active minutes per hour by surface, your input volume and the reading estimate, from your own daemon. Only you see it."
+        testId="fleet-plot-operator-attention"
+      >
+        <Unavailable
+          feed={{ state: 'unavailable', gap: 'attention' }}
+          what="Attention"
+          height={48}
+        />
+      </Plot>
+    </>
+  );
+}
+
 function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const work = createMemo(() => {
@@ -1036,8 +1186,9 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
               {FACTOR_BLURB[f()]}
               <Show when={vm.pool()}>
                 {' '}
-                Now {fmtSessions(vm.pool()![f()])} sessions
-                {binds(vm.pool()!.state, f()) ? ', the limit.' : '.'}
+                {supplyOf(vm.pool(), f()) === null
+                  ? 'Not measured yet.'
+                  : `Now ${fmtSessions(supplyOf(vm.pool(), f())!)} sessions${binds(vm.pool()!.state, f()) ? ', the limit.' : '.'}`}
               </Show>
             </p>
             <Switch>
@@ -1049,6 +1200,9 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
               </Match>
               <Match when={f() === 'backlog'}>
                 <BacklogView vm={vm} />
+              </Match>
+              <Match when={f() === 'operator'}>
+                <OperatorView vm={vm} />
               </Match>
             </Switch>
           </>
