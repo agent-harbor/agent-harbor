@@ -40,7 +40,11 @@ export interface ModelsDropdownProps {
   selectedModels?: ModelEntry[];
   /** Callback when selection changes */
   onSelectionChange?: (models: ModelEntry[]) => void;
-  /** Compact mode for InstructionsCard action bar */
+  /**
+   * The composer toolbar's picker (the instructions card, the dashboard
+   * launcher): 28 px and a ghost — no edge of its own inside the composer's
+   * frame, a hover fill, the brand ring while open.
+   */
   compact?: boolean;
   /** Placeholder text when no models selected */
   placeholder?: string;
@@ -353,7 +357,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 border bg-surface-input cursor-pointer ${compact() ? 'min-h-7 rounded-md px-1.5 py-px' : 'min-h-8 rounded-lg px-3 py-1'} ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`}
+        class={`flex items-center gap-2 border cursor-pointer ${
+          compact()
+            ? `min-h-7 rounded-md px-1.5 py-px ${isOpen() ? 'border-transparent bg-surface-hover ring-1 ring-brand-primary' : 'border-transparent hover:bg-surface-hover'}`
+            : `min-h-8 rounded-lg bg-surface-input px-3 py-1 ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`
+        }`}
         role="group"
         aria-label="Selected models"
         onClick={e => {
