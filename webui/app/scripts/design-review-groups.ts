@@ -89,7 +89,8 @@ const INSTRUCTION_CARD_POPUPS: GroupEntry[] = [
   'pages-taskdetails--model-dialog',
   'pages-taskdetails--model-dialog-agent-switch',
   'pages-taskdetails--model-switch-fails',
-  'pages-taskdetails--multi-model-spend',
+  // The spend chip shows from ~1440 px wide (as cost-popup-open).
+  { id: 'pages-taskdetails--multi-model-spend', sizes: ['1600', '1920'] },
   // The spend and context chips show from ~1440 px wide.
   { id: 'pages-taskdetails--cost-popup-open', sizes: ['1600', '1920'] },
   { id: 'pages-taskdetails--context-popup', sizes: ['1600', '1920'] },

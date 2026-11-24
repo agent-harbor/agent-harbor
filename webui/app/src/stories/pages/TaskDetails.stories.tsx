@@ -262,6 +262,13 @@ export const FeedbackAnswerFails: Story = {
 export const PiePopupClipboardRefuses: Story = {
   render: () =>
     page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+  // The branch's Copy, refused: the button says so.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const copy = await body.findByTestId('task-progress-branch-copy');
+    await userEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('failed'));
+  },
 };
 
 /**
@@ -586,7 +593,20 @@ export const HistorySearchOptionsOpen: Story = {
 /** The feed row's ⋯ menu. */
 export const RowMenuOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
-  play: openPopup('activity-row-menu-button', s => s.findByTestId('activity-row-menu')),
+  // The feed's row menu opens from a row's context menu (the menu key or a
+  // right click); raised from the keyboard it opens at the row's top right.
+  // The first row that has actions takes it.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
+    await waitFor(() => {
+      for (const row of canvasElement.querySelectorAll('[data-feed-row]')) {
+        if (doc.querySelector('[data-af-menu]')) break;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      }
+      expect(doc.querySelector('[data-af-menu]')).not.toBeNull();
+    });
+  },
 };
 
 /** The Advanced Launch dialog, from the composer's ≡ button. */
