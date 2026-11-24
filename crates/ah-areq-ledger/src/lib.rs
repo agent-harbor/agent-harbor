@@ -13,7 +13,9 @@
 //!   milestones at its role branches and newest release tag, through git;
 //! - [`record`] reads and writes the `.ah/areqs` records;
 //! - [`ledger::compute`] turns those into the ledger, a pure function;
-//! - [`ops`] are the writes: propose, reword, approve, reject, withdraw, track.
+//! - [`writes`] are the card writes (propose, approve, reject, withdraw,
+//!   edit), each a branch `areq/<kind>-<id>` that [`landing`] pushes;
+//!   [`ops`] keeps the tracking records.
 //!
 //! The REST server recomputes on a timer and after every write; the
 //! `ah agent areq` commands compute it directly from the workspace.
@@ -29,6 +31,7 @@ pub mod record;
 pub mod source;
 pub mod spec_edit;
 pub mod workspace;
+pub mod writes;
 
 pub use ledger::{AreqFilter, GlobalProposals, LedgerInput, LedgerPolicy, StageClock, compute};
 pub use workspace::{RolesSource, WorkspaceReader};

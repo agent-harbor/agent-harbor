@@ -5,17 +5,20 @@
 //! roles, their trees at the role branches and the newest release tag, and
 //! the records under `.ah/areqs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ah_rest_api_contract::areq_ledger::AreqLedgerError;
 
 use crate::active_branches::declared_branches;
-use crate::ledger::{LedgerInput, RefTree, RepoInput};
+use crate::ledger::{LedgerInput, PendingEdit, RefTree, RepoInput};
 use crate::record::read_records;
 use crate::source::{
-    RepoRoles, SnapshotCache, newest_release_tag, probe_roles, resolve_ref, roles_from_repro,
+    PREFERRED_REMOTE, RepoRoles, SnapshotCache, git as source_git, newest_release_tag, probe_roles,
+    resolve_ref, roles_from_repro,
 };
+use crate::spec_edit::{BRANCH_PREFIX, EditKind};
+use chrono::{DateTime, Utc};
 
 /// Where the repositories' roles come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +133,13 @@ impl WorkspaceReader {
                 mainline,
                 release,
                 active: Vec::new(),
+                edits: Vec::new(),
             });
         }
         self.read_active_branches(&mut repos, &mut keep, &mut errors);
+        for repo in repos.iter_mut() {
+            repo.edits = self.read_edits(&repo.roles, &mut keep, &mut errors);
+        }
         self.cache.retain(&keep);
 
         let (records, record_errors) = read_records(&self.root);
@@ -147,6 +154,87 @@ impl WorkspaceReader {
             missing,
             session_branches: self.session_branches.clone(),
         }
+    }
+
+    /// The prepared AREQ writes of one repository: its `areq/*` branches,
+    /// local and on the remote, one entry per branch name.
+    fn read_edits(
+        &mut self,
+        roles: &RepoRoles,
+        keep: &mut Vec<(PathBuf, String)>,
+        errors: &mut Vec<AreqLedgerError>,
+    ) -> Vec<PendingEdit> {
+        let remote_prefix = format!("refs/remotes/{PREFERRED_REMOTE}/");
+        let listing = match source_git(
+            &roles.path,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(committerdate:iso-strict)%00%(contents:trailers:key=Areq-Target,valueonly,separator=%x2C)%00%(contents:trailers:key=Areq-By,valueonly,separator=%x2C)%00%(parent)",
+                &format!("refs/heads/{BRANCH_PREFIX}"),
+                &format!("{remote_prefix}{BRANCH_PREFIX}"),
+            ],
+        ) {
+            Ok(listing) => listing,
+            Err(message) => {
+                errors.push(AreqLedgerError {
+                    repo: Some(roles.name.clone()),
+                    message,
+                });
+                return Vec::new();
+            }
+        };
+        // branch -> (local ref line, remote commit)
+        let mut local: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut remote: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in listing.lines() {
+            let fields: Vec<String> = line.split('\0').map(|f| f.trim().to_string()).collect();
+            let Some(name) = fields.first() else {
+                continue;
+            };
+            if let Some(branch) = name.strip_prefix("refs/heads/") {
+                local.insert(branch.to_string(), fields.clone());
+            } else if let Some(branch) = name.strip_prefix(&remote_prefix) {
+                remote.insert(branch.to_string(), fields.clone());
+            }
+        }
+        let names: BTreeSet<String> = local.keys().chain(remote.keys()).cloned().collect();
+        let mut edits = Vec::new();
+        for branch in names {
+            let Some((kind, _)) = EditKind::of_branch(&branch) else {
+                continue;
+            };
+            let fields =
+                local.get(&branch).or_else(|| remote.get(&branch)).cloned().unwrap_or_default();
+            let field = |i: usize| fields.get(i).cloned().filter(|f| !f.is_empty());
+            let Some(commit) = field(1) else {
+                continue;
+            };
+            let at = field(2)
+                .and_then(|d| DateTime::parse_from_rfc3339(&d).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+            let pushed = remote.get(&branch).and_then(|r| r.get(1)) == Some(&commit);
+            keep.push((roles.path.clone(), commit.clone()));
+            match self.cache.tree(&roles.path, &commit) {
+                Ok(tree) => edits.push(PendingEdit {
+                    kind,
+                    branch: branch.clone(),
+                    commit,
+                    at,
+                    parent: field(5).and_then(|p| p.split_whitespace().next().map(String::from)),
+                    target: field(3),
+                    by: field(4),
+                    local: local.contains_key(&branch),
+                    pushed,
+                    tree,
+                }),
+                Err(message) => errors.push(AreqLedgerError {
+                    repo: Some(roles.name.clone()),
+                    message,
+                }),
+            }
+        }
+        edits
     }
 
     /// The branches live sessions work on (from the server's session

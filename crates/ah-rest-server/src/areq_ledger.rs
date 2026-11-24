@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_areq_ledger::ops::{self, OpError};
-use ah_areq_ledger::record::AreqRecord;
+use ah_areq_ledger::ops::OpError;
 use ah_areq_ledger::{
     LedgerInput, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute,
 };
@@ -295,24 +294,23 @@ impl AreqLedgerService {
         ))
     }
 
-    /// Run a record write on a blocking thread, then recompute so readers
-    /// see it at once. The write gets the freshly read workspace (approval
-    /// numbers from it).
-    pub async fn write<F>(&self, write: F) -> ServerResult<(AreqRecord, Arc<AreqListResponse>)>
+    /// Run a write on a blocking thread, then recompute so readers see it at
+    /// once. The write gets the freshly read workspace (numbers and the
+    /// card's newest write come from it).
+    pub async fn write<T, F>(&self, write: F) -> ServerResult<(T, Arc<AreqListResponse>)>
     where
-        F: FnOnce(&Path, &LedgerInput) -> Result<AreqRecord, OpError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&Path, &LedgerInput) -> Result<T, OpError> + Send + 'static,
     {
         let root = self.workspace_root()?.to_path_buf();
         let _serialized = self.writes.lock().await;
         let (_, input) = self.refresh_with_input().await?;
-        let record = tokio::task::spawn_blocking(move || write(&root, &input))
+        let written = tokio::task::spawn_blocking(move || write(&root, &input))
             .await
-            .map_err(|error| {
-                ServerError::Internal(format!("the AREQ record write failed: {error}"))
-            })?
+            .map_err(|error| ServerError::Internal(format!("the AREQ write failed: {error}")))?
             .map_err(op_error)?;
         let ledger = self.refresh().await?;
-        Ok((record, ledger))
+        Ok((written, ledger))
     }
 
     /// Recompute every `refresh-interval`, for as long as the service lives.
@@ -344,7 +342,3 @@ pub fn op_error(error: OpError) -> ServerError {
         OpError::Io(message) => ServerError::Internal(message),
     }
 }
-
-/// Every operation of `ops` takes the workspace root first; re-exported for
-/// the handlers.
-pub use ops::record_key;

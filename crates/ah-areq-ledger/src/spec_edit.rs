@@ -12,8 +12,11 @@
 //! repository and no hook is involved: those run when the branch is pushed,
 //! where a developer would push (`crate::landing`).
 
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::Path;
+
+use chrono::{DateTime, Utc};
 use std::process::{Command, Stdio};
 
 use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
@@ -76,7 +79,7 @@ pub fn branch_name(kind: EditKind, id: &str) -> String {
 pub(crate) fn git(
     repo: &Path,
     args: &[&str],
-    env: &[(&str, &Path)],
+    env: &[(&str, &OsStr)],
     stdin: Option<&[u8]>,
 ) -> Result<String, String> {
     let mut command = Command::new("git");
@@ -142,9 +145,10 @@ pub fn file_at(repo: &Path, commit: &str, path: &str) -> Option<String> {
 }
 
 /// One commit on top of `base` whose only change is `path` holding
-/// `content`, put on the new branch `branch`. A branch of that name that
-/// already exists is refused (an all-zero old value in `update-ref`), so a
-/// prepared write is never overwritten; the caller reuses it instead.
+/// `content`, dated `at` (when the write was decided, which the ledger shows
+/// as the write's time), put on the new branch `branch`. A branch of that
+/// name that already exists is refused (an all-zero old value in
+/// `update-ref`), so a prepared write is never overwritten.
 pub fn commit_on_new_branch(
     repo: &Path,
     base: &str,
@@ -152,10 +156,18 @@ pub fn commit_on_new_branch(
     content: &str,
     branch: &str,
     message: &str,
+    at: DateTime<Utc>,
 ) -> Result<String, String> {
     let index_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let index = index_dir.path().join("index");
-    let env: [(&str, &Path); 1] = [("GIT_INDEX_FILE", index.as_path())];
+    // Git's internal date format: seconds since the epoch and a zone.
+    let date = format!("@{} +0000", at.timestamp());
+    let date = OsStr::new(&date);
+    let env: [(&str, &OsStr); 3] = [
+        ("GIT_INDEX_FILE", index.as_os_str()),
+        ("GIT_AUTHOR_DATE", date),
+        ("GIT_COMMITTER_DATE", date),
+    ];
     git(repo, &["read-tree", base], &env, None)?;
     let blob = git(
         repo,

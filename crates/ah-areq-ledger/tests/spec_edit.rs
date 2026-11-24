@@ -18,6 +18,9 @@ use common::Fixture;
 #[test]
 fn a_card_edit_is_one_commit_on_a_new_branch_and_the_checkout_is_untouched() {
     let fx = Fixture::new();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-24T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
     let repo = fx.repo("product");
     let agents = fx.git("product", &["rev-parse", "agents"]).trim().to_string();
     let spec = file_at(&repo, &agents, "specs/Product.md").expect("the spec file");
@@ -34,6 +37,7 @@ fn a_card_edit_is_one_commit_on_a_new_branch_and_the_checkout_is_untouched() {
         &edited,
         &branch,
         "spec(areq): approve P-AREQ2\n",
+        at,
     )
     .unwrap();
 
@@ -53,9 +57,20 @@ fn a_card_edit_is_one_commit_on_a_new_branch_and_the_checkout_is_untouched() {
         )
     );
     assert_eq!(fx.git("product", &["status", "--porcelain"]).trim(), "");
+    // Dated when the write was decided.
+    let date = fx.git("product", &["log", "-1", "--format=%cI", &commit]);
+    assert_eq!(date.trim(), "2026-11-24T09:00:00Z");
 
     // A prepared write is never overwritten.
-    let again = commit_on_new_branch(&repo, &agents, "specs/Product.md", "x\n", &branch, "m\n");
+    let again = commit_on_new_branch(
+        &repo,
+        &agents,
+        "specs/Product.md",
+        "x\n",
+        &branch,
+        "m\n",
+        at,
+    );
     assert!(again.is_err());
     assert_eq!(
         branch_commit(&repo, &branch).as_deref(),

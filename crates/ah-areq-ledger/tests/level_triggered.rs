@@ -10,7 +10,9 @@
 
 mod common;
 
-use ah_areq_ledger::ops::{self, Proposal};
+use ah_areq_ledger::card::Person;
+use ah_areq_ledger::card_edit::CardStatus;
+use ah_areq_ledger::writes::{self, Decision, NewProposal};
 use ah_areq_ledger::{LedgerPolicy, StageClock, compute};
 use ah_rest_api_contract::areq_ledger::AreqListResponse;
 use chrono::{DateTime, Utc};
@@ -58,14 +60,20 @@ fn areq_ledger_rebuild_equals_incremental() {
             )
         }),
         Box::new(|fx| {
-            ops::propose(
-                fx.root(),
-                Proposal {
+            let input = fx.reader().read();
+            writes::propose(
+                &input,
+                NewProposal {
                     repo: "spec-repo".into(),
                     spec: "specs/S.md".into(),
+                    branch: None,
+                    namespace: None,
                     title: "Second spec requirement".into(),
                     text: "More.".into(),
-                    ..Default::default()
+                    words: "\"more, please\"".into(),
+                    conversation: Some("conv_1".into()),
+                    status: CardStatus::Proposed,
+                    by: "manager".into(),
                 },
                 at(2),
             )
@@ -82,8 +90,22 @@ fn areq_ledger_rebuild_equals_incremental() {
         Box::new(|fx| fx.merge("product", "agents", "dev")),
         Box::new(|fx| {
             let input = fx.reader().read();
-            let key = ops::record_key("proposal:second-spec-requirement").unwrap();
-            ops::approve(fx.root(), &input, &key, None, None, at(3)).unwrap();
+            let by = Person {
+                person: "zahary".into(),
+                role: None,
+            };
+            writes::decide(
+                &input,
+                "spec-repo:S-AREQ2",
+                Decision::Approve {
+                    by,
+                    title: None,
+                    text: None,
+                },
+                "zahary",
+                at(3),
+            )
+            .unwrap();
         }),
     ];
     let mut last = None;
