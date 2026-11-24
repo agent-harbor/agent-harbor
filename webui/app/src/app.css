@@ -2349,17 +2349,19 @@ select option {
   }
 
   /* The one segmented control (Share mode, history kind/origin, the centre
-     view switch, Milestones | Sessions): an inset track with a hairline (not
-     the control edge: a strong track around a ringed segment drew two edges
-     3 px apart); the selected segment is a brand-tinted fill with heading
-     text and a brand edge, readable in both themes. Selection comes from aria-pressed/-selected/-checked (or
-     data-selected on a segment that wraps two controls). */
+     view switch, Milestones | Sessions, Send to, Arena think levels): one
+     control, one look and no edge inside it — an inset track that is a
+     fill without a border, and a selected segment that is a raised
+     brand-tinted fill with heading text, no edge (a ringed segment 2–3 px
+     inside the track's edge drew two edges side by side; Design-System.md
+     "Borders"). Focus shows the focus ring. Selection comes from
+     aria-pressed/-selected/-checked (or data-selected on a segment that
+     wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
     gap: 2px;
     padding: 2px;
-    border: 1px solid var(--border-default);
     border-radius: 0.5rem;
     background-color: var(--surface-inset);
   }
@@ -2399,10 +2401,13 @@ select option {
     ):hover {
     color: var(--text-heading);
     font-weight: 600;
-    background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
-    /* A brand-tinted edge, not the bare accent: that is the focus ring's. */
-    box-shadow: inset 0 0 0 1px
-      color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
+    background-color: color-mix(in oklab, var(--brand-primary) 24%, var(--surface-popup));
+    /* Raised by a soft shadow, not outlined. */
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  }
+  .segmented-item:focus-visible {
+    outline: 2px solid var(--border-active);
+    outline-offset: 1px;
   }
   /* A segment that cannot be chosen now (Share the code / branch with no
      branch): the muted label, still readable (>= 4.5:1), not faded. */

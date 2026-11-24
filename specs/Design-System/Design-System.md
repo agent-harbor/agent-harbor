@@ -85,7 +85,12 @@ close to each other, but not aligned".
    (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
    badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
    card's state (waiting, failed, proposed) is an accent bar or a chip, not a
-   full-colour frame.
+   full-colour frame. The one segmented control (`.segmented`: the composer's
+   GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
+   think levels, the raw-LLM view) has no edge at all: its track is an inset
+   fill and its selected segment a raised brand-tinted fill with heading
+   text and weight, no ring (a ring 2–3 px inside the track's edge drew two
+   edges side by side); keyboard focus shows the focus ring.
 5. **Close edges align exactly, or one goes.** Two parallel edges within
    12 px of each other share the same coordinate, taken from the same inset
    or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
