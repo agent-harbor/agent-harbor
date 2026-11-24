@@ -18,13 +18,13 @@ import { OrgInspectionDrawer } from './OrgInspectionDrawer';
 import { OrgTopologyGraph } from './OrgTopologyGraph';
 import { SpendBreakerGauge } from './SpendBreakerGauge';
 
-export interface OrgChartViewProps {
+export interface OrgChartPageViewProps {
   vm: OrgChartVM;
   /** Reference instant for relative times; defaults to the wall clock. */
   now?: () => Date;
 }
 
-export const OrgChartView = (props: OrgChartViewProps) => {
+export const OrgChartPageView = (props: OrgChartPageViewProps) => {
   const [state, setState] = createSignal(props.vm.getState());
 
   onMount(() => {
@@ -43,7 +43,7 @@ export const OrgChartView = (props: OrgChartViewProps) => {
     <div class="flex h-full flex-col overflow-hidden lg:flex-row" data-testid="org-chart-view">
       <div class="min-w-0 flex-1 space-y-6 overflow-y-auto p-6">
         <header class="space-y-2">
-          <h1 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h1>
+          <h2 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h2>
           <Show when={state().workspaces.length > 1}>
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace

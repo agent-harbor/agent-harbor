@@ -163,7 +163,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
+        <h2 class="text-xl font-semibold text-heading">Dashboard</h2>
         <p class="mt-1 text-sm text-secondary">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 

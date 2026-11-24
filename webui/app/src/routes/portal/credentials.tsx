@@ -442,7 +442,7 @@ export default function PortalCredentialsPage() {
       <div class="space-y-6">
         <div class="flex items-start justify-between gap-4">
           <div>
-            <h1 class="text-xl font-semibold text-heading">Credentials &amp; Sessions</h1>
+            <h2 class="text-xl font-semibold text-heading">Credentials &amp; Sessions</h2>
             <p class="mt-1 text-sm text-secondary">
               Manage agent authentication: per-executor health, 2FA factors, and browser sessions.
             </p>

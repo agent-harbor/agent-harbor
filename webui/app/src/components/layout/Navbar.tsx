@@ -26,7 +26,7 @@ export interface NavbarProps {
    */
   workspaceSwitcher?: WorkspaceSwitcherServices;
   /** The page's title, the crumb after the workspace; absent: the menu entry of the route. */
-  title?: JSX.Element;
+  title?: JSX.Element | undefined;
   /** The shell bar's search (TDP-AREQ20): its completions and opening one. */
   search?: {
     complete: (query: string) => Promise<SearchCompletion[]>;

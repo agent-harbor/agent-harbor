@@ -2,7 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for the Org-Chart & Heartbeat view (Workspace-Templates M6).
+ * Storybook stories for the Org-Chart & Heartbeat view (Workspace-Templates M6),
+ * in the app frame of its route.
  *
  * Each story builds a real `OrgChartVM` over in-memory implementations of its
  * two collaborators (the REST client's catalog/org-chart reads and the
@@ -22,7 +23,9 @@ import type { CatalogWorkspace, WorkspaceOrgChartResponse } from '@agent-harbor/
 
 import { departmentOwnerChart, zeroHumanOfflineChart } from '~/test/fixtures/org-chart';
 import { OrgChartVM } from '~/viewmodel/org-chart-vm';
-import { OrgChartView } from './OrgChartView';
+import { OrgChartPageView } from './OrgChartPageView';
+import { AppPageFrame } from '~/stories/app-page-frame';
+import { StorybookProviders } from '~/stories/MockProviders';
 
 const workspace = (id: string, name: string): CatalogWorkspace =>
   ({
@@ -56,19 +59,23 @@ function makeVM(
 }
 
 export default {
-  title: 'Views/OrgChartView',
-  component: OrgChartView,
+  title: 'Pages/Org Chart',
+  component: OrgChartPageView,
+  // A page story: the app frame `/org-chart` renders in (the top bar with the
+  // page's title, the status bar, the window-controls safe area).
   decorators: [
     (Story: () => any) => (
-      <div class="h-screen bg-surface-page">
-        <Story />
-      </div>
+      <StorybookProviders>
+        <AppPageFrame title="Org & Heartbeat">
+          <Story />
+        </AppPageFrame>
+      </StorybookProviders>
     ),
   ],
   parameters: { layout: 'fullscreen' },
-} satisfies Meta<typeof OrgChartView>;
+} satisfies Meta<typeof OrgChartPageView>;
 
-type Story = StoryObj<typeof OrgChartView>;
+type Story = StoryObj<typeof OrgChartPageView>;
 
 // Each story builds its VM once, before the JSX: `vm={makeVM(...)}` inline is
 // a getter that builds a new VM on every read, so the view subscribed to one
@@ -81,7 +88,7 @@ export const DepartmentOwnerLive: Story = {
       { id: 't1', name: 'daily-cross-department-briefing' },
       { id: 't2', name: 'weekly-marketing-ops-cycle' },
     ]);
-    return <OrgChartView vm={vm} now={() => new Date('2026-11-05T08:00:00Z')} />;
+    return <OrgChartPageView vm={vm} now={() => new Date('2026-11-05T08:00:00Z')} />;
   },
 };
 
@@ -89,7 +96,7 @@ export const DepartmentOwnerLive: Story = {
 export const ZeroHumanUnobserved: Story = {
   render: () => {
     const vm = makeVM(zeroHumanOfflineChart());
-    return <OrgChartView vm={vm} />;
+    return <OrgChartPageView vm={vm} />;
   },
 };
 
@@ -110,7 +117,7 @@ export const TrippedBreaker: Story = {
       },
     };
     const vm = makeVM(chart);
-    return <OrgChartView vm={vm} />;
+    return <OrgChartPageView vm={vm} />;
   },
 };
 
@@ -122,7 +129,7 @@ export const EscalationHighlighted: Story = {
       vm.toggleCategory('publication.approve');
       vm.select({ kind: 'role', id: 'marketing_lead' });
     });
-    return <OrgChartView vm={vm} />;
+    return <OrgChartPageView vm={vm} />;
   },
 };
 
@@ -130,7 +137,7 @@ export const EscalationHighlighted: Story = {
 export const NoWorkspaces: Story = {
   render: () => {
     const vm = makeVM(undefined, []);
-    return <OrgChartView vm={vm} />;
+    return <OrgChartPageView vm={vm} />;
   },
 };
 
@@ -138,6 +145,6 @@ export const NoWorkspaces: Story = {
 export const LoadError: Story = {
   render: () => {
     const vm = makeVM(new Error('422: role "ghost" is not declared in [org.roles]'));
-    return <OrgChartView vm={vm} />;
+    return <OrgChartPageView vm={vm} />;
   },
 };

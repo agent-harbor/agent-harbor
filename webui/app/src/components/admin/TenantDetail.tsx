@@ -315,7 +315,7 @@ export function TenantDetail(props: TenantDetailProps) {
                       }
                     >
                       <div class="flex items-center space-x-2">
-                        <h1 class="text-xl font-semibold text-heading">{currentTenant().name}</h1>
+                        <h2 class="text-xl font-semibold text-heading">{currentTenant().name}</h2>
                         <button
                           onClick={startEditing}
                           class="rounded p-1 text-secondary hover:bg-surface-hover hover:text-primary"

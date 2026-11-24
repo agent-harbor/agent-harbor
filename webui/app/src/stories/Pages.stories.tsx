@@ -526,7 +526,7 @@ export const AdminDashboardPage: Story = {
     <AdminPageLayout activeNav="Dashboard">
       <div class="space-y-6">
         <div>
-          <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
+          <h2 class="text-xl font-semibold text-heading">Dashboard</h2>
           <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
         <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-8 text-center`}>
@@ -546,7 +546,7 @@ export const AdminTenantsPage: Story = {
     <AdminPageLayout activeNav="Tenants">
       <div class="space-y-6">
         <div>
-          <h1 class="text-xl font-semibold text-heading">Tenants</h1>
+          <h2 class="text-xl font-semibold text-heading">Tenants</h2>
           <p class="mt-1 text-sm text-secondary">
             Manage tenant organizations and their configurations.
           </p>

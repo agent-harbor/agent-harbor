@@ -5,8 +5,9 @@
  * M0c verification — platform shell behaves correctly in local (OSS) mode.
  *
  * These cover the milestone E2E tests:
- *   - `e2e_local_mode_nav_core_only`  — the portal sidebar shows ONLY the core
- *     sections (Dashboard / API Keys / Usage / Documentation / Support) and none
+ *   - `e2e_local_mode_nav_core_only`  — the portal's section tabs show ONLY the core
+ *     pages an open-source server serves (Credentials / Account limits /
+ *     Documentation; the hosted-only ones are hidden, Self-Hosted-Fleet M14) and none
  *     of the capability-gated platform sections (Team / Subscription / Billing /
  *     Executors) when every capability is false.
  *   - `e2e_local_mode_upgrade_cta`    — hitting a platform route (/portal/team)
@@ -23,7 +24,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, render, screen, waitFor, within } from '@solidjs/testing-library';
 import type { Component, JSX } from 'solid-js';
 
 import { PlatformProvider, type PlatformCapabilities } from '~/contexts/PlatformContext';
@@ -38,7 +39,8 @@ import LoginRoute from '../auth/login';
 const routerState = vi.hoisted(() => ({ pathname: '/portal' }));
 
 vi.mock('@solidjs/router', () => ({
-  A: (props: { href: string; children: JSX.Element }) => <a href={props.href}>{props.children}</a>,
+  // The link with its attributes (the section tabs' `class` and `aria-current`).
+  A: (props: JSX.AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} />,
   useLocation: () => ({
     get pathname() {
       return routerState.pathname;
@@ -47,6 +49,21 @@ vi.mock('@solidjs/router', () => ({
   useNavigate: () => vi.fn(),
   useSearchParams: () => [{}],
   useParams: () => ({}),
+}));
+
+// The app frame's top bar and status bar have their own suites
+// (components/layout/__tests__); here they are stand-ins, so the portal's own
+// navigation is what is asserted.
+vi.mock('../../components/layout/Navbar', () => ({
+  Navbar: (props: { title?: string }) => (
+    <nav data-testid="app-navbar">
+      <h1>{props.title}</h1>
+    </nav>
+  ),
+}));
+
+vi.mock('../../components/layout/Footer', () => ({
+  Footer: () => <footer data-testid="app-footer">App footer</footer>,
 }));
 
 vi.mock('@solidjs/meta', () => ({
@@ -85,7 +102,7 @@ function mockLocalModeFetch() {
 }
 
 function renderPortal() {
-  routerState.pathname = '/portal';
+  routerState.pathname = '/portal/credentials';
   const Portal = PortalLayout as unknown as Component<{ children: JSX.Element }>;
   return render(() => (
     <PlatformProvider>
@@ -119,12 +136,28 @@ describe('M0c platform shell — local mode', () => {
       // not required so the content (and therefore the nav) renders immediately.
       await screen.findByTestId('portal-content');
 
-      // Core nav items are ALWAYS present.
-      expect(screen.getByText('Dashboard')).toBeTruthy();
-      expect(screen.getByText('API Keys')).toBeTruthy();
-      expect(screen.getByText('Usage')).toBeTruthy();
-      expect(screen.getByText('Documentation')).toBeTruthy();
-      expect(screen.getByText('Support')).toBeTruthy();
+      // The portal renders in the app frame (top bar, status bar), its
+      // sections as the tab row under the "Portal" label, the current one
+      // the top bar's title (specs/Design-System/WebUI/portal-and-admin.md).
+      expect(screen.getByTestId('app-frame')).toBeTruthy();
+      expect(screen.getByTestId('app-footer')).toBeTruthy();
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Credentials');
+      const nav = within(screen.getByRole('navigation', { name: 'Portal sections' }));
+
+      // The core pages an open-source server serves are present; the
+      // current one is marked.
+      const credentials = nav.getByText('Credentials');
+      expect(credentials.getAttribute('aria-current')).toBe('page');
+      expect(credentials.classList.contains('tab')).toBe(true);
+      expect(nav.getByText('Account limits').getAttribute('aria-current')).toBeNull();
+      expect(nav.getByText('Documentation')).toBeTruthy();
+
+      // The hosted-only core pages (Self-Hosted-Fleet M14: `hostedOnly` in
+      // lib/nav-registry.ts) are hidden on an open-source server.
+      expect(screen.queryByText('Dashboard')).toBeNull();
+      expect(screen.queryByText('API Keys')).toBeNull();
+      expect(screen.queryByText('Usage')).toBeNull();
+      expect(screen.queryByText('Support')).toBeNull();
 
       // Platform (capability-gated) nav items must be hidden in local mode.
       expect(screen.queryByText('Team')).toBeNull();
