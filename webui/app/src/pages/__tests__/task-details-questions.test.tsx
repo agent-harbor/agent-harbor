@@ -221,6 +221,32 @@ describe("the task page's twelve questions", () => {
     expect(header()).toBe('Questions 4–6 of 12');
   });
 
+  it("the open form stops above the column's dock (the composer), not at its bottom", async () => {
+    const base = twelve();
+    const rect = (top: number, bottom: number) => () => ({ top, bottom }) as DOMRect;
+    let dock: HTMLDivElement | undefined;
+    render(() => (
+      <div ref={el => (el.getBoundingClientRect = rect(0, 1000))}>
+        <QuestionStrip
+          questions={base.feedback}
+          openId="fb-many-1"
+          onOpen={() => {}}
+          asker={() => 'codex'}
+          form={() => <div />}
+          bottomEdge={() => dock}
+        />
+        <div ref={el => ((dock = el), (el.getBoundingClientRect = rect(820, 1000)))} />
+      </div>
+    ));
+    screen.getByTestId('feedback-requests-rows').getBoundingClientRect = rect(0, 114);
+    window.dispatchEvent(new Event('resize'));
+    // 820 (the dock's top) - 114 (the rows' bottom): the form's edges settle
+    // on the rows' bottom edge and the dock's top (POP-54).
+    await waitFor(() =>
+      expect(screen.getByTestId('feedback-request-form-fb-many-1').style.maxHeight).toBe('706px'),
+    );
+  });
+
   it('three questions or fewer: no header, every row', async () => {
     const base = defaultTaskDetailsFixture();
     const fixture = { ...base, feedback: manyFeedbackRequests(base.session.id, 3) };

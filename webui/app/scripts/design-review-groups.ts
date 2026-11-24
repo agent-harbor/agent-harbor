@@ -57,6 +57,7 @@ const COMPONENT = ['1280'];
 const TOP_BAR_POPUPS: GroupEntry[] = [
   // The bar on its own (top-bar.md section 9).
   'shell-top-bar--hamburger-open',
+  { id: 'shell-top-bar--hamburger-open-narrow', sizes: ['mobile'] },
   'shell-top-bar--priority-menu-open',
   'shell-top-bar--workspace-switcher-open',
   'shell-top-bar--strip-popup-commit',
@@ -307,9 +308,9 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { title: 'Sign In/Password' },
       { title: 'Pages/Arena' },
       { title: 'Pages/Leaderboard' },
-      { title: 'Pages/Portal API Keys' },
-      // Pages.stories.tsx: the new-task, empty-state, admin and portal pages.
-      { title: 'Pages' },
+      // The admin and tenant portal pages.
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { title: 'Pages/Org Chart' },
     ],
@@ -338,7 +339,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-auth-deviceverification--default', // auth
       'pages-arena--battle-complete', // arena
       'pages-leaderboard--coding-leaderboard', // leaderboard
-      'pages-portal-api-keys--default', // portal
+      'pages-portal--api-keys', // portal
     ],
   },
 
@@ -544,8 +545,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     description: 'Portal, admin and marketplace pages',
     sizes: PAGE_SIZES,
     entries: [
-      { title: 'Pages' },
-      { title: 'Pages/Portal API Keys' },
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { titlePrefix: 'Components/Portal/' },
       { titlePrefix: 'Components/Marketplace/' },

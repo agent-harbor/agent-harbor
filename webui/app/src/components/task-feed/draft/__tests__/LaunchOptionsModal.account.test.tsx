@@ -22,7 +22,7 @@ import {
   accountRowLabels,
   type LaunchAccountSource,
   type LaunchOptions,
-} from '~/components/task-feed/draft/LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 const ITEMS: AccountPickerItems = {
   agent: 'claude',

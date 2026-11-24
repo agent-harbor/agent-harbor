@@ -27,8 +27,11 @@ import {
   deriveTaskHealthChips,
   countPreventedHaltEvents,
   type PreventedHaltSourceEvent,
-} from '../../viewmodel/task-health-chips-vm';
-import { SnapshotBrowserStore, type ReclaimFn } from '../../viewmodel/snapshot-browser-store';
+} from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
+import {
+  SnapshotBrowserStore,
+  type ReclaimFn,
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-browser-store';
 
 const MB = 1024 * 1024;
 

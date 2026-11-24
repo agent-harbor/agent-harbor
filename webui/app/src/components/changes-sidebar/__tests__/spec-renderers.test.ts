@@ -20,7 +20,7 @@ import {
   whiteboardChangedFiles,
   whiteboardFiles,
   whiteboardHeads,
-} from '../spec-renderers/fixtures/whiteboard-session';
+} from '../../../stand-ins/whiteboard-session';
 import { milestonesInput, parseMilestonePlan } from '../spec-renderers/milestones-source';
 import { addedFileFromPatch, deletedFileFromPatch, reversePatch } from '../spec-renderers/patch';
 import { hasSpecializedRenderer, rendererFor } from '../spec-renderers/registry';

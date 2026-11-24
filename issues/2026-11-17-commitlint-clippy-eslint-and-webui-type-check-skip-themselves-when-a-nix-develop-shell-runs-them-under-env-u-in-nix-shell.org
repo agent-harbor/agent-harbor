@@ -83,6 +83,13 @@
   - =grep -n NIX_BUILD_TOP .pre-commit-config.yaml scripts/hooks/*=: lines
     605, 865 and 1286, and =run-eslint.py:78=.
 
+* Update (2026-11-24): commitlint removed
+
+  The =commitlint= entry described above no longer exists: the operator
+  dropped commitlint on 2026-11-24 (see
+  [[file:2026-11-17-no-commit-msg-hook-is-installed-so-commitlint-never-runs-on-a-local-commit-and-agents-takes-subjects-it-rejects.org][the commit-msg issue]]).
+  The issue stands for =clippy=, =clippy-workspace= and =webui-type-check=.
+
 * Related
 
   - issues/2026-11-17-no-commit-msg-hook-is-installed-so-commitlint-never-runs-on-a-local-commit-and-agents-takes-subjects-it-rejects.org

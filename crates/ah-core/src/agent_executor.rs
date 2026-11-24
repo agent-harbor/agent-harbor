@@ -2472,6 +2472,52 @@ else:
         );
     }
 
+    /// ZCode campaign M6: with `ah zcode` in place, `has_direct_launcher()` is
+    /// true for ZCode, so a daemon/TUI launch runs `ah zcode …` rather than
+    /// the generic `ah agent start --agent zcode`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn zcode_launcher_command_uses_direct_launcher_shape() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "zcode",
+                "glm-invented-model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                Some("/tmp/task-manager.sock"),
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert_eq!(args.get(1).map(String::as_str), Some("zcode"), "{args:?}");
+        assert!(
+            !args.windows(4).any(|w| w == ["agent", "start", "--agent", "zcode"]),
+            "zcode must use the direct launcher path, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "glm-invented-model"]),
+            "the zcode launcher should receive the selected model, got args={args:?}"
+        );
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn grok_launcher_command_uses_direct_launcher_shape() {

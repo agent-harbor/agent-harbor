@@ -23,7 +23,7 @@
  * getMilestoneStatusColor('blocked');      // 'error'
  * calculateProgress(milestones);           // 67 (10 of 15 deliverables)
  * progressText(planProgress(milestones));  // '10 of 15 deliverables · 3 of 5 milestones'
- * getDeliverableProgress(milestone);       // '3/5'
+ * getDeliverableProgress(milestone);       // '3 of 5 deliverables'
  * getBlockedReason(milestone, all);        // 'Blocked by: User Authentication'
  * sortByDependency(milestones);            // topologically sorted
  * ```
@@ -56,6 +56,14 @@ export interface Milestone {
   completedAt?: string;
   deliverables: MilestoneDeliverable[];
   dependsOn?: string[];
+  /**
+   * The counts of a milestone that is a plan of its own whose record counts
+   * its milestones and deliverables but does not list them (a branch's
+   * campaign), shown in place of a checklist; `current` names its milestone
+   * under way.
+   */
+  progress?: PlanProgress;
+  current?: string;
 }
 
 // =============================================================================
@@ -240,11 +248,12 @@ export function calculateProgress(milestones: readonly Milestone[]): number {
  * Returns a human-readable string showing deliverable completion progress.
  *
  * @param milestone - Milestone with deliverables
- * @returns Progress string like "3/5"
+ * @returns The ratio as the plan summary words it, like "3 of 5 deliverables"
  */
 export function getDeliverableProgress(milestone: Milestone): string {
   const done = milestone.deliverables.filter(d => d.done).length;
-  return `${done}/${milestone.deliverables.length}`;
+  const total = milestone.deliverables.length;
+  return `${done} of ${total} deliverable${total === 1 ? '' : 's'}`;
 }
 
 /**

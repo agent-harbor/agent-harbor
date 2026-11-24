@@ -8,7 +8,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { applyTheme, resolveTheme, THEMES } from './themes.js';
-import { readThemeSetting, saveThemeSetting, themeBootScript } from './ui-settings.js';
+import {
+  readSidebarSetting,
+  readThemeSetting,
+  saveSidebarSetting,
+  saveThemeSetting,
+  themeBootScript,
+} from './ui-settings.js';
+import { createSidebarPreference } from './sidebar-preference.js';
 
 function fakeStorage(initial: Record<string, string> = {}) {
   const items = new Map(Object.entries(initial));
@@ -104,5 +111,37 @@ describe('ui.theme', () => {
       expect(root.classList.contains('light'), want).toBe(base === 'light');
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('ui.sidebar.left / ui.sidebar.right (WUI-SH-10, TOP-66)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('opens both sidebars by default', () => {
+    stubPage({});
+    expect(readSidebarSetting('left')).toBe(true);
+    expect(readSidebarSetting('right')).toBe(true);
+  });
+
+  it('keeps each side choice apart, with the URL over the saved one', () => {
+    const { storage } = stubPage({});
+    saveSidebarSetting('left', false);
+    expect(storage.items.get('ah.ui.sidebar.left')).toBe('closed');
+    expect(readSidebarSetting('left')).toBe(false);
+    expect(readSidebarSetting('right')).toBe(true);
+    stubPage({ stored: { 'ah.ui.sidebar.left': 'closed' }, search: '?leftSidebar=1' });
+    expect(readSidebarSetting('left')).toBe(true);
+  });
+
+  it('a preference signal starts from the saved choice and saves a toggle for the next page', () => {
+    const { storage } = stubPage({ stored: { 'ah.ui.sidebar.right': 'closed' } });
+    const [open, setOpen] = createSidebarPreference('right');
+    expect(open()).toBe(false);
+    setOpen(value => !value);
+    expect(storage.items.get('ah.ui.sidebar.right')).toBe('open');
+    // A page's own start (a story, a phone) is not saved.
+    const [left] = createSidebarPreference('left', false);
+    expect(left()).toBe(false);
+    expect(storage.items.has('ah.ui.sidebar.left')).toBe(false);
   });
 });

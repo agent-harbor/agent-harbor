@@ -50,7 +50,7 @@ export default function AdminSettingsPage() {
     <>
       <Title>Settings - Agent Harbor Admin</Title>
 
-      <div class="space-y-6">
+      <div class="max-w-2xl space-y-6">
         {/* Page Header */}
         <div>
           <h2 class="text-xl font-semibold text-heading">Admin Settings</h2>

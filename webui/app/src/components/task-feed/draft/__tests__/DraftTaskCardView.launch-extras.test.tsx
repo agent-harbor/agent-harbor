@@ -15,16 +15,16 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
-import { DraftTaskCardView } from '~/components/task-feed/draft/DraftTaskCardView';
+import { DraftTaskCardView } from '@agent-harbor/webui-shared/components/task-feed/draft/DraftTaskCardView';
 import {
   buildDraftTaskRequest,
   type DraftRepository,
-} from '~/components/task-feed/draft/draftCardUtils';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 import type {
   LaunchExtraOption,
   LaunchOptions,
-} from '~/components/task-feed/draft/LaunchOptionsModal';
-import type { DraftCardViewProps } from '~/viewmodel/draft-card-vm';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import type { DraftCardViewProps } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import type { CreateTaskRequest } from '~/lib/api';
 
 const REPO: DraftRepository = {

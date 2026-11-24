@@ -339,10 +339,13 @@ time on visual review.
 
 ### Quick start — Electron app (full app with OS integration)
 
-The Electron app wraps the WebUI with native OS window decorations. On macOS it uses
-`titleBarStyle: 'hiddenInset'` which blends the title bar into the app content. On
-Windows/Linux it uses the default system title bar. Both cases require visual review
-beyond what Storybook captures.
+The Electron app draws the whole window and lets the OS window controls be drawn over the
+WebUI's top bar (the Window Controls Overlay): the traffic lights at the top-left on macOS,
+minimize / maximize / close at the top-right on Windows and Linux (on Linux Electron draws
+them). The `gui.windowFrame` setting (`auto`, `overlay`, `native`) and a Linux tiling WM keep
+the native frame instead (specs/Agent-Harbor-GUI.md § Window Management). Storybook's
+`windowControls` global (`macos`, `windows`, `linux-right`, `linux-left`) previews each OS
+with the production safe area; the real window still needs a look on each OS.
 
 1. Build: `just manual-test-electron` (mock mode) or `just manual-test-electron-production`
 2. Capture: `just electron-screenshot-stories --size desktop`

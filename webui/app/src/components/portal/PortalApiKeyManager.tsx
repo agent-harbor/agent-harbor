@@ -18,8 +18,9 @@ import type {
   PortalApiKeyListResponse,
   PortalCreateApiKeyResponse,
 } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
@@ -27,6 +28,7 @@ export interface PortalApiKeyManagerProps {
 }
 
 export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
+  const api = usePortalApi();
   const [keys, setKeys] = createSignal<PortalApiKey[]>(props.initialData?.keys ?? []);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
@@ -53,7 +55,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     setError(null);
 
     try {
-      const response = await portalApiClient.listApiKeys();
+      const response = await api.listApiKeys();
       setKeys(response.keys);
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
@@ -81,7 +83,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
     try {
       // Build request object, only including defined values to satisfy exactOptionalPropertyTypes
-      const request: Parameters<typeof portalApiClient.createApiKey>[0] = {};
+      const request: Parameters<typeof api.createApiKey>[0] = {};
       const desc = description();
       const exp = expiresAt();
       if (desc) {
@@ -91,7 +93,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         request.expires_at = exp;
       }
 
-      const response = await portalApiClient.createApiKey(request);
+      const response = await api.createApiKey(request);
 
       // Show the new key (only shown once!)
       setNewKey(response);
@@ -156,7 +158,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     setError(null);
 
     try {
-      await portalApiClient.revokeApiKey(keyId);
+      await api.revokeApiKey(keyId);
 
       // Refresh the keys list
       void fetchKeys();
@@ -204,7 +206,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-xl font-semibold text-heading">API Keys</h2>
+          <h2 class="text-xl font-semibold text-heading">Your API keys</h2>
           <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
@@ -502,7 +504,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:underline"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>

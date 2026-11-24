@@ -1,0 +1,75 @@
+#+TITLE: A person's answer to a held question from the WebUI is never delivered
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =ux-gaps= (from the code; no run yet)
+  :area: =crates/ah-rest-server/src/server.rs= (routes), =crates/ah-rest-server/src/handlers/feedback.rs=, =crates/ah-rest-server/src/session_delivery.rs=, =crates/ah-tui/src/native_tui_question_pipe.rs=, =js-libs/rest-client/src/client.ts= (=answerQuestion=)
+  :END:
+
+* Expected
+
+  A person answers a session's held question on the WebUI's inline question
+  card (or from the inbox). The answer is driven into the agent's question,
+  the session resumes as =Human= and is marked attended, and the card says
+  so. If the server cannot deliver it, the card says why and stays
+  answerable (=specs/Agent-Question-Automation.md= § Human Fallback,
+  AQA-AREQ1 – AQA-AREQ3; =specs/REST-Service/API.md= § "Answer a held
+  question"). The operator (2026-11-24): "You should build the gaps that
+  were identified."
+
+* Observed (from the code)
+
+  - The card calls =ApiClient.answerQuestion=, which posts
+    ={ response: <answer> }= to
+    =POST /api/v1/sessions/{id}/feedback/{requestId}/respond=.
+    =ah-rest-server= registers no =/sessions/:id/feedback/*= route at all.
+    Only the task-scoped =/tasks/:id/feedback/:fid/respond= exists. So the
+    answer gets a =404= for every session, ACP sessions included. The
+    =GET /sessions/{id}/feedback/pending-count= the client also calls is
+    missing too.
+  - A native TUI session's recorder parks its question under
+    =<session>:native-question:<n>= (=native_tui_question_pipe.rs=). The
+    feedback handlers parse request ids as =i64= (=parse_feedback_id=), so
+    even a task-scoped answer to that question is refused.
+  - The recorder side exists. =TaskManagerMessage::DeliverQuestionAnswer=
+    reaches =RecorderQuestionPipe::deliver_answer=, which drives the answer,
+    resumes the session as =Human= and marks it attended. Only the test
+    harness sends it (=tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs=).
+  - =deliver_answer= returns =false= when nothing is parked or the option is
+    no longer shown, and reports nothing. An answer it drops cannot be told
+    from one still in flight.
+  - The Manager's path to the same question is the unmerged 9e9d7b0ff1
+    (=origin/inbox6-acp-stdio=; frame =DeliverManagerQuestionAnswer=; see
+    [[file:2026-11-24-the-managers-answer-to-a-native-tui-sessions-held-question-is-refused-as-a-bad-feedback-id.org]]
+    on that branch). It is fire-and-forget: it waits for nothing. That
+    commit also makes the recorder's control connection route
+    =DeliverQuestionAnswer=, which it used to drop.
+
+* Plan
+
+  - Register the session-scoped respond route. For a feedback id it does
+    what the task-scoped route does. For any other id it maps the answer
+    onto the question's option labels (gate answers via =gate_option_for=)
+    and sends =DeliverQuestionAnswer= through a new
+    =TaskController::deliver_question_answer=, beside 9e9d7b0ff1's
+    =deliver_manager_question_answer=.
+  - The recorder reports a refusal as a new =question_answer_refused=
+    session event (reason and message). The route waits up to 15 s for that
+    event or =SessionResumed { Human }=.
+  - The route answers =200 { accepted, reason, message }= (AQA-AREQ2).
+    Reason codes: =question_not_held=, =session_closed=, =no_recorder=,
+    =answer_not_recognized=, =answer_not_confirmed=, =recorder_timeout=,
+    =session_unreachable=.
+  - The WebUI side, which throws =AnswerNotAcceptedError= on
+    =accepted: false= and shows its message, is being built on =ux-gaps=
+    (=js-libs/rest-client/src/errors.ts= =assertDeliveryAccepted=).
+  - Tests: =native_question_takes_the_persons_answer_over_rest=,
+    =answer_route_reports_each_refusal_reason= and
+    =answer_route_replay_is_not_a_conflict= in =crates/ah-rest-server/tests=.
+    Also a native-TUI e2e with a real Claude Code =AskUserQuestion= answered
+    through the route.
+  - Blocked on 9e9d7b0ff1 landing, for the control-connection routing. Its
+    commit message also notes that the headless passthrough recorder runs no
+    question pipe; until that is fixed, such sessions answer =no_recorder=.

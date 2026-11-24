@@ -149,7 +149,7 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
     role()?.title ?? role()?.id ?? person()?.name ?? person()?.id ?? props.selection.id;
   return (
     <aside
-      class="w-full shrink-0 border-l border-bdr-subtle bg-surface-page p-4 lg:w-96"
+      class="h-full min-h-0 w-full overflow-y-auto p-4"
       aria-labelledby="drawer-heading"
       data-testid="inspection-drawer"
     >

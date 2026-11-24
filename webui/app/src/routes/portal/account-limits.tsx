@@ -110,7 +110,7 @@ import {
   type AccountLimitsFilters,
   type AccountLimitsSortMode,
   type AccountLimitsState,
-} from '~/viewmodel/account-limits-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
@@ -519,7 +519,7 @@ export default function PortalAccountLimitsPage() {
       <Title>Account limits - Agent Harbor Portal</Title>
       <div class="space-y-6" data-testid="account-limits-page">
         <div>
-          <h2 class="text-xl font-semibold text-heading">Account limits</h2>
+          <h2 class="text-xl font-semibold text-heading">Agent account limits</h2>
           <p class="mt-1 text-sm text-secondary">
             Usage-limit windows, reset times and credential expiry for every agent account.
           </p>

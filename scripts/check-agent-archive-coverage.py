@@ -120,6 +120,12 @@ ALLOWLIST_SLUGS: dict[str, set[str]] = {
     # Muse has no rolling window in nix/agent-versions.nix until that
     # campaign's M12; M12 moves `muse` into TOOLS and drops this entry.
     "muse": {"1.4.8"},
+    # ZCode 0.18.0 (tag v4.0.0): the capture of the real CLI's first
+    # /v1/messages request that the scenario tool profile's ZCODE_TOOLS is
+    # pinned to (milestones/2026-11-23-Zai-ZCode-Integration.milestones.org
+    # M6). ZCode has no rolling window in nix/agent-versions.nix until that
+    # campaign's M21; M21 moves `zcode` into TOOLS and drops this entry.
+    "zcode": {"0.18.0"},
 }
 
 # Agents intentionally EXEMPT from the archive gate entirely, with rationale.

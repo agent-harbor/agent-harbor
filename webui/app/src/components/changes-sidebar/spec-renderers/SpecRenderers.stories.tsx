@@ -19,7 +19,7 @@ import {
   createFeatureCatalogSessionFixture,
   createMockChangesApi,
 } from '../../../stand-ins/changes';
-import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from './fixtures/whiteboard-session';
+import { CATALOG_DIR, MILESTONES_PATH, OVERVIEW_PATH } from '../../../stand-ins/whiteboard-session';
 
 const meta = {
   title: 'Changes/Spec Renderers',
@@ -156,4 +156,72 @@ export const MilestonesMaximizedLight: Story = {
 /** A Markdown spec in the plain view (no specialized renderer). */
 export const PlainMarkdown: Story = {
   render: () => sidebar(640, { initialSpecDocument: { key: OVERVIEW_PATH } }),
+};
+
+/** A comment on a feature from the list: the row's comment button opens the composer under it. */
+async function commentFromRow(canvasElement: HTMLElement): Promise<void> {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByTestId('feature-comment-offline-mode'));
+  await userEvent.type(
+    await canvas.findByTestId('feature-comment-input-offline-mode'),
+    'Is this needed for the first release?',
+  );
+}
+
+export const CatalogCommentFromRowNarrow: Story = {
+  render: () => sidebar(NARROW, catalog()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => commentFromRow(canvasElement),
+};
+export const CatalogCommentFromRowNarrowLight: Story = {
+  ...LIGHT,
+  render: () => sidebar(NARROW, catalog()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => commentFromRow(canvasElement),
+};
+
+/**
+ * Comments staged with a priority, maximized: one on a row, one on an
+ * acceptance criterion of the open feature (its list under the header), and
+ * the bar sending all of it as one turn.
+ */
+async function stageReview(canvasElement: HTMLElement): Promise<void> {
+  const canvas = within(canvasElement);
+  await commentFromRow(canvasElement);
+  await userEvent.click(await canvas.findByTestId('feature-comment-send-offline-mode'));
+  await userEvent.click(
+    await canvas.findByTestId('feature-criterion-comment-real-time-collaboration-0'),
+  );
+  await userEvent.type(
+    await canvas.findByTestId('feature-comment-input-real-time-collaboration'),
+    'Measured on which network?',
+  );
+  await userEvent.click(await canvas.findByTestId('feature-comment-send-real-time-collaboration'));
+  const badge = await canvas.findByTestId('feature-priority-export-formats');
+  badge.focus();
+  await userEvent.keyboard('{ArrowUp}');
+  await expect(await canvas.findByTestId('feature-catalog-staged')).toBeVisible();
+}
+
+export const CatalogCommentsStagedMaximized: Story = {
+  render: () => sidebar(MAXIMIZED, catalog({ selected: 'real-time-collaboration' })),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => stageReview(canvasElement),
+};
+export const CatalogCommentsStagedMaximizedLight: Story = {
+  ...LIGHT,
+  render: () => sidebar(MAXIMIZED, catalog({ selected: 'real-time-collaboration' })),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => stageReview(canvasElement),
+};
+
+/** A criterion's composer open in the narrow sidebar's inline detail. */
+export const CatalogCommentOnCriterionNarrow: Story = {
+  render: () => sidebar(NARROW, catalog({ selected: 'real-time-collaboration' })),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByTestId('feature-criterion-comment-real-time-collaboration-2'),
+    );
+    await userEvent.type(
+      await canvas.findByTestId('feature-comment-input-real-time-collaboration'),
+      'And for edits made on two devices?',
+    );
+  },
 };

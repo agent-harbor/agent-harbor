@@ -13,14 +13,13 @@
  * the same fixture shows in the tree on its next read.
  */
 
+import type { ExecutorSummaryService } from '../services/executor-summary';
 import type { Session, SessionEvent, SessionPriority } from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { createFixtureHomeApi } from './home';
-import {
-  createStandInFleetPulseServices,
-  type StandInFleetOptions,
-} from '../components/fleet-pulse/stand-in';
+import type { FleetPulseServices } from '../components/fleet-pulse/fleet-pulse-services';
+import { createStandInFleetPulseServices, type StandInFleetOptions } from './fleet-pulse';
 import { isFinished } from '../pages/home/home-tree';
 import type { TreeSession } from '../pages/home/types';
 import type { ChatHistorySessionItemDto } from '../pages/task-details/history-types';
@@ -233,11 +232,15 @@ export interface StandInSidebarOptions {
   /** The clock pacing the branches' re-sorting; default `Date.now`. */
   now?: () => number;
   /**
-   * The fleet pulse's stand-in (`components/fleet-pulse/stand-in.ts`): its options,
+   * The fleet pulse's stand-in (`stand-ins/fleet-pulse.ts`): its options,
    * or `false` for a row with the + New button alone. Default: the
    * `onTarget` scenario.
    */
   fleet?: StandInFleetOptions | false;
+  /** Fleet pulse services to use as they are (the simulated fleet of `fleet-sim.ts`). */
+  fleetServices?: FleetPulseServices;
+  /** The shell's executor-summary service, which the fleet pulse's executor count then reads. */
+  executors?: ExecutorSummaryService;
 }
 
 export function createStandInWorkspaceSidebarServices(
@@ -287,14 +290,17 @@ export function createStandInWorkspaceSidebarServices(
     },
     cards: options.cards ?? createStandInCardServices(),
     navigate: options.navigate ?? (() => undefined),
-    ...(options.fleet === false
-      ? {}
-      : {
-          fleet: createStandInFleetPulseServices({
-            ...(options.navigate ? { navigate: options.navigate } : {}),
-            ...options.fleet,
+    ...(options.fleetServices
+      ? { fleet: options.fleetServices }
+      : options.fleet === false
+        ? {}
+        : {
+            fleet: createStandInFleetPulseServices({
+              ...(options.navigate ? { navigate: options.navigate } : {}),
+              ...(options.executors ? { executors: options.executors } : {}),
+              ...options.fleet,
+            }),
           }),
-        }),
     pollMs: options.pollMs ?? 0,
     ...(options.inboxPriorities
       ? { inboxPriority: (id: string) => options.inboxPriorities![id] }

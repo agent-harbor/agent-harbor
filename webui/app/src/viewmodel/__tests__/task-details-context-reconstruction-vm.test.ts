@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildTaskDetailsContextReconstructionHint } from '../task-details-context-reconstruction-vm';
+import { buildTaskDetailsContextReconstructionHint } from '@agent-harbor/webui-shared/viewmodel/task-details-context-reconstruction-vm';
 
 describe('Task Details context-reconstruction hint VM', () => {
   it('builds a replay hint carrying the server warning', () => {

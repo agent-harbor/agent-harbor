@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 
 import { describe, expect, it } from 'vitest';
 
-import { buildTaskDetailsStartingPointSummary } from '../task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointSummary } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-summary-vm';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');

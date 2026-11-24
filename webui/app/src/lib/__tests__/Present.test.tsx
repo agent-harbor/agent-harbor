@@ -10,7 +10,7 @@ import { cleanup, render, screen } from '@solidjs/testing-library';
 import { Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { Present } from '../Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 
 afterEach(() => cleanup());
 

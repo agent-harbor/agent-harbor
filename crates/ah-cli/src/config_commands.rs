@@ -215,6 +215,7 @@ async fn show_config(
     config_file: Option<&str>,
 ) -> Result<()> {
     let (_, result) = resolve_here(repo, config_file)?;
+    warn_about_undeclared_status_bar_widgets(&result);
     let resolved = ResolvedView {
         json: &result.resolved_json,
         provenance: &result.provenance,
@@ -242,6 +243,43 @@ async fn show_config(
     }
 
     Ok(())
+}
+
+/// Warn, on standard error, of every contributed status row widget the user
+/// configuration names that no enabled Extension declares
+/// (`specs/Session-Viewer-Status-Bar.md` § Configuration; operator decision
+/// of 2026-11-23). It is a warning, not a fault: the configuration loads as
+/// it is, because a shared configuration may name an Extension that is not
+/// installed here, and the session viewer still rejects such a template when
+/// it starts. The `[tui.status-bar]` keys are read from the user file alone,
+/// so that is the file checked and named; the declared widgets come from the
+/// enabled Extensions' installed plugin manifests
+/// ([`ah_extensions::status_bar_widgets`]).
+fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult) {
+    let user = &result.paths.user;
+    let Ok(layer) = config_core::loader::read_layer(user, config_core::Scope::User) else {
+        // Absent, unreadable or rejected: the loader reports the last two.
+        return;
+    };
+    if layer.json.pointer("/tui/status-bar").is_none() {
+        return;
+    }
+    // Without a configuration directory nothing is installed.
+    let roots = if ah_core::ah_base_config_dir().is_some() {
+        ah_extensions::store::extensions_store_roots()
+    } else {
+        Vec::new()
+    };
+    let store = crate::extras_resolve::resolution_store_over(result, roots);
+    let declared = ah_extensions::status_bar_widgets::contributed_status_bar_widgets(
+        &store,
+        &result.resolved_json,
+    );
+    for undeclared in
+        ah_extensions::status_bar_widgets::undeclared_status_bar_widgets(&layer.json, &declared)
+    {
+        eprintln!("{}", undeclared.warning(user));
+    }
 }
 
 /// The two parts of a resolution `ah config show` and `ah config get` read.

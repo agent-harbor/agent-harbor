@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-19
+last_updated: 2026-11-24
 ---
 
 # Balance Model
@@ -8,15 +8,21 @@ last_updated: 2026-11-19
 > **Status:** ☐ Proposed, 2026-11-09. Serves
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ☐ **Amended (proposed 2026-11-24, awaiting the operator):** operator capacity
+> is the fourth supply, `O`
+> ([FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)).
+> The passages it changes are marked _Amended 2026-11-24_.
 
 ## Summary
 
-The balance model expresses inference, compute and backlog in one unit,
-**sustainable sessions**, for each capacity pool. The smallest of the three is the
-fleet's throughput in that pool. The resource that supplies it is the **binding
+The balance model expresses inference, compute, backlog and operator capacity
+in one unit, **sustainable sessions**, for each capacity pool. The smallest of
+the four is the fleet's throughput in that pool. The resource that supplies it is the **binding
 resource**, and the difference to the others is their slack. The model is a
 pure function of the verdicts and measurements
-[Fleet-Capacity.md](../Fleet-Capacity.md) already defines, plus two measured
+[Fleet-Capacity.md](../Fleet-Capacity.md) already defines and the operator
+signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
 
 ## Capacity pools
@@ -38,6 +44,9 @@ work requires
   ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). Inference supply is therefore
   computed once, and each pool's share is proportional to its running and ready
   work.
+- _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
+  operator answers a session whatever executor it runs on. It is computed once
+  and shared across pools like inference.
 - The model reports every pool that has ready work or executors, and a fleet
   total. A pool with no executors and ready work is a compute deficit of the
   whole demand.
@@ -50,10 +59,18 @@ shortest common rolling window, so the model answers: "how many sessions could
 run continuously from now until `H` from now?"
 
 Each supply counts the sessions already running as well as the sessions it
-could add. Throughput in a pool is therefore `min(C, I, B)`, and running work
-counts towards all three.
+could add. Throughput in a pool is therefore `min(C, I, B, O)` (_amended
+2026-11-24_ from `min(C, I, B)`), and running work counts towards all four.
 
-## The three supplies
+The unit is what makes the four comparable. Each supply is converted into
+sessions through a measured **footprint**, what one session consumes of it:
+cores and memory for compute, the share of a limit window per hour for
+inference, one ready item per session for backlog, and operator attention
+per session-hour for the operator. No supply is normalised against another
+or against a target, so "22 inference, 14 compute, 6 backlog, 16 operator"
+means the same kind of thing four times.
+
+## The four supplies
 
 ### Compute supply `C`
 
@@ -130,23 +147,74 @@ B = running_work + ready_work
   `normal`) ([Agentic-Issue-Tracking.md](../Agentic-Issue-Tracking.md)).
 
 Work that waits on the operator is not in `B`. The model reports it separately
-as **waiting on the operator**: specs awaiting approval, plans awaiting review,
+as **waiting on the operator** (and, _amended 2026-11-24_, it is the operator
+supply's demand, [below](#operator-supply-o)): specs awaiting approval, plans awaiting review,
 initiatives without a manager, sessions blocked in the inbox, and provisional
 issues that await a decision
 ([Issue-Hunting-Campaigns.md → Filing and confirmation](Issue-Hunting-Campaigns.md#filing-and-confirmation)). When the
 backlog binds and waiting work exists, the first remedy is the operator's
 attention, not more planning ([Backlog-Remedies.md → Unblock](Backlog-Remedies.md#1-unblock)).
 
+### Operator supply `O`
+
+_Amended 2026-11-24 (proposed)._ The sessions the operator can keep supplied
+with responses over the horizon, from the signals of
+[Operator-Capacity.md](Operator-Capacity.md):
+
+```text
+a     = attention_per_session      operator-seconds one session needs per session-hour
+A_H   = (1/H) × Σ over the hours h of the horizon of p_present(h) × A_present
+O_fit = A_H / a
+O     = O_fit                                                  unless the verdict is overwhelmed
+O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
+```
+
+- `a` is the operator's handling time plus the active time in surfaces
+  attributed to a session ([Operator-Capacity.md → S3, S4](Operator-Capacity.md#s3-handling-time)),
+  summed over `fleet.balance.footprint-window` and divided by the session-hours
+  run in it. Items answered by the fleet manager or automatically cost the
+  operator nothing and are not in `a`, so raising the manager's autonomy
+  lowers `a` and grows `O`. Without attention signals, `a` is the operator
+  items per session-hour times the median handling time of their channels.
+  Before `fleet.balance.operator.min-observed-hours` of present time, the
+  prior `attention-per-session-hour` (default 3 minutes) applies.
+- `A_present` is the attention the operator gives per present hour: the 90th
+  percentile of their active seconds per present hour over the footprint
+  window, so a quiet week does not read as a smaller operator; the prior is
+  `attention-per-present-hour` (default 40 minutes). `p_present(h)` is the
+  [presence](Operator-Capacity.md#presence) forecast for hour `h`. So `A_H` is
+  low over a horizon that covers the night, and the history shows the hours
+  the operator bound while away.
+- **The latency cap.** When the [verdict](Operator-Capacity.md#the-verdict) is
+  `overwhelmed`, the measured queue overrides the fit: `demand` is the running
+  sessions plus the sessions waiting on the operator, and scaling it by
+  `target / p50` estimates the load at which the operator's latency would meet
+  the target. It is a first-order estimate (latency grows faster than
+  linearly near saturation), to be calibrated from the history.
+- `O` is fleet-wide; each pool's share is proportional to its running and
+  ready work, as for inference. With several people answering a workspace's
+  items, `O` is the sum of each person's `A_H / a`, each from that person's
+  own signals or priors (Open question 5 of
+  [Fleet-Balance.md](Fleet-Balance.md#open-questions)).
+- An `unknown` verdict makes `O` unknown, listed under `unknown.operator`;
+  it is never counted as zero supply.
+- **No upper bound.** A fleet whose questions are all answered by the manager
+  has `a → 0` and a very large `O`. The snapshot reports `O` capped at
+  `fleet.balance.operator.max-sessions` (default 1000) with
+  `operator.capped = true`, and the [balance square](Fleet-Summary.md#the-balance-square)
+  draws it at its outer edge.
+
 ## Binding resource and state
 
-Per pool, with `T = min(C, I, B)`:
+Per pool, with `T = min(C, I, B, O)` (_amended 2026-11-24_; the rules read
+the same for three or four resources):
 
-| State        | Rule                                                                                                                      |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `balanced`   | `max(C, I, B) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                       |
-| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource** |
-| `<r1>+<r2>`  | Two resources are within the tolerance of `T` and the third exceeds it: both bind                                         |
-| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`                          |
+| State        | Rule                                                                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanced`   | `max(C, I, B, O) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                                 |
+| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**              |
+| `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
+| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
 
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
@@ -157,7 +225,7 @@ finished sessions from flipping the verdict back and forth.
 A **deficit** is the binding resource of a pool together with its size:
 
 ```text
-deficit_r = min(supply of the other two resources) − supply_r
+deficit_r = min(supply of the other resources) − supply_r
 ```
 
 The size is in sustainable sessions, the amount by which the binding resource
@@ -166,6 +234,10 @@ it, so a compute deficit of 3 sessions is offered a 4-core executor and not a
 fleet of them ([Remedies.md → Sizing](Remedies.md#sizing)). A deficit is raised
 as a level-triggered condition keyed `balance:deficit:<pool>:<resource>`
 ([Notification-Routing.md → Level-triggered notifications](../Notification-Routing.md#level-triggered-condition-mirrored-notifications)).
+An operator deficit is raised only while the operator verdict is `ok` or
+`overwhelmed`, never while the operator is `away`
+([Operator-Capacity.md → The verdict](Operator-Capacity.md#the-verdict)). Its
+remedies are [Operator-Remedies.md](Operator-Remedies.md)'s.
 
 ## Perishable surplus
 
@@ -199,7 +271,7 @@ which compute remedies release capacity when compute is in surplus.
 
 ## Balance history
 
-The server samples every pool's `C`, `I`, `B`, `T`, state and waiting work once
+The server samples every pool's `C`, `I`, `B`, `O`, `T`, state and waiting work once
 per `fleet.balance.sample-interval` (default 5 minutes). It also records
 **waste events** as they happen:
 
@@ -209,6 +281,8 @@ per `fleet.balance.sample-interval` (default 5 minutes). It also records
   `ownership`.
 - `backlog_starved`: hours in which the backlog bound while compute and
   inference had slack.
+- `operator_bound` (_amended 2026-11-24_): hours in which the operator bound
+  while the other three had slack, tagged `present` or `away`.
 
 Samples roll up to hourly after 7 days. History is kept for
 `fleet.balance.retention` (default 400 days), long enough to compare seasons and
@@ -229,6 +303,10 @@ turns into recommendations.
   `ah_fleet_balance_waiting_on_operator{pool}` (gauge),
   `ah_fleet_quota_expired_session_hours_total{provider,plan}` (counter) and
   `ah_executor_idle_seconds_total{executor,ownership}` (counter).
+  _Amended 2026-11-24:_ `resource` takes `operator` as well, and the full
+  table of balance and operator-capacity metrics, with types, labels, units
+  and HELP text, is
+  [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics).
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
 - **History fields** `[status:proposed]` (2026-11-24): the history sample's
   `running`, `ready` and `waiting_on_operator`, its `detail=executors`
@@ -253,6 +331,7 @@ example includes the proposed additions below:
       "compute": 14,
       "inference": 22,
       "backlog": 6,
+      "operator": 16,
       "throughput": 6,
       "state": "backlog",
       "deficit_sessions": 8,
@@ -265,6 +344,7 @@ example includes the proposed additions below:
       "compute": 2,
       "inference": 18.33,
       "backlog": 5,
+      "operator": 7.5,
       "throughput": 2,
       "state": "compute",
       "deficit_sessions": 3,
@@ -276,6 +356,7 @@ example includes the proposed additions below:
     "compute": 16,
     "inference": 40.33,
     "backlog": 11,
+    "operator": 23.5,
     "throughput": 8,
     "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
     "unknown": { "executors": 1, "accounts": 1 }
@@ -311,6 +392,16 @@ example includes the proposed additions below:
       "needs_login": 0
     },
     "work": { "running": 8, "ready": 3, "waiting_on_operator": 6 }
+  },
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 28.2,
+    "present_latency_p50_seconds": 410,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1260,
+    "capped": false
   }
 }
 ```
@@ -351,8 +442,9 @@ for them.
 - **`deficit_sessions`** is the supply of the next resource to bind minus
   `throughput`, so `throughput + deficit_sessions` is always the throughput
   the next resource would allow, the second number of the popup's headline.
-  For one binding resource this is the [Deficits](#deficits) formula. For two
-  binding resources the next resource is the third. It is `null` exactly
+  For one binding resource this is the [Deficits](#deficits) formula. For several
+  binding resources the next resource is the smallest of the rest (the third,
+  before the operator supply was added). It is `null` exactly
   when the state is `balanced` or `unknown`.
 - **Hysteresis and numbers.** `state` is the reported state, which has held
   for `fleet.balance.window`. The supplies and `throughput` are current
@@ -399,6 +491,17 @@ for them.
 - **`fleet.work`** is `running_work`, `ready_work` and the work waiting on
   the operator, each counted once across pools. A session blocked in the
   inbox counts as waiting and not as running.
+- **`operator`** (_amended 2026-11-24_). Each pool and the total carry the
+  operator supply `operator` in sustainable sessions (the pools' shares of
+  the fleet-wide `O`, so the total's is their sum, `O` itself), and the snapshot
+  carries one `operator` block: the
+  [verdict](Operator-Capacity.md#the-verdict); `basis`, which says what `O`
+  was computed from (`measured` with attention signals, `responses_only`
+  from S1 and S2, `priors`); the two derived numbers `a` (in minutes per
+  session-hour) and `A_H` (in minutes per hour); the median present latency
+  of the last 2 hours and the target; the oldest present wait; and `capped`.
+  `unknown` gains `operator` (0 or 1). The states gain `operator` and its
+  combinations, joined by `+` in alphabetical order (`backlog+operator`).
 
 ## Testing Strategy
 
@@ -407,6 +510,10 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **Supplies.** Table-driven tests of `C`, `I` and `B` over synthetic verdicts,
   footprints and windows, including a window resetting inside the horizon, an
   `exhausted` account, an `unknown` executor and the footprint fallbacks.
+- **Operator supply.** `O` over synthetic `a`, presence forecasts and
+  latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
+  applies the latency cap; manager-answered items do not raise `a`; the cap
+  at `max-sessions` sets `capped`.
 - **Pools.** An executor satisfying two pools is split by ready work and never
   counted twice. A pool with ready work and no executors reports a compute
   deficit equal to its demand.
@@ -418,4 +525,6 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **End to end.** A hub with two enrolled test executors, the LLM proxy scenario
   mock reporting limit headers, and a fixture milestones file. Making each
   resource scarce in turn names it the binding resource in REST, SSE and the
-  CLI. This is FBAL-AREQ1's observation.
+  CLI. This is FBAL-AREQ1's observation. The operator is made scarce by a
+  scripted operator who answers questions slower than the target while the
+  other three have slack (FBAL-AREQ12's observation).

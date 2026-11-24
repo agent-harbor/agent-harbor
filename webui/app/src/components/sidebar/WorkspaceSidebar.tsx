@@ -30,18 +30,22 @@ import { FleetDialog } from '../fleet-pulse/FleetDialog';
 import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
-import { SESSION_CARD_FRAME, SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
-import { HistorySearch } from '../task-details/HistorySearch';
+import {
+  CARD_GRID,
+  SESSION_CARD_FRAME,
+  SESSION_CARD_SURFACE,
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   PROGRESS_DOT_TRACK,
   ProgressDot,
   progressDotTone,
   type ProgressDotTone,
-} from '../task-details/ProgressDot';
-import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import type {
   CampaignNode,
   ConversationNode,
@@ -50,7 +54,11 @@ import type {
 } from '../../pages/home/home-tree';
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
-import { progressFraction, progressText, type PlanProgress } from '../../viewmodel/milestone-vm';
+import {
+  progressFraction,
+  progressText,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
 import {
@@ -67,15 +75,12 @@ import {
 const INDENT_PX = 14;
 
 /**
- * A group's blocks: a list of rows, then (from a 600 px sidebar) cards on the
- * dashboard's card grid (`CARD_GRID_COLUMNS`: as many 20 rem columns as fit,
- * so a wide sidebar gets a further column instead of an empty band at its
- * right; the cards top-aligned). Gutters of 8 px, the changes sidebar's. Rows
- * sit flush, so every row kind has the same 32 px pitch (LSB-38). The sidebar
- * is the CSS container.
+ * A group's blocks: a list of rows, then (from a 600 px sidebar, `vm.cards()`)
+ * cards on the dashboard's masonry card grid (`CARD_GRID`). Rows sit flush,
+ * so every row kind has the same 32 px pitch (LSB-38).
  */
-const GRID =
-  'px-2 @min-[600px]:grid @min-[600px]:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] @min-[600px]:items-start @min-[600px]:gap-2';
+const gridClass = (vm: WorkspaceSidebarVM) =>
+  vm.cards() ? `px-inset-panel ${CARD_GRID}` : 'px-inset-panel';
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -111,21 +116,16 @@ function Block(props: {
 }
 
 /**
- * The selected row's cue (LSB-20): a 3 px bar on the row's left edge, in
- * brand for the selected row (with a brand-tinted fill and the heading
- * colour for its title) and hollow for a collapsed row whose hidden sub-tree
- * holds the selection (LSB-21). Hover is the plain `--surface-hover` fill,
- * focus a 2 px brand ring round the row: the three never look alike.
+ * The selected row's cue (LSB-20): a brand-tinted fill edged all round by a
+ * 1 px brand outline (≥ 3:1), with the heading colour for its title, and a
+ * fainter brand tint for a collapsed row whose
+ * hidden sub-tree holds the selection (LSB-21); no left-edge bar
+ * (Design-System.md, "No left-edge accent bars"). Hover is the plain
+ * `--surface-hover` fill, focus a 2 px brand ring round the row: the three
+ * never look alike. The selected card has the same cue
+ * (`SESSION_CARD_SELECTED`), so the sidebar has one selection style.
  */
-const ROW_BAR =
-  'before:absolute before:top-1.5 before:bottom-1.5 before:left-0 before:w-[3px] before:rounded-full';
-
-/**
- * The selected row: the bar and the brand tint in the list and in the card
- * grid alike, the cue a selected card has too (`SESSION_CARD_SELECTED`), so
- * the sidebar has one selection style; a ring is only keyboard focus.
- */
-const ROW_SELECTED = `${ROW_BAR} bg-brand/12 before:bg-brand`;
+const ROW_SELECTED = 'bg-brand/12 shadow-[inset_0_0_0_1px_var(--brand-primary)]';
 
 /**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
@@ -160,7 +160,7 @@ function Row(props: {
         props.selected
           ? ROW_SELECTED
           : props.holdsSelection
-            ? `${ROW_BAR} before:border before:border-brand hover:bg-surface-hover`
+            ? 'bg-brand/[0.05] hover:bg-surface-hover'
             : 'hover:bg-surface-hover'
       } ${props.class ?? ''}`}
       style={props.depth ? { 'padding-left': `calc(0.75rem + ${props.depth * INDENT_PX}px)` } : {}}
@@ -253,10 +253,8 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
       }}
     >
       <span
-        class={`flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none font-semibold tabular-nums transition-colors group-hover:border-brand ${
-          props.open
-            ? 'border-bdr-interactive text-secondary'
-            : 'border-bdr-interactive bg-bdr-interactive text-heading'
+        class={`flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-full px-1.5 text-[11px] leading-none font-semibold tabular-nums transition-colors group-hover:text-brand ${
+          props.open ? 'bg-surface-hover text-secondary' : 'bg-bdr-interactive text-heading'
         }`}
       >
         {props.count}
@@ -915,12 +913,14 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-testid="left-sidebar"
         data-cards={vm.cards() ? '' : undefined}
       >
-        <div class="space-y-2 border-b border-bdr-subtle p-2">
+        {/* No rule under the header: the filter box's own edge ends it (one
+            boundary per separation, Design-System.md "Borders"). */}
+        <div class="space-y-2 p-inset-panel">
           {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
               presentation): the fleet pulse strip, then + New at the right.
               The row is the strip's container, so its cells follow the
               sidebar's width. */}
-          <div class="@container/pulse flex items-stretch gap-2" data-testid="sidebar-top-row">
+          <div class="@container/pulse flex items-stretch gap-pulse" data-testid="sidebar-top-row">
             <Show when={vm.fleet}>
               {fleet => (
                 <>
@@ -998,12 +998,12 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               <p class="px-4 text-xs text-muted">
                 {vm.error()?.failed.has('conversations')
                   ? 'Unavailable.'
-                  : 'No conversations yet. Start one with New Conversation above.'}
+                  : 'No conversations yet. Start one with New above.'}
               </p>
             </Show>
             {/* Widened, the conversations are one card of rows (not a card per
                 one-line conversation). */}
-            <div class={GRID}>
+            <div class={gridClass(vm)}>
               <Show when={conversationCount() > 0}>
                 <Block vm={vm} kind="conversation" id="conversations">
                   <For
@@ -1035,7 +1035,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 </Show>
               }
             >
-              <div class={GRID}>
+              <div class={gridClass(vm)}>
                 <For each={shownInitiatives()}>{i => <InitiativeBlock node={i} vm={vm} />}</For>
               </div>
               <Show when={vm.tree().initiatives.length > vm.initiativesShown}>
@@ -1071,7 +1071,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             </button>
             <Show when={vm.historyOpen()}>
               <HistoryNotices vm={vm} />
-              <div class={GRID}>
+              <div class={gridClass(vm)}>
                 <For each={vm.historyRows()}>
                   {row => (
                     <Switch>

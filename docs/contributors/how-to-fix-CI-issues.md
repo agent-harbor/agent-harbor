@@ -63,39 +63,7 @@ git commit -m "style(scope): Apply pre-commit formatting fixes"
 
 **Key insight**: Many pre-commit hooks auto-fix issues. Run them locally, review the changes, then commit.
 
-### 2. Commitlint Failures
-
-**Symptoms**: The `commitlint` job fails with messages like:
-
-- `scope may not be empty [scope-empty]`
-- `type may not be empty [type-empty]`
-- `subject may not be empty [subject-empty]`
-
-**Solution**: Ensure all commits follow the conventional commits format:
-
-```
-type(scope): description
-
-[optional body]
-
-[optional footer]
-```
-
-Valid types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `ci`, `perf`, `build`
-
-**Fixing commit messages**:
-
-```bash
-# Amend the last commit (if not pushed)
-git commit --amend -m "type(scope): description"
-
-# For commits already pushed, you may need to squash
-git reset --soft HEAD~N  # Reset last N commits
-git commit -m "type(scope): proper description"
-git push --force-with-lease
-```
-
-### 3. Workflow Permission Errors
+### 2. Workflow Permission Errors
 
 **Symptoms**: Job fails with "Repository not found" or similar access errors during checkout.
 
@@ -112,7 +80,7 @@ jobs:
       # Add other permissions as needed
 ```
 
-### 4. Test Failures
+### 3. Test Failures
 
 **Symptoms**: Test jobs fail with assertion errors or timeouts.
 
@@ -128,7 +96,7 @@ just test-rust
 
 **Key insight**: Always use `just test-*` targets which have proper timeouts and environment setup.
 
-### 5. Build Failures
+### 4. Build Failures
 
 **Symptoms**: Build or compilation errors in the build jobs.
 
@@ -143,7 +111,7 @@ nix develop  # Enter dev shell
 nix build    # Build the package
 ```
 
-### 6. Flaky Infrastructure Issues
+### 5. Flaky Infrastructure Issues
 
 **Symptoms**:
 
@@ -221,13 +189,11 @@ When CI fails, follow this cycle:
 
 3. **Check permissions**: If a job fails during checkout or API calls, check the `permissions` block in the workflow.
 
-4. **Squash commits if needed**: If commitlint fails due to malformed commit messages in the middle of a PR, consider squashing commits.
+4. **Use `--force-with-lease`**: When force-pushing after rebasing or squashing, use `--force-with-lease` for safety.
 
-5. **Use `--force-with-lease`**: When force-pushing after rebasing or squashing, use `--force-with-lease` for safety.
+5. **Monitor incrementally**: Don't wait for the entire CI to complete if you can see early failures. Fix them and push.
 
-6. **Monitor incrementally**: Don't wait for the entire CI to complete if you can see early failures. Fix them and push.
-
-7. **Check workflow file syntax**: If a workflow itself fails to run, check the YAML syntax in `.github/workflows/`.
+6. **Check workflow file syntax**: If a workflow itself fails to run, check the YAML syntax in `.github/workflows/`.
 
 ## GitHub CLI Authentication
 
@@ -248,11 +214,10 @@ gh auth login
 
 ## Quick Reference
 
-| Issue                | Local Command                | What to Check                     |
-| -------------------- | ---------------------------- | --------------------------------- |
-| Lint failure         | `prek run --all-files`       | Formatting, spelling              |
-| Commitlint failure   | Review commit messages       | `type(scope): description` format |
-| Test failure         | `just test-rust-single NAME` | Test assertions, timeouts         |
-| Build failure        | `cargo build`                | Compilation errors                |
-| Permission error     | Check workflow YAML          | `permissions:` block              |
-| Infrastructure/flaky | Push empty commit to retry   | Runner issues, network errors     |
+| Issue                | Local Command                | What to Check                 |
+| -------------------- | ---------------------------- | ----------------------------- |
+| Lint failure         | `prek run --all-files`       | Formatting, spelling          |
+| Test failure         | `just test-rust-single NAME` | Test assertions, timeouts     |
+| Build failure        | `cargo build`                | Compilation errors            |
+| Permission error     | Check workflow YAML          | `permissions:` block          |
+| Infrastructure/flaky | Push empty commit to retry   | Runner issues, network errors |

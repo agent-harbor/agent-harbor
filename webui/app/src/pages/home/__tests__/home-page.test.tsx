@@ -247,6 +247,67 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
   });
 
+  describe('rapid fire (WHOME-AREQ10)', () => {
+    it('starts a conversation per Ctrl+Enter without leaving the page, each listed with a link', async () => {
+      const { navigate, vm } = setup();
+      const input = (await screen.findByTestId('instructions-input')) as HTMLTextAreaElement;
+      for (const text of ['Fix the flaky test', 'Draft the release notes']) {
+        fireEvent.input(input, { target: { value: text } });
+        fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+        expect(input.value).toBe('');
+      }
+      await waitFor(() => expect(screen.getAllByTestId('home-fired-link')).toHaveLength(2));
+      expect(navigate).not.toHaveBeenCalled();
+      const links = screen.getAllByTestId('home-fired-link') as HTMLAnchorElement[];
+      expect(links[0]!.textContent).toContain('Draft the release notes');
+      expect(links[0]!.getAttribute('href')).toMatch(/^\/c\//);
+      fireEvent.click(links[1]!);
+      expect(navigate).toHaveBeenCalledWith(links[1]!.getAttribute('href'));
+      expect(vm.fired().every(f => f.state === 'started')).toBe(true);
+    });
+
+    it('sends and opens on plain Enter', async () => {
+      const { navigate } = setup();
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'Open me' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(navigate).toHaveBeenCalled());
+      expect(screen.queryByTestId('home-fired')).toBeNull();
+    });
+
+    it('shows a failure with its reason and retries it in place', async () => {
+      let fail = true;
+      const base = createFixtureHomeApi({ replyDelayMs: 0 });
+      const { navigate } = setup({
+        api: {
+          startConversation: req =>
+            fail
+              ? Promise.reject(new Error('503 Service Unavailable'))
+              : base.startConversation(req),
+        },
+      });
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'Will fail first' } });
+      fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+      const error = await screen.findByTestId('home-fired-error');
+      expect(error.textContent).toContain('503 Service Unavailable');
+      fail = false;
+      fireEvent.click(screen.getByTestId('home-fired-retry'));
+      await screen.findByTestId('home-fired-link');
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('is a plain send in an open conversation', async () => {
+      const { navigate } = setup({ conversationId: 'conv-areq-ledger' });
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'A reply' } });
+      fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+      await waitFor(() => expect(screen.getAllByText('A reply').length).toBeGreaterThan(0));
+      expect(screen.queryByTestId('home-fired')).toBeNull();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+  });
+
   it('opens the Advanced Launch dialog with Send to from the settings icon', async () => {
     setup();
     fireEvent.click(await screen.findByTestId('options-button'));
