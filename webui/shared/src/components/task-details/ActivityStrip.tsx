@@ -86,7 +86,7 @@ export interface ActivityStripProps {
 const DOT_CLASS: Record<ActivityEvent['kind'], string> = {
   session_started: 'bg-text-muted',
   session_ended: 'bg-text-muted',
-  compaction: 'bg-violet-400/90',
+  compaction: 'bg-[var(--lane-7)]/90',
   commit: 'bg-status-success',
   question: 'bg-status-warning',
   sub_agent_started: 'bg-brand-hover',

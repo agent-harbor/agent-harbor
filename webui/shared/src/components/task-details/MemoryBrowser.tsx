@@ -42,24 +42,24 @@ const ALL_TYPES: MemoryType[] = ['preference', 'decision', 'procedure', 'episode
 
 const TYPE_COLOR_CLASSES: Record<string, { badge: string; active: string }> = {
   cyan: {
-    badge: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20',
-    active: 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40',
+    badge: 'bg-[var(--lane-1)]/10 text-[var(--lane-1)] border-[var(--lane-1)]/20',
+    active: 'bg-[var(--lane-1)]/20 text-[var(--lane-1)] border-[var(--lane-1)]/40',
   },
   amber: {
-    badge: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-    active: 'bg-amber-500/20 text-amber-300 border-amber-400/40',
+    badge: 'bg-[var(--lane-3)]/10 text-[var(--lane-3)] border-[var(--lane-3)]/20',
+    active: 'bg-[var(--lane-3)]/20 text-[var(--lane-3)] border-[var(--lane-3)]/40',
   },
   green: {
-    badge: 'bg-green-500/10 text-green-400 border-green-500/20',
-    active: 'bg-green-500/20 text-green-300 border-green-400/40',
+    badge: 'bg-[var(--lane-4)]/10 text-[var(--lane-4)] border-[var(--lane-4)]/20',
+    active: 'bg-[var(--lane-4)]/20 text-[var(--lane-4)] border-[var(--lane-4)]/40',
   },
   purple: {
-    badge: 'bg-purple-500/10 text-purple-400 border-purple-500/20',
-    active: 'bg-purple-500/20 text-purple-300 border-purple-400/40',
+    badge: 'bg-[var(--lane-7)]/10 text-[var(--lane-7)] border-[var(--lane-7)]/20',
+    active: 'bg-[var(--lane-7)]/20 text-[var(--lane-7)] border-[var(--lane-7)]/40',
   },
   blue: {
-    badge: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
-    active: 'bg-blue-500/20 text-blue-300 border-blue-400/40',
+    badge: 'bg-[var(--lane-5)]/10 text-[var(--lane-5)] border-[var(--lane-5)]/20',
+    active: 'bg-[var(--lane-5)]/20 text-[var(--lane-5)] border-[var(--lane-5)]/40',
   },
 };
 
