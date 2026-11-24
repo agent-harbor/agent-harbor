@@ -1178,6 +1178,10 @@
   --spacing-inset-card: 0.625rem;
   --spacing-gutter-page: 1.5rem;
   --spacing-gutter-grid: 0.5rem;
+  /* The top bar's leading controls (the left sidebar toggle, the menu, the
+     workspace crumb): one gap between each, so the menu sits evenly between
+     its neighbors (the operator, 2026-11-24; top-bar.md TOP-68). */
+  --spacing-topbar-leading: 0.25rem;
 
   /* Semantic color tokens — values come from :root / :root.light and the
      :root[data-theme] blocks */
@@ -2288,17 +2292,19 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
     outline: none;
   }
-  /* The keyboard highlight differs from pointer hover: a leading brand bar. */
+  /* The keyboard highlight differs from pointer hover: a 1 px brand outline
+     round the filled row (no left-edge bar: Design-System.md, "No left-edge
+     accent bars"). */
   .popup-item[data-highlighted],
   .popup-item:focus-visible {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-item:is(:disabled, [aria-disabled='true']) {
     color: var(--text-muted);
     cursor: not-allowed;
   }
   /* A row of an item and its trailing links (the workspace switcher's
-     counters): the item's fill and keyboard bar span the whole row. */
+     counters): the item's fill and keyboard outline span the whole row. */
   .popup-row {
     display: flex;
     align-items: center;
@@ -2319,7 +2325,7 @@ select option {
     background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
   }
   .popup-row:has(> .popup-item:is([data-highlighted], :focus-visible)) {
-    box-shadow: inset 2px 0 0 var(--brand-primary);
+    box-shadow: inset 0 0 0 1px var(--brand-primary);
   }
   .popup-row > .popup-item {
     flex: 1;

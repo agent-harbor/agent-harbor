@@ -29,7 +29,7 @@ import {
   ScheduledTasksClient,
   managedByLabel,
   type ScheduledTaskDto,
-} from '~/services/scheduled-tasks-client';
+} from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { ScheduledTasksListVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-tasks-list-vm';
 import { ScheduledTaskDetailVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-task-detail-vm';
 

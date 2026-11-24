@@ -30,7 +30,7 @@ import {
   generateNewActivityAnnouncement,
   type FocusManagementConfig,
   type KeyboardNavigationHandlers,
-} from '../useAccessibility';
+} from '@agent-harbor/webui-shared/hooks/useAccessibility';
 
 // =============================================================================
 // Mock Setup

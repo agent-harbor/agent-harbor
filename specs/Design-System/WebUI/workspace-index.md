@@ -275,7 +275,7 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   1280–1600, two at 1920, and with both sidebars hidden 2 at 900, 3 at
   1280, 4 at 1600, 5 at 1920; 8 px gaps, 12 px padding.
 - **WSI-28** **Selected card:** a ≥ 3:1 cue against the centre (brand
-  border 1.5–2 px or a left bar) plus a fill step, distinct from hover; the
+  border 1.5–2 px all round, never a left bar (Design-System.md, "Borders", rule 7)) plus a fill step, distinct from hover; the
   selected item is in the URL (`?item=`), and a deep link scrolls it fully
   into view on load (today `pages-workspace-index--areqs` opens with
   `WSIX-AREQ1` selected but off-screen below the `WHOME-*` cards). Fails.

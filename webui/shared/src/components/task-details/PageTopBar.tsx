@@ -98,11 +98,19 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
         class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:pl-[var(--window-controls-inset-start)]"
         data-testid={`${testId()}-main`}
       >
-        <Show when={left()}>
-          <div class="flex flex-none items-center gap-0.5">{left()}</div>
-        </Show>
-        <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
-          {crumbs()}
+        {/* The leading controls and the crumbs share one gap (the
+            `topbar-leading` spacing token), so the menu sits evenly between
+            the sidebar toggle and the workspace crumb's chevron (TOP-68). */}
+        <div
+          class="flex min-w-0 flex-1 items-center gap-topbar-leading"
+          data-testid={`${testId()}-leading`}
+        >
+          <Show when={left()}>
+            <div class="flex flex-none items-center gap-topbar-leading">{left()}</div>
+          </Show>
+          <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
+            {crumbs()}
+          </div>
         </div>
         <Show when={actions()}>
           {/* 8 px between the bar's controls (a bordered button and the bordered

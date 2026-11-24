@@ -3,19 +3,22 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * CpuProfile -- the fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md
- * § Fleet CPU profile): one bar per executor, sorted by demand (most loaded
- * at the left), on a scale where the ideal utilization is a dashed outline.
- * A healthy fleet fills the outline as a rectangle; under-used machines leave
- * it incomplete at the right; demand past the ideal rises above the outline
- * as excess shaded with a gradient from the warning to the error colour. A
- * column that averages several machines and holds an overloaded one carries
- * an error tick on top, so averaging never hides an overload.
+ * § Fleet CPU profile), horizontal (the operator, 2026-11-24): one row per
+ * executor stacked top to bottom with no gaps, the most loaded at the top;
+ * its length the demand over the ideal, against a dashed vertical ideal line.
+ * A healthy fleet fills the box up to the ideal as a rectangle; under-used
+ * machines leave short rows at the bottom; demand past the ideal runs on as a
+ * tip shaded from the warning to the error colour. Offline executors are the
+ * bottom rows, left empty (no track), in proportion to their number. A row
+ * that averages several machines and holds an overloaded one carries an
+ * error tick at its end, so averaging never hides an overload.
  *
  * With `executors === null` (the server does not report CPU) it draws the
- * dashed outline alone: the designed unavailable state.
+ * dashed ideal over empty tracks, and, given the executor counts, the offline
+ * share as empty rows: the designed unavailable state.
  *
- * Interactive (the dialog): hover or the arrow keys show the column's
- * machines and numbers; a visually hidden table lists every executor.
+ * Interactive (the dialog): hover or the arrow keys show a row's machines
+ * and numbers; a visually hidden table lists every executor.
  */
 
 import {
@@ -31,10 +34,11 @@ import {
 
 import {
   CPU_TARGET,
-  MAX_HEIGHT,
+  MAX_LENGTH,
   cpuDemand,
-  profileLayout,
+  profileRows,
   type ExecutorCpu,
+  type ProfileRow,
 } from '../../lib/fleet-summary/cpu-profile.js';
 
 export interface CpuProfileProps {
@@ -42,13 +46,13 @@ export interface CpuProfileProps {
   /**
    * Without CPU samples (`executors === null`): the online and total
    * executor counts from the executor summary, so the offline share still
-   * shows beside the dashed ideal.
+   * shows beside the ideal.
    */
   counts?: { online: number; total: number } | null;
   target?: number;
   /** The accessible name: what it shows and the fleet's numbers. */
   label: string;
-  /** Size classes (height and width). */
+  /** Size classes (height and width), or `absolute inset-0` to fill a slot. */
   class?: string;
   /** Hover and keyboard readout, and the hidden table (the dialog). */
   interactive?: boolean;
@@ -76,11 +80,11 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
     onCleanup(() => observer.disconnect());
   });
   const target = () => props.target ?? CPU_TARGET;
-  const layout = createMemo(() => {
-    if (props.executors) return profileLayout(props.executors, box().w, target());
+  const rows = createMemo<ProfileRow[]>(() => {
+    if (props.executors) return profileRows(props.executors, box().h, target());
     // No samples: placeholder machines from the counts, for the offline share alone.
     const c = props.counts;
-    if (!c || c.total <= 0) return { bars: [], offline: null };
+    if (!c || c.total <= 0) return [];
     const placeholders = Array.from({ length: c.total }, (_, i) => ({
       executor: `#${i}`,
       cores: 1,
@@ -90,42 +94,38 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
       steal: null,
       online: i < c.online,
     }));
-    return { bars: [], offline: profileLayout(placeholders, box().w, target()).offline };
+    return profileRows(placeholders, box().h, target())
+      .filter(r => r.offline)
+      .map(r => ({ ...r }));
   });
-  const bars = () => layout().bars;
-  const offline = () => layout().offline;
-  const hatchId = `cpu-offline-${createUniqueId()}`;
-  /** Pixels per ideal height: the box holds MAX_HEIGHT ideals. */
-  const unit = () => box().h / MAX_HEIGHT;
-  const idealY = () => box().h - unit();
-  const rows = createMemo(() =>
+  /** Pixels per ideal length: the box holds MAX_LENGTH ideals. */
+  const unit = () => box().w / MAX_LENGTH;
+  const idealX = () => unit();
+  const onlineBottom = () => {
+    const first = rows().find(r => r.offline);
+    return first ? first.y : box().h;
+  };
+  const demands = createMemo(() =>
     (props.executors ?? [])
       .filter(e => e.online)
       .map(e => ({ e, d: cpuDemand(e, target()) }))
-      .sort((a, b) => b.d.height - a.d.height),
+      .sort((a, b) => b.d.length - a.d.length),
   );
-  /** The ideal spans the online share: the whole box less the offline slots. */
-  const width = () => {
-    const off = offline();
-    if (off) return off.x;
-    const b = bars();
-    const last = b[b.length - 1];
-    return last ? last.x + last.w : box().w;
-  };
 
+  const visible = () => rows().filter(r => !r.offline);
   const onPointer = (event: PointerEvent) => {
     const rect = (event.currentTarget as SVGElement).getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const i = bars().findIndex(b => x >= b.x && x < b.x + Math.max(b.w, 1) + 1);
+    const y = event.clientY - rect.top;
+    const i = visible().findIndex(r => y >= r.y && y < r.y + Math.max(r.h, 1));
     setCursor(i < 0 ? null : i);
   };
   const onKey = (event: KeyboardEvent) => {
-    const n = bars().length;
+    const n = visible().length;
     if (n === 0) return;
     const at = cursor();
     let next: number | null = at;
-    if (event.key === 'ArrowLeft') next = Math.max(0, (at ?? n) - 1);
-    else if (event.key === 'ArrowRight') next = Math.min(n - 1, (at ?? -1) + 1);
+    if (event.key === 'ArrowUp') next = Math.max(0, (at ?? n) - 1);
+    else if (event.key === 'ArrowDown') next = Math.min(n - 1, (at ?? -1) + 1);
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = n - 1;
     else if (event.key === 'Escape' && at !== null) next = null;
@@ -137,12 +137,12 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
   const readout = () => {
     const i = cursor();
     if (i === null) return null;
-    const bar = bars()[i];
-    if (!bar) return null;
-    const detail = bar.executors
-      .map(name => rows().find(r => r.e.executor === name)!)
-      .filter(Boolean);
-    return { bar, detail };
+    const row = visible()[i];
+    if (!row) return null;
+    const detail = row.executors
+      .map(name => demands().find(r => r.e.executor === name))
+      .filter((r): r is NonNullable<typeof r> => r !== undefined);
+    return { row, detail };
   };
 
   return (
@@ -152,7 +152,7 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
       class={`${/\babsolute\b/.test(props.class ?? '') ? '' : 'relative '}${props.class ?? ''}`}
       data-testid={props.testId}
       data-state={props.executors === null ? 'unavailable' : 'ready'}
-      data-bars={bars().length}
+      data-rows={visible().length}
     >
       <svg
         role="img"
@@ -176,124 +176,114 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
           <linearGradient
             id={gradientId}
             gradientUnits="userSpaceOnUse"
-            x1="0"
-            x2="0"
-            y1={idealY()}
-            y2={0}
+            x1={idealX()}
+            x2={box().w}
+            y1="0"
+            y2="0"
           >
             <stop offset="0" stop-color="var(--status-warning)" />
             <stop offset="1" stop-color="var(--status-error)" />
           </linearGradient>
-          <pattern
-            id={hatchId}
-            width="3"
-            height="3"
-            patternUnits="userSpaceOnUse"
-            patternTransform="rotate(45)"
-          >
-            <line x1="0" y1="0" x2="0" y2="3" stroke="var(--text-muted)" stroke-width="1" />
-          </pattern>
         </defs>
-        {/* Offline machines: empty, hatched slots at the right, distinct from idle. */}
-        <Show when={offline()}>
-          {off => (
-            <g data-offline={off().count}>
-              <For
-                each={
-                  off().slot !== null
-                    ? Array.from({ length: off().count }, (_, k) => ({
-                        x: off().x + k * off().slot!,
-                        w: off().slot! - (off().slot! >= 3 ? 1 : 0),
-                      }))
-                    : [{ x: off().x, w: off().w }]
-                }
-              >
-                {slot => (
-                  <rect
-                    x={slot.x + 0.5}
-                    y={idealY() + 0.5}
-                    width={Math.max(1, slot.w - 1)}
-                    height={Math.max(0, unit() - 1)}
-                    fill={`url(#${hatchId})`}
-                    fill-opacity="0.5"
-                    stroke="var(--text-muted)"
-                    stroke-width="1"
-                    data-offline-slot=""
-                  />
-                )}
-              </For>
-            </g>
-          )}
-        </Show>
-        {/* The ideal: a healthy fleet fills it as a rectangle. */}
+        {/* The online share's track: what a row could fill. Offline rows have
+            none: they are the cell's own background, "empty". */}
         <rect
-          x="0.5"
-          y={idealY() + 0.5}
-          width={Math.max(0, width() - 1)}
-          height={Math.max(0, unit() - 1)}
-          fill="none"
-          stroke="var(--text-muted)"
+          x="0"
+          y="0"
+          width={box().w}
+          height={onlineBottom()}
+          class="fill-surface-hover"
+          data-track=""
+        />
+        <For each={rows()}>
+          {row => (
+            <Show when={!row.offline}>
+              {(() => {
+                const i = () => visible().indexOf(row);
+                const base = () => Math.min(row.length, 1) * unit();
+                const excess = () => Math.max(0, Math.min(row.length, MAX_LENGTH) - 1) * unit();
+                return (
+                  <g
+                    data-row=""
+                    data-overloaded={row.overloaded ? '' : undefined}
+                    opacity={cursor() !== null && cursor() !== i() ? 0.55 : 1}
+                  >
+                    <rect
+                      x="0"
+                      y={row.y}
+                      width={base()}
+                      height={row.h}
+                      class="fill-brand-primary"
+                    />
+                    <Show when={excess() > 0}>
+                      <rect
+                        x={idealX()}
+                        y={row.y}
+                        width={excess()}
+                        height={row.h}
+                        fill={`url(#${gradientId})`}
+                        data-excess=""
+                      />
+                    </Show>
+                    <Show when={row.overloaded && excess() < unit() * 0.25}>
+                      <rect
+                        x={Math.max(0, base() + excess() - 1.5)}
+                        y={row.y}
+                        width="1.5"
+                        height={row.h}
+                        class="fill-status-error"
+                        data-overload-tick=""
+                      />
+                    </Show>
+                  </g>
+                );
+              })()}
+            </Show>
+          )}
+        </For>
+        <Show when={rows().some(r => r.offline)}>
+          <g
+            data-offline={rows()
+              .filter(r => r.offline)
+              .reduce((n, r) => n + r.executors.length, 0)}
+          >
+            <For each={rows().filter(r => r.offline)}>
+              {row => (
+                <rect
+                  x="0"
+                  y={row.y}
+                  width={box().w}
+                  height={row.h}
+                  fill="transparent"
+                  data-offline-row=""
+                />
+              )}
+            </For>
+          </g>
+        </Show>
+        {/* The ideal: a dashed vertical line across the online rows. */}
+        <line
+          x1={idealX() + 0.5}
+          x2={idealX() + 0.5}
+          y1="0"
+          y2={onlineBottom()}
+          stroke="var(--text-secondary)"
           stroke-width="1"
-          stroke-dasharray="2 2"
+          stroke-dasharray="2 1.5"
           data-ideal=""
         />
-        <For each={bars()}>
-          {(bar, i) => {
-            const base = () => Math.min(bar.height, 1) * unit();
-            const excess = () => Math.max(0, Math.min(bar.height, MAX_HEIGHT) - 1) * unit();
-            return (
-              <g
-                data-bar=""
-                data-overloaded={bar.overloaded ? '' : undefined}
-                opacity={cursor() !== null && cursor() !== i() ? 0.55 : 1}
-              >
-                <rect
-                  x={bar.x}
-                  y={box().h - base()}
-                  width={bar.w}
-                  height={base()}
-                  class="fill-brand-primary"
-                />
-                <Show when={excess() > 0}>
-                  <rect
-                    x={bar.x}
-                    y={idealY() - excess()}
-                    width={bar.w}
-                    height={excess()}
-                    fill={`url(#${gradientId})`}
-                    data-excess=""
-                  />
-                </Show>
-                <Show when={bar.overloaded && excess() < unit() * 0.25}>
-                  <rect
-                    x={bar.x}
-                    y={idealY() - Math.max(1.5, excess())}
-                    width={bar.w}
-                    height="1.5"
-                    class="fill-status-error"
-                    data-overload-tick=""
-                  />
-                </Show>
-              </g>
-            );
-          }}
-        </For>
       </svg>
       <Show when={props.interactive && readout()}>
         {r => (
           <div
             role="status"
-            class="pointer-events-none absolute bottom-full z-10 mb-1 min-w-36 rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] shadow-md"
-            style={
-              r().bar.x > box().w / 2
-                ? { right: `${box().w - r().bar.x}px` }
-                : { left: `${r().bar.x}px` }
-            }
+            class="pointer-events-none absolute left-full z-10 ml-2 min-w-36 rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] shadow-md"
+            style={{ top: `${r().row.y}px` }}
             data-testid={props.testId ? `${props.testId}-readout` : undefined}
           >
             <Show when={r().detail.length > 1}>
               <div class="text-secondary">
-                {r().detail.length} machines, mean {pct(r().bar.height * target())} of capacity
+                {r().detail.length} machines, mean {pct(r().row.length * target())} of capacity
               </div>
             </Show>
             <For each={r().detail.slice(0, 3)}>
@@ -333,7 +323,7 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
             </tr>
           </thead>
           <tbody>
-            <For each={rows().slice(0, TABLE_ROWS)}>
+            <For each={demands().slice(0, TABLE_ROWS)}>
               {row => (
                 <tr>
                   <th scope="row">{row.e.executor}</th>

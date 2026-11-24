@@ -33,7 +33,11 @@ import {
   priorityChip,
   warmthChip,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
-import { TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
+import {
+  TestClockImpl,
+  advanceTime,
+  resetTestTime,
+} from '@agent-harbor/webui-shared/services/clock';
 
 const SCENARIO = path.resolve(
   __dirname,

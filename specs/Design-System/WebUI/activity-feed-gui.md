@@ -55,9 +55,10 @@ operator's words and the dropped styles are Appendix A.
   FEED-81):
   - `self` 262 (blue);
   - `agent` 251 at chroma 0.03 (a cool neutral: the agent writes most rows,
-    so its cue is the mark and the rail, not a hue);
+    so its cue is the mark, not a hue);
   - `subagent` 298 at chroma 0.026 (a greyed violet): it is always paired
-    with its own model mark and a dashed rail, which frees the violet band
+    with its own model mark and its indented strip under the neutral guide
+    (no coloured rail (Design-System.md, "Borders", rule 7)), which frees the violet band
     for operators (round 3);
   - `system` neutral (chroma 0), shown only as quieter type (FEED-7);
   - `operator-0..3`: rose 350, orchid 317, lilac 296 (pale in dark themes,
@@ -386,9 +387,10 @@ style proposals; the name is gone with the alternatives, Appendix A.)
 
 ### 3.7 The GUI style control (operator point 6)
 
-- **FST-B-25 `[GUI [E]]`.** In the view switch at the bottom of the
-  central column, the GUI choice is drawn as the word "GUI" with a nested,
-  slightly tinted box (frameless since FST-B-43: a slightly different
+- **FST-B-25 `[[E] GUI]`.** In the view switch at the bottom of the
+  central column, the GUI choice is drawn as a nested, slightly tinted box
+  in front of the word "GUI" (operator, 2026-11-24: "In the [GUI [C/E/etc]] button, let's move the [C/E/etc] part in front of the label") (it followed the word until
+  2026-11-24), the box (frameless since FST-B-43: a slightly different
   background, radius one step smaller than the choice's) holding the current GUI style's initial: **E** Executive,
   **C** Compact (cross-event coalescing), **D** Detailed, **F** Full.
   Clicking "GUI" switches views as today; clicking the nested box opens
@@ -402,7 +404,7 @@ style proposals; the name is gone with the alternatives, Appendix A.)
   with cross-type groups (FST-B-18); Detailed → one row per call; Full →
   Detailed plus technical rows inline. Production labels change with the
   Executive spec, not in this round.
-  _Check:_ the `gui-popup` capture shows `[GUI [E]]` and the popup; the
+  _Check:_ the `gui-popup` capture shows `[[E] GUI]` and the popup; the
   initial follows the chosen style and the feed changes accordingly.
 
 ### 3.8 The operator's second review of round 4 (2026-11-23)
@@ -684,15 +686,17 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
 - **FST-B-43 The GUI style box: a background, not a frame.** "I think
   the GUI type button should use a smaller box with a different
   backgroun instead of a frame. The contrast with the larger GUI button
-  should not be high." The nested box of `[GUI [E]]` is 16 px (was 18),
+  should not be high." The nested box of `[[E] GUI]` is 16 px (was 18),
   radius 3 px, with NO border: it is told apart only by its fill — the
   text colour at 9 % over the GUI choice (14 % on hover or while the
   popup is open; on the shown GUI choice, the accent at 14 %, 22 % on
   hover) — and its initial in the choice's own ink. The popup's style
   initials use the same frameless box. This supersedes FST-B-25's "1 px
   edge ≥ 3:1"; the 24 × 24 px target, the accessible name and the popup
-  are unchanged.
-  _Check:_ the `gui-popup` capture shows `[GUI [C]]` with a frameless box
+  are unchanged. The box sits in front of "GUI" (FST-B-25, 2026-11-24): its
+  4 px gap and the label's padding swap sides, so the segment's width, and
+  the TUI and LLM segments' places, are the same whatever the style.
+  _Check:_ the `gui-popup` capture shows `[[C] GUI]` with a frameless box
   a step darker or lighter than the GUI choice, in both themes.
 
 - **FST-B-44 A sub-agent opens to its prompt and its response.** "When

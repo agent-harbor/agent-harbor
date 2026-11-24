@@ -65,7 +65,7 @@ const config: StorybookConfig = {
     : {}),
   async viteFinal(config: UserConfig) {
     // Mirror the tsconfig "paths" aliases so Storybook's Vite build can resolve
-    // imports like `~/services/clock` which map to `./src/*` in the project.
+    // imports like `~/lib/api` which map to `./src/*` in the project.
     config.resolve = config.resolve || {};
     const platformSubmoduleSrc = resolve(__dirname, '../../../platform/src');
     const platformSubmodulePresent = existsSync(
