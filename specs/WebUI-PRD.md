@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -487,6 +487,49 @@ interface. I guess the search box should use the same background."
 - _Observed by:_ the filter-language tests of the amendment above; a
   component test of the placeholder; a Playwright test that the two filter
   boxes' top edges are equal.
+
+### WHOME-AREQ10: Ctrl+Enter sends from the new-conversation page and stays there
+
+☐ Proposed (operator, 2026-11-24): "On the new task page, there should be a
+keyboard shortcut (e.g. Ctrl+Enter) that sends the tasks for executin while
+keeping the user on the same page. This is useful for rapidly firing new
+conversations/tasks".
+
+- In the new-conversation input, **Enter** (or Go) sends the message and opens
+  the conversation it started, as before; **Shift+Enter** inserts a new line.
+- **Ctrl+Enter** (**⌘+Enter** on macOS) sends the message, keeps the page, and
+  clears the input at once with the focus left in it, ready for the next
+  message. Several messages may be in flight at once: the input is not locked
+  while one is being sent. The Send to choice (WHOME-AREQ4) applies to each
+  and stays for the next: with **Coding task** each message creates a task
+  with the dialog's agent, repository, branch, account, server and schedule
+  (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
+  starts a Manager conversation.
+- Each message sent this way gets a row in a **Sent from this page** list
+  under the input, newest first: a spinner and "Starting…" while it is sent,
+  then a check, a link to what it started (the conversation's title, or the
+  task's page) and "Conversation started", "Task started" or "Task
+  scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
+  the server's reason when it failed.
+  Each row has a dismiss button; **Clear started** removes the rows of the
+  messages that started. The list is a polite live region. It lives as long
+  as the page (leaving the page drops it); a failed message is never lost
+  silently.
+- In an open conversation (and on the task page) Ctrl+Enter sends as Enter
+  does: there is no page to leave.
+- With a completion menu open (WAC-AREQ4), Enter takes the highlighted
+  completion; Ctrl+Enter still sends and stays.
+- The status bar lists the shortcut while the input has the focus ("Send and
+  stay"), and the All shortcuts panel lists it under Composer
+  ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)). It
+  conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
+  AREQ card's edit, the comment and suggestion composers, the arena prompt)
+  act only in their own fields.
+- _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
+  ("rapid fire"): Ctrl+Enter starts conversations without navigating, clears
+  the input, lists each with a link, shows a failure with Retry;
+  `home-gaps.test.tsx` ("fired with Ctrl+Enter"): coding tasks the same way;
+  the stories `pages-home--rapid-fire` and `pages-home--rapid-fire-coding-tasks`.
 
 ### Dashboard Layout
 
@@ -1115,38 +1158,133 @@ page (see below).
 
 ##### Autocomplete System
 
-The task description supports context-aware autocomplete following the TUI specification:
+Amended (operator, 2026-11-24): "Are all the auto-complete features of the
+instructions composer in the old dashboard page migrated to the instructions
+composer in the task details and new conversation pages? They should be. The
+spec talks about some differences in behavior between auto completion in
+running sessions and new tasks that must be honoured." and "It's quite
+possible that the auto-complete is more developed in the TUI dashboard. Most
+of its logic shuold exists in the server. The REST API related to it must be
+feature complete".
 
-**Triggers:**
+Every instructions composer of the WebUI completes the same way, following
+the TUI's ([Task-Entry-TUI-PRD.md §6.1](Task-Entry-TUI-PRD.md#61-autocomplete))
+with the token rules of [`ah autocomplete`](CLI/completion.md#ah-autocomplete).
+The completion is computed by the server
+([API.md → Composer Autocomplete](REST-Service/API.md#composer-autocomplete));
+the WebUI tokenizes, shows and edits.
 
-- **Files (`@`)**: Fuzzy search of repository files
-- **Workflows (`/`)**: Available workflows from `.agents/workflows/`
-- **Workspace terms**: Automatic suggestions from repository tokens
+###### WAC-AREQ1: One autocomplete in every composer
 
-**Visual Presentation:**
+☐ Proposed. The new-conversation page, a conversation's reply input, the task
+page's follow-up, the Manager popup and the dashboard's draft card all use
+one field (`ComposerField`), one ViewModel (`AutocompleteVM`,
+`webui/shared/src/viewmodel/autocomplete-vm.ts`) and one menu
+(`AutocompleteMenu`). A composer differs only by its **mode** and its context
+(WAC-AREQ2); no composer has a completion of its own.
 
-- **Popup menu**: Vertical list of ranked suggestions below cursor
-- **Ghost text**: Inline suggestions displayed ahead of cursor (dimmed)
-- **Immediate opening**: Opens on trigger character with cached results
-- **Live updates**: Refreshes when background indexing completes
+- _Observed by:_ `webui/shared/src/viewmodel/__tests__/autocomplete-vm.test.ts`;
+  the stories `task-details-instructionscard--autocomplete-*`.
 
-**Interaction:**
+###### WAC-AREQ2: The mode decides what is offered and what it completes against
 
-- **Tab**: Accept shared continuation or shortest completion
-- **Arrow Down/Up**: Navigate suggestions
-- **Enter**: Accept selected suggestion
-- **Escape**: Dismiss menu
+☐ Proposed. A composer is in **new-task** mode when what it sends starts
+something (the new-conversation page, the dashboard's draft card) and in
+**session** mode when it goes to a running session (the task page's follow-up,
+the Manager popup, an open Manager conversation, which goes to the fork that
+serves it).
+
+|                                | New task                                                                                                                                                                            | Running session                                                                                                            |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Completes against              | the repository the task names, at its branch (the draft's chips); with none named (the new-conversation page, WHOME-AREQ4), the workspace's, else the most recently used repository | the session's own workspace, so the files the agent added or changed are offered (`session_id`)                            |
+| `@` files                      | the repository's tracked files                                                                                                                                                      | the session workspace's files, the agent's additions marked "added in this session"                                        |
+| `/`                            | the repository's workflows (`.agents/workflows/`)                                                                                                                                   | the agent's commands (the harness's own slash commands, such as `/compact`), then the workflows                            |
+| `` ` `` shell commands         | offered (the dashboard's command palette)                                                                                                                                           | not offered: the agent is not a shell ([CLI/completion.md](CLI/completion.md#ah-autocomplete): "a dashboard-only surface") |
+| Workspace terms (a plain word) | when the deployment turns them on (`workspace-suggestions`, default off as in the TUI)                                                                                              | the same, from the session's workspace                                                                                     |
+| `/` and `~` filesystem paths   | not offered: they complete the operator's own machine, which the browser does not have; the TUI keeps them                                                                          | not offered                                                                                                                |
+| ↑ history (empty input)        | the operator's earlier task prompts in this context                                                                                                                                 | the operator's earlier messages to this session                                                                            |
+| Menu header                    | "Workflows", "Files"… "for the new task"                                                                                                                                            | "Agent commands and workflows", "Files"… "in this session"                                                                 |
+
+###### WAC-AREQ3: Token rules
+
+☐ Proposed. A trigger counts only at a token start: the line's start, or after
+whitespace, `"` or `'`; `src/lib.rs` and `user@example.com` open nothing. The
+needle runs from just after the trigger to the caret and may hold `/` and `.`.
+`@` opens from its first character; `/` and `` ` `` open on the trigger with
+the cached list; `//` opens nothing. Caret movement (arrows, Home, End, a
+click) re-evaluates the token under the caret. A completion replaces the whole
+token, trigger included, followed by a space; a directory ends with `/` and
+keeps the menu open to descend.
+
+###### WAC-AREQ4: Keys
+
+☐ Proposed. While the menu shows candidates:
+
+| Key                               | Does                                                                                                                                                             |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ↓ / ↑                             | highlight the next / previous row; the ends stop (no wrap), as the TUI's menu                                                                                    |
+| Tab                               | one candidate, or a highlighted row: insert it; else insert the shared continuation, then the shortest completion's rest; nothing to insert: Tab moves the focus |
+| Enter                             | insert the highlighted row, else the first                                                                                                                       |
+| Escape                            | close the menu; it stays closed until the text changes                                                                                                           |
+| Pointer                           | hovering highlights, a click inserts; the field keeps the focus and caret                                                                                        |
+| Ctrl+Enter / ⌘+Enter, Shift+Enter | unchanged: send (and stay, WHOME-AREQ10), new line                                                                                                               |
+
+With no menu, ↑ in an empty input recalls the previous prompt of the history
+and ↓ the next (Task-Entry-TUI-PRD §3.1 `keys:history-prev`); a recalled
+prompt that is edited leaves the history. The TUI's Right-arrow quick select
+is not taken: the TUI's own code does not implement it (its arrows move the
+caret).
+
+###### WAC-AREQ5: Ghost text
+
+☐ Proposed. At a line's end the field shows, after the caret, the shared
+continuation of every candidate (the lighter dim) then the rest of the
+shortest one (brighter); with a row highlighted, the rest of that row. Nothing
+is drawn over typed text.
+
+###### WAC-AREQ6: The server completes
+
+☐ Proposed. The composer asks `GET /api/v1/autocomplete` with the trigger, the
+needle, the mode and the context (`repository_id` and `branch`, `session_id`,
+or `workspace_id`), ~30 ms after the last keystroke, the earlier request
+aborted. The rows (label, replacement, kind, detail) and their order are the
+server's. Until the server serves that route, the composer asks the
+per-repository `GET /api/v1/repositories/{id}/autocomplete` for the repository
+the context names (a session: its `vcs.repo_url` matched to an indexed
+repository), which offers neither the session's workspace nor the agent's
+commands. The history is `GET /api/v1/prompt-history`.
+
+###### WAC-AREQ7: Every state is visible
+
+☐ Proposed. The menu says "Searching…" while the first answer is awaited (a
+repeated needle opens at once from the cache, then refreshes), "Nothing
+matches “…”." when there is nothing, and "Completion is unavailable." with
+the reason when it cannot ask (no indexed repository, the server lacks the
+route, the request failed). It never fails silently.
+
+###### WAC-AREQ8: Accessibility
+
+☐ Proposed. The field carries `aria-autocomplete="list"`, `aria-controls` the
+listbox and `aria-activedescendant` the highlighted option; each row is an
+`option` with `aria-selected`; the states of WAC-AREQ7 are `role="status"`.
+Each row shows its kind as a word and an icon, never by colour alone.
 
 ##### Task Launch Keyboard Shortcuts
 
-| Action         | Shortcut                   |
-| -------------- | -------------------------- |
-| Launch task    | Enter (in text area)       |
-| New line       | Shift+Enter                |
-| Open options   | Ctrl+Shift+O / Cmd+Shift+O |
-| Next field     | Tab                        |
-| Previous field | Shift+Tab                  |
-| Dismiss        | Escape                     |
+In the composer (every page; the status bar shows those of the focused field,
+and the All shortcuts panel lists them under Composer):
+
+| Action                      | Shortcut                                                                                |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| Send / launch task          | Enter (in the text area; Go)                                                            |
+| Send and stay on the page   | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
+| New line                    | Shift+Enter                                                                             |
+| Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-AREQ4)                                                            |
+| Dismiss the completion menu | Escape                                                                                  |
+| Previous / next prompt      | ↑ / ↓ in an empty text area                                                             |
+| Open options                | Ctrl+Shift+O / Cmd+Shift+O                                                              |
+| Next field                  | Tab                                                                                     |
+| Previous field              | Shift+Tab                                                                               |
 
 #### Task Details Page
 
@@ -1434,11 +1572,10 @@ in this section differs from them, they win.
         - **Message Composer** (lower right corner): Advanced message input with rich features
           - **Multi-line Editor**: Auto-expanding text area with syntax highlighting
             - **Code Blocks**: Syntax highlighting for code snippets
-            - **Auto-complete**: Intelligent suggestions for file paths, function names, APIs
+            - **Auto-complete**: the composer's one completion, in session mode ([Autocomplete System](#autocomplete-system), WAC-AREQ1..WAC-AREQ8): `@` the session workspace's files, `/` the agent's commands and the workflows
               - Escape hides the menu until another character is entered in the composer
-              - Popover uses rounded borders consistent with task cards
-              - Popover background inherits the application theme and supports user customization
-              - Caret movement re-evaluates completions using only the text from the trigger character (`@` or `/`) to the caret on the same line. If no trigger is found, no fuzzy matches exist, or the only match equals the typed token, the menu stays hidden
+              - The menu is the shared popup surface (rounded, the overlay surface of the theme), opening upward over the field
+              - Caret movement re-evaluates completions using only the text from the trigger character to the caret on the same line. If no trigger is found, no match exists, or the only match equals the typed token, the menu stays hidden
           - **File Integration**: Seamless file referencing and inclusion
             - **File Path Completion**: Type `@` to trigger file path autocomplete
             - **File Preview Popup**: Hover over file references to see content
@@ -1449,7 +1586,7 @@ in this section differs from them, they win.
             - **Screenshot Tool**: Built-in screenshot capture for visual context
           - **Send Controls**: Advanced message submission options
             - **Send Button**: Primary send action with loading states
-            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter (send without formatting)
+            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter / ⌘+Enter (send; on the new-conversation page, send and stay, WHOME-AREQ10)
             - **Draft Mode**: Anything typed in the chat box is auto-saved for later completion
         - **Real-time Features**: Streaming and interactive response handling
           - **Streaming Responses**: Real-time token-by-token response display

@@ -16,7 +16,7 @@
  * one.
  */
 
-import { onMount } from 'solid-js';
+import { For, onMount } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
@@ -25,8 +25,15 @@ import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
 import type { DialogView } from './fleet-pulse-vm';
-import { FleetPulseStrip } from './FleetPulseStrip';
-import type { StandInCpu, StandInScenario } from '../../stand-ins/fleet-pulse';
+import { createFleetPulseVM } from './fleet-pulse-vm';
+import { FleetPulseStrip, NewConversationButton } from './FleetPulseStrip';
+import { stripOverflows } from './strip-fit';
+import {
+  createStandInFleetPulseServices,
+  type StandInCpu,
+  type StandInFleetOptions,
+  type StandInScenario,
+} from '../../stand-ins/fleet-pulse';
 
 const meta = {
   title: 'Components/FleetPulse',
@@ -214,5 +221,81 @@ export const OpenAndDrill: Story = {
     await expect(await body.findByTestId('fleet-chart-compute-supply')).toBeVisible();
     await userEvent.click(body.getByTestId('fleet-back'));
     await expect(await body.findByTestId('fleet-balance')).toBeVisible();
+  },
+};
+
+// ---- Nothing truncates --------------------------------------------------------
+
+/** Every strip state, for the fit check. */
+const FIT_STATES: Array<[string, StandInFleetOptions]> = [
+  ['on target', { scenario: 'onTarget' }],
+  ['above target', { scenario: 'above' }],
+  ['below target', { scenario: 'below' }],
+  ['today', { scenario: 'today' }],
+  ['no stream', { scenario: 'unavailable' }],
+  ['loading', { scenario: 'loading' }],
+  ['longest wait', { scenario: 'onTarget', noResponseTimes: true }],
+  ['12 waiting', { scenario: 'below', waitingOnYou: 12 }],
+  ['cpu healthy', { scenario: 'onTarget', cpu: 'healthy' }],
+  ['cpu under-used', { scenario: 'onTarget', cpu: 'under' }],
+  ['cpu overloaded', { scenario: 'above', cpu: 'overloaded' }],
+  ['cpu 500', { scenario: 'onTarget', cpu: 'many' }],
+  ['cpu 3', { scenario: 'onTarget', cpu: 'few' }],
+  ['cpu all offline', { scenario: 'onTarget', cpu: 'allOffline' }],
+  ['cpu unavailable', { scenario: 'onTarget', cpu: 'unavailable' }],
+];
+
+/**
+ * The sidebar's top row (its header's 8 px insets taken off) at the default
+ * 288 px sidebar and the 220 px minimum.
+ */
+const FIT_ROWS: Array<[string, number]> = [
+  ['288', 288 - 16],
+  ['220', 220 - 16],
+];
+
+/**
+ * Every strip state at the default and the minimum sidebar width. Its play
+ * function fails when any text overflows its box or any cell runs past the
+ * strip (Fleet-Summary.md § The top row → Widths).
+ */
+export const StripFits: Story = {
+  render: () => (
+    <StorybookProviders>
+      <div class="flex gap-6 bg-surface-section p-4" data-testid="strip-fits">
+        <For each={FIT_ROWS}>
+          {([label, width]) => (
+            <div class="space-y-2">
+              <div class="text-[11px] text-secondary">{label} px sidebar</div>
+              <For each={FIT_STATES}>
+                {([state, options]) => {
+                  const vm = createFleetPulseVM(createStandInFleetPulseServices(options));
+                  return (
+                    <div>
+                      <div class="text-[10px] text-muted">{state}</div>
+                      <div
+                        class="@container/pulse flex items-stretch gap-2"
+                        style={{ width: `${width}px` }}
+                        data-fit-row={`${label}/${state}`}
+                      >
+                        <FleetPulseStrip vm={vm} />
+                        <NewConversationButton onClick={() => {}} selected={false} />
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          )}
+        </For>
+      </div>
+    </StorybookProviders>
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByTestId('strip-fits');
+    // Let the stand-ins answer and the container queries settle.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await expect(stripOverflows(canvasElement)).toEqual([]);
   },
 };

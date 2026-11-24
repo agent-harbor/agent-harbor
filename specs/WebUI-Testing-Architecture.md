@@ -266,7 +266,7 @@ The `viewmodel/` directory already contains pure ViewModels following this patte
 
 | ViewModel               | File                                    | Purpose                                          |
 | ----------------------- | --------------------------------------- | ------------------------------------------------ |
-| `MessageComposerVM`     | `viewmodel/message-composer-vm.ts`      | Message input validation, submit state           |
+| `AutocompleteVM`        | `viewmodel/autocomplete-vm.ts`          | The composer's completion by mode (WAC-AREQ1..8) |
 | `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
 | `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
 | `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
@@ -279,8 +279,9 @@ activity feed replaced them.)
 The page ViewModels live with their page under `pages/`: the task details
 page (`createTaskDetailsPageVM`), home and conversation
 (`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
-(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`)
-and leaderboard (`createLeaderboardPageVM`); each has a `services.ts`, a
+(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
+leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
+`/changes` (`createChangesPageVM`) and sign-out (`createSignOutPageVM`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
 its services, and its stand-in in `stand-ins/`.
 

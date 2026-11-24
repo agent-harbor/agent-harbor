@@ -35,6 +35,7 @@ import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import {
   ACCOUNT_REFRESH_INTERVAL_MS,
@@ -2234,6 +2235,33 @@ export function createTaskDetailsPageVM(
   });
 
   const sessionGraph = createMemo(() => buildSessionGraph(sessionInfos()));
+
+  /**
+   * The composers' autocomplete (WAC-AREQ2): a running session's, completing
+   * against the focused session's own workspace (its agent's commands, no
+   * shell palette); the Manager popup's against the Manager's session.
+   */
+  const sessionAutocomplete = (sessionId: () => string | undefined) =>
+    services.autocomplete
+      ? new AutocompleteVM({
+          service: services.autocomplete,
+          context: () => {
+            const id = sessionId();
+            const repoUrl = task()?.vcs?.repo_url;
+            return {
+              mode: 'session' as const,
+              ...(id ? { sessionId: id } : {}),
+              ...(repoUrl ? { repositoryUrl: repoUrl } : {}),
+            };
+          },
+        })
+      : undefined;
+  const composerAutocomplete = sessionAutocomplete(() => focusedSessionId() ?? undefined);
+  const managerAutocomplete = sessionAutocomplete(() => managerFollowup.managerAgent()?.id);
+  onCleanup(() => {
+    composerAutocomplete?.dispose();
+    managerAutocomplete?.dispose();
+  });
   const focusedTaskSession = createMemo(() => {
     const focused = focusedSessionId();
     if (!focused) return undefined;
@@ -2526,6 +2554,8 @@ export function createTaskDetailsPageVM(
   });
 
   return {
+    composerAutocomplete,
+    managerAutocomplete,
     answerQuestion,
     /** The left sidebar, the same as the home page's. */
     sidebar,

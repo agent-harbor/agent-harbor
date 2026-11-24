@@ -489,24 +489,42 @@ becomes `[fleet pulse strip | + New]`:
 
 - **The strip** is one button (`aria-haspopup="dialog"`) that opens the fleet
   dialog. Its cells, left to right, each a value line over an 11 px graphic:
-  - **sessions** (the widest cell: 1.4 : 1.1 : 1, the cpu cell 1.25 from a row width of 320 px): the working sessions, `?`
+  - **sessions**: the working sessions, `?`
     and the waiting count in the waiting colour, and the operator response latency at the
     right (a reply arrow and the median, else an hourglass and the longest
     wait) from a row width of 250 px; below, the two
     lines of the last hour on one scale (working solid, waiting dashed);
-  - **tok/s**: the burn rate with its grade glyph ("/s", "tok/s" from a row width of 420 px); below, the last hour's
+  - **tok/s**: the burn rate with its grade glyph and "/s"; below, the last hour's
     line and the **target as a thin solid line**, the scale reaching
     1.5 × the target so the target sits at two thirds of the height and a
     rate above or below it reads against a fixed mark;
-  - **cpu**, from a row width of 250 px: "N/M executors" (A5; "N/M" alone
-    below a row width of 320 px, the words in its accessible name) with `▲n`
-    overloaded machines (and the mean utilization from a row width of
-    420 px); below, the [fleet CPU profile](#fleet-cpu-profile) with the
+  - **cpu**: "N/M executors" (A5; the words also in its accessible name)
+    with `▲n` overloaded machines and the mean utilization; below, the [fleet CPU profile](#fleet-cpu-profile) with the
     offline share hatched at its right.
-    The row is the CSS container (`@container/pulse`), so a narrow sidebar
-    (220 px) keeps sessions and tok/s. The balance is not in the strip (the
-    operator, 2026-11-24: "The 3rd indicator is not needed"); it stays in the
-    dialog. "On you" is gone too: the waiting count is in the first cell.
+    The balance is not in the strip (the operator, 2026-11-24: "The 3rd
+    indicator is not needed"); it stays in the dialog. "On you" is gone too:
+    the waiting count is in the first cell.
+- **Widths: nothing truncates.** At the default 288 px sidebar and at every
+  width down to the 220 px minimum, every value in the strip is shown whole;
+  no text is cut off or shortened with an ellipsis. The rules that make it so:
+  - The row is the CSS container (`@container/pulse`, the sidebar's width
+    less its 16 px of insets). The cpu cell shows from a row width of
+    250 px, so the 220 px sidebar keeps sessions and tok/s; the latency
+    figure shows from 250 px; "executors" after "N/M" from 320 px; "tok/s"
+    instead of "/s" and the mean utilization from 420 px.
+  - Each cell is as wide as its value line and the cells share what is left
+    (`flex: 1 1 auto`); a cell never shrinks below its text. The graphics
+    (sparklines, the CPU profile) fill their cell's width without adding to
+    it, so the text alone sets the widths.
+  - The values are compact: durations as "4m", "19m", "1h12"; the rate as
+    "3.3k"; executor counts as "454/500"; the overload badge as "▲37". The
+    - New button is 34 px tall with 10 px of horizontal padding.
+  - Where a state needs a shorter wording at a narrow width, it has one ("Fleet
+    activity unavailable" becomes "Unavailable" below a row width of 250 px).
+  - The `components-fleetpulse--strip-fits` story renders every strip state
+    at the default and the minimum width; its play function fails when any
+    text overflows its box (`scrollWidth > clientWidth`) or a cell runs past
+    the strip.
 - **The row keeps 34 px** (LSB-45), so the header block still ends on the
   right sidebar's line (LSB-52). The extra room the operator mentions is
   horizontal: the strip spends the width the old full-width button wasted.

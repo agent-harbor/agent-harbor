@@ -2,76 +2,50 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for the Settings page.
- *
- * The Settings page is a self-contained component with tab navigation
- * (General, Keyboard Shortcuts, Agent Settings, Active Agents). Since it
- * uses no context providers or live data, it can be rendered directly.
+ * Settings page stories (specs/WebUI-Testing-Architecture.md, WTA-AREQ5):
+ * every story renders the production SettingsPageView driven by the
+ * production createSettingsPageVM over the stand-in services
+ * (`stand-ins/settings.ts`), in the app frame. A story is the tab the page
+ * opens on.
  */
 
-import type { JSX } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { SettingsPageView } from '../pages/settings/SettingsPageView';
+import { createSettingsPageVM, type TabId } from '../pages/settings/settings-page-vm';
+import { standInServices } from '../stand-ins';
+import { createStandInSettingsServices } from '../stand-ins/settings';
 import { AppPageFrame } from './app-page-frame';
 import { StorybookProviders } from './MockProviders';
-import Settings from '../routes/(app)/settings';
 
-// =============================================================================
-// Layout wrapper
-// =============================================================================
-
-/** The page in the app frame with the Navbar, as routes/(app).tsx renders it. */
-const AppPageLayout = (props: { children: JSX.Element }) => (
-  <StorybookProviders>
-    <AppPageFrame title="Settings">{props.children}</AppPageFrame>
-  </StorybookProviders>
-);
-
-// =============================================================================
-// Storybook configuration
-// =============================================================================
+/** The page over the stand-ins, in the app frame, as routes/(app).tsx renders it. */
+function page(initialTab?: TabId) {
+  const vm = createSettingsPageVM(
+    standInServices(createStandInSettingsServices()),
+    initialTab ? { initialTab } : {},
+  );
+  return (
+    <StorybookProviders>
+      <AppPageFrame title="Settings">
+        <SettingsPageView vm={vm} />
+      </AppPageFrame>
+    </StorybookProviders>
+  );
+}
 
 export default {
   title: 'Pages/Settings',
-  component: Settings,
-  parameters: {
-    layout: 'fullscreen',
-  },
-} satisfies Meta<typeof Settings>;
+  component: SettingsPageView,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof SettingsPageView>;
 
-type Story = StoryObj<typeof Settings>;
+type Story = StoryObj<typeof SettingsPageView>;
 
-// =============================================================================
-// Stories
-// =============================================================================
+/** All settings sections, the General tab open. */
+export const Default: Story = { render: () => page() };
 
-/**
- * The General tab, active by default: the Theme chooser's grid of preview
- * cards (the menu's theme list, SET-51) with the theme on screen checked,
- * then Default IDE and Activity Lines. Captured in dark and light.
- */
-export const Default: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings />
-    </AppPageLayout>
-  ),
-};
+/** The Agent Settings tab open. */
+export const AgentSettings: Story = { render: () => page('agents') };
 
-/** Agent Settings tab focused — opens directly on the Agent Settings tab. */
-export const AgentSettings: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings initialTab="agents" />
-    </AppPageLayout>
-  ),
-};
-
-/** Voice tab focused. */
-export const VoiceSettings: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings initialTab="voice" />
-    </AppPageLayout>
-  ),
-};
+/** The Voice tab open. */
+export const VoiceSettings: Story = { render: () => page('voice') };

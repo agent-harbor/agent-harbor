@@ -264,7 +264,10 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 
 - **CARD-30 Empty / idle:** placeholder, Go disabled (CARD-24).
 - **CARD-31 With text:** Go enabled; Shift+Enter inserts a newline, Enter
-  sends (hint in the status bar, TDP-AREQ21).
+  sends (hint in the status bar, TDP-AREQ21); Ctrl+Enter / ⌘+Enter sends and
+  stays on the new-conversation page (WHOME-AREQ10) and sends elsewhere. Go's
+  tooltip names the keys ("Send (Enter)", or "Send and open (Enter) · Send
+  and stay here (Ctrl+Enter / ⌘+Enter)").
 - **CARD-32 Submitting / unconfirmed / confirmed**
   (`task-details-instructionscard--submitting`, `--unconfirmed`,
   `--confirmed`): the text clears only when the server accepts it; the
@@ -304,6 +307,40 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   (`common-modelsdropdown--{default,multiple-models,arena-mode,compact,compact-arena,empty,single-model}`),
   type-to-filter and arrow keys; the remove-draft `×` is ≥ 24 px and asks
   nothing (undo toast) or confirms when the draft has text.
+
+### 2.7 Autocomplete (WAC-AREQ1..WAC-AREQ8)
+
+The operator, 2026-11-24: "Are all the auto-complete features of the
+instructions composer in the old dashboard page migrated to the instructions
+composer in the task details and new conversation pages? They should be."
+Every composer (this card on the task page, the Manager popup and the home
+page, and the dashboard's draft card) has the one field (`ComposerField`) and
+the one menu (`AutocompleteMenu`).
+
+- **CARD-56 The menu** opens upward over the field, as wide as the field up
+  to 560 px, on the shared popup surface (overlay fill, the ≥ 3:1
+  interactive border, 8 px radius, the popups' shadow). Its header names the
+  source ("Files", "Workflows", "Agent commands and workflows", "Shell
+  commands") and where it completes ("for the new task", "in this
+  session"), and, when the menu is at least 520 px wide, the keys (↑↓ choose, Tab complete, Enter
+  insert, Esc close) as key caps. At most 256 px of rows, then it scrolls,
+  keeping the highlighted row in view.
+- **CARD-57 A row** (24 px): the kind's 14 px stroke icon, the label in the
+  mono face with the typed characters in semibold heading colour, a muted
+  detail (a workflow's or command's description, "added in this session"),
+  and the kind as a word at the right end ("file", "folder", "workflow",
+  "agent", "shell", "term"). The highlighted row has the brand tint (15 %)
+  and the heading text; hover highlights. Stories:
+  `task-details-instructionscard--autocomplete-{files,workflows,shell-commands}`
+  (new task) and `--autocomplete-session-{files,commands}` (running session).
+- **CARD-58 States** in words, never silence: "Searching…" with a spinner
+  (no animation under reduced motion), "Nothing matches “…”.", and
+  "Completion is unavailable." with the reason and a warning glyph
+  (`--autocomplete-loading`, `--autocomplete-empty`, `--autocomplete-unavailable`).
+- **CARD-59 Ghost text** at a line's end: the shared continuation at 60 %
+  of the muted text, the shortest completion's rest at 80 % of the secondary
+  text, in the field's own face so it lines up with the caret; never over
+  typed text (`--autocomplete-ghost`).
 
 ## 3. Layout and density
 
@@ -356,8 +393,10 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the
-  status bar lists Enter / Shift+Enter / Esc (TDP-AREQ21); `⌥V` cycles
-  verbosity.
+  status bar lists Enter / Shift+Enter / Esc (TDP-AREQ21), and Ctrl+Enter
+  "Send and stay" on the new-conversation page (WHOME-AREQ10); `⌥V` cycles
+  verbosity. With the completion menu open, ↑/↓, Tab, Enter and Escape act
+  on the menu first (WAC-AREQ4).
 - **CARD-53** Motion: popups appear in ≤ 150 ms (fade/scale ≤ 4 %), none
   under reduced motion; no infinite animation in the card while the TUI is
   shown (TDP-AREQ15): the pulsing save status and recording indicator stop.
@@ -411,6 +450,7 @@ light:
 
 Component stories at 1280 × dark, light:
 
+- `task-details-instructionscard--{autocomplete-files,autocomplete-workflows,autocomplete-shell-commands,autocomplete-session-files,autocomplete-session-commands,autocomplete-loading,autocomplete-empty,autocomplete-unavailable,autocomplete-ghost,send-and-stay}`
 - `task-details-instructionscard--{session-idle,session-with-text,session-processing,submitting,unconfirmed,confirmed,disabled,fork-mode,long-text,with-validation-errors,save-unsaved,save-saving,save-saved,save-error,context-low,context-medium,context-high,full-featured-session,new-task-page,task-feed-empty,task-feed-ready,task-feed-multi-model,task-feed-arena-mode,full-featured-task-feed,with-remove-button}`
 - `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
 - `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
