@@ -145,6 +145,7 @@ pub mod operation_registry;
 pub use ah_outbound_address as outbound_address;
 pub mod output_schema;
 pub mod payment_methods;
+pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;

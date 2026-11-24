@@ -126,6 +126,8 @@ ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# Hub Hot-Path Performance HHP-M1: request timing and the `/metrics` export.
+ah-hub-metrics = { workspace = true }
 # The next-item selector that orders `GET /api/v1/inbox`.
 ah-inbox = { workspace = true }
 ah-ipc = { workspace = true }
@@ -298,6 +300,7 @@ hmac = "0.12"
 
 # RFC 2616 / IMF-fixdate parsing for the context-files API's
 # `Last-Modified` and `If-Unmodified-Since` headers.
+http-body = "1"
 httpdate = "1.0"
 hyper = "1.5"
 # The host's IANA zone name, which the passive agent-output collector checks
