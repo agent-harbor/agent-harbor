@@ -20,8 +20,11 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { DraftTaskCardView } from './DraftTaskCardView';
-import type { DraftCardViewProps, SpecSuggestionsProps } from '../../../viewmodel/draft-card-vm';
-import { truncateDraftPrompt } from '../../../viewmodel/draft-card-vm';
+import type {
+  DraftCardViewProps,
+  SpecSuggestionsProps,
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
+import { truncateDraftPrompt } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import type { SaveStatusType } from './SaveStatus';
 import { StorybookProviders } from '../../../stories/MockProviders';
 import {

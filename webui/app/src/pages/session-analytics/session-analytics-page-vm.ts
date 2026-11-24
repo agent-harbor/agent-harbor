@@ -14,7 +14,10 @@ import { createMemo, createResource, createSignal, type Accessor } from 'solid-j
 import type { AnalyticsQuery, AnalyticsScopeTier } from '@agent-harbor/rest-client';
 import type { AnalyticsScopeOption } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 
-import { buildAnalyticsView, type AnalyticsView } from '../../viewmodel/analytics-view-vm';
+import {
+  buildAnalyticsView,
+  type AnalyticsView,
+} from '@agent-harbor/webui-shared/viewmodel/analytics-view-vm';
 import type { SessionAnalyticsPageServices } from './services';
 
 export interface SessionAnalyticsPageVM {

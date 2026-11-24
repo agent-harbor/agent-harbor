@@ -12,7 +12,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionTimelineScrubber } from './SessionTimelineScrubber';
-import type { SessionTimeline } from '~/viewmodel/timeline-vm';
+import type { SessionTimeline } from '@agent-harbor/webui-shared/viewmodel/timeline-vm';
 
 // =============================================================================
 // Meta

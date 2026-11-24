@@ -13,7 +13,7 @@ import { createResource, createSignal, For, Show } from 'solid-js';
 
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
-import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
+import { ExecutorSummaryVM } from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
 import type { ExecutorSummaryService } from '~/services/executor-summary';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {

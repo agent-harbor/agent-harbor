@@ -11,7 +11,7 @@
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionGraph } from './SessionGraph';
-import type { SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 
 // =============================================================================
 // Realistic: Single iteration of the execution loop

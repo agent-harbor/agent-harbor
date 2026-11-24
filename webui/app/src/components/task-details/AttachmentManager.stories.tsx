@@ -17,7 +17,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { AttachmentManager } from './AttachmentManager';
-import type { Attachment } from '~/viewmodel/attachment-manager-vm';
+import type { Attachment } from '@agent-harbor/webui-shared/viewmodel/attachment-manager-vm';
 
 export default {
   title: 'Components/TaskDetails/AttachmentManager',

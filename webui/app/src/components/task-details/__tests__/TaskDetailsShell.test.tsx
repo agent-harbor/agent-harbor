@@ -13,7 +13,7 @@ import {
   TaskDetailsSidebarToggleButton,
   fitSidebarWidths,
 } from '../TaskDetailsShell';
-import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {

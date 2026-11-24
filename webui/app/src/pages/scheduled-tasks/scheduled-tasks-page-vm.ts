@@ -10,8 +10,8 @@
 
 import { createMemo, type Accessor } from 'solid-js';
 
-import { ScheduledTasksListVM } from '../../viewmodel/scheduled-tasks-list-vm';
-import { ScheduledTaskDetailVM } from '../../viewmodel/scheduled-task-detail-vm';
+import { ScheduledTasksListVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-tasks-list-vm';
+import { ScheduledTaskDetailVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-task-detail-vm';
 import type { ScheduledTasksPageServices } from './services';
 
 export interface ScheduledTasksPageVM {

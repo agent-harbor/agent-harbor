@@ -54,7 +54,11 @@ import type {
 } from '../../pages/home/home-tree';
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
-import { progressFraction, progressText, type PlanProgress } from '../../viewmodel/milestone-vm';
+import {
+  progressFraction,
+  progressText,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
 import {

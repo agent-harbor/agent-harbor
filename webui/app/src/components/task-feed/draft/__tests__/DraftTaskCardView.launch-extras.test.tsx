@@ -24,7 +24,7 @@ import type {
   LaunchExtraOption,
   LaunchOptions,
 } from '~/components/task-feed/draft/LaunchOptionsModal';
-import type { DraftCardViewProps } from '~/viewmodel/draft-card-vm';
+import type { DraftCardViewProps } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import type { CreateTaskRequest } from '~/lib/api';
 
 const REPO: DraftRepository = {

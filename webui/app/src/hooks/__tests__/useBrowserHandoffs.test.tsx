@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
 import { BrowserHandoffInbox } from '../../components/inbox/BrowserHandoffInbox';
-import type { RoutedNotification } from '~/viewmodel/browser-handoff-vm';
+import type { RoutedNotification } from '@agent-harbor/webui-shared/viewmodel/browser-handoff-vm';
 
 const SECRET_VIEW =
   'http://127.0.0.1:45678/handoff/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899';

@@ -23,7 +23,7 @@ import { createSignal } from 'solid-js';
 
 import type { LoginRequest, LoginStatus, TransitionLoginRequest } from '@agent-harbor/rest-client';
 import { LoginRequiredCard } from '../LoginRequiredCard';
-import { LoginRequestVM } from '~/viewmodel/login-request-vm';
+import { LoginRequestVM } from '@agent-harbor/webui-shared/viewmodel/login-request-vm';
 
 function loginRequest(overrides: Partial<LoginRequest> = {}): LoginRequest {
   return {
