@@ -212,7 +212,7 @@
   - =e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=
     failed 3/3 with the row =running= after the stop, with no database
     error in its logs: the recorder stop issue
-    (=2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=),
+    (the kept-recorder-stop issue, fixed and landed in =4df3c8ab083=),
     not this one, by its evidence. It failed in the base's whole-package
     run too (=nsrev-launcher=, 2026-11-23).
   - =e2e_cli_local_task_priority_is_stored_and_changeable= (=sp1=) failed
@@ -291,7 +291,7 @@
   So on this host the second cause does not reproduce with the fix, and
   the one failure seen belongs to mode 2's lock-free variant, which the
   previous section attributes to
-  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=.
+  the kept-recorder-stop issue (landed in =4df3c8ab083=).
   The issue stays open for the failures seen on m3 and
   =nixos-ci-bare-001= after the fix: they need the same trace on one of
   those hosts in a run that logs =522= or =SQLITE_CORRUPT= (on macOS,
@@ -303,10 +303,11 @@
   Found in the same runs and recorded elsewhere: the operator's stop left
   =running= (=e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=,
   3 of 3 on Linux, no database error) was attributed to
-  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=,
+  the kept-recorder-stop issue (landed in =4df3c8ab083=),
   but measured on 2026-11-24 it is this issue's mode 2: the daemon had lost
   its lock on =daemon.sqlite= and wrote the stop into a =-wal= another
   process had already deleted (no error is logged for that); the evidence is
-  in that issue's "Observed (2026-11-24)"; a
+  in that issue's "Observed (2026-11-24)" (deleted on landing; read it with
+  =git show 4df3c8ab083:issues/2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution.org=); a
   task created with =AH_PRIORITY=low= stored as =normal= is
   [[file:2026-11-24-a-local-task-created-with-ah-priority-low-is-intermittently-stored-as-normal-on-linux.org]].
