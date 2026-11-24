@@ -36,8 +36,83 @@ pub struct Card {
     pub title: String,
     pub tag: Option<StatusTag>,
     /// The lines between the heading and the next heading, blank lines
-    /// trimmed at both ends.
+    /// trimmed at both ends, without the `Origin:` paragraph.
     pub body: String,
+    /// Provenance, approver, overrides and origin.
+    pub marks: CardMarks,
+}
+
+/// Who stated an approved AREQ (`specs/Manager-Agent.md` `FM-AREQ50`,
+/// "Provenance and attribution"): `[origin:developer]` or `[origin:agent]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    Developer,
+    Agent,
+}
+
+/// A person and their role: `<person>/<role>`, or `<person>` alone in a
+/// workspace with one user and no `[org]` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub person: String,
+    pub role: Option<String>,
+}
+
+impl Person {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() || text.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(match text.split_once('/') {
+            Some((person, role)) => Self {
+                person: person.to_string(),
+                role: Some(role.to_string()),
+            },
+            None => Self {
+                person: text.to_string(),
+                role: None,
+            },
+        })
+    }
+}
+
+/// Who approved a card: `[approved-by:<person>/<role>]` or
+/// `[approved-by:policy:<value>]` (or the policy named by
+/// `[status:approved by policy:<value>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approver {
+    Person {
+        person: String,
+        role: Option<String>,
+    },
+    Policy(String),
+}
+
+/// One `Overridden:` line (`FM-AREQ50`, "Overrides"). No spec fixes the
+/// line's form beyond "who overrode whom, when, and the message"; the form
+/// read here is `Overridden: <person>/<role> over <person>/<role>, <date>:
+/// <message>`, and a line in any other form keeps its words as `message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Override {
+    pub by: Option<Person>,
+    pub over: Option<Person>,
+    pub at: Option<String>,
+    pub message: String,
+}
+
+/// The marks a card carries besides its status tag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardMarks {
+    pub provenance: Option<Provenance>,
+    pub approved_by: Option<Approver>,
+    pub overrides: Vec<Override>,
+    /// The `Origin:` paragraph after the heading, without the `Origin:`
+    /// prefix (`FM-AREQ41`: "Origin: operator, <date>, conversation <C>",
+    /// followed by the operator's words).
+    pub origin: Option<String>,
+    /// The conversation the `Origin:` line names.
+    pub conversation: Option<String>,
 }
 
 /// Split an AREQ id into its namespace and number, if it is one:
@@ -63,7 +138,7 @@ pub fn parse_cards(content: &str) -> Vec<Card> {
 
     let mut close = |open: &mut Option<(Card, Vec<&str>)>, cards: &mut Vec<Card>| {
         if let Some((mut card, body)) = open.take() {
-            card.body = trim_blank_lines(&body);
+            card.body = read_body(&body, &mut card.marks);
             if seen.insert(card.id.clone()) {
                 cards.push(card);
             }
@@ -90,13 +165,14 @@ pub fn parse_cards(content: &str) -> Vec<Card> {
     cards
 }
 
-/// A `### <ID>[: ]<title> [status:…]` heading as a card without its body.
+/// A `### <ID>[: ]<title> [status:…] [origin:…] [approved-by:…]` heading as
+/// a card without its body.
 fn parse_heading(line: &str) -> Option<Card> {
     let rest = line.strip_prefix("### ")?;
     let token_end = rest.find(|c: char| c == ':' || c.is_whitespace()).unwrap_or(rest.len());
     let id = &rest[..token_end];
     let (namespace, number) = split_areq_id(id)?;
-    let (remainder, tag) = take_status_tag(&rest[token_end..]);
+    let (remainder, tag, marks) = take_tags(&rest[token_end..]);
     let title = remainder.trim().trim_start_matches([':', '-', '—', '–']).trim().to_string();
     Some(Card {
         id: id.to_string(),
@@ -105,30 +181,147 @@ fn parse_heading(line: &str) -> Option<Card> {
         title,
         tag,
         body: String::new(),
+        marks,
     })
 }
 
-/// Remove a `[status:…]` tag from heading text, returning the rest and the tag.
-fn take_status_tag(text: &str) -> (String, Option<StatusTag>) {
-    let Some(start) = text.find("[status:") else {
-        return (text.to_string(), None);
-    };
-    let Some(len) = text[start..].find(']') else {
-        return (text.to_string(), None);
-    };
-    let inner = text[start + "[status:".len()..start + len].trim();
-    let tag = match inner {
+/// The tags a heading may carry, by their opening text.
+const STATUS_TAG: &str = "[status:";
+const ORIGIN_TAG: &str = "[origin:";
+const APPROVED_BY_TAG: &str = "[approved-by:";
+/// `[status:approved by policy:<value>]`'s inner prefix.
+const BY_POLICY: &str = "approved by policy:";
+
+/// Remove the status, origin and approver tags from heading text (each may
+/// be wrapped in backticks, as spec files write them), returning the rest,
+/// the status tag and the marks.
+fn take_tags(text: &str) -> (String, Option<StatusTag>, CardMarks) {
+    let mut rest = text.to_string();
+    let mut tag = None;
+    let mut marks = CardMarks::default();
+    let mut policy_status = None;
+    for opener in [STATUS_TAG, ORIGIN_TAG, APPROVED_BY_TAG] {
+        let Some(start) = rest.find(opener) else {
+            continue;
+        };
+        let Some(len) = rest[start..].find(']') else {
+            continue;
+        };
+        let inner = rest[start + opener.len()..start + len].trim().to_string();
+        match opener {
+            STATUS_TAG => {
+                tag = parse_status(&inner);
+                policy_status = inner.strip_prefix(BY_POLICY).map(|v| v.trim().to_string());
+            }
+            ORIGIN_TAG => {
+                marks.provenance = match inner.as_str() {
+                    "developer" => Some(Provenance::Developer),
+                    "agent" => Some(Provenance::Agent),
+                    _ => None,
+                }
+            }
+            _ => {
+                marks.approved_by = match inner.strip_prefix("policy:") {
+                    Some(value) => Some(Approver::Policy(value.trim().to_string())),
+                    None => Person::parse(&inner).map(|p| Approver::Person {
+                        person: p.person,
+                        role: p.role,
+                    }),
+                }
+            }
+        }
+        // The tag, with the backticks around it when it is written as code.
+        let (mut from, mut to) = (start, start + len + 1);
+        if rest[..from].ends_with('`') && rest[to..].starts_with('`') {
+            from -= 1;
+            to += 1;
+        }
+        rest.replace_range(from..to, "");
+    }
+    if marks.approved_by.is_none() {
+        marks.approved_by = policy_status.map(Approver::Policy);
+    }
+    (rest, tag, marks)
+}
+
+/// The inside of a `[status:…]` tag.
+fn parse_status(inner: &str) -> Option<StatusTag> {
+    match inner {
         "proposed" => Some(StatusTag::Proposed),
         "approved" => Some(StatusTag::Approved),
         "rejected" => Some(StatusTag::Rejected),
         "withdrawn" => Some(StatusTag::Withdrawn),
+        other if other.starts_with(BY_POLICY) => Some(StatusTag::Approved),
         other => other.strip_prefix("superseded").map(|by| {
             let by = by.trim().trim_start_matches("by").trim();
             StatusTag::Superseded(split_areq_id(by).map(|_| by.to_string()))
         }),
-    };
-    let rest = format!("{}{}", &text[..start], &text[start + len + 1..]);
-    (rest, tag)
+    }
+}
+
+/// The `Origin:` line that opens a card's body.
+const ORIGIN_LINE: &str = "Origin:";
+/// The line prefix of an override.
+const OVERRIDDEN_LINE: &str = "Overridden:";
+
+/// Split a card's body lines into its text and marks: the `Origin:`
+/// paragraph (the first paragraph, when it starts with `Origin:`) and every
+/// `Overridden:` line, which stays in the text as the card's history.
+fn read_body(lines: &[&str], marks: &mut CardMarks) -> String {
+    let first = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(lines.len());
+    let mut text_from = first;
+    if let Some(origin) = lines.get(first).and_then(|l| l.trim().strip_prefix(ORIGIN_LINE)) {
+        let end = lines[first..]
+            .iter()
+            .position(|l| l.trim().is_empty())
+            .map_or(lines.len(), |i| first + i);
+        let mut paragraph = vec![origin.trim()];
+        paragraph.extend(lines[first + 1..end].iter().map(|l| l.trim()));
+        let origin = paragraph.join("\n");
+        marks.conversation = conversation_named(&origin);
+        marks.origin = Some(origin);
+        text_from = end;
+    }
+    marks.overrides = lines[text_from..]
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix(OVERRIDDEN_LINE))
+        .map(parse_override)
+        .collect();
+    trim_blank_lines(&lines[text_from..])
+}
+
+/// The id after `conversation ` in an origin line.
+fn conversation_named(origin: &str) -> Option<String> {
+    let first_line = origin.lines().next()?;
+    let (_, after) = first_line.split_once("conversation ")?;
+    let id: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// `<person>/<role> over <person>/<role>, <date>: <message>`, or the words
+/// alone.
+fn parse_override(text: &str) -> Override {
+    let text = text.trim();
+    let structured = (|| {
+        let (who, message) = text.split_once(": ")?;
+        let (people, at) = who.rsplit_once(", ")?;
+        let (by, over) = people.split_once(" over ")?;
+        Some(Override {
+            by: Some(Person::parse(by)?),
+            over: Some(Person::parse(over)?),
+            at: Some(at.trim().to_string()),
+            message: message.trim().to_string(),
+        })
+    })();
+    structured.unwrap_or_else(|| Override {
+        by: None,
+        over: None,
+        at: None,
+        message: text.to_string(),
+    })
 }
 
 fn trim_blank_lines(lines: &[&str]) -> String {
@@ -217,6 +410,110 @@ mod tests {
         assert_eq!(cards[1].body, "B");
         assert_eq!(cards[2].title, "Proposed one");
         assert_eq!(cards[2].tag, Some(StatusTag::Proposed));
+    }
+
+    #[test]
+    fn a_tag_in_backticks_leaves_no_backticks_in_the_title() {
+        let cards = parse_cards("### WSIX-AREQ1: Counts in the popup `[status:proposed]`\n");
+        assert_eq!(cards[0].title, "Counts in the popup");
+        assert_eq!(cards[0].tag, Some(StatusTag::Proposed));
+    }
+
+    #[test]
+    fn an_operator_approved_card_carries_provenance_and_approver() {
+        let cards = parse_cards(
+            "### FM-AREQ9: T [status:approved] [origin:developer] [approved-by:zahary/founder]\n\nText.\n",
+        );
+        let card = &cards[0];
+        assert_eq!(card.title, "T");
+        assert_eq!(card.tag, Some(StatusTag::Approved));
+        assert_eq!(card.marks.provenance, Some(Provenance::Developer));
+        assert_eq!(
+            card.marks.approved_by,
+            Some(Approver::Person {
+                person: "zahary".into(),
+                role: Some("founder".into())
+            })
+        );
+        // One user and no [org]: the person alone.
+        let cards = parse_cards("### FM-AREQ9: T [status:approved] [approved-by:zahary]\n");
+        assert_eq!(
+            cards[0].marks.approved_by,
+            Some(Approver::Person {
+                person: "zahary".into(),
+                role: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_policy_approved_card_is_approved_and_attributed_to_the_policy() {
+        let cards = parse_cards(
+            "### FM-AREQ9: T [status:approved by policy:judgement] [origin:agent] [approved-by:policy:judgement]\n",
+        );
+        let card = &cards[0];
+        assert_eq!(card.title, "T");
+        assert_eq!(card.tag, Some(StatusTag::Approved));
+        assert_eq!(card.marks.provenance, Some(Provenance::Agent));
+        assert_eq!(
+            card.marks.approved_by,
+            Some(Approver::Policy("judgement".into()))
+        );
+        // The status alone names the policy.
+        let cards = parse_cards("### FM-AREQ9: T [status:approved by policy:automatic]\n");
+        assert_eq!(cards[0].tag, Some(StatusTag::Approved));
+        assert_eq!(
+            cards[0].marks.approved_by,
+            Some(Approver::Policy("automatic".into()))
+        );
+    }
+
+    #[test]
+    fn the_origin_paragraph_names_the_conversation_and_leaves_the_text() {
+        let text = "### FM-AREQ9: T [status:proposed]\n\nOrigin: operator, 2026-11-18, conversation conv_01ab\n\"I'd like the AREQs to show up.\"\n\nThe ledger shows proposed AREQs.\n";
+        let card = &parse_cards(text)[0];
+        assert_eq!(
+            card.marks.origin.as_deref(),
+            Some(
+                "operator, 2026-11-18, conversation conv_01ab\n\"I'd like the AREQs to show up.\""
+            )
+        );
+        assert_eq!(card.marks.conversation.as_deref(), Some("conv_01ab"));
+        assert_eq!(card.body, "The ledger shows proposed AREQs.");
+        // No conversation named: the origin alone.
+        let card = &parse_cards("### X-AREQ1: T\n\nOrigin: operator, 2026-11-23.\n\nBody.\n")[0];
+        assert_eq!(card.marks.origin.as_deref(), Some("operator, 2026-11-23."));
+        assert_eq!(card.marks.conversation, None);
+        assert_eq!(card.body, "Body.");
+    }
+
+    #[test]
+    fn overridden_lines_are_read_and_stay_in_the_text() {
+        let text = "### FM-AREQ9: T [status:approved] [approved-by:zahary/founder]\n\nNew text.\n\nOverridden: zahary/founder over ivan/developer, 2026-11-20: \"Use the queue.\"\nOverridden: something free-form\n";
+        let card = &parse_cards(text)[0];
+        assert_eq!(card.marks.overrides.len(), 2);
+        let first = &card.marks.overrides[0];
+        assert_eq!(
+            first.by,
+            Some(Person {
+                person: "zahary".into(),
+                role: Some("founder".into())
+            })
+        );
+        assert_eq!(
+            first.over,
+            Some(Person {
+                person: "ivan".into(),
+                role: Some("developer".into())
+            })
+        );
+        assert_eq!(first.at.as_deref(), Some("2026-11-20"));
+        assert_eq!(first.message, "\"Use the queue.\"");
+        // A line in no recognised form keeps its words as the message.
+        let second = &card.marks.overrides[1];
+        assert_eq!((second.by.as_ref(), second.at.as_ref()), (None, None));
+        assert_eq!(second.message, "something free-form");
+        assert!(card.body.contains("Overridden: zahary/founder"));
     }
 
     #[test]

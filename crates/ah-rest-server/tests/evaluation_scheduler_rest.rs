@@ -981,6 +981,56 @@ async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allo
     );
 }
 
+/// BRM6 (operator decision 2026-11-24, `specs/Manager-Agent.md` FM-AREQ8): a
+/// session launched with `ah <agent> --auto-answer questions` carries its
+/// consent on its row, where the launcher writes it (`manager_request` in
+/// the row's runtime configuration), not on a create request. The Manager
+/// answers that session's native-TUI question through its recorder, and
+/// answers nothing for a session launched without consent, though the
+/// server cached both before the row was written.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_only_the_session_whose_launch_consented() {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+    let mut log = TestLog::new("launch-consent");
+    let database = Arc::new(ah_local_db::Database::open_in_memory().await.expect("open db"));
+    let llm = Arc::new(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        r#"{"action":"answer_blocking_question","answer":"JWT (Recommended)"}"#.to_string(),
+    ));
+    let fixture = Fixture::start_over(llm.clone(), llm, Some(database.clone()), None).await;
+    let consenting = fixture.running_session().await;
+    let silent = fixture.running_session().await;
+
+    // What `ah claude --auto-answer questions` writes on its session's row
+    // (crates/ah-cli/src/run_sessions.rs, `run_runtime_config`).
+    let tenant = ah_local_db::TenantContext::default();
+    let rows = DbSessionStore::new(database.pool(), &tenant);
+    let mut record = rows.get(&consenting).await.expect("read row").expect("a row");
+    let mut config: serde_json::Value =
+        serde_json::from_str(record.runtime_config.as_deref().unwrap_or("{}")).expect("JSON");
+    config["manager_request"] = serde_json::json!({ "autoAnswer": ["questions"] });
+    record.runtime_config = Some(config.to_string());
+    rows.update(&record).await.expect("write row");
+    log.record(format!("consenting {consenting}, silent {silent}"));
+
+    let frames = fixture.native_question_frames_of(&consenting, &[], &mut log).await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the consenting session's question is answered through its recorder"
+    );
+    let frames = fixture.native_question_frames_of(&silent, &[], &mut log).await;
+    assert!(
+        frames.is_empty(),
+        "nothing reaches a session that did not consent: {frames:?}"
+    );
+}
+
 /// The options of a native tool-approval dialog as the recorder parks it:
 /// labels and permission kinds, no ids.
 fn native_gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
@@ -1020,6 +1070,18 @@ impl Fixture {
             ..ManagerRequest::default()
         });
         let session_id = self.running_session_with(request).await;
+        self.native_question_frames_of(&session_id, options, log).await
+    }
+
+    /// [`Self::native_question_frames`] for the running session
+    /// `session_id`, whatever its consent.
+    async fn native_question_frames_of(
+        &self,
+        session_id: &str,
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+        log: &mut TestLog,
+    ) -> Vec<InjectedFrame> {
+        let session_id = session_id.to_string();
         let at = millis(self.now);
         let tool_use = "toolu_01NativeQuestion";
         let kind = if options.is_empty() {

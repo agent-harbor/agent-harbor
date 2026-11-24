@@ -245,6 +245,9 @@ pub struct ViewerContextBreakdown {
     /// The template the last frame laid the row out from, which a click on
     /// a contributed widget resolves its index against.
     last_template: Option<crate::view::status_bar::StatusTemplate>,
+    /// The id of the recorded session, which each contributed widget's
+    /// plugin is told with the view; `None`: no plugin is told anything.
+    viewed_session: Option<String>,
     /// The version popup's sources and its requests (SVSB-AREQ12, § Version
     /// popup, "In a replay"): the local version the `ah` binary handed the
     /// viewer, the hubs asked when the popup opens, and the recording's
@@ -296,6 +299,7 @@ impl ViewerContextBreakdown {
             layout: settings.status_bar_layout.clone(),
             widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             last_template: None,
+            viewed_session: None,
             versions: Default::default(),
         }
     }
@@ -329,6 +333,18 @@ impl ViewerContextBreakdown {
     /// Replace the contributed widgets' host (a test's own feed).
     pub fn set_status_widgets(&mut self, widgets: crate::status_widgets::StatusWidgetHost) {
         self.widgets = widgets;
+    }
+
+    /// Name the session the viewer shows (`None`: none), which each
+    /// contributed widget's plugin is told with the view
+    /// (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets).
+    pub fn set_viewed_session(&mut self, session: Option<String>) {
+        self.viewed_session = session.filter(|s| !s.is_empty());
+    }
+
+    /// See [`Self::set_viewed_session`].
+    pub fn viewed_session(&self) -> Option<&str> {
+        self.viewed_session.as_deref()
     }
 
     /// The open status-row popup, if any (SVSB-AREQ11).
@@ -441,6 +457,17 @@ impl ViewerContextBreakdown {
                 )
                 .0,
         );
+        // Tell each shown widget's plugin the recording's session and the
+        // view (protocol 1.4, `specs/Plugin-Framework.md` § Per-viewer slot
+        // content).
+        if let Some(template) = &self.last_template {
+            self.widgets.sync_viewer(
+                self.viewed_session.as_deref(),
+                view_model.status_view(),
+                template,
+                frame.area().width,
+            );
+        }
         self.hits.clear();
         render_session_viewer(frame, view_model, &mut self.hits, theme);
         if let Some(popup) = self.popup.as_mut() {
@@ -726,8 +753,10 @@ impl ReplayViewer {
         settings: &Settings,
     ) {
         let sources = self.context.version_popup().sources().clone();
+        let viewed_session = self.context.viewed_session().map(str::to_string);
         self.context = ViewerContextBreakdown::with_settings(usage, settings);
         self.context.set_version_sources(sources);
+        self.context.set_viewed_session(viewed_session);
         self.context.apply_to(&mut self.view_model);
         self.settings = settings.clone();
     }
@@ -738,6 +767,12 @@ impl ReplayViewer {
         sources: crate::view_model::version_popup::VersionSources,
     ) {
         self.context.set_version_sources(sources);
+    }
+
+    /// Name the recorded session, which each contributed status row
+    /// widget's plugin is told with the view (protocol 1.4).
+    pub fn set_viewed_session(&mut self, session: Option<String>) {
+        self.context.set_viewed_session(session);
     }
 
     /// Name the leader as `form` in the status row's caption (LRK-AREQ2):

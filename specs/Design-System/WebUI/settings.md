@@ -11,8 +11,9 @@ human-factors rules, evaluation criteria, how to report),
 
 This brief has two jobs:
 
-1. It judges the **Settings page** (`/settings`, `routes/(app)/settings.tsx`,
-   eight tabs), the **account-limits dashboard** (`/portal/account-limits`),
+1. It judges the **Settings page** (`/settings`: `pages/settings/SettingsPageView.tsx`
+   over `createSettingsPageVM`, eight tabs; its stories run over the stand-in
+   services of `stand-ins/settings.ts`), the **account-limits dashboard** (`/portal/account-limits`),
    and the settings-like components (Extras default editors, notification
    channel settings, the executor summary).
 2. It owns the **shared secondary-page controls**: the page frame, inputs,
@@ -52,8 +53,9 @@ Top workflows the surfaces must make fast:
 - **SET-1 Shell.** `/settings`, `/arena`, `/leaderboard` and `/marketplace`
   render under the app's global `Navbar` (`routes/(app).tsx`; the task, home
   and conversation pages have their own top bar). `/portal/*` and `/admin/*`
-  render in the portal/admin shell (256 px left nav, `routes/portal.tsx`,
-  `routes/admin.tsx`). A story that renders a page must render the real
+  render in the same frame (`AppShell`), with their sections as a tab row
+  ([portal-and-admin.md PORT-1–PORT-6](portal-and-admin.md#21-portal-and-admin-shell);
+  the operator, 2026-11-24). A story that renders a page must render the real
   shell component or a faithful one; the current `Pages/Settings` stories use
   an inline stand-in header ("AH" tile + "Agent Harbor") and a 9 px footer
   that the app does not have: the review fails the capture, not the page,
@@ -67,11 +69,17 @@ Top workflows the surfaces must make fast:
 - **SET-3 Content width.** Form content is left-aligned in a column of
   640–720 px (`max-w-2xl`); data pages (tables, dashboards) use the full
   content width minus 24 px gutters. At 1920 px no form row stretches wider
-  than 720 px, and no table cell's prose exceeds 75 ch.
+  than 720 px, and no table cell's prose exceeds 75 ch. The rule holds for
+  the whole secondary family (Arena, Portal, Admin, Org; PORT-5): content
+  starts at the 24 px gutter, never centred.
 - **SET-4 Section rhythm.** Sections 24 px apart, a section heading 14–16 px
   600 with 8–12 px to its content; rows inside a section 8–12 px apart. No
   section is a card inside a card inside a card: at most one bordered
   container level per section.
+- **SET-5a Grouped list.** A tab's setting rows are one grouped list: one
+  card (the structural hairline card surface) with hairline dividers between
+  rows, not a card per row, so each row's select or input is the only strong
+  edge in it (Design-System.md, "Borders").
 - **SET-5 Setting row.** Label (14 px, 500, `--text-heading`) and description
   (12–13 px, `--text-secondary`, never `--text-muted`) on the left, the
   control right-aligned and vertically centred; row min-height 56 px; label
@@ -115,24 +123,24 @@ Top workflows the surfaces must make fast:
   one `--border-input` token.
 - **SET-12 Label.** Every control has a visible label (above for stacked
   forms, left for setting rows), 13–14 px, 500. Placeholder text is an
-  example, never the label (the Extras "Extra name to add" input and the
-  BrowserProfileManager inputs rely on placeholder + `aria-label` only).
+  example, never the label (the Extras "Extra name to add" input relies on placeholder + `aria-label`
+  only).
   Placeholder colour ≥ 4.5:1 is not required, but ≥ 3:1 is, and it must look
   different from a value.
 - **SET-13 Helper and error text.** Helper text 12 px `--text-secondary`
   directly under the control (4 px). A validation error replaces the helper:
   12 px, `--status-error` at ≥ 4.5:1 on its background, with a 14 px error
   icon, linked by `aria-describedby`, and the control's border turns
-  `--status-error` (≥ 3:1). Never 10 px error text (ConfigurationPanel uses
-  `text-[10px] text-red-400`).
+  `--status-error` (≥ 3:1). Never 10 px error text.
 - **SET-14 Focus.** Every control shows a 2 px focus ring at ≥ 3:1 against
   both the control and the page (`--border-active` dark is 50 % cyan: verify
   ≥ 3:1 on `#111a2e`, else use solid `--brand-primary`), offset 1–2 px, on
   `:focus-visible` only. No control removes the outline without a ring
   (`focus:outline-none` with `focus:ring-1 ring-brand/30` is a 1 px, ~1.5:1
   ring today on every Settings select: fails).
-- **SET-15 Select.** A custom chevron (14 px, ≥ 3:1) inside the right
-  padding, value text 14 px `--text-primary`, min-width fits the longest
+- **SET-15 Select.** The one shared chevron (two strokes in
+  `--text-secondary`, a theme token, ≥ 4.5:1 in every theme; app.css)
+  inside the right padding, value text 14 px `--text-primary`, min-width fits the longest
   option; the native option list follows the theme (`color-scheme`). Selects
   that open a custom listbox use the shared popup surface
   ([WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
@@ -245,11 +253,51 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
   padding: use 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
-- **SET-51 General.** Rows: Theme (Dark/Light select, and "System" when the
-  app follows `prefers-color-scheme`), Default IDE (VS Code / Cursor /
+- **SET-51 General.** Rows: Theme, Default IDE (VS Code / Cursor /
   Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
-  per SET-10–SET-16, each with a save model (SET-22). Changing Theme applies
-  immediately to the page behind it.
+  per SET-10–SET-16, each with a save model (SET-22).
+  - **Theme** is a full-width card: the label "Theme", a one-line
+    description, and below them the same theme list as the hamburger menu's
+    Theme submenu ([top-bar.md TOP-64](top-bar.md), the one `ThemeList`
+    component in its `page` layout), laid out as a grid of preview cards (190
+    px columns, 12 px gaps; three per row in the tab's `max-w-2xl` column):
+    "System (dark/light)" first, then every theme of
+    [Themes.md](../Themes.md), each card the theme's name, the editor scheme
+    it is modelled on as muted meta text, a leading brand check on the chosen
+    one, and the live `ThemePreview` of the UI in that theme. The card is
+    the one frame (the border rule, [Design-System.md](../Design-System.md#borders)):
+    8 px rounded with the structural hairline (`--border-default`), the name
+    row on the card's 6 px inset, and the preview full bleed under it,
+    clipped by the card's corners, with no frame of its own and none around
+    its sample card (the page, card, button, input and chips are fills of
+    that theme). The chosen card is the card's own edge and fill: a 2 px
+    `--brand-primary` border and a 12 % brand tint, with the leading check
+    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    focus ring. (Until 2026-11-24 the card had the control edge and the
+    preview its own hairline frame 7 px inside it, four frames deep.)
+  - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s
+    (`aria-checked`), one tab stop (the chosen card, roving tabindex); every
+    arrow key moves to the previous or next card (wrapping) and chooses it,
+    Home/End the first and last, Space or a click chooses the focused card.
+  - A choice applies the theme at once to the whole page and saves the
+    personal setting `ui.theme` (auto-save, SET-22). The menu and the page
+    share one state (`useTheme`), so a theme chosen here is the checked item
+    of the menu's submenu and the "Theme" row's trailing name, and the other
+    way round. There is no native select for the theme. Coordinator,
+    2026-11-24: "Settings must not have a second, different theme chooser.
+    Make Settings use the same theme list component with the same
+    ThemePreview items (as a radio group laid out for a page, e.g. a grid of
+    preview cards), sharing the VM/state with the menu so a choice in one
+    shows in the other. Delete the native select."
+- **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
+  style settings of
+  [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16
+  (operator, 2026-11-23: "the user should be able to specify rules such as
+  \"I want to use the executive summary UI if the screen size is smaller than
+  X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
+  get a section here when they are built; today the default style is saved
+  from the feed's `[[E] GUI]` control (ETS-AREQ3) and nothing else is
+  configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
   phrases, call state, transcript) inside a `max-w-4xl` column. Its controls
@@ -338,7 +386,11 @@ Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel)
 ### 2.7 Executor summary (`Components/Layout/ExecutorSummary`)
 
 In the global `Navbar`. Spec: [Self-Hosted-Fleet.md](../../Self-Hosted-Fleet.md)
-(the fleet as executors).
+(the fleet as executors). It reads the shell's executor-summary service
+(`services/executor-summary.ts`), the one the sidebar's fleet pulse counts
+executors from, so the two never disagree; its stories render the
+production badge over the stand-in service (`stand-ins/executors.ts`), and
+`--multi-os-open` and `--all-unavailable-open` open its popup.
 
 - **SET-75** Trigger: 32 px tall button, mono count text ("3/4"), a status dot
   or glyph whose colour is paired with the count; `aria-expanded`; hover per
@@ -443,8 +495,8 @@ proposed stories are in §9.
 
 - **SET-110** Manrope for UI; JetBrains Mono only for code, key caps,
   commands, ids, endpoints, numbers in dense tables. Headings and labels are
-  not mono (ChannelSettings and BrowserProfileManager titles are
-  `font-mono`: fails consistency with the Settings headings).
+  not mono (the ChannelSettings title is `font-mono`: fails consistency with
+  the Settings headings).
 - **SET-111 Sizes.** Page title 20–24 px / 1.3; section heading 14–16 px 600;
   label 14 px 500; body and values 14 px / 1.45; descriptions and helper
   12–13 px; table header 11–12 px; badges 11–12 px; minimum anywhere 11 px,
@@ -573,6 +625,8 @@ plus the representative stories named in the other three briefs.
 | `components-layout-executorsummary--multi-os`                    | 1280      |
 | `components-layout-executorsummary--partial-availability`        | 1280      |
 | `components-layout-executorsummary--all-unavailable`             | 1280      |
+| `components-layout-executorsummary--multi-os-open`               | 1280      |
+| `components-layout-executorsummary--all-unavailable-open`        | 1280      |
 
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
@@ -592,9 +646,9 @@ production hard-coding):
   instead of the inline stand-in (SET-1);
 - `components-portal-channelsettings--add-menu-open` ("needs a popup-open
   story": play clicks "Add channel") and `--test-failed`;
-- `components-layout-executorsummary--multi-os-open` and
-  `--all-unavailable-open` ("needs a popup-open story": play clicks the
-  trigger); add these to the `popups` group too;
+- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open` (the stories exist: their play clicks the
+  trigger);
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

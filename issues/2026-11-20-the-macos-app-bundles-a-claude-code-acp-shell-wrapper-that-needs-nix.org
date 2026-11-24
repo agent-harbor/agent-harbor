@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed on agents (K1 (a), 2026-11-23); confirm on the next macOS release job ("Check bundled claude-code-acp (app)")
+  :status: fix on agents (K1 (a), 2026-11-23) fails on the signed app: the RunAsNode fuse is disabled (issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org); awaiting an operator decision
   :recorded: 2026-11-20
   :observed_in: working tree on =agents= @ =80b5962029b=; inspected on =x86_64-linux= (=.#ai-coding-agents=), the =aarch64-darwin= output was not built
   :area: =Justfile= =build-ai-agents-darwin= (=scripts/stage-macos-ai-agents.sh=); =electron-app/electron-builder.yml= (=cli/claude-code-acp=); =claude-code-acp-package= in =nix/package-sets/tools.nix=

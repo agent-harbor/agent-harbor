@@ -331,11 +331,13 @@ describe('M13: Accessibility Tests', () => {
 
       const card = screen.getByTestId('task-card');
 
-      // Verify keyboard-selected card has visible focus indicator: the
-      // brand border and ring of the selected frame, in both themes (DASH-24)
+      // Verify keyboard-selected card has a visible indicator: the brand
+      // border and tint of the selected frame (no left-edge bar), in both
+      // themes (DASH-24), and the 2 px brand ring on keyboard focus.
       const classes = card.className.split(/\s+/);
       expect(classes).toContain('border-brand');
-      expect(classes).toContain('ring-brand');
+      expect(classes).toContain('bg-brand/[0.06]');
+      expect(classes).toContain('focus-visible:ring-brand');
 
       // Verify focus ring exists for keyboard navigation
       // CSS should include focus-visible:ring for keyboard focus

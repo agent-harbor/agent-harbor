@@ -25,6 +25,9 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use ah_local_db::TenantContext;
+use ah_rest_api_contract::FeedbackListResponse;
+
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::manager_conversations::ListFilter;
@@ -156,18 +159,79 @@ pub async fn create_conversation(
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
+/// The sessions that served a conversation: its turns' event forks, in turn
+/// order, each once.
+fn fork_sessions(conversation: &Conversation) -> Vec<String> {
+    let mut forks: Vec<String> = Vec::new();
+    for fork in conversation.turns.iter().filter_map(|t| t.fork_session_id.as_ref()) {
+        if !forks.contains(fork) {
+            forks.push(fork.clone());
+        }
+    }
+    forks
+}
+
 /// `GET /api/v1/manager/conversations/{id}`
 pub async fn get_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<Conversation>> {
     let waiting = proposals_by_conversation(&state).await;
     let count = waiting_count(&waiting);
-    Ok(Json(state.config.manager_conversations.get(
-        &id,
-        &count,
-        Utc::now(),
-    )?))
+    let mut conversation = state.config.manager_conversations.get(&id, &count, Utc::now())?;
+    // The badge counts the forks' open questions (FB-8); an unreadable
+    // feedback table leaves it at 0 rather than failing the conversation.
+    if let Some(Extension(tenant_ctx)) = tenant {
+        let forks = fork_sessions(&conversation);
+        if !forks.is_empty() {
+            match crate::handlers::feedback::feedback_of_sessions(
+                &state,
+                &tenant_ctx,
+                &forks,
+                Some("pending"),
+            )
+            .await
+            {
+                Ok(open) => conversation.summary.waiting.feedback_requests = open.len() as u64,
+                Err(error) => {
+                    tracing::warn!(%error, conversation = %id, "count the forks' questions")
+                }
+            }
+        }
+    }
+    Ok(Json(conversation))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationFeedbackQuery {
+    pub status: Option<String>,
+}
+
+/// `GET /api/v1/manager/conversations/{id}/feedback?status=pending`: the
+/// conversation's questions, the feedback requests its forks raised (FB-8,
+/// HOME-21). Each item keeps its own `taskId`; it is answered through
+/// `POST /tasks/{taskId}/feedback/{fid}/respond`.
+pub async fn list_conversation_feedback(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Query(query): Query<ConversationFeedbackQuery>,
+) -> ServerResult<Json<FeedbackListResponse>> {
+    let conversation = state.config.manager_conversations.get(&id, &|_| 0, Utc::now())?;
+    let forks = fork_sessions(&conversation);
+    let items = crate::handlers::feedback::feedback_of_sessions(
+        &state,
+        &tenant_ctx,
+        &forks,
+        query.status.as_deref(),
+    )
+    .await?;
+    Ok(Json(FeedbackListResponse {
+        task_id: String::new(),
+        total: items.len() as i64,
+        items,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

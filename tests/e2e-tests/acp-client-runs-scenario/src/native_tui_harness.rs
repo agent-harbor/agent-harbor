@@ -6218,52 +6218,19 @@ impl NativeTuiHarness {
                 recorder.output_log_hint(),
             )
         };
-
-        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes)
-            .to_length_prefixed_bytes();
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes);
 
         std::thread::spawn(move || -> Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("build recorder-inject runtime")?;
-            rt.block_on(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
-                    format!(
-                        "connect recorder session socket {}; {recorder_output_hint}",
-                        socket_path.display()
-                    )
-                })?;
-                socket
-                    .write_all(&frame)
-                    .await
-                    .with_context(|| format!("write InjectInput frame; {recorder_output_hint}"))?;
-                socket
-                    .flush()
-                    .await
-                    .with_context(|| format!("flush InjectInput frame; {recorder_output_hint}"))?;
-                // The recorder's session-socket handler (record.rs
-                // `setup_session_socket`) streams the buffered PTY backlog to every
-                // follower BEFORE it enters its read loop for injected frames. If we
-                // close immediately without reading, that backlog write fails and the
-                // handler returns BEFORE consuming our InjectInput frame — so the
-                // keystrokes never reach the agent's PTY. Drain (and discard) the
-                // backlog for a short grace period so the recorder's writer completes,
-                // it reaches the read loop, and our frame is delivered.
-                let mut scratch = [0u8; 8192];
-                let _ = tokio::time::timeout(Duration::from_millis(800), async {
-                    loop {
-                        match socket.read(&mut scratch).await {
-                            Ok(0) => break,
-                            Ok(_) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .await;
-                Ok(())
-            })
+            rt.block_on(send_recorder_command(
+                &socket_path,
+                &recorder_output_hint,
+                frame,
+                "InjectInput",
+            ))
         })
         .join()
         .map_err(|_| anyhow::anyhow!("recorder-inject thread panicked"))?
@@ -6282,7 +6249,6 @@ impl NativeTuiHarness {
     /// — a blocking `thread::join` here would be un-cancellable and could hang the
     /// test under host load if the socket connect/drain stalled.
     pub async fn deliver_human_answer(&self, answer: &str) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
         let (socket_path, recorder_output_hint) = {
             let guard = self.recorder.lock().unwrap();
             let recorder = guard.as_ref().context("Recorder not available")?;
@@ -6291,33 +6257,15 @@ impl NativeTuiHarness {
                 recorder.output_log_hint(),
             )
         };
-        let frame = ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
-            answer.as_bytes().to_vec(),
+        send_recorder_command(
+            &socket_path,
+            &recorder_output_hint,
+            ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
+                answer.as_bytes().to_vec(),
+            ),
+            "DeliverQuestionAnswer",
         )
-        .to_length_prefixed_bytes();
-
-        let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
-            format!(
-                "connect recorder session socket {}; {recorder_output_hint}",
-                socket_path.display()
-            )
-        })?;
-        socket.write_all(&frame).await.with_context(|| {
-            format!("write DeliverQuestionAnswer frame; {recorder_output_hint}")
-        })?;
-        socket.flush().await.with_context(|| {
-            format!("flush DeliverQuestionAnswer frame; {recorder_output_hint}")
-        })?;
-        // Half-close instead of dropping the connection outright. A Windows
-        // named pipe is not a socket: `CloseHandle` on the writing end can
-        // discard bytes the reader has not consumed yet, and the recorder is
-        // busy replaying its PTY backlog to this brand-new follower before it
-        // gets to our frame. `shutdown` ends the write direction in an ordered
-        // way, so the already-written frame stays readable.
-        socket.shutdown().await.with_context(|| {
-            format!("half-close after DeliverQuestionAnswer; {recorder_output_hint}")
-        })?;
-        Ok(())
+        .await
     }
 
     /// Reconstruct the recorder's current terminal screen and run the same
@@ -8789,6 +8737,47 @@ impl NativeTuiHarnessBuilder {
         harness.set_native_model(self.native_model);
         Ok(harness)
     }
+}
+
+/// Send one command frame to a recorder's session socket at `socket_path` and
+/// keep the connection until the recorder acknowledges it
+/// ([`ah_core::session_control::send_acknowledged`]).
+///
+/// Closing right after the write lost frames two ways: on macOS the recorder
+/// refuses a peer that has already closed when it is accepted (it attests
+/// peers by a pid the kernel stops reporting then; `specs/Auto-Daemonization.md`, the session socket's steering rule),
+/// and a Windows named pipe can discard bytes its reader had not consumed when
+/// the writing end is closed. Waiting for the answer avoids both, and replaces
+/// the backlog drain and the half-close these clients used before.
+///
+/// A refused or unapplied frame is an error; an unconfirmed one (a recorder
+/// that predates acknowledgements, or no answer in time) is logged and
+/// accepted.
+async fn send_recorder_command(
+    socket_path: &std::path::Path,
+    recorder_output_hint: &str,
+    frame: ah_core::task_manager_wire::TaskManagerMessage,
+    what: &str,
+) -> Result<()> {
+    let mut socket = ah_ipc::connect(socket_path).await.with_context(|| {
+        format!(
+            "connect recorder session socket {}; {recorder_output_hint}",
+            socket_path.display()
+        )
+    })?;
+    let outcome = ah_core::session_control::send_acknowledged(
+        &mut socket,
+        std::slice::from_ref(&frame),
+        ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+    )
+    .await
+    .with_context(|| format!("send {what} frame; {recorder_output_hint}"))?
+    .into_result()
+    .with_context(|| format!("{what} frame dropped; {recorder_output_hint}"))?;
+    if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+        tracing::warn!(%reason, what, "recorder did not confirm a session-socket command");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ import type { JSX } from 'solid-js';
 
 import { AreqCard, type AreqCardProps } from './AreqCard';
 import type { Areq } from './changes-api';
-import { createMockChangesApi, createMockFixture } from './changes-mock';
+import { createMockChangesApi, createMockFixture } from '../../stand-ins/changes';
 
 const meta = {
   title: 'Changes/AREQ card',

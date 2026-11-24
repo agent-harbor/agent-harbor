@@ -185,6 +185,12 @@ pub struct LaunchRunDescriptor<'a> {
     /// session's handle in the same transaction as the row. `None` gives the
     /// session a generated name.
     pub name: Option<&'a RequestedName>,
+    /// The session's consent to the Manager (`--auto-answer`,
+    /// `--auto-answer-timing`), stored in the row's runtime configuration
+    /// under the key a task's is (`manager_request`), where the server reads
+    /// it back and the evaluation scheduler enforces it. `None` (no consent)
+    /// stores nothing: the Manager drafts only.
+    pub manager: Option<&'a ah_rest_api_contract::ManagerRequest>,
 }
 
 /// How long a launch waits for another process's migration of the daemon
@@ -463,6 +469,7 @@ impl RunSessions {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
     }
@@ -1859,6 +1866,17 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     if let Some(requested) = descriptor.name {
         insert_requested_name(&mut map, requested);
     }
+    if let Some(manager) = descriptor.manager {
+        // Under the key a task's Manager settings are persisted under, so the
+        // server reads it back and the evaluation scheduler enforces it the
+        // same way (`specs/Manager-Agent.md` FM-AREQ8).
+        if let Ok(value) = serde_json::to_value(manager) {
+            map.insert(
+                ah_rest_server::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                value,
+            );
+        }
+    }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
         // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
@@ -2411,6 +2429,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         let registered_in = started.elapsed();
@@ -2529,6 +2548,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         use ah_local_db::session_git_state::Store;
@@ -2629,6 +2649,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -3275,6 +3296,7 @@ mod tests {
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
             name: Some(requested),
+            manager: None,
         }
     }
 

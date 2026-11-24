@@ -752,7 +752,7 @@ describe('M7: Session Card Component Tests', () => {
 
   describe('Keyboard Selection Styling', () => {
     it('test_session_card_keyboard_selected_brand_border', () => {
-      // Verifies the selected frame: a brand border and ring, no glow (DASH-24)
+      // Verifies the selected frame: a brand border and left bar, no ring or glow (DASH-24)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -765,10 +765,13 @@ describe('M7: Session Card Component Tests', () => {
       const card = screen.getByTestId('task-card');
       expect(card.getAttribute('aria-selected')).toBe('true');
       expect(card.classList.contains('border-brand')).toBe(true);
-      expect(card.classList.contains('ring-1')).toBe(true);
-      expect(card.classList.contains('ring-brand')).toBe(true);
+      // The selected sidebar row's cue: the brand tint, no left-edge bar and
+      // no ring (a ring is keyboard focus).
+      expect(card.classList.contains('bg-brand/[0.06]')).toBe(true);
+      expect(card.className).not.toMatch(/shadow-\[inset_[1-9]/);
+      expect(card.classList.contains('ring-1')).toBe(false);
       // Not the resting frame.
-      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
+      expect(card.classList.contains('border-bdr')).toBe(false);
     });
 
     it('test_session_card_keyboard_selected_brand_background', () => {

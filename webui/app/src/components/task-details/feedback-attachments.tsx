@@ -22,7 +22,7 @@ import {
   type PixelPoint,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-annotation-vm';
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 
 export interface FeedbackAttachment {
   /** Stable id annotations use to name this attachment (falls back to src). */

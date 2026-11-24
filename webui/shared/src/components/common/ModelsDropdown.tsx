@@ -12,11 +12,17 @@
  * - Enter toggles highlighted model (adds with count 1, or removes)
  * - Left/Right arrows decrement/increment count for highlighted item
  * - Escape closes dropdown
+ *
+ * The one agent picker: the dashboard's new-task card and the instructions
+ * card both use it. A model is shown by its display name (`modelLabel`, the
+ * one mapping every surface uses: "claude-opus-4-6" and "Claude opus 4 6" are
+ * "Opus 4.6"), the value it stands for in its tooltip.
  */
 
-import { createEffect, createMemo, createSignal, For, Show, onCleanup } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show, onCleanup, untrack } from 'solid-js';
 
 import { Icon } from './Icon/index.js';
+import { modelLabel } from '../../lib/model-display-name.js';
 
 // =============================================================================
 // Types
@@ -34,10 +40,16 @@ export interface ModelsDropdownProps {
   selectedModels?: ModelEntry[];
   /** Callback when selection changes */
   onSelectionChange?: (models: ModelEntry[]) => void;
-  /** Compact mode for InstructionsCard action bar */
+  /**
+   * The composer toolbar's picker (the instructions card, the dashboard
+   * launcher): 28 px and a ghost — no edge of its own inside the composer's
+   * frame, a hover fill, the brand ring while open.
+   */
   compact?: boolean;
   /** Placeholder text when no models selected */
   placeholder?: string;
+  /** The root's `data-testid`. */
+  testId?: string;
 }
 
 // =============================================================================
@@ -45,6 +57,16 @@ export interface ModelsDropdownProps {
 // =============================================================================
 
 const isArenaMode = (model: string) => model.startsWith('⚔');
+
+/**
+ * A model value as people say it: the arena mark dropped, then the display
+ * name of the id it spells (a value may be an id, "claude-opus-4-6", or the
+ * dashboard's "<Agent> <version words>", "Claude opus 4 6").
+ */
+export function modelChoiceLabel(model: string): string {
+  const name = model.replace(/^⚔\s*/, '').trim();
+  return modelLabel(name.replace(/\s+/g, '-')) || name;
+}
 
 // =============================================================================
 // Sub-components
@@ -74,22 +96,27 @@ const ChipGlyph = (props: { d: string }) => (
   </svg>
 );
 
+/** The accessible names of a model's − and +, shared by its chip and its list row. */
+const fewerLabel = (name: string) => `Fewer ${name} agents`;
+const moreLabel = (name: string) => `More ${name} agents`;
+
 /**
- * A selected agent: [− count +] name [×] in one chip with the >= 3:1
- * interactive edge (an arena pair in the warning hue).
+ * A selected agent: [− count +] name [×] in one tonal chip, no edge: it sits
+ * inside the picker's bordered field, where a second frame 2 px inside the
+ * first only added a line (an arena pair in the warning hue).
  */
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
   const isArena = () => isArenaMode(props.model.model);
-  const name = () => props.model.model.replace(/^⚔\s*/, '');
+  const name = () => modelChoiceLabel(props.model.model);
   return (
     <li
-      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-bdr-interactive bg-surface-input'}`}
+      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-transparent bg-surface-hover'}`}
     >
       <button
         type="button"
         class={CHIP_BUTTON}
         onClick={() => props.decrement(props.model)}
-        aria-label={`Fewer ${name()} agents`}
+        aria-label={fewerLabel(name())}
         title="Fewer"
       >
         <ChipGlyph d="M6 12h12" />
@@ -101,13 +128,14 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         type="button"
         class={CHIP_BUTTON}
         onClick={() => props.increment(props.model)}
-        aria-label={`More ${name()} agents`}
+        aria-label={moreLabel(name())}
         title="More"
       >
         <ChipGlyph d="M12 6v12M6 12h12" />
       </button>
       <span
         class={`whitespace-nowrap px-0.5 text-xs font-medium ${isArena() ? 'text-status-warning-text' : 'text-primary'}`}
+        title={props.model.model.replace(/^⚔\s*/, '')}
       >
         {name()}
       </span>
@@ -150,6 +178,15 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
   const [models, setModels] = createSignal<ModelEntry[]>(buildModels());
 
+  // The parent's list and selection win when they change (a draft saved
+  // elsewhere, the agents arriving after the first render).
+  const entriesKey = (entries: ModelEntry[]) =>
+    JSON.stringify(entries.map(entry => [entry.model, entry.count]));
+  createEffect(() => {
+    const next = buildModels();
+    if (entriesKey(next) !== entriesKey(untrack(models))) setModels(next);
+  });
+
   const ARENA_MIN_COUNT = 2; // Arena spawns a pair of agents minimum
 
   const updateModel = (name: string, updater: (count: number) => number) => {
@@ -188,7 +225,13 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
   // Filtered list (all models, filtered by text)
   const filteredModels = createMemo(() =>
-    models().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
+    models().filter(m => {
+      const text = filterText().toLowerCase();
+      return (
+        m.model.toLowerCase().includes(text) ||
+        modelChoiceLabel(m.model).toLowerCase().includes(text)
+      );
+    }),
   );
 
   // Calculate dropdown position based on viewport space
@@ -307,13 +350,18 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
+      data-testid={props.testId}
       class={`relative ${compact() ? 'w-fit min-w-[320px]' : 'w-fit min-w-[380px]'}`}
       onKeyDown={handleKeyDown}
     >
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`}
+        class={`flex items-center gap-2 border cursor-pointer ${
+          compact()
+            ? `min-h-7 rounded-md px-1.5 py-px ${isOpen() ? 'border-transparent bg-surface-hover ring-1 ring-brand-primary' : 'border-transparent hover:bg-surface-hover'}`
+            : `min-h-8 rounded-lg bg-surface-input px-3 py-1 ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`
+        }`}
         role="group"
         aria-label="Selected models"
         onClick={e => {
@@ -419,6 +467,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                         e.stopPropagation();
                         decrementModelCount(model);
                       }}
+                      aria-label={fewerLabel(modelChoiceLabel(model.model))}
                     >
                       −
                     </button>
@@ -432,6 +481,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                         e.stopPropagation();
                         incrementModelCount(model);
                       }}
+                      aria-label={moreLabel(modelChoiceLabel(model.model))}
                     >
                       +
                     </button>
@@ -440,8 +490,9 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                   {/* Agent/model name — left-aligned text for all items */}
                   <span
                     class={`font-medium flex-1 ${isArena ? 'text-status-warning-text' : 'text-primary'}`}
+                    title={model.model.replace(/^⚔\s*/, '')}
                   >
-                    {model.model.replace(/^⚔\s*/, '')}
+                    {modelChoiceLabel(model.model)}
                   </span>
 
                   {/* Arena indicator — at end of line for alignment */}

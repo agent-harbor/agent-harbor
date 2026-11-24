@@ -5,7 +5,7 @@
 import { createSignal, onMount, onCleanup, For } from 'solid-js';
 import { Effect } from 'effect';
 
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 

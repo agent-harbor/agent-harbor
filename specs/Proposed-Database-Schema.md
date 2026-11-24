@@ -684,7 +684,7 @@ In summary:
   2026-11-17, as the counterpart of SDS3's FTS5 in `history.sqlite`, and
   are built after SDS3.
 - **Moving a tenant between deployments** is specified in
-  [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft). Between OSS and the
+  [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (approved 2026-11-24). Between OSS and the
   commercial platform a move keeps the tenant's ids and re-seals its
   history; a move into the commercial platform waits for the tenant's own
   database. A move between commercial deployments lifts the tenant's

@@ -10,8 +10,10 @@
  * start (12 px in), right at a drawn avatar's float (--af-sticky-reserve: the
  * 24 px avatar + 8 px gap, FST-B-34/36), the avatar at the x of every
  * drawn avatar.
- * Below the band an opaque 8 px strip and a 12 px fade mask the row
- * scrolling under it. Tokens only.
+ * Below the band an opaque 12 px strip and an 8 px fade mask the row
+ * scrolling under it: a clipped line's descenders fall in the opaque part,
+ * not in a half-transparent fade (StickyMessage's MASK_OPAQUE; a jump puts a
+ * row's top under the strip). Tokens only.
  */
 
 .af-sticky-anchor {
@@ -59,7 +61,7 @@
 
 /*
  * The row scrolling under the band is masked, not peeking as a half line:
- * an opaque 8 px strip of the surface, then a 12 px fade to transparent.
+ * an opaque 12 px strip of the surface, then a short 8 px fade.
  */
 .af-sticky-bar::after {
   content: '';
@@ -68,7 +70,7 @@
   left: 0;
   right: 0;
   height: 20px;
-  background: linear-gradient(var(--surface-section) 8px, transparent);
+  background: linear-gradient(var(--surface-section) 12px, transparent);
   pointer-events: none;
 }
 

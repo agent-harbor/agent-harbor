@@ -29,8 +29,10 @@ import {
 import { createStore, reconcile } from 'solid-js/store';
 import {
   STATUS_DOT_CLASS,
+  STATUS_PILL_CLASS,
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 
 import type {
   Areq,
@@ -63,7 +65,7 @@ import {
   changesFilterValues,
   parseChangesQuery,
 } from './changes-query';
-import { HistorySearch } from '../task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   ADVANCED_PANEL_FRAME,
   AdvancedPanelClear,
@@ -74,6 +76,9 @@ import { AreqCard, SIDEBAR_CARD, type AreqCardProps, type AreqField } from './Ar
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
+import { hasSpecializedRenderer, rendererFor } from './spec-renderers/registry';
+import { SpecDocumentView, type SpecDocumentMode } from './spec-renderers/SpecDocumentView';
+import { documentFileSummary, specDocuments, type SpecDocument } from './spec-renderers/spec-kinds';
 // One card surface for both sidebars (the left card grid's): raised above
 // the section, inside a >= 3:1 boundary, never the page's near-black.
 import {
@@ -130,7 +135,25 @@ export interface ChangesSidebarProps {
   renderCode?: () => JSX.Element;
   /** Opens a file a milestone names (Key Source Files, a test's file). */
   onOpenFile?: (path: string) => void;
+  /**
+   * The Specs tab's document to open with (Storybook, tests): its key (a file
+   * path or a catalog directory), the view, the source file, and the
+   * renderer's initial state.
+   */
+  initialSpecDocument?: {
+    key: string;
+    mode?: SpecDocumentMode;
+    source?: string;
+    renderer?: Record<string, string>;
+  };
   class?: string;
+}
+
+/** A spec document opened in the Specs tab: the branch it is read from and its key. */
+interface OpenSpecDocument {
+  /** The branch name; absent: the scope's first (a story's initial document). */
+  branch?: string;
+  key: string;
 }
 
 /** Wrapper clients without `sendToManager` post through the REST routes directly. */
@@ -164,6 +187,11 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
   const [undeliveredBy, setUndeliveredBy] = createSignal<UndeliveredGrouping>(
     DEFAULT_UNDELIVERED_GROUPING,
+  );
+
+  // The Specs tab's opened document (SSR-AREQ4): the card list until one is opened.
+  const [openDoc, setOpenDoc] = createSignal<OpenSpecDocument | undefined>(
+    props.initialSpecDocument ? { key: props.initialSpecDocument.key } : undefined,
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
@@ -289,6 +317,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     );
   });
   const shownMilestones = createMemo(() => milestonesFor(filter()));
+  /** The opened document, from its branch's whole record (every milestone's files of it). */
+  const openedDocument = createMemo(() => {
+    const open = openDoc();
+    const data = scopeData();
+    if (!open || !data) return undefined;
+    const branches = data.kind === 'manager' ? data.branches : [data.branch];
+    const branch = open.branch
+      ? branches.find(b => b.branch === open.branch)
+      : branches.find(b => specDocuments(b.record.spec_files).some(d => d.key === open.key));
+    const doc = branch && specDocuments(branch.record.spec_files).find(d => d.key === open.key);
+    return branch && doc ? { branch, doc } : undefined;
+  });
 
   // Refreshes can overlap (the timer, an action, a scope change); only the newest may apply.
   let refreshSeq = 0;
@@ -347,6 +387,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         setLoaded(false);
         setUserPickedTab(false);
         setGrouping(DEFAULT_BRANCH_GROUPING);
+        setOpenDoc(undefined);
         void refresh();
       },
       { defer: true },
@@ -428,7 +469,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           left sidebar's (under its New Conversation button), so the two line up
           (the operator, 2026-11-19). */}
       <div
-        class="@container flex min-h-[42px] items-end border-b border-bdr px-2"
+        class="@container flex min-h-[42px] items-end border-b border-bdr px-inset-panel"
         data-testid="changes-tab-bar"
       >
         {/* One row at every width (RSB-3): below 560 px the tabs take their short
@@ -468,11 +509,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                     aria-label={t.label}
                     title={t.label}
                     data-testid={`changes-tab-${t.id}`}
-                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-[color,opacity] data-clipped:opacity-0 @[560px]:px-2 ${
-                      currentTab() === t.id
-                        ? 'border-brand font-medium text-heading'
-                        : 'border-transparent text-secondary hover:text-heading'
-                    }`}
+                    class="tab px-1.5 data-clipped:opacity-0 @[560px]:px-2"
                     onClick={() => {
                       setUserPickedTab(true);
                       setTab(t.id);
@@ -507,7 +544,9 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           component); grouping is in its advanced panel. What waits on the
           operator is the task page's centre column's, above the instructions
           card. */}
-      <div class="border-b border-bdr-subtle p-2">
+      {/* No rule under it: the filter box's edge ends the header (one boundary
+          per separation, Design-System.md "Borders"). */}
+      <div class="p-inset-panel">
         <HistorySearch
           language={filterLanguage()}
           value={filter()}
@@ -535,7 +574,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       </div>
 
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
-      <div class="@container min-h-0 flex-1 overflow-y-auto p-2">
+      <div class="@container min-h-0 flex-1 overflow-y-auto px-inset-panel pb-inset-panel">
         {/* The page's own Code view does not wait for the changes service. */}
         <Show
           when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
@@ -569,10 +608,51 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                 </div>
               )}
             </Match>
+            <Match when={currentTab() === 'spec' && openedDocument()}>
+              {opened => (
+                <SpecDocumentView
+                  doc={opened().doc}
+                  sessionId={opened().branch.sessionId ?? opened().branch.sessionAlias ?? undefined}
+                  read={props.api.readFile?.bind(props.api)}
+                  branchLabel={[opened().branch.branch, opened().branch.sessionAlias]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  filter={filter()}
+                  onBack={() => setOpenDoc(undefined)}
+                  onSend={text =>
+                    sendToManager({ conversationId: managerConversation() ?? null, text })
+                  }
+                  sendDestination={
+                    managerConversation() ? 'in this conversation' : 'in a new conversation'
+                  }
+                  {...(props.initialSpecDocument?.key === opened().doc.key
+                    ? {
+                        ...(props.initialSpecDocument.mode
+                          ? { initialMode: props.initialSpecDocument.mode }
+                          : {}),
+                        ...(props.initialSpecDocument.source
+                          ? { initialSourcePath: props.initialSpecDocument.source }
+                          : {}),
+                        ...(props.initialSpecDocument.renderer
+                          ? { initialRenderer: props.initialSpecDocument.renderer }
+                          : {}),
+                      }
+                    : {})}
+                />
+              )}
+            </Match>
             <Match when={currentTab() !== 'areqs'}>
               <div class="space-y-4">
                 <Show when={currentTab() === 'spec'}>
-                  <SpecSummaries groups={groups()} />
+                  <SpecSummaries
+                    groups={groups()}
+                    onOpen={(group, doc) =>
+                      setOpenDoc({
+                        ...(group.branch ? { branch: group.branch.branch } : {}),
+                        key: doc.key,
+                      })
+                    }
+                  />
                 </Show>
                 <Show when={currentTab() === 'tests'}>
                   <TestsByMilestone milestones={shownMilestones()} onOpenFile={props.onOpenFile} />
@@ -664,10 +744,30 @@ function FileLink(props: { path: string; onOpenFile: ((path: string) => void) | 
   );
 }
 
-/** RS-AREQ3 and the summaries: each spec file in one line, wide-blast-radius files first. */
-function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
+/**
+ * RS-AREQ3 and the summaries: one card per spec document (a feature catalog's
+ * files are one document), the specialized ones first, each opening its
+ * renderer (SSR-AREQ2, SSR-AREQ4).
+ */
+function SpecSummaries(props: {
+  groups: readonly ScopeGroup[];
+  onOpen: (group: ScopeGroup, doc: SpecDocument) => void;
+}): JSX.Element {
   const rows = createMemo(() =>
-    props.groups.flatMap(g => specFileSummaries(g.record).map(summary => ({ group: g, summary }))),
+    props.groups.flatMap(g => {
+      const summaries = new Map(specFileSummaries(g.record).map(s => [s.file.path, s]));
+      return specDocuments(g.record.spec_files).map(doc => {
+        const files = doc.files.map(f => summaries.get(f.path)).filter(s => s !== undefined);
+        const single = doc.files.length === 1 && doc.key === doc.files[0]!.path;
+        return {
+          group: g,
+          doc,
+          summary: single ? (files[0]?.summary ?? '') : documentFileSummary(doc),
+          areqs: files.flatMap(s => s.areqs),
+          wideBlastRadius: files.some(s => s.wideBlastRadius),
+        };
+      });
+    }),
   );
   return (
     <Show when={rows().length > 0}>
@@ -675,42 +775,61 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
         <SectionHeading count={rows().length}>Spec changes</SectionHeading>
         <ul class={PROSE_CARD_GRID}>
           <For each={rows()}>
-            {({ group, summary }) => (
-              <li
-                class={`${SIDEBAR_CARD} min-w-0 px-2.5 py-2`}
-                data-testid={`spec-summary-${group.key}-${summary.file.path}`}
-              >
-                {/* The path is the card's title, on its own line (RSB-24): the
-                    chip and the group label go under it, never squeezing it. */}
-                <p
-                  class="truncate font-mono text-xs font-medium text-heading"
-                  title={summary.file.path}
+            {row => {
+              const specialized = () => hasSpecializedRenderer(row.doc.kind);
+              return (
+                <li
+                  class={`${SIDEBAR_CARD} min-w-0`}
+                  data-testid={`spec-summary-${row.group.key}-${row.doc.key}`}
+                  data-kind={row.doc.kind}
                 >
-                  {summary.file.path}
-                </p>
-                <div class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <Show when={summary.wideBlastRadius}>
-                    <span class="chip chip-warning">wide blast radius</span>
-                  </Show>
-                  <span class="min-w-0 truncate text-[11px] text-muted">{group.label}</span>
-                </div>
-                <p class="mt-1 text-xs text-secondary">{summary.summary}</p>
-                <Show when={summary.areqs.length > 0}>
-                  <div class="mt-1 flex flex-wrap gap-1">
-                    <For each={summary.areqs}>
-                      {a => (
-                        <span
-                          class="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary"
-                          data-testid={`spec-areq-${a.id}`}
-                        >
-                          <span class={`chip ${CHANGE_CHIP[a.change]}`}>{a.change}</span> {a.id}
-                        </span>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </li>
-            )}
+                  {/* The whole card opens the document; its path is the title (RSB-24). */}
+                  <button
+                    type="button"
+                    class="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left hover:bg-surface-hover/50 focus-visible:outline-2 focus-visible:outline-brand-primary"
+                    data-testid={`spec-open-${row.doc.key}`}
+                    aria-label={`Open ${row.doc.key}`}
+                    onClick={() => props.onOpen(row.group, row.doc)}
+                  >
+                    <span class="flex min-w-0 items-center gap-2">
+                      <span
+                        class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-heading"
+                        title={row.doc.key}
+                      >
+                        {row.doc.key}
+                      </span>
+                      <span class="flex-none text-[11px] text-brand" aria-hidden="true">
+                        Open ›
+                      </span>
+                    </span>
+                    <span class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <Show when={specialized()}>
+                        <span class="chip chip-brand">{rendererFor(row.doc.kind).label}</span>
+                      </Show>
+                      <Show when={row.wideBlastRadius}>
+                        <span class="chip chip-warning">wide blast radius</span>
+                      </Show>
+                      <span class="min-w-0 truncate text-[11px] text-muted">{row.group.label}</span>
+                    </span>
+                    <span class="mt-1 block text-xs text-secondary">{row.summary}</span>
+                    <Show when={row.areqs.length > 0}>
+                      <span class="mt-1 flex flex-wrap gap-1">
+                        <For each={row.areqs}>
+                          {a => (
+                            <span
+                              class="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary"
+                              data-testid={`spec-areq-${a.id}`}
+                            >
+                              <span class={`chip ${CHANGE_CHIP[a.change]}`}>{a.change}</span> {a.id}
+                            </span>
+                          )}
+                        </For>
+                      </span>
+                    </Show>
+                  </button>
+                </li>
+              );
+            }}
           </For>
         </ul>
       </section>
@@ -756,7 +875,7 @@ function TestsByMilestone(props: {
                           <Show when={v.added}>
                             <span class="chip chip-brand">added</span>
                           </Show>
-                          <span class="flex-none text-[11px] text-muted">{v.status}</span>
+                          <StatusChip status={v.status} />
                         </div>
                         <Show when={v.description}>
                           <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
@@ -781,6 +900,15 @@ function TestsByMilestone(props: {
   );
 }
 
+/** A milestone's or a check's status as the shared chip in its tone, in words (`In progress`). */
+function StatusChip(props: { status: string }): JSX.Element {
+  const label = () => {
+    const words = props.status.replace(/[_-]+/g, ' ').trim();
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  };
+  return <span class={`flex-none ${STATUS_PILL_CLASS[statusTone(props.status)]}`}>{label()}</span>;
+}
+
 /** RS-AREQ6: each milestone's Implementation Details as written, and its Key Source Files. */
 function ImplementationByMilestone(props: {
   milestones: readonly MilestoneReview[];
@@ -803,12 +931,16 @@ function ImplementationByMilestone(props: {
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
                   <span class="min-w-0 flex-1 truncate">{m.title}</span>
-                  <span class="flex-none text-[11px] text-muted">{m.status}</span>
+                  <StatusChip status={m.status} />
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
-                    {m.implementationDetails}
-                  </div>
+                  {/* The source's paragraphs, reflowed (a plan file is hard-wrapped). */}
+                  <Markdown
+                    source={m.implementationDetails}
+                    reflow
+                    class="[--content-prose-size:0.75rem]"
+                    testId={`implementation-details-${m.id}`}
+                  />
                 </Show>
                 <Show when={m.keySourceFiles.length > 0}>
                   <h5 class="mt-2 text-[11px] font-semibold uppercase text-muted">
@@ -913,7 +1045,9 @@ function ChangesFilterPanel(props: {
   );
 }
 
-const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
+/** Every card or chip grid of the sidebar: one gutter, one set of columns (Design-System.md, "Insets and gutters"). */
+const CARD_GRID =
+  'grid grid-cols-1 gap-gutter-grid @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
 /** The prose cards' grid: columns of at least --card-min, one below --card-split (app.css). */
 const PROSE_CARD_GRID = 'prose-card-grid';
 
@@ -978,11 +1112,13 @@ function AreqsTab(props: {
           when={inScope().length > 0}
           fallback={<p class="text-xs text-muted">No AREQ changes in this scope.</p>}
         >
-          <ul class="grid grid-cols-1 gap-1 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4">
+          {/* The approval cards' grid and gutter, so their columns line up;
+              tonal rows, no frame (Design-System.md, "Borders"). */}
+          <ul class={PROSE_CARD_GRID}>
             <For each={inScope()}>
               {({ group, scoped }) => (
                 <li
-                  class={`${SIDEBAR_CARD} min-w-0 px-2 py-1`}
+                  class="min-w-0 rounded-lg bg-surface-elevated px-inset-card py-1"
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
@@ -1107,8 +1243,8 @@ function FilesTab(props: {
             return (
               <ChangedFilesPanel
                 testId={`scope-group-${g.key}`}
-                // The card edge of the AREQ cards (one card style, >= 3:1 in both themes).
-                class="overflow-hidden rounded-lg border border-bdr-interactive"
+                // The AREQ cards' surface (one card style: the structural hairline).
+                class={`overflow-hidden ${SIDEBAR_CARD}`}
                 title={g.label}
                 subtitle={g.subtitle}
                 {...(g.stageLabel ? { status: g.stageLabel } : {})}

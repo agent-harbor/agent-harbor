@@ -53,6 +53,11 @@ type Box = { width: number; height: number };
 
 /** The stage's padding around the item, each side. */
 const STAGE_PADDING_PX = 24;
+/**
+ * The stage's left and right padding: room for the ‹ › discs (32 px, 12 px
+ * in from the edge) beside the item, so they never straddle its edge.
+ */
+const STAGE_GUTTER_PX = 56;
 /** The candidate's label row above it in side-by-side. */
 const CANDIDATE_HEADER_PX = 36;
 const CANDIDATE_GAP_PX = 16;
@@ -115,7 +120,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
   // Natural sizes learnt when an item without size hints loads.
   const [natural, setNatural] = createSignal<Record<string, Box>>({});
   let stage: HTMLDivElement | undefined;
-  let closeButton: HTMLButtonElement | undefined;
+  let dialog: HTMLDivElement | undefined;
 
   const shownCandidates = createMemo(() => {
     const all = candidates();
@@ -135,7 +140,9 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
 
   onMount(() => {
     const previous = document.activeElement as HTMLElement | null;
-    closeButton?.focus();
+    // The dialog itself takes the focus (Esc and the arrows work at once,
+    // Tab reaches the first tool), so no control opens with a focus ring.
+    dialog?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -155,7 +162,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
     const measure = () => {
       if (!stage) return;
       setStageBox({
-        width: Math.max(0, stage.clientWidth - STAGE_PADDING_PX * 2),
+        width: Math.max(0, stage.clientWidth - STAGE_GUTTER_PX * 2),
         height: Math.max(0, stage.clientHeight - STAGE_PADDING_PX * 2),
       });
     };
@@ -299,7 +306,9 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
   return (
     <Portal>
       <div
-        class="fixed inset-0 z-[70] flex flex-col bg-overlay-scrim text-overlay-text"
+        ref={dialog}
+        tabindex="-1"
+        class="fixed inset-0 z-[70] flex flex-col bg-overlay-scrim text-overlay-text outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={`Full screen: ${props.title}`}
@@ -307,9 +316,10 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
         data-mode={side() ? 'side-by-side' : 'single'}
       >
         {/* The overlay covers the window's top bar, so its toolbar is the
-            title bar: in the macOS app it starts after the window controls,
-            centres its row on them and is the drag area (WUI-SH-9). */}
-        <div class="overlay-chrome window-titlebar flex flex-none flex-wrap items-center gap-2 border-b border-overlay-divider px-4 py-2 window-inset:min-h-[var(--window-titlebar-height)] window-inset:pl-[var(--window-controls-inset-start)]">
+            title bar: in the desktop app it leaves room for the window
+            controls at either end, is at least the overlay's height (so its
+            row is centred on them) and is the drag area (WUI-SH-9). */}
+        <div class="overlay-chrome window-titlebar flex flex-none flex-wrap items-center gap-2 border-b border-overlay-divider bg-overlay-bar px-4 py-2 window-inset:min-h-[var(--window-titlebar-height)] window-inset:pl-[max(var(--window-controls-inset-start),1rem)] window-inset:pr-[max(var(--window-controls-inset-end),1rem)]">
           <div class="mr-auto flex min-w-0 items-baseline gap-2 text-sm">
             <Show
               when={!side()}
@@ -393,7 +403,6 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
             </button>
           </Show>
           <button
-            ref={closeButton}
             type="button"
             class={control()}
             aria-label="Close full screen"
@@ -407,7 +416,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
           <div
             ref={stage}
             class="absolute inset-0 flex overflow-auto"
-            style={{ padding: `${STAGE_PADDING_PX}px` }}
+            style={{ padding: `${STAGE_PADDING_PX}px ${STAGE_GUTTER_PX}px` }}
             data-testid="feedback-fullscreen-stage"
             data-scale={actualSize() ? '1:1' : 'fit'}
           >

@@ -7,7 +7,7 @@
  * VIEW-58), never from a hard-coded hex. xterm.js paints on a canvas-like
  * DOM of its own and takes its colours as options, so the panel reads the
  * tokens from the document and applies them again when the theme changes
- * (the `.light` class on <html>).
+ * (the `data-theme` attribute and the `.light` class on <html>).
  *
  * Both themes draw a dark terminal: the agents' TUIs and their recordings
  * choose their colours for a dark background, so a light ANSI palette would
@@ -70,6 +70,9 @@ export function followTerminalTheme(
   apply();
   if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return () => {};
   const observer = new MutationObserver(apply);
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class', 'data-theme'],
+  });
   return () => observer.disconnect();
 }

@@ -10,7 +10,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { DiffViewer } from './DiffViewer';
+import { DiffViewer } from '@agent-harbor/webui-shared/components/task-details/DiffViewer';
 
 export default {
   title: 'Components/TaskDetails/DiffViewer',

@@ -15,7 +15,7 @@ import * as path from 'node:path';
 import { loadScenario, loadScenarioSync, ScenarioLoaderError } from '../scenario-loader';
 import { validateScenario, getScenarioSessionId, filterTimelineSteps } from '../scenario-types';
 import { ScenarioRunner } from '../scenario-runner';
-import { TestClockImpl, resetTestTime } from '~/services/clock';
+import { TestClockImpl, resetTestTime } from '@agent-harbor/webui-shared/services/clock';
 import { Effect } from 'effect';
 import { allocatePort } from '../mock-agent';
 import type { ParsedScenario } from '../scenario-types';
