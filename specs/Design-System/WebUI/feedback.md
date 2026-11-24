@@ -311,7 +311,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 ## 7. Themes
 
 - **FB-54** Dark (NeonCyan): the question accent is warm (amber family)
-  against the blue-black page, distinct from brand cyan, the running green
+  against the blue-black page, distinct from brand cyan, the running blue (`--status-active`), the waiting amber (`--status-waiting`)
   and the error red; the form is the elevated popup surface with a visible
   1 px `--border-popup` edge.
 - **FB-55** Light (Figma): the accent is a dark amber/brown text (≥ 4.5:1 on
