@@ -1215,7 +1215,8 @@ select option {
   /* The one disabled primary (Go with no text, a dialog's Apply or Switch
      model before a choice): a neutral fill with the muted label, no brand
      tint, so it never reads as half-enabled. A primary that is busy (its
-     action in flight, `aria-busy`) keeps the brand fill, faded. */
+     action in flight, `aria-busy`) keeps the full brand fill and label
+     (>= 4.5:1, no fading) and shows a 14 px spinner before the label. */
   .btn-primary:is(:disabled, [aria-disabled='true']) {
     background-color: var(--surface-hover);
     border-color: var(--border-subtle);
@@ -1226,7 +1227,23 @@ select option {
     background-color: var(--brand-primary);
     border-color: var(--brand-primary);
     color: var(--text-inverse);
-    opacity: 0.7;
+    opacity: 1;
+    cursor: progress;
+  }
+  .btn-primary[aria-busy='true']::before {
+    content: '';
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 9999px;
+    animation: btn-busy-spin 0.8s linear infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .btn-primary[aria-busy='true']::before {
+      animation-duration: 2.4s;
+    }
   }
   .btn-secondary {
     background-color: transparent;
@@ -1251,6 +1268,12 @@ select option {
   }
   .btn-danger:not(:disabled):hover {
     background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
+  }
+}
+
+@keyframes btn-busy-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 
