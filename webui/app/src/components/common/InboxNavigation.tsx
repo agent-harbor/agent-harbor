@@ -47,7 +47,7 @@ import {
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
-import { InputRequiredIndicator } from './InputRequiredIndicator';
+import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 import { ShortcutButton } from '../layout/status-bar-shortcuts';
 

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 import { Effect } from 'effect';
 import { type Clock, TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
-import { useDraftPromptAutoSave } from '../useDraftPromptAutoSave';
+import { useDraftPromptAutoSave } from '@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave';
 
 // TestClockImpl satisfies the Clock interface methods but lacks the Context.Tag
 // metadata properties (Id, Type, [TagTypeId]). Cast once here for reuse in tests.

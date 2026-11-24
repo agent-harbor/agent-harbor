@@ -15,6 +15,7 @@ import type { JSX } from 'solid-js';
 
 import { AppShellView } from '../components/layout/AppShell';
 import type { InboxItem } from '@agent-harbor/rest-client';
+import { createStandInExecutorSummary } from '../stand-ins/executors';
 import { FakeInboxProvider } from '../stand-ins/inbox';
 import { createStandInWorkspaceSidebarServices } from '../stand-ins/sidebar';
 import { createFakeWorkspaceSwitcher } from '../stand-ins/workspaces';
@@ -28,6 +29,9 @@ export function AppPageFrame(props: {
   /** The stand-in inbox's items; absent: its default items. */
   inboxItems?: InboxItem[];
 }): JSX.Element {
+  // One executor-summary service for the shell: its top bar's executor
+  // button and its sidebar's fleet pulse read the same stand-in fleet.
+  const executors = createStandInExecutorSummary();
   return (
     <FakeInboxProvider {...(props.inboxItems ? { items: props.inboxItems } : {})}>
       <AppShellView
@@ -35,7 +39,8 @@ export function AppPageFrame(props: {
         title={props.title}
         workspaceSwitcher={createFakeWorkspaceSwitcher()}
         search={{ complete: async () => [], onSelect: () => {} }}
-        sidebar={createStandInWorkspaceSidebarServices()}
+        executors={executors}
+        sidebar={createStandInWorkspaceSidebarServices({ executors })}
       >
         {props.children}
       </AppShellView>

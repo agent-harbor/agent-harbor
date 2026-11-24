@@ -12,6 +12,14 @@
 
 import { apiClient, type ExecutorSummaryResponse } from '~/lib/api';
 
+/**
+ * The executor-summary service the shell supplies (its top bar's executor
+ * button and its sidebar's fleet pulse read the same one): the summary of the
+ * given team's fleet. {@link readExecutorSummary} is the live one; a story
+ * gives a stand-in (`stand-ins/executors.ts`).
+ */
+export type ExecutorSummaryService = (team: string | undefined) => Promise<ExecutorSummaryResponse>;
+
 /** A summary this recent is served again instead of re-read. */
 export const SUMMARY_MAX_AGE_MS = 30_000;
 

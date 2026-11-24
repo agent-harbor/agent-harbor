@@ -24,7 +24,7 @@ import {
   sharingPolicyFromCapabilities,
   DEFAULT_POLICY,
   type ShareControlClient,
-} from '../ShareControl';
+} from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import type {
   ShareGrant,
   RosterEntry,

@@ -23,7 +23,7 @@ import {
   isEffectivelySelected,
   nextSelectionState,
   formatRelevanceLabel,
-} from '../spec-suggestions-vm';
+} from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
 import type { RankedResult } from '~/lib/api';
 
 // =============================================================================

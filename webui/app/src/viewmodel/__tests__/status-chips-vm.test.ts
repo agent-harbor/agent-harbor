@@ -46,7 +46,7 @@ import {
   statusChips,
   type StatusChipsServices,
   type UsageSummaryHandlers,
-} from '../status-chips-vm';
+} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
 /** The stub services: records every request and exposes the stream's handlers. */
 function stubServices(stored: boolean | undefined = undefined) {

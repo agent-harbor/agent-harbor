@@ -168,7 +168,8 @@ No path-triggered rule mechanism is documented. `AGENTS.md` (user
 `~/.zcode/AGENTS.md` then project) is always-on context; skills are
 model-invoked. A `PreToolUse` hook matching `Read|Edit|Write` can _gate_ a
 call (deny with a reason telling the agent to read file X first) — that is a
-real gate, unlike a prompt note _(measure in M1: exact tool names)_.
+real gate, unlike a prompt note. The file tools are named `Read`, `Edit` and
+`Write` (measured, 0.18.0; § Measured behaviour).
 
 ### Shorthand instructions and slash commands
 
@@ -413,9 +414,30 @@ responder:
 - **Even in a synthetic home the CLI fetches its built-in catalogue from the
   CDN at startup** (stderr: `ZCode Built-in updated revision=48 source=CDN`).
   M17 must route or block that host, and offline tests must not depend on it.
+- `ZCODE_HTTP_PROXY` carries the **model requests, even to a loopback
+  endpoint** (`POST http://127.0.0.1:<port>/v1/messages` arrives at the proxy;
+  `NO_PROXY` is ignored), and a refused or reset request is retried for
+  minutes (`Cannot connect to API: read ECONNRESET`). The start-up CDN fetch
+  does not use it. Measured 2026-11-24 with 0.18.0: so a proxy given through
+  this variable must serve the model endpoint too (the MITM of M17 does), and a
+  test that only wants to catch stray egress must not set it.
 - The TUI takes no initial prompt: the CLI's positionals are subcommands
   (`tui`, `login`, `app-server`, …; `run.ts` `commandName`), so a prompt for
   an interactive session must be typed after the TUI is ready (M9).
+- Without `--disallowed-tools` the first request declares 45 tools: the 24
+  first-party ones (`Agent`, `AskUserQuestion`, `Bash`, `Edit`,
+  `EnterPlanMode`, `ExitPlanMode`, `Read`, `SendMessage`, `Skill`,
+  `TaskOutput`, `TaskStop`, `TodoRead`, `TodoWrite`, `WebFetch`, `Write`, the
+  eight session tools and `ListModels`) and 21 bundled-plugin MCP tools. There
+  is **no `Grep`, `Glob`, `Task` or `WebSearch`**. The file, shell, web, todo
+  and question tools have Claude Code's argument shapes (`file_path`,
+  `old_string`/`new_string`/`replace_all`, `command`/`description`/`timeout`/
+  `run_in_background`, `questions`). The normalized capture is
+  `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/zcode/0.18.0/request.json`,
+  canonicalized to `agent-requests/zcode/0.18.0/tools.json` (rebuilt on
+  nixos-ci-bare-001 on 2026-11-24 from `v4.0.0`: `pnpm install` + `pnpm
+bootstrap` with Node 24.21.0 and pnpm 10.33.2 produce the runnable
+  `dist/zcode.cjs`; node-pty needs a C toolchain).
 
 ### Known issues and quirks
 

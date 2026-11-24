@@ -34,15 +34,15 @@ import {
   CARD_GRID,
   SESSION_CARD_FRAME,
   SESSION_CARD_SURFACE,
-} from '../task-feed/session/SessionCardView';
-import { HistorySearch } from '../task-details/HistorySearch';
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   PROGRESS_DOT_TRACK,
   ProgressDot,
   progressDotTone,
   type ProgressDotTone,
-} from '../task-details/ProgressDot';
-import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
 import { Present } from '../../lib/Present';
@@ -54,7 +54,11 @@ import type {
 } from '../../pages/home/home-tree';
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
-import { progressFraction, progressText, type PlanProgress } from '../../viewmodel/milestone-vm';
+import {
+  progressFraction,
+  progressText,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
 import {
