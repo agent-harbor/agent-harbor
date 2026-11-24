@@ -24,6 +24,8 @@ import { TeamPageView } from '../../pages/portal/TeamPageView';
 import { createTeamPageVM } from '../../pages/portal/team-page-vm';
 import { TeamManagementPageView } from '../../pages/portal/TeamManagementPageView';
 import { OrgConfigPageView } from '../../pages/portal/OrgConfigPageView';
+import { UsagePageView } from '../../pages/portal/UsagePageView';
+import { createUsagePageVM } from '../../pages/portal/usage-page-vm';
 import { PortalApiKeysPageView } from '../../pages/portal/PortalApiKeysPageView';
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
@@ -186,6 +188,31 @@ export const OrgConfig: Story = {
     <PortalPageLayout activeNav="Org & People">
       <OrgConfigPageView
         vm={createOrgPlatformPageVM(platform().orgConfig, { orgId: () => STAND_IN_ORG_ID })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** Usage on a billing deployment: seats and executor hours, by class, project and member. */
+export const Usage: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Usage">
+      <UsagePageView
+        vm={createUsagePageVM(platform().usage, {
+          orgId: () => STAND_IN_ORG_ID,
+          billing: () => true,
+        })}
+      />
+    </PortalPageLayout>
+  ),
+};
+
+/** Usage without billing: the core view, quotas over the portal API. */
+export const UsageCore: Story = {
+  render: () => (
+    <PortalPageLayout activeNav="Usage">
+      <UsagePageView
+        vm={createUsagePageVM(platform().usage, { orgId: () => '', billing: () => false })}
       />
     </PortalPageLayout>
   ),

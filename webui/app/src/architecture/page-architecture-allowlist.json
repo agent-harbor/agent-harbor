@@ -2,8 +2,7 @@
   "route": [
     "routes/portal/account-limits.tsx",
     "routes/portal/credentials.tsx",
-    "routes/portal/marketplace.tsx",
-    "routes/portal/usage.tsx"
+    "routes/portal/marketplace.tsx"
   ],
   "view": [],
   "vm": [],

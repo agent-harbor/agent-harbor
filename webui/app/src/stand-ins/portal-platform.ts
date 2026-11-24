@@ -12,6 +12,7 @@
 import type { BillingApi } from '@agent-harbor/platform-contract/billing';
 import type { ExecutorApi } from '@agent-harbor/platform-contract/executors';
 import type { SubscriptionApi } from '@agent-harbor/platform-contract/subscription';
+import type { UsageApi } from '@agent-harbor/platform-contract/usage';
 import type { OrgConfigApi, OrgSettingsApi } from '@agent-harbor/platform-contract/settings';
 import type { TeamManagementApi, TeamApi } from '@agent-harbor/platform-contract/team';
 import type {
@@ -407,12 +408,45 @@ function createStandInOrgConfigApi(): OrgConfigApi {
   };
 }
 
+function createStandInUsageApi(): UsageApi {
+  const days = (count: number, value: (i: number) => number) =>
+    Array.from({ length: count }, (_, i) => ({
+      date: `2026-11-${String(i + 1).padStart(2, '0')}`,
+      value: value(i),
+    }));
+  return {
+    getSeatUsage: async () => ({
+      dataPoints: days(24, i => (i < 10 ? 4 : 5)),
+      currentSeats: 5,
+      seatLimit: 10,
+    }),
+    getExecutorUsage: async () => ({
+      dataPoints: days(24, i => 3 + (i % 5)),
+      byMachineClass: {
+        'small (2 vCPU)': { hours: 120, cost: 1200 },
+        'large (8 vCPU)': { hours: 20, cost: 800 },
+      },
+      byProject: [
+        { id: 'p-1', label: 'agent-harbor', hours: 96, cost: 1300 },
+        { id: 'p-2', label: 'mobile-app', hours: 44, cost: 700 },
+      ],
+      byMember: [
+        { id: 'u-1', label: 'Ada Lovelace', hours: 80, cost: 1100 },
+        { id: 'u-4', label: 'Alan Turing', hours: 60, cost: 900 },
+      ],
+    }),
+    getUsageExportUrl: () => '#usage-export',
+    exportUsage: async () => new Blob(['date,seats\n2026-11-24,5\n'], { type: 'text/csv' }),
+  };
+}
+
 export function createStandInPortalPlatformServices(): PortalPlatformServices {
   const cards = createCardStore();
   return {
     billing: createStandInBillingApi(cards),
     subscription: createStandInSubscriptionApi(cards),
     executors: createStandInExecutorApi(),
+    usage: createStandInUsageApi(),
     orgConfig: createStandInOrgConfigApi(),
     teamManagement: createStandInTeamManagementApi(),
     team: createStandInTeamApi(),
