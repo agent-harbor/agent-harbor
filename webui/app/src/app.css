@@ -2841,72 +2841,65 @@ select option {
  * Window-controls safe area (WUI-SH-9; specs/Design-System/WebUI/top-bar.md
  * TOP-57..TOP-59)
  * =============================================================================
- * In the Electron app on macOS the window has no title bar (`hiddenInset`):
- * the OS window controls (the traffic lights) are drawn over the WebUI's
- * top-left corner and the WebUI provides the window's drag area. Client start
- * marks the document `<html data-window-controls="macos-inset">`
- * (src/lib/window-controls.ts); Storybook sets the same attribute from its
- * `windowControls` toolbar global. Nothing here applies without it, so the
- * browser and the Windows/Linux app (native frame) are unaffected.
- *
- * The values are the CSS twin of `TRAFFIC_LIGHT_POSITION` in
- * electron-app/src/main/index.ts ({ x: 16, y: 25 }): three 12 px lights whose
- * centres are at x = 23, 43, 63 and y = 32, so the cluster ends at x ~= 70.
- *   --window-controls-inset-start  where a top bar's first control may start:
- *                                  the cluster's end and a 10 px gap.
- *   --window-controls-center-y     the lights' vertical centre, which is the
- *                                  centre of the top bar's control row (the
- *                                  shared top bar: a 10 px edge strip, then a
- *                                  44 px row, so 10 + 22 = 32).
- *   --window-titlebar-height       the height of the blank drag band a frame
- *                                  without a top bar draws (the shared top
- *                                  bar's height, so the lights sit as they do
- *                                  over a bar).
- * The window does not use `titleBarOverlay`, so the `titlebar-area-*` env()
- * variables are undefined and the values are fixed here rather than read from
- * env(): the lights' position is ours (trafficLightPosition), not the OS's.
+ * In the desktop app the WebUI draws the whole window and leaves room for the
+ * OS window controls, which the OS (macOS, Windows) or Electron (Linux) draws
+ * over it: the traffic lights at the top-left on macOS, minimize / maximize /
+ * close at the top-right on Windows and Linux. Client start reads where they
+ * are from the Window Controls Overlay (the same API on every OS) and marks
+ * the document `<html data-window-controls="start|end|both">` with the room
+ * they take as inline variables (src/lib/window-controls.ts); Storybook's
+ * `windowControls` global drives the same function with a simulated overlay.
+ * Nothing here applies without the mark, so the browser and the app with the
+ * native frame (or in full screen) are unaffected.
+ *   --window-controls-inset-start  the room at the left edge (macOS: the
+ *                                  lights with their 16 px margins, 86 px)
+ *   --window-controls-inset-end    the room at the right edge (Windows: three
+ *                                  ~46 px buttons; Linux: three 32 px buttons)
+ *   --window-controls-center-y     the controls' vertical centre (macOS 32 px,
+ *                                  the top bar row's axis; Windows/Linux 27 px,
+ *                                  the whole bar's centre)
+ *   --window-titlebar-height       the overlay's height: the blank drag band
+ *                                  a frame without a top bar draws
+ * The insets already hold the controls' own breathing room (the lights'
+ * margins, the buttons' padding), so a bar's padding next to them is
+ * `max(inset, own padding)`.
  *
  * A top bar carries `.window-titlebar`: it becomes the drag area, and every
- * interactive element in it stays clickable (`no-drag`). The bar itself
- * reserves the inset with the `window-inset:` variant on its first row, e.g.
- * `window-inset:pl-[var(--window-controls-inset-start)]`.
+ * interactive element in it stays clickable (`no-drag`). The bar reserves the
+ * insets with the `window-inset:` variant, e.g.
+ * `window-inset:pl-[max(var(--window-controls-inset-start),0.75rem)]`. The
+ * mark can sit on an element other than the root (a story with several bars),
+ * so every rule here is a descendant rule of `[data-window-controls]`.
  */
-@custom-variant window-inset (&:where([data-window-controls='macos-inset'] *));
+@custom-variant window-inset (&:where([data-window-controls] *));
 
 :root {
   --window-controls-inset-start: 0px;
+  --window-controls-inset-end: 0px;
   --window-controls-center-y: 0px;
   --window-titlebar-height: 0px;
 }
 
-:root[data-window-controls='macos-inset'] {
-  --window-controls-inset-start: 80px;
-  --window-controls-center-y: 32px;
-  --window-titlebar-height: 54px;
-}
-
 @layer components {
-  /* The blank drag band of a frame that has no top bar (AppFrame): the lights
-     sit in it instead of over the page's first row. */
+  /* The blank drag band of a frame that has no top bar (AppFrame): the
+     window controls sit in it instead of over the page's first row. */
   .window-titlebar-band {
     display: none;
   }
-  :root[data-window-controls='macos-inset']
-    .app-frame:not(:has(.window-titlebar))
-    > .window-titlebar-band {
+  :where([data-window-controls]) .app-frame:not(:has(.window-titlebar)) > .window-titlebar-band {
     display: block;
     flex: none;
     height: var(--window-titlebar-height);
     -webkit-app-region: drag;
   }
 
-  :root[data-window-controls='macos-inset'] .window-titlebar {
+  :where([data-window-controls]) .window-titlebar {
     -webkit-app-region: drag;
   }
   /* Everything one can click, type in or hover for a popup stays a control,
      inside a top bar and wherever an overlay (a menu, a dialog, a popup)
      covers one. `.window-no-drag` marks the rest (the activity strip). */
-  :root[data-window-controls='macos-inset']
+  :where([data-window-controls])
     .window-titlebar
     :is(
       a,
@@ -2931,7 +2924,7 @@ select option {
       [role='slider'],
       [role='tooltip']
     ),
-  :root[data-window-controls='macos-inset'] :is(.window-no-drag, .popup-surface, [role='dialog']) {
+  :where([data-window-controls]) :is(.window-no-drag, .popup-surface, [role='dialog']) {
     -webkit-app-region: no-drag;
   }
 }
