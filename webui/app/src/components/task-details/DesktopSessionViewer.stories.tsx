@@ -24,7 +24,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[900px] p-6 bg-surface-page">
+      <div class="w-[900px] p-6 bg-surface-section">
         <Story />
       </div>
     ),
@@ -52,12 +52,28 @@ type Story = StoryObj<typeof DesktopSessionViewer>;
 // Fixtures
 // =============================================================================
 
+/**
+ * A stand-in screenshot at the tree's 1920 x 1080 screen size, drawn inline
+ * (no network): an editor's toolbar, side bar and editor area.
+ */
+function mockScreenshot(label: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+<rect width="1920" height="1080" fill="#1e1e1e"/>
+<rect width="1920" height="40" fill="#323233"/>
+<g fill="#cccccc" font-family="sans-serif" font-size="18"><text x="22" y="27">File</text><text x="92" y="27">Edit</text><text x="162" y="27">View</text></g>
+<rect y="40" width="250" height="1040" fill="#252526"/>
+<g fill="#cccccc" font-family="monospace" font-size="16"><text x="16" y="66">src/</text><text x="36" y="88">main.ts</text></g>
+<text x="1085" y="560" fill="#8a8a8a" font-family="sans-serif" font-size="40" text-anchor="middle">${label}</text>
+</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
 const activeSession: DesktopSessionData = {
   id: 'ds-1',
   sessionId: 's-1',
   platform: 'linux',
   status: 'active',
-  screenshotUrl: 'https://placehold.co/800x600/1a1a2e/00fff7?text=VS+Code+Editor',
+  screenshotUrl: mockScreenshot('VS Code editor'),
   currentApp: 'Visual Studio Code',
   startedAt: '2026-04-16T10:00:00Z',
 };
@@ -67,7 +83,7 @@ const completedSession: DesktopSessionData = {
   sessionId: 's-2',
   platform: 'macos',
   status: 'completed',
-  screenshotUrl: 'https://placehold.co/800x600/1a1a2e/666666?text=Session+Complete',
+  screenshotUrl: mockScreenshot('Session complete'),
   currentApp: 'Terminal',
   startedAt: '2026-04-16T09:00:00Z',
 };
