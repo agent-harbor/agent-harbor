@@ -893,7 +893,9 @@ one header View, the row of the [Header model](#header-model-shared-by-tdp-areq2
 
 ### TDP-AREQ19: The pie opens an anchored progress popup headed by the branch name
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "I way to
+✓ Implemented (`TaskProgressViewer`, anchored under the pie of the top bar
+and of the sidebar rows; `MilestoneTracker`'s Overall Progress with both
+ratios). Operator requests of 2026-11-18 and 2026-11-19. The operator: "I way to
 visualize the progress in a popup window is already defined by clicking the
 progress indicator pie icons."; and on 2026-11-19: "I think the branch name can
 appear in a top row of the dialog being displayed when I click the pie
@@ -925,7 +927,8 @@ other popup dialogs triggered from the top bar."
 
 ### TDP-AREQ20: The search box completes in a dropdown below it
 
-☐ Proposed (operator, 2026-11-19): "Clicking the search input box should also
+✓ Implemented (`TopBarSearch` in `PageTopBar`, and in the app's `Navbar`).
+Operator request of 2026-11-19: "Clicking the search input box should also
 not trigger the current full screen modal. Instead, a popup with completion
 results should appear below the search box as the user types."
 
@@ -934,7 +937,11 @@ results should appear below the search box as the user types."
   results from an injected search service (the scopes of
   [WebUI-PRD.md → Search Bar](WebUI-PRD.md#dashboard-layout); Storybook serves
   them from a stand-in). `↑`/`↓` move, `Enter` opens the highlighted result,
-  `Escape` closes the popup; with an empty query the popup is closed.
+  `Escape` closes the popup (a second `Escape` leaves the box; Tab or leaving
+  the box closes it too); with an empty query the popup is closed. Mod+K
+  focuses the box, except inside a text field or the terminal.
+- Below 1024 px the box rests as a 28 px square with the search glyph and
+  widens to 14 rem while it has the focus; from 1024 px it is an 18 rem box.
 - The box's background is the shared filter-box background (WebUI-PRD.md
   WHOME-AREQ9); the popup has the WUI-AREQ2 look.
 - _Observed by:_ a component test of the keyboard contract and that no
@@ -945,7 +952,10 @@ results should appear below the search box as the user types."
 
 ### TDP-AREQ21: The status bar is one line: global shortcuts and the inbox on the left, contextual shortcuts on the right
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "A lot of the
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). Built except: the task page's
+bar still holds the Session and Fork selectors when the task has several
+sessions or forks, and the Playwright check at 360, 768 and 1280 px is not
+written. The operator: "A lot of the
 other buttons that currently appear in the top bar can be moved to the status
 bar at the bottom (e.g. the number of halts prevented, snapshots recorder (only
 when relevant)"; "We don't need to indicate "Agent Cloud Code" in the status bar
@@ -1055,7 +1065,9 @@ below, which replaced the three groups of the reference design's footer,
 
 ### TDP-AREQ22: Outstanding feedback requests are rows at the top of the central column
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "The feedback
+✓ Implemented (`OpenQuestions`, `QuestionStrip`, `FeedbackResponse`,
+`FeedbackFullScreen`; the `Pages/TaskDetailsQuestions` stories). Operator
+requests of 2026-11-18 and 2026-11-19. The operator: "The feedback
 requests should not appear in the sidebar. They are typically rendered in the
 central column when I switch between the inbox items. If the current session
 has active feedback requests, they should appear as clickable rows [...]
@@ -1075,9 +1087,9 @@ opened feedback request/question item."
 - **Rows at the very top.** Each open feedback request of the shown session is
   one collapsed row at the very top of the central column, above the feed or
   the terminal, in the inbox's order. Clicking a row opens its feedback form,
-  which expands downward as an overlay over the column: the feed, the terminal
-  and the Instructions Card below do not move. `Escape` or the row again
-  collapses it.
+  which expands downward as an overlay over the column and stops above the
+  Instructions Card: the feed, the terminal and the card do not move.
+  `Escape` or the row again collapses it.
 - **Too many questions.** The rows take at most three row heights (default;
   operator may revise). With more, the strip's header reads
   `Questions 1–3 of N` with ‹ and › buttons that page by whole pages of three,
@@ -1109,9 +1121,9 @@ opened feedback request/question item."
   specifies; `←`/`→` move between the request's items and `Escape` closes it.
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
-  story per rich-content example; a Playwright test that Next onto a feedback
-  request opens its row.
-- ☐ Amended (operator, 2026-11-19, later):
+  story per rich-content example; a component test that Next onto a feedback
+  request opens its row and pages the strip to it.
+- ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
     strange to me. We describe the feature as "feedback requests", but this is
     from the perspective of the agent. The perspective of the user is that
@@ -1197,7 +1209,11 @@ the mouse in not over the relevant section."
 
 ### TDP-AREQ24: The Instructions Card's bottom row: the view switch, the indicator group and the composer buttons
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "The LLM
+◐ Implemented except the Playwright checks at card widths and of the
+group's position across the three views (the bottom row of
+`TaskDetailsPageView`, `InstructionsCard`, `ModelSwitchDialog`,
+`LlmTrafficTab`; component tests in task-details-top-bar.test.tsx). Operator
+requests of 2026-11-18 and 2026-11-19. The operator: "The LLM
 Traffic button should also be displayed there as a third option."; "The Rich
 Text / Terminal / LLM Traffic toggle can be placed at the bottom of the
 instruction card. When I choose Terminal or LLM traffic, the bottom row stays,
@@ -1224,7 +1240,7 @@ indicators in the middle" / "No, I meant that they should be dropped".
   **TUI** (the terminal) and **LLM** (the LLM traffic,
   [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
   and LLM the card collapses to its bottom row; in TUI the terminal takes
-  the focus. ☐ Amended (operator, 2026-11-23): the GUI choice is drawn
+  the focus. ✓ Amended (operator, 2026-11-23; built): the GUI choice is drawn
   `[GUI [E]]`, with the current GUI style's initial in a nested, slightly
   tinted box that opens the GUI style menu
   ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control));
@@ -1255,12 +1271,13 @@ indicators in the middle" / "No, I meant that they should be dropped".
     Clicking it opens the context breakdown popup.
   - **N halts prevented**
     ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)), its count served
-    by an injected service, with no symbol before N, is shown only when the row
-    has room for it.
+    by an injected service, with no symbol before N, is shown only when at
+    least one halt was prevented and the row has room for it.
   - **N changes recorded · S** (the recorded changes and their disk space),
     with no symbol before N, is shown in the cases the TUI's Changes segment
     is (snapshots enabled, SVSB-AREQ1) and when the row has room for it. It is
-    the first thing dropped as the card narrows, then halts prevented.
+    the first thing dropped as the card narrows, then halts prevented, then
+    the spending rate.
   - Every popup and the dialog are anchored to their chip with the WUI-AREQ2
     look, and are served by injected services with Storybook stand-ins. The
     stand-ins cover: the model catalog per agent software, a model switch, an
@@ -1289,10 +1306,10 @@ indicators in the middle" / "No, I meant that they should be dropped".
   keeps its width in every view, so switching between GUI, TUI and LLM
   never moves the indicator group: in TUI it holds **Watch only**, in LLM
   it is empty.
-- **Squeezed, the group is dropped.** As the card narrows, changes recorded
-  goes first, then halts prevented; when the card is still too narrow for the
-  row on one line, the whole central indicator group is hidden (a container
-  query on the card), so the view switch and the composer buttons keep their
+- **Squeezed, the group is dropped.** As the card narrows (container queries
+  on the card), changes recorded goes first (below 960 px), then halts
+  prevented (below 740 px), then the spending rate (below 600 px); below
+  440 px the whole central indicator group is hidden, so the view switch and the composer buttons keep their
   room; the row never wraps or clips.
 - _Observed by:_ a component test of the labels and of the collapse in TUI and
   LLM; a Playwright test at card widths of about 360, 480 and 640 px and
@@ -1304,7 +1321,7 @@ indicators in the middle" / "No, I meant that they should be dropped".
   before switching the agent software; stories whose stand-ins serve the halts
   count, the popups, per-model spend with sub-agents, and the model dialog's
   states.
-- ☐ Amended (operator, 2026-11-19, later):
+- ✓ Amended (operator, 2026-11-19, later; built):
   - **Order.** The group reads model · spend · context · halts prevented ·
     changes recorded, the order of the session viewer's status bar in the TUI,
     which is reordered to match
@@ -1351,8 +1368,11 @@ recording it replays.
 
 ### TDP-AREQ25: The feed follows new content only while it is at the bottom
 
-☐ Proposed (operator, 2026-11-19; reported in Storybook, where scrolling up in
-the central column kept snapping back to the bottom).
+✓ Implemented (`createStickToBottom` in
+webui/shared/src/lib/stick-to-bottom.ts, used by the task page's
+`ActivityFeed` and the home page; its unit tests in stick-to-bottom.test.ts).
+Operator report of 2026-11-19, from Storybook, where scrolling up in the
+central column kept snapping back to the bottom.
 
 The central feed (the GUI view on the task-details page, the home page and the
 Manager conversation page) is in **follow** mode only while it is scrolled to
@@ -1360,16 +1380,17 @@ the bottom: new content then keeps the newest content in view. Any scroll up by
 the user (wheel, touch, keyboard, dragging the scrollbar) clears follow mode
 immediately, and new content then never moves the view; it also cancels a
 programmatic scroll still under way. Only a scroll by the user that reaches the
-very bottom (within a few pixels; default 4 px, operator may revise) restores
-follow mode. Content growth and the page's own programmatic scrolls, a smooth
+very bottom (within 1 px by default, which the first step of a smooth scroll
+up cannot meet; operator may revise) restores follow mode. Content growth and the page's own programmatic scrolls, a smooth
 scroll still under way included, never clear it and never restore it. It is
-implemented once, in the shared feed scroll component that every page uses.
+implemented once, in the shared follow-the-bottom helper (`createStickToBottom`)
+that every feed uses.
 
 - _Observed by:_ a unit test of the follow state (user scroll up clears it,
   growth and programmatic scrolls do not, reaching the bottom restores it); a
   Storybook story whose stand-in streams content, in which a scroll up stays
   put while content arrives.
-- ☐ Amended (operator, 2026-11-19, later): "Sometimes it races with the scroll
+- ✓ Amended (operator, 2026-11-19, later; built): "Sometimes it races with the scroll
   up events and prevents my scrolling." Follow mode is restored only when a
   scroll by the user reaches the bottom. The page's own scrolls, including a
   smooth scroll still under way, never restore it. A user scroll up cancels a
@@ -1378,7 +1399,7 @@ implemented once, in the shared feed scroll component that every page uses.
   during a smooth scroll to the bottom, and of content arriving after a scroll
   up.
 
-- ☐ Amended (operator, 2026-11-19): "I don't think we need both the
+- ✓ Amended (operator, 2026-11-19; built): "I don't think we need both the
   "Auto-follow paused" indicator and the "Jump to latest" button. The button
   is enough to signify that auto-follow is not enabled and jumping to latest
   should restore the auto-follow behavior. This button is too transparent
