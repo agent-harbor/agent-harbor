@@ -187,6 +187,11 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
         });
         setOpen(true);
         setComment(initial.comment ?? '');
+        // Measure again once the web fonts have settled the text's layout.
+        void document.fonts?.ready.then(() => {
+          const settled = rangeOfText(wrapper, initial.quote);
+          if (settled) setPending(prev => prev && { ...prev, at: anchorOf(settled, wrapper) });
+        });
       };
       let timer = setTimeout(place, 0);
       onCleanup(() => clearTimeout(timer));
