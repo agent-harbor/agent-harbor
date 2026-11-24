@@ -856,11 +856,14 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     <Show when={props.grouped} fallback={items()}>
       {grouped => (
         <div
-          class="inline-flex h-6 min-w-0 flex-none items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-subtle bg-surface-hover/60"
+          // It shrinks (the model name truncates) rather than run under the
+          // composer's buttons on a narrow card (CARD-10, CARD-14); its edge is
+          // the controls' boundary, >= 3:1 (CARD-11).
+          class="inline-flex h-6 min-w-0 shrink items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-interactive bg-surface-hover/60"
           data-testid="usage-chip-group"
         >
           <Show when={grouped().leading}>{grouped().leading}</Show>
-          <div class="inline-flex items-stretch">{items()}</div>
+          <div class="inline-flex flex-none items-stretch">{items()}</div>
         </div>
       )}
     </Show>

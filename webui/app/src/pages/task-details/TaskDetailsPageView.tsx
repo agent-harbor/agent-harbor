@@ -859,17 +859,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         when={modelSwitch.available()}
         fallback={
           <span
-            class="inline-flex items-center px-2 text-xs text-secondary"
+            class="inline-flex min-w-0 shrink items-center px-2 text-xs text-secondary"
             data-testid="usage-model"
             title={modelTooltip(current())}
           >
-            {name()}
+            <span class="truncate">{name()}</span>
           </span>
         }
       >
         <button
           type="button"
-          class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
           title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}

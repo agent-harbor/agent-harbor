@@ -95,10 +95,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
         }
       >
         {/* The status bar's bell: its number inside the button, after the
-            bell, so it never runs over a neighbour (the operator, 2026-11-19). */}
+            bell, so it never runs over a neighbour (the operator, 2026-11-19);
+            one width for no, one or two digits, so the hints after it never
+            shift as items arrive (STAT-8). */}
         <button
           onClick={props.onActivate}
-          class={`flex h-5 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
+          class={`flex h-5 min-w-12 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
           title={title()}
           aria-label={title()}
           aria-expanded={props.open ?? false}
