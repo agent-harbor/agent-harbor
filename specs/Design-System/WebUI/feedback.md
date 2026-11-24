@@ -224,14 +224,20 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   132 px at any size.
 - **FB-26** The strip's rows share the feed's left and right content edges
   (the 12 px column gutter) and the overlay shares the rows' edges exactly
-  (current `inset-x-3`: holds; keep it).
-- **FB-27** The overlay's top edge sits on the strip's bottom edge with no
-  sliver of feed text visible between them (current 4 px gap shows a cut
-  line of the feed, e.g. "running 4 tests", in
-  `twelve-questions-seventh-open` — fails).
+  at every width: it is placed in the rows' own box (`inset-x-0`), not at a
+  fixed inset from the strip, whose padding grows with the capped centre
+  measure.
+- **FB-27** The overlay hangs from the rows' bottom edge (the open row's,
+  when it is the last one shown): its top edge lies on that edge, over the
+  strip's 6 px bottom padding and its bottom rule, so no gap, no second
+  edge and no sliver of feed text shows under the open row (POP-54; the old
+  overlay floated 6 px under the row, at the strip's bottom).
 - **FB-28** The overlay is as tall as its content up to the top of the
   column's bottom dock (the composer and the request cards, which it never
-  covers) minus 8 px, then scrolls inside; its actions (Submit / Approve /
+  covers): at full height its bottom edge lies on the dock's top, 8 px
+  above the composer's field (POP-54), so nothing of the feed under it (the
+  Working · Stop strip) shows as a sliver between the two; then it scrolls
+  inside; its actions (Submit / Approve /
   Acknowledge) stay visible: a sticky action row at the overlay's bottom when
   the content scrolls (current `feedback-mockups`: Submit is below the fold
   of a 1000 px viewport — fails).

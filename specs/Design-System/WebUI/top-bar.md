@@ -160,9 +160,10 @@ conversation and the new-conversation page show only the "every page" slots
   first (the default, following `prefers-color-scheme`), then every theme of
   [Themes.md](../Themes.md), each its name, the editor scheme it is modelled
   on as muted meta text, and a live preview of the UI in that theme
-  (`ThemePreview`, 176 px: the page and a card, a primary button, an input,
-  chips in four status tones, a code line in the syntax colours, an added
-  diff line; the theme scoped to the preview by `data-theme`, plus the
+  (`ThemePreview`, 176 px, 6 px rounded: the page and a card, a primary
+  button, an input, chips in four status tones, a code line in the syntax
+  colours, an added diff line, all as that theme's fills with no frame
+  around the preview or its card; the theme scoped to the preview by `data-theme`, plus the
   `light` class for a light-based theme, which app.css's theme blocks also
   key on below the root; no screenshots), in two columns read top to bottom.
   Keyboard, as a native menu: a click, Enter, Space or → on the row opens it

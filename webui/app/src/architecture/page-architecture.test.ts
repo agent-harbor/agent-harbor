@@ -25,6 +25,7 @@ import allowlist from './page-architecture-allowlist.json';
 import {
   checkPageStory,
   checkRoute,
+  checkStoryLayout,
   checkView,
   checkViewModel,
   isPageStory,
@@ -124,6 +125,29 @@ describe('page architecture rules (fixtures)', () => {
     expect(checkPageStory(good)).toEqual([]);
   });
 
+  it('wta_areq6_story_layout_rule_fails_on_a_hand_built_frame_in_any_story', () => {
+    const bad = `
+      import { AppFrame } from '../components/layout/AppFrame';
+      import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+      function TaskPageBar() { return <header><PageTopBar /></header>; }
+      const SettingsLayout = (props: { children: any }) => <div>{props.children}</div>;
+      export default { title: 'Shell/Top bar', component: TaskPageBar, parameters: {} };
+      export const Bar = { render: () => <AppFrame><TaskPageBar /></AppFrame> };`;
+    const found = checkStoryLayout(bad).join('\n');
+    expect(found).toContain('declares layout components: SettingsLayout, TaskPageBar');
+    expect(found).toContain('assembles the app frame or bars itself: AppFrame, PageTopBar');
+  });
+
+  it('wta_areq6_story_layout_rule_passes_a_component_story_and_the_story_frame', () => {
+    const good = `
+      import { AppPageFrame } from '../app-page-frame';
+      import { ChangesSidebar } from './ChangesSidebar';
+      function Frame(props: { width: number; children: any }) { return <div style={{ width: props.width }}>{props.children}</div>; }
+      export default { title: 'Changes/Sidebar', component: ChangesSidebar, parameters: {} };
+      export const Narrow = { render: () => <AppPageFrame><Frame width={320}><ChangesSidebar /></Frame></AppPageFrame> };`;
+    expect(checkStoryLayout(good)).toEqual([]);
+  });
+
   it('wta_areq6_a_component_story_is_not_a_page_story', () => {
     expect(
       isPageStory(`const meta = { title: 'TaskDetails/HeroCard', component: X, parameters: {} };`),
@@ -140,9 +164,8 @@ describe('page architecture (repository scan)', () => {
     .filter(p => !SHELL_ROUTES.has(p));
   const views = files(join(SRC, 'pages'), p => p.endsWith('View.tsx')).map(rel);
   const viewModels = files(join(SRC, 'pages'), p => /-page-vm\.tsx?$/.test(p)).map(rel);
-  const stories = files(SRC, p => p.endsWith('.stories.tsx'))
-    .map(rel)
-    .filter(p => isPageStory(readFileSync(join(SRC, p), 'utf8')));
+  const allStories = files(SRC, p => p.endsWith('.stories.tsx')).map(rel);
+  const stories = allStories.filter(p => isPageStory(readFileSync(join(SRC, p), 'utf8')));
 
   const violators = {
     route: routes.filter(p => checkRoute(readFileSync(join(SRC, p), 'utf8')).length > 0).sort(),
@@ -153,6 +176,9 @@ describe('page architecture (repository scan)', () => {
     story: stories
       .filter(p => checkPageStory(readFileSync(join(SRC, p), 'utf8')).length > 0)
       .sort(),
+    storyLayout: allStories
+      .filter(p => checkStoryLayout(readFileSync(join(SRC, p), 'utf8')).length > 0)
+      .sort(),
   };
 
   it('wta_areq6_allowlist_only_shrinks', () => {
@@ -162,6 +188,7 @@ describe('page architecture (repository scan)', () => {
       view: [...allowlist.view].sort(),
       vm: [...allowlist.vm].sort(),
       story: [...allowlist.story].sort(),
+      storyLayout: [...allowlist.storyLayout].sort(),
     });
   });
 

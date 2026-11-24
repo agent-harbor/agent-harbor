@@ -2,9 +2,6 @@
   "route": [
     "routes/(app)/analytics/sessions/[id].tsx",
     "routes/(app)/audit/data-sources.tsx",
-    "routes/(app)/marketplace.tsx",
-    "routes/(app)/org-chart.tsx",
-    "routes/(app)/plan.tsx",
     "routes/(app)/scheduled-tasks/[id].tsx",
     "routes/(app)/scheduled-tasks/index.tsx",
     "routes/(app)/shared/[id].tsx",
@@ -39,5 +36,6 @@
   ],
   "view": [],
   "vm": [],
-  "story": []
+  "story": [],
+  "storyLayout": []
 }

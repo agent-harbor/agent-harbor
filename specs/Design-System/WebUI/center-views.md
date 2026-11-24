@@ -168,7 +168,11 @@ the tradition of browser DevTools' Network panel, Wireshark and Postman.
   (height, radius, placeholder style, `?` help), two quick chips `!error`
   and `kind:other` in the shared chip style with a visible on state, and an
   overflow `⋮` menu (Export HAR/JSONL, Columns) on the shared popup
-  surface. No native selects or checkboxes (LTV-AREQ9).
+  surface. No native selects or checkboxes (LTV-AREQ9). The chip bar and
+  the filter row take the centre column's 12 px gutter, so the filter box's
+  left edge is the composer's view switch's (no 4 px drift); the filter row
+  has no rule under it (the table's header row follows, and a rule 8 px
+  under the box doubled its edge).
 - **VIEW-22 List** (LTV-AREQ2): one line per exchange, 24 px rows; the lane
   gutter (rails ≥ 3:1, a dot per exchange, fork/join connectors with the
   thread's colour), `#`, relative time, thread chip (only when it changes
