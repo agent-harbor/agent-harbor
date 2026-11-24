@@ -15,7 +15,6 @@ import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
-import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   total: 0,
@@ -53,8 +52,9 @@ export const ExecutorSummary = () => {
     <div class="relative">
       <button
         type="button"
-        // A top-bar control: its 28 px height and tone, a sans label (WUI-SH-3).
-        class={`flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium ${barIconToneClass()}`}
+        // A top-bar text button: the bar's bordered 28 px button, as Settle
+        // on the conversation page (TOP-35, WUI-HF-8).
+        class="btn btn-secondary h-7 px-2 text-xs"
         onClick={() => setOpen(prev => !prev)}
         aria-expanded={open()}
         aria-haspopup="true"

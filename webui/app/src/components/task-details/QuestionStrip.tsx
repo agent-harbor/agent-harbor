@@ -168,14 +168,14 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   return (
     <div
       ref={root}
-      class="relative z-20 flex-none border-b border-bdr-subtle bg-surface-section px-3 py-1.5"
+      class="center-column relative z-20 flex-none border-b border-bdr-subtle bg-surface-section py-1.5 [--center-column-pad:0.75rem]"
       role="group"
       data-testid="feedback-requests"
       aria-label="Questions"
     >
       <Show when={paged()}>
         <div
-          class="mb-1 flex items-center gap-1 text-xs text-secondary"
+          class="relative mb-1 flex items-center gap-1 text-xs text-secondary"
           data-testid="feedback-requests-pager"
         >
           <span
@@ -219,7 +219,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           <Show when={listOpen()}>
             <div
               // As wide as the strip, so the titles keep their room.
-              class="popup-surface absolute inset-x-3 top-7 z-40 max-h-[60vh] overflow-auto p-1"
+              class="popup-surface absolute inset-x-0 top-full z-40 mt-1 max-h-[60vh] overflow-auto p-1"
               role="menu"
               aria-label="All questions"
               data-testid="feedback-requests-list"

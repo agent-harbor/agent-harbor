@@ -322,10 +322,11 @@ export const StreamingFeed: Story = {
 };
 
 /**
- * The Terminal view: the instructions card collapses to its bottom row (the
- * view switch with Watch only, the spend and the context indicators) and the
- * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19).
+ * The Terminal view of a live session, watched only: the instructions card
+ * collapses to its bottom row (the view switch, the Watch only switch, the
+ * spend and the context indicators; the operator, 2026-11-19). With Watch only
+ * on, the strip above the terminal says that typing is not sent and the
+ * cursor is hidden (VIEW-6, VIEW-8); turn the switch off to type.
  */
 export const TerminalView: RecordedStory = {
   ...scenarioPicker(DEFAULT_RECORDING),
@@ -334,6 +335,12 @@ export const TerminalView: RecordedStory = {
       {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
     </RecordedScenario>
   ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const watchOnly = await canvas.findByTestId('terminal-watch-only-toggle');
+    if (watchOnly.getAttribute('aria-checked') !== 'true') await userEvent.click(watchOnly);
+    await expect(await canvas.findByTestId('terminal-readonly-reason')).toBeVisible();
+  },
 };
 
 /** The left sidebar collapsed (the left sidebar toggle). */

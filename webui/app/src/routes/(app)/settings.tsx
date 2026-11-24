@@ -14,6 +14,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { useTheme, type Theme } from '~/contexts/ThemeContext';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
@@ -217,8 +218,11 @@ export default function Settings(props: { initialTab?: TabId }) {
         content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
       <div class="flex h-full flex-col">
+        {/* The page title above its tabs, as on Arena and Leaderboard: one
+            header pattern for the secondary pages in the app frame. */}
         <div class="border-b border-bdr px-6">
-          <nav class="flex gap-0" aria-label="Settings tabs">
+          <h1 class="py-4 text-xl font-semibold text-heading">Settings</h1>
+          <nav class="flex gap-0" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
@@ -226,7 +230,7 @@ export default function Settings(props: { initialTab?: TabId }) {
                   class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
                     activeTab() === tab.id
                       ? 'border-brand text-brand'
-                      : 'border-transparent text-secondary hover:text-primary hover:border-muted'
+                      : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
                   }`}
                   aria-selected={activeTab() === tab.id}
                   role="tab"
@@ -799,7 +803,7 @@ function VoiceSettings() {
   return (
     <div class="max-w-2xl space-y-6" data-testid="voice-settings-tab">
       <div>
-        <h2 class="text-lg font-bold text-heading">Voice Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Voice Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
       </div>
       <VoicePanel
@@ -908,17 +912,36 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
+  const { theme, setTheme } = useTheme();
+  // The theme on screen: the root's class is the truth (the provider's signal
+  // starts dark until it reads the stored choice), so the select never says
+  // Dark on a light page.
+  const shownTheme = (): Theme => {
+    const chosen = theme(); // tracked: a change re-reads the root's class
+    return typeof document !== 'undefined' && document.documentElement.classList.contains('light')
+      ? 'light'
+      : chosen;
+  };
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">General Settings</h2>
+        <h2 class="text-base font-semibold text-heading">General Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select class={SETTING_SELECT_CLASS}>
-            <option>Dark (Default)</option>
-            <option>Light</option>
+          <select
+            class={SETTING_SELECT_CLASS}
+            value={shownTheme()}
+            onChange={event => setTheme(event.currentTarget.value as Theme)}
+            data-testid="settings-theme-select"
+          >
+            <option value="dark" selected={shownTheme() === 'dark'}>
+              Dark
+            </option>
+            <option value="light" selected={shownTheme() === 'light'}>
+              Light
+            </option>
           </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
@@ -956,7 +979,7 @@ function KeyboardSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Keyboard Shortcuts</h2>
+        <h2 class="text-base font-semibold text-heading">Keyboard Shortcuts</h2>
         <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
       <div class="overflow-hidden rounded-xl border border-bdr bg-surface-overlay">
@@ -993,7 +1016,7 @@ function AgentSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Agent Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
       <div class="space-y-4">
@@ -1033,7 +1056,7 @@ function ActiveAgentsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Active Agents</h2>
+        <h2 class="text-base font-semibold text-heading">Active Agents</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage which agents are available for task creation.
         </p>
@@ -1113,7 +1136,7 @@ function ExtrasSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Extras</h2>
+        <h2 class="text-base font-semibold text-heading">Extras</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
           <code>[extensions] default</code> set.
@@ -1269,7 +1292,7 @@ export function ExtrasDefaultEditors() {
   return (
     <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
       <div>
-        <h2 class="text-lg font-bold text-heading">Default editors</h2>
+        <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
           Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
           <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment

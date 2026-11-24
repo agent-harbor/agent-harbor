@@ -191,7 +191,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="rounded bg-cyan-500/20 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-secondary btn-sm"
             disabled={props.rechecking}
             onClick={() => props.onRecheck()}
             data-testid={`configure-credentials-recheck-${props.card.name}`}

@@ -164,6 +164,14 @@ export function prepareProse(markdown: string): string {
     .replace(/(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g, (_m, text: string) => text);
 }
 
+/**
+ * One line of org text (an issue's `:area:` or title) as plain text: the
+ * `=verbatim=` / `~code~` markers and link brackets removed (WSI-16).
+ */
+export function orgInlineText(line: string): string {
+  return plainProse(inline(line));
+}
+
 /** A card's preview of Markdown prose: one paragraph of plain text, inline markup removed. */
 export function plainProse(markdown: string): string {
   return prepareProse(markdown)

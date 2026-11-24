@@ -144,7 +144,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       return r;
     });
     expect(row.className).toMatch(/\bpx-3\b/);
-    expect(row.className).toMatch(/\bpy-2\b/);
+    // One 32 px row (LSB-38).
+    expect(row.className).toMatch(/\bmin-h-8\b/);
     expect(row.className).toMatch(/\brounded-lg\b/);
   });
 

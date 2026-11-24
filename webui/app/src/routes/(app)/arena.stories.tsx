@@ -40,7 +40,7 @@ const noop = () => {};
 function ArenaStory(props: ArenaStoryProps) {
   return (
     <StorybookProviders>
-      <AppPageFrame>
+      <AppPageFrame title="Arena">
         <ArenaPageView
           category={props.category}
           mode={props.mode}

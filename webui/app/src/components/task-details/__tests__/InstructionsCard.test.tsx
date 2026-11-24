@@ -175,7 +175,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('keeps the Go label with a spinner when unconfirmed', () => {
@@ -184,7 +185,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('disables submit button when text is empty', () => {

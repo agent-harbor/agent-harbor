@@ -73,7 +73,7 @@ export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props 
       <div class="milestone-progress-bar" data-state={vm().barState}>
         {/* The track and the part done, in the theme's tokens: brand while
             under way, success when done, error when a milestone is blocked. */}
-        <div class="h-1 w-full overflow-hidden rounded-full bg-bdr">
+        <div class="h-1 w-full overflow-hidden rounded-full bg-[var(--ring-track)]">
           <div
             class={`h-full rounded-full transition-all duration-300 ${BAR_FILL[vm().barState]}`}
             style={{ width: `${vm().progressPercent}%` }}

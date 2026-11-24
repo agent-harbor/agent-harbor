@@ -22,7 +22,7 @@ import { sessionAccountBadges } from '../../../viewmodel/session-account-affinit
 import { STATUS_PILL_CLASS, statusTone } from '../../common/status-tone.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
 import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
-import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
+import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm.js';
 import { ProgressDot, progressDotTone } from '../../task-details/ProgressDot.js';
 import { SessionUpgradeBadges } from '../../common/SessionUpgradeBadges.js';
 
@@ -50,7 +50,7 @@ export const SESSION_CARD_STOP = 'hover:border-status-error hover:text-status-er
  * conversation and history cards when it is widened (WHOME-AREQ3).
  */
 export const SESSION_CARD_FRAME =
-  'relative rounded-lg border px-4 py-3 text-[11px] leading-relaxed transition-colors';
+  'relative rounded-lg border px-4 py-3 text-xs leading-relaxed transition-colors';
 
 /**
  * The frame's surface for a card in no particular state: the raised surface
@@ -95,6 +95,135 @@ export function CardStatusGlyph(props: { status: string; running?: boolean }): J
   );
 }
 
+/** What an activity row shows, by the kind of event (DASH-50). */
+export type CardActivityKind = 'thinking' | 'tool' | 'file_edit' | 'read';
+
+/** A 12 px line icon per kind; told apart by shape, not by a status hue. */
+const ACTIVITY_ICON: Record<CardActivityKind, string> = {
+  // A spark: the agent thinking.
+  thinking: 'M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z',
+  // A prompt: a tool or a command.
+  tool: 'M5 7l5 5-5 5M12 18h7',
+  // A pencil: a file edit.
+  file_edit: 'M15.5 4.5l4 4L9 19H5v-4z',
+  // An eye: a read.
+  read: 'M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 14.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z',
+};
+
+/** The kind of a session card's activity line, from its prefix (`state/types`). */
+export function activityKindOf(line: string): CardActivityKind | undefined {
+  if (line.startsWith('Thoughts:')) return 'thinking';
+  if (line.startsWith('Tool usage:')) return 'tool';
+  if (line.startsWith('File edits:')) return 'file_edit';
+  if (line.startsWith('Read')) return 'read';
+  return undefined;
+}
+
+/**
+ * One activity row of a card, shared by the session card and the `TaskCard`
+ * (one card family, DASH-20/50): a 12 px icon in a fixed 14 px column, the
+ * text at 12 px on a 20 px line, and the elapsed time when there is one. A
+ * blank row (no text) keeps the row's height and shows nothing.
+ */
+export function CardActivityRow(props: {
+  text: string;
+  kind?: CardActivityKind | undefined;
+  elapsed?: string | undefined;
+  /** The newest row: the primary text colour. */
+  emphasis?: boolean;
+  testId?: string;
+}): JSX.Element {
+  return (
+    <div
+      class="flex min-h-5 items-center gap-1.5 text-xs leading-5"
+      classList={{ 'text-primary': Boolean(props.emphasis), 'text-secondary': !props.emphasis }}
+      title={props.text || undefined}
+      data-testid={props.testId}
+    >
+      <Show when={props.text}>
+        <span class="flex w-3.5 flex-shrink-0 justify-center text-muted" aria-hidden="true">
+          <Show when={props.kind} fallback={<span class="h-1.5 w-1.5 rounded-full bg-current" />}>
+            {kind => (
+              <svg
+                class="h-3 w-3"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                viewBox="0 0 24 24"
+              >
+                <path d={ACTIVITY_ICON[kind()]} />
+              </svg>
+            )}
+          </Show>
+        </span>
+        <span class="min-w-0 flex-1 truncate">{props.text}</span>
+        <Show when={props.elapsed}>
+          <span class="flex-shrink-0 font-mono tabular-nums text-muted">{props.elapsed}</span>
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
+/**
+ * A card's progress row, shared by the session card and the `TaskCard`: a
+ * 64 px track (96 px on a hero card) with the part done (the running blue,
+ * green when done, red when blocked), the count, then what is under way.
+ */
+export function CardProgressRow(props: {
+  percent: number;
+  count: string;
+  label?: string | null | undefined;
+  state: 'active' | 'done' | 'blocked';
+  wide?: boolean;
+  /** Opens the milestones (the bar and the count become one button). */
+  onClick?: (() => void) | undefined;
+}): JSX.Element {
+  const fill = () =>
+    props.state === 'done'
+      ? 'bg-status-success'
+      : props.state === 'blocked'
+        ? 'bg-status-error'
+        : 'bg-status-active';
+  const bar = () => (
+    <>
+      <span
+        class={`${props.wide ? 'h-2 w-24' : 'h-1.5 w-16'} flex-shrink-0 overflow-hidden rounded-full bg-surface-inset ring-1 ring-inset ring-bdr-interactive`}
+      >
+        <span
+          class={`block h-full rounded-full ${fill()}`}
+          style={{ width: `${Math.max(0, Math.min(100, props.percent))}%` }}
+        />
+      </span>
+      <span class="flex-shrink-0 font-mono tabular-nums text-muted group-hover:text-secondary">
+        {props.count}
+      </span>
+    </>
+  );
+  return (
+    <div class="flex min-w-0 items-center gap-2 text-xs" data-testid="card-progress-row">
+      <Show when={props.onClick} fallback={<span class="flex items-center gap-1.5">{bar()}</span>}>
+        <button
+          type="button"
+          class="group flex cursor-pointer items-center gap-1.5"
+          title="View milestones & sessions"
+          onClick={event => {
+            event.stopPropagation();
+            props.onClick?.();
+          }}
+        >
+          {bar()}
+        </button>
+      </Show>
+      <Show when={props.label}>
+        <span class="min-w-0 truncate text-muted">· {props.label}</span>
+      </Show>
+    </div>
+  );
+}
+
 /**
  * Pure presentational view for a session card.
  */
@@ -116,6 +245,9 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
     const permitted = accountBadges().permitted;
     return permitted?.length ? `permitted: ${permitted.join(', ')}` : undefined;
   };
+
+  // The milestone progress, in the progress row the TaskCard shares.
+  const progress = () => new MilestoneProgressVM(props.milestoneProgress ?? null);
 
   // Determine if the task is actively running (for pulsing indicator)
   const isRunning = () =>
@@ -184,7 +316,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
 
       {/* The status pill, the agent and what the person should notice */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-[11px]"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-xs"
         data-testid="session-card-status-line"
       >
         <span
@@ -268,7 +400,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
       {/* Where and when: the repository, the branch and the time, then what
           came of it */}
       <div
-        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-[11px] text-muted"
+        class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-xs text-muted"
         data-testid="session-card-meta"
       >
         <Show when={props.handle}>
@@ -358,7 +490,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           `}
         >
           <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-status-waiting" />
-          <span class="text-[11px] font-medium text-status-waiting-text">Needs input</span>
+          <span class="text-xs font-medium text-status-waiting-text">Needs input</span>
         </div>
       </Show>
 
@@ -369,13 +501,20 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
           (props.sessionStatus === 'running' || props.sessionStatus === 'completed')
         }
       >
-        <div class="mb-1.5 pl-6">
-          <MilestoneProgressBar data={props.milestoneProgress ?? null} />
-        </div>
+        <Show when={progress().hasData}>
+          <div class="mb-1.5 pl-6">
+            <CardProgressRow
+              percent={progress().progressPercent}
+              count={progress().progressText}
+              label={progress().currentMilestoneLabel}
+              state={progress().barState}
+            />
+          </div>
+        </Show>
       </Show>
 
       {/*
-        Activity lines with icons.
+        Activity lines: the shared row (CardActivityRow), the TaskCard's.
 
         Every supplied line gets a row element, INCLUDING the empty padding lines that
         the view model prepends when a session has fewer than three events. This is a
@@ -385,40 +524,19 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         3 rows visible" / "Fixed height rows: Each row has a fixed height to prevent UI
         'dancing' as content updates". Skipping empty rows would let the card grow and
         shrink as the first events arrive over SSE — exactly the "dancing" the PRD
-        forbids. `min-h-4` (16px) reserves the row box for a blank line; it is a floor
-        rather than a fixed `h-4` so that a row can never clip its own 11px text.
-
-        `leading-4` pins the row's line-height to exactly 16px so a POPULATED row is the
-        same height as a blank one. Without it the row inherits the card root's
-        `leading-relaxed` (unitless 1.625) and an 11px row resolves to 11 × 1.625 =
-        17.875px against the blank row's 16px floor — a mismatch that
-        makes the PRD's "fixed height rows" only approximately true. 16px still contains
-        both children: the bullet is a 4px dot and the text is 11px,
-        and the row is a flex container, so its content height is max(4px, 16px line
-        box) = 16px, exactly the `min-h-4` floor. Nothing clips.
+        forbids. A row is `min-h-5` with `leading-5`: a blank row and a populated one
+        (12 px text, a 12 px icon) are both exactly 20 px.
       */}
       <Show when={props.showActivity}>
         <div class="mt-1.5 space-y-0.5 pl-6" data-testid="session-activity-rows">
           <For each={props.activityLines}>
             {(activity, index) => (
-              <div
-                class="flex min-h-4 items-center gap-1.5 text-[11px] leading-4"
-                classList={{
-                  'text-primary': index() === 0,
-                  'text-secondary': index() !== 0,
-                }}
-                title={activity || ''}
-                data-testid="session-activity-row"
-              >
-                {/* Blank padding rows reserve height but show no icon or text. */}
-                <Show when={activity}>
-                  <span
-                    class="h-1 w-1 flex-shrink-0 rounded-full bg-text-muted"
-                    aria-hidden="true"
-                  />
-                  <span class="flex-1 truncate">{activity}</span>
-                </Show>
-              </div>
+              <CardActivityRow
+                text={activity}
+                kind={activityKindOf(activity)}
+                emphasis={index() === 0}
+                testId="session-activity-row"
+              />
             )}
           </For>
         </div>

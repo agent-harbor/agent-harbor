@@ -270,7 +270,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : props.flush
               ? ''
-              : 'border-bdr'
+              : // The card frame: the >= 3:1 boundary of the session cards, in
+                // both themes (border-bdr vanished on the dark surface).
+                'border-bdr-interactive'
         }
       `}
       data-testid="instructions-card"
@@ -579,13 +581,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     <rect x="6" y="6" width="12" height="12" rx="1" />
                   </svg>
                 </Show>
-                <Show when={!props.isProcessing && isSending()}>
-                  <span
-                    class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
-                    aria-hidden="true"
-                    data-testid="submit-spinner"
-                  />
-                </Show>
+                {/* While sending, the shared busy primary (.btn-primary[aria-busy])
+                    draws its spinner before the label. */}
                 <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
               </button>
               {/* Remove this draft (draft cards): a 28 px icon button at the

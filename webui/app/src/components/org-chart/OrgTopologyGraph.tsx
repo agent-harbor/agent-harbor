@@ -102,7 +102,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                 class="rounded-lg border border-bdr-subtle p-3"
                 data-testid={`department-${group.department}`}
               >
-                <h3 class="mb-2 font-mono text-sm font-semibold uppercase tracking-wide text-heading">
+                <h3 class="mb-2 text-sm font-semibold capitalize text-heading">
                   {group.department}
                 </h3>
                 <ul class="space-y-2">

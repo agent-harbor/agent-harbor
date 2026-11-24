@@ -115,7 +115,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
   return (
     <ActivityCard
       type="feedback"
-      title="QUESTION"
+      title="Question from the agent"
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
@@ -123,26 +123,8 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
       collapsedBodyClass=""
     >
       <div data-testid="feedback-request-card">
-        {/* Status badge */}
-        <div class="flex items-center justify-between mb-3">
-          <div class="flex items-center gap-2">
-            {/* Feedback icon */}
-            <svg
-              class="w-4 h-4 text-question-fg"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            <span class="text-sm font-medium text-question-fg">Question from the agent</span>
-          </div>
+        {/* Status: the header names the card (Feedback · Question from the agent). */}
+        <div class="mb-2 flex items-center">
           <StatusBadge status={props.status} />
         </div>
 
