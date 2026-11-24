@@ -18,7 +18,7 @@ import {
   type ManagerChannel,
   groupExecutorsByOs,
   getRoleLabel,
-} from '~/viewmodel/account-menu-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-menu-vm';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 

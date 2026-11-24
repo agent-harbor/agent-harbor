@@ -18,14 +18,19 @@
  *   --round <name>      Name of the capture round (default: the date and time);
  *                       the default output dir is ~/.cache/ah/design-captures/<round>/
  *   --sizes <a,b>       Override the sizes (900,1280,1600,1920 or the old names)
- *   --themes <a,b>      Override the themes (dark,light)
+ *   --themes <a,b>      Override the themes: any theme ids (dark, light, nocturne,
+ *                       fjord, onyx, solar-dark, solar-light, daylight), `both`
+ *                       (dark,light) or `all` (every theme)
  *   --wait-for <css>    Also wait for this selector to be visible before each shot
  *   --max-png-kb <n>    PNGs above this also get a JPEG review copy (default 400)
- *   --window-controls <none|macos>
- *                       Render with the Storybook `windowControls` global: `macos`
- *                       draws the macOS app's traffic lights over full-page stories
- *                       with the production safe area applied (WUI-SH-9). Its
- *                       screenshots end in -wc-macos; the manifest records it.
+ *   --window-controls <none|macos|windows|linux-right|linux-left>
+ *                       Render with the Storybook `windowControls` global: draws
+ *                       the desktop app's OS window controls (the macOS traffic
+ *                       lights, the Windows buttons, Electron's Linux buttons at
+ *                       the right or the left) over full-page stories with the
+ *                       production safe area applied from a simulated overlay
+ *                       (WUI-SH-9). Screenshots end in -wc-<value>; the manifest
+ *                       records it.
  *   --no-reuse          Re-shoot everything. By default a (story, size, theme,
  *                       window controls) already captured in this round, by this
  *                       run or an earlier one (manifest.json), is not shot again:
@@ -45,7 +50,7 @@
  *                       --group, only the ids inside that group)
  *   --size <name>       Capture only this viewport size (wide|desktop|tablet|mobile|900|1280|1600|1920)
  *   --list              List available views and exit
- *   --theme <name>      Capture in this WebUI theme (dark|light|both); each
+ *   --theme <name>      Capture in this WebUI theme (a theme id, both or all); each
  *                       screenshot name then ends in the theme. Without it
  *                       stories render in the Storybook default theme.
  *
@@ -85,6 +90,7 @@ import {
   type EntryOptions,
   type GroupEntry,
 } from './design-review-groups';
+import { THEME_IDS } from '../../shared/src/lib/themes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -98,8 +104,12 @@ const SIZES: Record<string, { width: number; height: number }> = {
   ...Object.fromEntries(DESIGN_SIZES.map(w => [w, { width: Number(w), height: 1000 }])),
 };
 
-/** The WebUI themes, as the Storybook `theme` toolbar global names them (.storybook/preview.tsx). */
-const THEMES: string[] = [...DESIGN_THEMES];
+/**
+ * Every WebUI theme, as the Storybook `theme` toolbar global names them
+ * (.storybook/preview.tsx reads the same registry). A group's default stays
+ * DESIGN_THEMES (dark, light).
+ */
+const THEMES: string[] = [...THEME_IDS];
 
 const platformExists = existsSync(resolve(__dirname, '../../../platform/src'));
 
@@ -135,7 +145,7 @@ interface Options {
   themes: string[];
   waitFor?: string;
   maxPngKb: number;
-  /** The `windowControls` Storybook global (`none` | `macos`); unset leaves Storybook's default. */
+  /** The `windowControls` Storybook global (WINDOW_CONTROLS); unset leaves Storybook's default. */
   windowControls?: string;
   reuse: boolean;
   /** `--chunk i/n`: the 1-based slice index and the slice count. */
@@ -143,7 +153,7 @@ interface Options {
 }
 
 /** The values of the Storybook `windowControls` global (.storybook/window-controls.tsx). */
-const WINDOW_CONTROLS = ['none', 'macos'];
+const WINDOW_CONTROLS = ['none', 'macos', 'windows', 'linux-right', 'linux-left'];
 
 /** One screenshot to take. */
 interface Shot {
@@ -186,7 +196,7 @@ const list = (value: string | undefined): string[] =>
     .filter(Boolean);
 
 const expandThemes = (values: string[]): string[] =>
-  values.flatMap(t => (t === 'both' ? [...THEMES] : [t]));
+  values.flatMap(t => (t === 'both' ? [...DESIGN_THEMES] : t === 'all' ? [...THEMES] : [t]));
 
 /**
  * Parse CLI arguments into a structured options object.
@@ -282,7 +292,7 @@ function parseArgs(argv: string[]): Options {
 
   for (const t of opts.themes) {
     if (!THEMES.includes(t)) {
-      console.error(`Unknown theme "${t}". Available: ${THEMES.join(', ')}, both`);
+      console.error(`Unknown theme "${t}". Available: ${THEMES.join(', ')}, both, all`);
       process.exit(1);
     }
   }

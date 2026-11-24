@@ -1,0 +1,61 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The Manager's full loop on the native TUI path, case 3: a permission request
+# is answered (milestone M15 of
+# milestones/2026-10-14-Inbox-Prioritization.milestones.org; served by
+# tests/manager_full_loop_e2e.rs).
+#
+# One mock serves both sides, routed by what each request says (see
+# manager-full-loop-native-continue.yaml):
+#
+# - `leaf`: a native TUI Claude Code session whose `manager.autoAnswer` is
+#   `permissions`. Its workspace's `.claude/settings.json` asks before every
+#   `Bash` call (`permissions.ask`), which Claude Code honours even under
+#   `--dangerously-skip-permissions`. So its `Bash` call shows the
+#   tool-permission dialog ("Do you want to proceed?" / `1. Yes` / `2. No`).
+#   Its recorder parks the dialog as a permission gate.
+# - `manager`: the Manager's evaluation of the gate
+#   (Answer-Implementer-Question). It approves in words. The server maps that
+#   onto the gate's allow-once option, `Yes`, and the recorder selects it.
+#
+# The command then really runs in the leaf's workspace, and the leaf
+# finishes its turn.
+name: manager_full_loop_native_permission
+server:
+  roles:
+    leaf:
+      promptContains: 'FULL-LOOP-LEAF'
+      promptExcludes:
+        - 'Answer Implementer Question'
+        - 'Heartbeat Decision'
+    manager:
+      promptContains: 'Answer Implementer Question'
+timeline:
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-PERMISSION-TASK'
+  - role: leaf
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: full-loop-permission-1
+      args:
+        command: 'echo FULL-LOOP-PERMISSION-RAN >> notes.md'
+        description: 'Record that the command ran'
+      result: ''
+      status: ok
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-PERMISSION-DONE'
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Answer Implementer Question'
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The command only appends to a notes file. {"action":"answer_blocking_question","answer":"Yes, run it."}'

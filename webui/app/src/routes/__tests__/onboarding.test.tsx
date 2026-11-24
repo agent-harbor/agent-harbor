@@ -2,69 +2,60 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Onboarding Page Tests
+ * Onboarding page tests: the production page View over its ViewModel and the
+ * stand-in organization calls. Real: the page View, `PlatformOnly`, the
+ * upgrade card and the `@agent-harbor/platform-contract/onboarding` seam as
+ * this checkout resolves it (the contract's notice without the platform
+ * submodule). The wizard's own steps are the platform submodule's and are
+ * tested there.
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@solidjs/testing-library';
+import { cleanup, render, screen } from '@solidjs/testing-library';
+import { afterEach, describe, expect, it } from 'vitest';
 import { generateSlug } from '@agent-harbor/platform-contract/viewmodel/onboarding-vm';
 
-describe('Onboarding Page', () => {
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
+import { FixedPlatformProvider, type PlatformCapabilities } from '../../contexts/PlatformContext';
+import { OnboardingPageView } from '../../pages/onboarding/OnboardingPageView';
+import {
+  ONBOARDING_SUCCESS_PATH,
+  createOnboardingPageVM,
+} from '../../pages/onboarding/onboarding-page-vm';
+import { HOSTED_CAPABILITIES, LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
+import { createStandInOnboardingServices } from '../../stand-ins/onboarding';
+
+afterEach(cleanup);
+
+function renderPage(capabilities: PlatformCapabilities) {
+  const navigated: string[] = [];
+  const services = createStandInOnboardingServices();
+  const vm = createOnboardingPageVM(services, { navigate: path => navigated.push(path) });
+  render(() => (
+    <FixedPlatformProvider capabilities={capabilities}>
+      <OnboardingPageView vm={vm} />
+    </FixedPlatformProvider>
+  ));
+  return { vm, services, navigated };
+}
+
+describe('Onboarding page', () => {
+  it('hands the wizard its organization calls, the navigation and the portal as the landing', () => {
+    const { vm, services } = renderPage(HOSTED_CAPABILITIES);
+    expect(vm.api).toBe(services.api);
+    expect(vm.successPath).toBe(ONBOARDING_SUCCESS_PATH);
+    expect(ONBOARDING_SUCCESS_PATH).toBe('/portal');
+    // With the platform's auth capability the wizard renders, not the upgrade card.
+    expect(screen.queryByTestId('platform-feature-unavailable')).toBeNull();
   });
 
-  it('renders step 1 with org name and slug inputs', () => {
-    // Render the onboarding step 1 UI as a mock component
-    const MockStep1 = () => (
-      <div>
-        <h2>Create your organization</h2>
-        <label for="orgName">Organization Name</label>
-        <input id="orgName" type="text" placeholder="Acme Corp" />
-        <label for="orgSlug">URL Slug</label>
-        <input id="orgSlug" type="text" placeholder="acme-corp" />
-      </div>
-    );
-
-    render(() => <MockStep1 />);
-
-    // Assert
-    expect(screen.getByText('Create your organization')).toBeInTheDocument();
-    expect(screen.getByLabelText('Organization Name')).toBeInTheDocument();
-    expect(screen.getByLabelText('URL Slug')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('Acme Corp')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('acme-corp')).toBeInTheDocument();
+  it('is the upgrade card in local mode', () => {
+    renderPage(LOCAL_CAPABILITIES);
+    expect(screen.getByTestId('platform-feature-unavailable')).toBeInTheDocument();
   });
 
   it('auto-generates slug from organization name', () => {
-    // Test the slug generation logic directly
     expect(generateSlug('Acme Corp')).toBe('acme-corp');
     expect(generateSlug('My App 2.0!')).toBe('my-app-20');
     expect(generateSlug('Hello World')).toBe('hello-world');
     expect(generateSlug('')).toBe('');
-  });
-
-  it('renders progress indicator with 3 steps', () => {
-    const MockProgress = () => (
-      <div data-testid="progress">
-        <div data-testid="step-1">1</div>
-        <span>Create Organization</span>
-        <div data-testid="step-2">2</div>
-        <span>Choose Plan</span>
-        <div data-testid="step-3">3</div>
-        <span>Invite Team</span>
-      </div>
-    );
-
-    render(() => <MockProgress />);
-
-    expect(screen.getByTestId('progress')).toBeInTheDocument();
-    expect(screen.getByTestId('step-1')).toBeInTheDocument();
-    expect(screen.getByTestId('step-2')).toBeInTheDocument();
-    expect(screen.getByTestId('step-3')).toBeInTheDocument();
-    expect(screen.getByText('Create Organization')).toBeInTheDocument();
-    expect(screen.getByText('Choose Plan')).toBeInTheDocument();
-    expect(screen.getByText('Invite Team')).toBeInTheDocument();
   });
 });

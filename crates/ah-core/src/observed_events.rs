@@ -736,6 +736,8 @@ pub enum AgentType {
     Muse,
     /// Z.ai ZCode CLI agent (`zcode`)
     Zcode,
+    /// MiniMax Code CLI agent (`mcode`)
+    MinimaxCode,
     /// Google's Gemini CLI agent
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
@@ -776,6 +778,7 @@ impl AgentType {
             AgentType::Grok => "Grok Build",
             AgentType::Muse => "Muse Code",
             AgentType::Zcode => "ZCode (Z.ai)",
+            AgentType::MinimaxCode => "MiniMax Code",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
@@ -811,6 +814,7 @@ impl AgentType {
             AgentSoftware::Grok => AgentType::Grok,
             AgentSoftware::Muse => AgentType::Muse,
             AgentSoftware::Zcode => AgentType::Zcode,
+            AgentSoftware::MinimaxCode => AgentType::MinimaxCode,
             AgentSoftware::Gemini => AgentType::Gemini,
             AgentSoftware::Qwen => AgentType::Qwen,
             AgentSoftware::Copilot => AgentType::Copilot,
@@ -849,6 +853,7 @@ impl AgentType {
             AgentType::Grok => AgentSoftware::Grok,
             AgentType::Muse => AgentSoftware::Muse,
             AgentType::Zcode => AgentSoftware::Zcode,
+            AgentType::MinimaxCode => AgentSoftware::MinimaxCode,
             AgentType::Gemini => AgentSoftware::Gemini,
             AgentType::Qwen => AgentSoftware::Qwen,
             AgentType::Copilot => AgentSoftware::Copilot,
@@ -1577,6 +1582,11 @@ mod tests {
             serde_json::to_string(&AgentType::Zcode).unwrap(),
             "\"zcode\""
         );
+        assert_eq!(AgentType::MinimaxCode.display_name(), "MiniMax Code");
+        assert_eq!(
+            serde_json::to_string(&AgentType::MinimaxCode).unwrap(),
+            "\"minimax_code\""
+        );
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1604,6 +1614,7 @@ mod tests {
             AgentType::Grok,
             AgentType::Muse,
             AgentType::Zcode,
+            AgentType::MinimaxCode,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

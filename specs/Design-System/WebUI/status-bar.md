@@ -16,10 +16,10 @@ with `ShortcutButton` (`status-bar-shortcuts.tsx`); `PageStatusBar`
 (`webui/shared/src/components/task-details/PageStatusBar.tsx`), which a page
 portals into the footer's slots; `StatusBarInbox`/`InboxNavigation`
 (`components/common/InboxNavigation.tsx`) and `InputRequiredIndicator`;
-`InboxItemStrip` and the inbox chips (`Components/Inbox/*`). Legacy, not
-mounted by any route: `FeedbackInbox` (the old header dropdown of feedback
-requests; questions are now rows at the top of the centre column,
-TDP-AREQ22).
+`InboxItemStrip` and the inbox chips (`Components/Inbox/*`). The old header
+dropdown of feedback requests, `FeedbackInbox`, was removed (2026-11-24):
+questions are rows at the top of the centre column (TDP-AREQ22) and the
+status bar's inbox lists them.
 
 Specs: [TDP-AREQ21](../../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)
 (the authoritative one), [WebUI-PRD.md → Keyboard Shortcuts Footer](../../WebUI-PRD.md#keyboard-shortcuts-footer),
@@ -95,8 +95,11 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-8** Contextual hints per focus state, as the PRD lists them (task
   feed: `↑↓ Navigate • Enter Select Task`; draft text area: `Enter Launch
 Agent(s) • Shift+Enter New Line • Tab Next Field`; task page:
-  `Ctrl+M Message manager`; modal open: `Esc Cancel • Tab Next •
-Shift+Tab Previous`; the LLM and terminal keys of LTV-AREQ6). "Agent(s)"
+  `Ctrl+M Message manager`; an instructions composer: `Enter Send •
+Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
+open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
+  modal open: `Esc Cancel • Tab Next • Shift+Tab Previous`; the LLM and
+  terminal keys of LTV-AREQ6). "Agent(s)"
   follows the selected count. Hints change without the row's height or the
   left group moving.
 
@@ -164,8 +167,9 @@ Shift+Tab Previous`; the LLM and terminal keys of LTV-AREQ6). "Agent(s)"
   labelled "All shortcuts". Today it is fixed at `left-2 bottom-9` rather
   than anchored to its trigger — acceptable only if the trigger is the
   leftmost hint at that width.
-- **STAT-20** Groups (Global, Inbox — including Alt+[ Prev —, Task page,
-  LLM view, …) with 11 px 600 uppercase group labels; rows as a two-
+- **STAT-20** Groups (Global, Inbox — including Alt+[ Prev —, Composer
+  (the send keys, send and stay, the completion keys of WAC-AREQ4), Task
+  page, LLM view, …) with 11 px 600 uppercase group labels; rows as a two-
   column grid: the keys as `kbd` keycaps (11 px mono, 16 px tall, 1 px
   border at ≥ 3:1) right-aligned in a ≥ 112 px column, the action label at
   13 px. Every row ≥ 24 px. The keys named are the user's bindings, never
@@ -273,7 +277,6 @@ buttons), `states-status-bar`, `themes`.
 | `shell`             | `pages-taskdetails--default`, `pages-home--conversation`, `pages-home--new-conversation`, `pages-dashboard--default`                                                                                                                                                                                    | 900, 1280, 1600, 1920 | dark, light |
 | `states-status-bar` | `shell-top-bar--status-bar-row`, `shell-top-bar--status-bar-no-input`, `shell-top-bar--status-bar-one-item`, `shell-top-bar--status-bar-twelve-items`, `components-layout-footer--default-footer`, `components-layout-footer--draft-textarea-focused`, `components-layout-footer--session-card-focused` | 900, 1280, 1600, 1920 | dark, light |
 | inbox strip & chips | `components-inbox-taskdetailsstrip--high-and-warm`, `components-inbox-taskdetailsstrip--normal-and-cold`, `components-inbox-chips--priorities`, `components-inbox-chips--warmth-on-the-item-page`, `components-inbox-chips--warmth-on-a-card`                                                           | 1280                  | dark, light |
-| legacy (popups)     | `common-feedbackinbox--with-requests`, `common-feedbackinbox--empty`, `common-feedbackinbox--with-media-attachments`, `common-feedbackinbox--single-confirmation`, `common-feedbackinbox--interactive`                                                                                                  | 1280                  | dark        |
 
 The `shell-top-bar--status-bar-row` story passes a stand-in chip
 ("warm · 4 min left") into the bar's `start`; it is shown only from `2xl`

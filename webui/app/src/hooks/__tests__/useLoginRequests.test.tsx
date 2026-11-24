@@ -23,7 +23,7 @@ import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-li
 import { createSignal, Show, type Accessor } from 'solid-js';
 
 import type { LoginRequest, LoginStatus, TransitionLoginRequest } from '@agent-harbor/rest-client';
-import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
+import { LoginRequiredCard } from '@agent-harbor/webui-shared/components/task-details/cards/LoginRequiredCard';
 import { useLoginRequests } from '../useLoginRequests';
 
 function loginRequest(overrides: Partial<LoginRequest> = {}): LoginRequest {

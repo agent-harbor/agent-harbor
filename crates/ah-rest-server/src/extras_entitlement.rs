@@ -127,7 +127,9 @@ impl EntitlementSource for PlatformEntitlementSource {
 /// Resolve the optional platform bearer token (`AH_PLATFORM_TOKEN`) for the
 /// server's entitlement calls.
 pub fn platform_token_from_env() -> Option<String> {
-    std::env::var(PLATFORM_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty())
+    ah_proc_contain::server_secrets::var(PLATFORM_TOKEN_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// The deployment's paid-Extra entitlement source: the platform endpoint at

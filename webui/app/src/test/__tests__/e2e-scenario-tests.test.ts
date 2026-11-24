@@ -21,7 +21,11 @@ import { loadScenarioSync } from '../scenario-loader';
 import { ScenarioRunner } from '../scenario-runner';
 import { LiveStore } from '~/state/live-store';
 import { createTestRuntime } from '../TestRuntime';
-import { resetTestTime, advanceTime, TestClockImpl } from '~/services/clock';
+import {
+  resetTestTime,
+  advanceTime,
+  TestClockImpl,
+} from '@agent-harbor/webui-shared/services/clock';
 import { Effect } from 'effect';
 import type { Session, DraftTask, SessionEvent } from '~/lib/api';
 

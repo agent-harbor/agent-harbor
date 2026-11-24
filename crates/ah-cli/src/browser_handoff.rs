@@ -653,7 +653,9 @@ pub(crate) fn daemon_host_attestation_key() -> Option<&'static (String, zeroize:
         std::sync::OnceLock::new();
     KEY.get_or_init(|| {
         let id = std::env::var(HELPER_ID_ENV).ok();
-        let key = std::env::var(HELPER_KEY_ENV).ok().map(zeroize::Zeroizing::new);
+        let key = ah_proc_contain::server_secrets::var(HELPER_KEY_ENV)
+            .ok()
+            .map(zeroize::Zeroizing::new);
         std::env::remove_var(HELPER_ID_ENV);
         std::env::remove_var(HELPER_KEY_ENV);
         let id = id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))?;

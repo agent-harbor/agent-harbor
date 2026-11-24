@@ -49,6 +49,7 @@ vi.mock('~/lib/api', async () => {
       listPendingSettlements,
       settlePendingRequests,
       getUserPreferences: vi.fn(async () => ({})),
+      updateUserPreferences: vi.fn(async () => ({})),
       getVoiceTtsBackends: vi.fn(async () => ({ engines: [] })),
       listExtras: vi.fn(async () => ({ items: [] })),
       getExtraDefaults: vi.fn(async () => ({ scope: 'org', enabled: [], effective: [] })),
@@ -57,7 +58,7 @@ vi.mock('~/lib/api', async () => {
 });
 
 import Settings from '../../(app)/settings';
-import { ApprovalRequestCard } from '~/components/task-details/cards/ApprovalRequestCard';
+import { ApprovalRequestCard } from '@agent-harbor/webui-shared/components/task-details/cards/ApprovalRequestCard';
 import { ApprovalRequestVM } from '@agent-harbor/webui-shared/viewmodel/approval-request-vm';
 
 function policy(revision: number, effects: CapabilityPolicy['effects']): CapabilityPolicy {

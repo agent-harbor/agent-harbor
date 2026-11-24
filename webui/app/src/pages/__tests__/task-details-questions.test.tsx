@@ -22,12 +22,12 @@ import {
   questionStripHeader,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { StorybookProviders } from '../../stories/MockProviders';
-import { FakeInboxProvider } from '../../stories/fixtures/inbox';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
 import { manyFeedbackRequests } from '../../stories/fixtures/feedback';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { QuestionStrip } from '../../components/task-details/QuestionStrip';
 import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
@@ -219,6 +219,32 @@ describe("the task page's twelve questions", () => {
     // The open question moves: its page shows.
     setQuestions([...base.feedback.slice(1, 5), base.feedback[0]!, ...base.feedback.slice(5)]);
     expect(header()).toBe('Questions 4–6 of 12');
+  });
+
+  it("the open form stops above the column's dock (the composer), not at its bottom", async () => {
+    const base = twelve();
+    const rect = (top: number, bottom: number) => () => ({ top, bottom }) as DOMRect;
+    let dock: HTMLDivElement | undefined;
+    render(() => (
+      <div ref={el => (el.getBoundingClientRect = rect(0, 1000))}>
+        <QuestionStrip
+          questions={base.feedback}
+          openId="fb-many-1"
+          onOpen={() => {}}
+          asker={() => 'codex'}
+          form={() => <div />}
+          bottomEdge={() => dock}
+        />
+        <div ref={el => ((dock = el), (el.getBoundingClientRect = rect(820, 1000)))} />
+      </div>
+    ));
+    screen.getByTestId('feedback-requests-rows').getBoundingClientRect = rect(0, 114);
+    window.dispatchEvent(new Event('resize'));
+    // 820 (the dock's top) - 114 (the rows' bottom): the form's edges settle
+    // on the rows' bottom edge and the dock's top (POP-54).
+    await waitFor(() =>
+      expect(screen.getByTestId('feedback-request-form-fb-many-1').style.maxHeight).toBe('706px'),
+    );
   });
 
   it('three questions or fewer: no header, every row', async () => {

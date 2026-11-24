@@ -1007,6 +1007,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountFiveHourLimit,
             account_limits::AccountFiveHourEvidence,
             account_limits::AccountPlan,
+            account_limits::AccountLatestBinding,
+            account_limits::AccountBindingUpload,
             account_limits::AccountCredentialFactsUpload,
             account_limits::AccountLimitsRoster,
             account_limits::AccountLimitsRosterAccount,

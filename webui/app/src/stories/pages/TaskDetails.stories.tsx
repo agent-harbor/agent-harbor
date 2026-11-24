@@ -6,7 +6,7 @@
  *
  * Every story renders the production `TaskDetailsPageView` driven by the
  * production `createTaskDetailsPageVM`, in the production `AppFrame`, over fake
- * services (`task-details-mock-services.ts`). A story declares no component and
+ * services (`stand-ins/task-details.ts`). A story declares no component and
  * no layout: a variant is a fixture (what the services answer) or an initial
  * ViewModel state. "StoryBook is supposed to mock only services used by the
  * ViewModels" (operator, 2026-11-05).
@@ -19,22 +19,31 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, waitFor, within } from 'storybook/test';
+import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
-import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import {
+  agentsTaskDetailsFixture,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stand-ins/task-details';
 import {
   createFakeWorkspaceSwitcher,
   EMPTY_INDEX_SUMMARY,
   LONG_NAME_WORKSPACE,
   pendingIndexSummary,
   STORY_WORKSPACES,
-} from '../fixtures/workspaces';
-import { standInIndexSummary } from '../fixtures/workspace-index';
+} from '../../stand-ins/workspaces';
+import { standInIndexSummary } from '../../stand-ins/workspace-index';
+import {
+  defaultStandInAccount,
+  withStandInAccount,
+  type StandInAccountFixture,
+} from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
-import { recordedTaskDetailsFixture } from './recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
   CLAUDE_CODE_ALL_EVENTS,
@@ -55,39 +64,8 @@ type Story = StoryObj<typeof meta>;
 /** A story over a recording, with the scenario picker. */
 type RecordedStory = StoryObj<ScenarioArgs>;
 
-/**
- * A task with `count` live agents (the live-agents pill): the implementation
- * agent, then a Manager, then reviewers, a researcher and a planner.
- */
-function agentsFixture(count: number): TaskDetailsFixture {
-  const base = defaultTaskDetailsFixture();
-  const session = (id: string, role: string, status: string) => ({
-    id,
-    role,
-    status,
-    started_at: '2026-01-26T10:22:00Z',
-    prompt: base.session.prompt,
-  });
-  const all = [
-    session(base.session.id, 'implementation', 'running'),
-    session('mgr-1', 'manager', 'running'),
-    session('rev-sec', 'reviewer', 'running'),
-    session('rev-perf', 'reviewer', 'paused'),
-    session('research-1', 'research', 'running'),
-    session('plan-1', 'planning', 'running'),
-  ].slice(0, count);
-  return {
-    ...base,
-    sessions: {
-      task_id: base.taskId,
-      total: all.length,
-      sessions: all,
-    } as TaskDetailsFixture['sessions'],
-  };
-}
-
 /** A Manager, an implementation agent and two reviewers running. */
-const manyAgentsFixture = () => agentsFixture(4);
+const manyAgentsFixture = () => agentsTaskDetailsFixture(4);
 
 /**
  * The task details page as the operator reviews it: header, left sidebar,
@@ -101,6 +79,43 @@ export const Default: RecordedStory = {
       {recording => page(defaultTaskDetailsFixture({}, recording))}
     </RecordedScenario>
   ),
+};
+
+/** Types into the task page's composer and waits for its completion menu. */
+const typeInTaskComposer =
+  (text: string) =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const input = await canvas.findByTestId('instructions-input', {}, { timeout: 10_000 });
+    await userEvent.click(input);
+    await userEvent.type(input, text);
+    await expect(await canvas.findByTestId('autocomplete-list')).toBeVisible();
+  };
+
+/**
+ * The task page's composer completing in the running session
+ * (WAC-AREQ2): `@` lists the session workspace's files, the agent's
+ * additions marked "added in this session".
+ */
+export const ComposerAutocompleteFiles: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('Check @compl'),
+};
+
+/** `/` in the running session: the agent's commands, then the workflows. */
+export const ComposerAutocompleteCommands: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('/'),
 };
 
 /**
@@ -315,10 +330,22 @@ export const PiePopupClipboardRefuses: Story = {
  * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
  * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
  * the scrollbar) and it stays where you are; scroll back to the very bottom
- * and it follows again.
+ * and it follows again. The play scrolls up and waits for new events: Jump to
+ * latest, the small round button in the feed's bottom-right corner, with the
+ * count of events since (FEED-51); a click on it follows again.
  */
 export const StreamingFeed: Story = {
   render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const scroller = await canvas.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() => expect(scroller.scrollHeight).toBeGreaterThan(0));
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true }));
+    scroller.scrollBy({ top: -400 });
+    const jump = await canvas.findByTestId('jump-to-latest-button');
+    await canvas.findByTestId('unseen-event-count', undefined, { timeout: 5000 });
+    await expect(jump.getAttribute('aria-label')).toMatch(/^Jump to latest \(\d+ new\)$/);
+  },
 };
 
 /**
@@ -371,16 +398,16 @@ export const CenterOnly: Story = {
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
 /** One live agent: the pill's single avatar. */
-export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+export const OneAgent: Story = { render: () => page(agentsTaskDetailsFixture(1)) };
 
 /** Two live agents: the implementation agent and the Manager with its chevron. */
-export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+export const TwoAgents: Story = { render: () => page(agentsTaskDetailsFixture(2)) };
 
 /** Three live agents: the avatars overlap slightly. */
-export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+export const ThreeAgents: Story = { render: () => page(agentsTaskDetailsFixture(3)) };
 
 /** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
-export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+export const SixAgents: Story = { render: () => page(agentsTaskDetailsFixture(6)) };
 
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {
@@ -806,4 +833,122 @@ export const RecordedFeedRunsRawLlm: RecordedStory = {
       {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
     </RecordedScenario>
   ),
+};
+
+/**
+ * How long the account stories wait for a popup or control to appear. The popup's limits are
+ * read over the stand-in services, and the default 1s of `findBy*` is too short under test load.
+ */
+const SLOW = { timeout: 10_000 };
+
+/**
+ * A task whose session has an account (its `llm_usage` record names it): the account
+ * services answer the runway chip, the popup and Switch Account (WPAR-AREQ3, WPAR-AREQ4).
+ * Both sidebars are collapsed (as CenterOnly does): the instructions card is then wide enough
+ * for its centre group, which the card shows only at 540px and wider (`@min-[540px]:flex`).
+ */
+const accountPage = (account: StandInAccountFixture = defaultStandInAccount()) =>
+  page(withStandInAccount(defaultTaskDetailsFixture(), account), {
+    taskListVisible: false,
+    filesVisible: false,
+  });
+
+/** Waits for the runway chip, then opens the account popup from it. */
+async function openAccountPopup() {
+  // The runway chip joins the row when the account's limits arrive, and the row then re-renders:
+  // a click on the chip as it was may land on a detached button. So click until the popup shows,
+  // clicking only while it is closed (a second click would close it again).
+  await waitFor(async () => {
+    if (!screen.queryByTestId('account-popup')) {
+      await userEvent.click(await screen.findByTestId('status-chip-runway', {}, SLOW));
+    }
+    if (!screen.queryByTestId('account-popup')) throw new Error('the account popup is not open');
+  }, SLOW);
+  await expect(await screen.findByTestId('account-popup', {}, SLOW)).toBeVisible();
+}
+
+/** Opens the account popup's picker and chooses the option `id` (`account:<name>` or `strategy:<name>`). */
+async function openPickerAndChoose(id: string) {
+  await openAccountPopup();
+  await userEvent.click(await screen.findByTestId('account-switch-button', {}, SLOW));
+  const option = await waitFor(() => {
+    const found = document.querySelector(
+      `[data-testid="account-picker-option"][data-option-id="${id}"]`,
+    );
+    if (!found) throw new Error(`no picker option ${id}`);
+    return found as HTMLElement;
+  }, SLOW);
+  await userEvent.click(option);
+}
+
+/**
+ * The runway chip in the centre group of the instructions card, naming the time until the
+ * session's account rotates (SVSB-AREQ7). The chip is drawn from the account limits the
+ * stand-in serves, and nothing else.
+ */
+export const RunwayChip: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await expect(await screen.findByTestId('status-chip-runway', {}, SLOW)).toBeVisible();
+  },
+};
+
+/** The account popup open from the runway chip: the account's windows, runway and alternates. */
+export const AccountPopup: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: openAccountPopup,
+};
+
+/**
+ * Switch Account chosen in the popup, then an alternate account picked: the confirmation
+ * names the target and the cost of the switch, and nothing is sent until Confirm.
+ */
+export const AccountSwitchConfirm: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await expect(await screen.findByTestId('account-picker-confirm', {}, SLOW)).toBeVisible();
+    await expect(
+      await screen.findByTestId('account-picker-confirm-item', {}, SLOW),
+    ).toHaveTextContent('backup');
+  },
+};
+
+/**
+ * A session launched with a named account: Switch Account is disabled and says why
+ * (`pinned`); the popup lists no alternate.
+ */
+export const AccountPinned: Story = {
+  tags: ['account'],
+  render: () =>
+    accountPage(
+      defaultStandInAccount({ picker: { ...defaultStandInAccount().picker, pinned: true } }),
+    ),
+  play: async () => {
+    await openAccountPopup();
+    const button = await screen.findByTestId('account-switch-button', {}, SLOW);
+    await expect(button).toHaveAttribute('aria-disabled', 'true');
+    await expect(await screen.findByTestId('account-switch-reason', {}, SLOW)).toHaveTextContent(
+      'pinned',
+    );
+  },
+};
+
+/**
+ * A switch the hub refuses (`no_alternate`): the popup says so in words and the session
+ * stays on its account.
+ */
+export const AccountSwitchRefused: Story = {
+  tags: ['account'],
+  render: () => accountPage(defaultStandInAccount({ refuse: 'no_alternate' })),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await userEvent.click(await screen.findByTestId('account-picker-confirm-accept', {}, SLOW));
+    await expect(await screen.findByTestId('account-switch-notes', {}, SLOW)).toHaveTextContent(
+      'Not switched',
+    );
+  },
 };

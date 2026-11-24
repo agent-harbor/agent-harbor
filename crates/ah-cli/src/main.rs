@@ -262,9 +262,19 @@ fn main() -> Result<()> {
     {
         std::process::exit(code);
     }
+    // A daemon takes its secrets out of its own environment before anything can
+    // start a thread, so that no process it starts inherits one, whatever crate
+    // builds the command (`ah_proc_contain::server_secrets::take_at_server_start`;
+    // every later read goes through `server_secrets::var`). The command line is
+    // parsed first, here, so that its clap `env` attributes still see the
+    // variables; `run` uses this parse.
+    if ah_cli::preparse_command_line(&arguments) {
+        ah_proc_contain::server_secrets::take_at_server_start();
+    }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
+        // and a bounded blocking pool (HHP-M1, audit X4).
+        let runtime = ah_hub_metrics::runtime::multi_thread_builder(None)
             .build()
             .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
         let result = runtime.block_on(async_main());
@@ -411,7 +421,8 @@ async fn run() -> Result<()> {
     }
 
     let command = Cli::command();
-    let matches = command.clone().get_matches();
+    // `main` parsed it already when it could (`preparse_command_line`).
+    let matches = ah_cli::take_preparsed_matches().unwrap_or_else(|| command.clone().get_matches());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // The built-in Extensions resolve through the ah-lib chain the global
@@ -613,6 +624,8 @@ async fn run() -> Result<()> {
         | Some(Commands::GooseAgent(_))
         | Some(Commands::GrokAgent(_))
         | Some(Commands::MuseAgent(_))
+        | Some(Commands::ZcodeAgent(_))
+        | Some(Commands::MinimaxCodeAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -672,6 +685,9 @@ async fn run() -> Result<()> {
         ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
             .map_err(anyhow::Error::msg)?;
     }
+    // A server's request, job and stall timing lines go to stderr as well as
+    // its log file, so a service manager's journal carries them (HHP-M1).
+    ah_logging::hub_perf::copy_perf_lines_to_stderr(is_access_point);
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
@@ -1533,6 +1549,8 @@ async fn run() -> Result<()> {
         Some(Commands::GooseAgent(args)) => args.run(cli.json).await,
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
         Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
+        Some(Commands::ZcodeAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MinimaxCodeAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,

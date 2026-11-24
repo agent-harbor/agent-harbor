@@ -9,7 +9,8 @@
  * `index.html`, so the router, not the server, is the first to know that a
  * path names no page. Without this catch-all route the router rendered
  * nothing, and a hub's WebUI opened at a guessed address (`/webui/`) was an
- * empty shell (agent-harbor#664). The page leads to the dashboard and to
+ * empty shell (agent-harbor#664). The page leads to the home page (`/`, the
+ * new-conversation page, WHOME-AREQ1), to the dashboard (`/dashboard`) and to
  * sign-in: the hosted platform's login, or, on a single-user daemon or hub,
  * the password form, which is otherwise reached only by its address.
  */
@@ -34,6 +35,11 @@ export default function PageNotFoundRoute() {
         <ul class="flex flex-col gap-2 text-sm">
           <li>
             <A href="/" class="underline">
+              Open Agent Harbor
+            </A>
+          </li>
+          <li>
+            <A href="/dashboard" class="underline">
               Open the dashboard
             </A>
           </li>

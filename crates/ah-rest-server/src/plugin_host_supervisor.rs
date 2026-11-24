@@ -62,7 +62,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::plugin_frames::{ContributionResizeRecord, plugin_frame_hub};
+use crate::plugin_frames::{
+    ContributionResizeRecord, ViewerCloseRecord, ViewerLine, ViewerOpenRecord, plugin_frame_hub,
+};
 use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
 /// Where the supervisor finds the host `serve` entry, its runner, and the plugin
@@ -514,6 +516,14 @@ async fn supervise(
                                 break;
                             }
                         }
+                        // Protocol 1.4: likewise every viewer's open widget,
+                        // so the plugins know their viewers after a restart.
+                        let _ = plugin_frame_hub().drain_viewer_lines();
+                        for open in plugin_frame_hub().kept_opens() {
+                            if write_line(&mut stdin, open_line(&open)).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 changed = reload_rx.changed() => {
@@ -585,6 +595,20 @@ async fn supervise(
                     if !child_gone && handshaken {
                         for rz in plugin_frame_hub().drain_resizes() {
                             if write_line(&mut stdin, resize_line(&rz)).await.is_err() {
+                                child_gone = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Forward the viewers' opens and closes of status row
+                    // widgets (protocol 1.4) the same way, in order.
+                    if !child_gone && handshaken {
+                        for line in plugin_frame_hub().drain_viewer_lines() {
+                            let text = match &line {
+                                ViewerLine::Open(open) => open_line(open),
+                                ViewerLine::Close(close) => close_line(close),
+                            };
+                            if write_line(&mut stdin, text).await.is_err() {
                                 break;
                             }
                         }
@@ -663,6 +687,39 @@ fn resize_line(rz: &ContributionResizeRecord) -> String {
             "contributionId": rz.contribution_id,
             "surface": rz.surface.clone().unwrap_or_else(|| "tui".to_string()),
             "box": { "w": rz.box_w, "h": rz.box_h },
+        },
+    })
+    .to_string()
+}
+
+/// The `contribution/open` line the host reads for a viewer that shows a
+/// status row widget (protocol 1.4): the protocol's params with the one-row
+/// box, tagged with the viewer's tenant.
+fn open_line(open: &ViewerOpenRecord) -> String {
+    serde_json::json!({
+        "method": "contribution/open",
+        "tenant": open.tenant,
+        "params": {
+            "contributionId": open.contribution_id,
+            "surface": "tui",
+            "viewer": open.viewer,
+            "box": { "w": open.box_w, "h": 1 },
+            "session": open.session,
+            "view": open.view,
+        },
+    })
+    .to_string()
+}
+
+/// The `contribution/close` line the host reads for a viewer that stopped
+/// showing a status row widget (protocol 1.4), tagged with its tenant.
+fn close_line(close: &ViewerCloseRecord) -> String {
+    serde_json::json!({
+        "method": "contribution/close",
+        "tenant": close.tenant,
+        "params": {
+            "contributionId": close.contribution_id,
+            "viewer": close.viewer,
         },
     })
     .to_string()

@@ -213,10 +213,10 @@
     - [x] Add viewmodel unit tests for any new presentation logic
 
 *** Verification
-    - test_name: test_feedback_badge_tailwind_classes
-      description: Verifies FeedbackBadge renders with Tailwind dark-theme classes instead of inline styles
+    - test_name: shows three rows under "Questions 1–3 of 12"; ‹ › page by whole pages (was test_feedback_badge_tailwind_classes)
+      description: Superseded 2026-11-24: the header FeedbackBadge was removed; pending questions are rows at the top of the centre column (TDP-AREQ22), tested here.
       status: passing
-      file: webui/app/src/components/task-details/FeedbackBadge.tsx
+      file: webui/app/src/pages/__tests__/task-details-questions.test.tsx
 
     - test_name: test_feedback_response_tailwind_classes
       description: Verifies FeedbackResponse renders with Tailwind dark-theme classes instead of inline styles
@@ -310,7 +310,8 @@
 
 ** M5: Semantic Search Integration
    :PROPERTIES:
-   :status: completed
+   :status: superseded
+   :superseded_by: removed 2026-11-24 — the task header's toggle went with the header declutter, and no spec places semantic search in the WebUI (specs/Design-System/WebUI/spec-audit.md, RSB §9); SemanticSearchPanel and semantic-search-vm were deleted
    :depends_on: M0
    :END:
 

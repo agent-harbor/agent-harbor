@@ -1919,7 +1919,11 @@ fn rest_provider_credential_transport(
         // ZCode reads no key variable (its endpoint and key live in
         // `provider_config.json`, which the adapter writes); its REST launch
         // contract arrives with the ZCode campaign's M19.
+        // MiniMax Code's endpoint and key live in `config.yaml`, which the
+        // adapter writes; its REST launch contract arrives with its campaign's
+        // M19.
         AgentSoftware::Zcode
+        | AgentSoftware::MinimaxCode
         | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
@@ -2965,7 +2969,9 @@ impl TaskExecutor {
             &scope.org_id,
             scope.team_id.as_deref(),
         );
-        self.campaign_telemetry.emit(&table, span, &|name| std::env::var(name).ok());
+        self.campaign_telemetry.emit(&table, span, &|name| {
+            ah_proc_contain::server_secrets::var(name).ok()
+        });
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -4962,8 +4968,28 @@ impl TaskExecutor {
             .await
     }
 
-    /// Hand one terminal control frame (`InjectInput` or `PtyResize`) to the
-    /// recorder that owns `session_id`'s PTY.
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked, as `DeliverManagerQuestionAnswer`: the recorder's question pipe
+    /// drives it into the agent's question as it does a human's answer
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question). The same two routes as terminal input, and the same
+    /// fire-and-forget contract: the recorder reports
+    /// `SessionResumed { Manager }` once the answer lands.
+    pub async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver_terminal_control(
+            session_id,
+            TaskManagerMessage::DeliverManagerQuestionAnswer(answer.as_bytes().to_vec()),
+        )
+        .await
+    }
+
+    /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
+    /// answer for a parked question) to the recorder that owns `session_id`'s
+    /// PTY.
     ///
     /// The recorder's control connection is tried first — registered by this
     /// executor's own task-manager socket, or by the per-user daemon's
@@ -5003,11 +5029,42 @@ impl TaskExecutor {
                     socket_path.display()
                 )
             })?;
-        frame
-            .write_to(&mut stream)
-            .await
-            .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
+        // Keep the connection until the recorder answers for the frame: one
+        // that closes at once can be refused on macOS, where the recorder
+        // attests a peer by a pid the kernel stops reporting once it has
+        // closed (`ah_core::session_control`).
+        let outcome = ah_core::session_control::send_acknowledged(
+            &mut stream,
+            std::slice::from_ref(&frame),
+            ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("failed to write terminal input to session {session_id}"))?
+        .into_result()
+        .with_context(|| format!("terminal input to session {session_id} was dropped"))?;
+        if let ah_core::session_control::SessionControlOutcome::Unconfirmed(reason) = outcome {
+            // As before acknowledgements: the frame was written, and a
+            // recorder that predates them confirms nothing.
+            debug!(session = %session_id, %reason, "terminal input delivery unconfirmed");
+        }
         Ok(())
+    }
+
+    /// Hand a person's answer to the question `session_id`'s recorder parked
+    /// (AQA-AREQ1), as `DeliverQuestionAnswer`: the recorder's question pipe
+    /// drives it into the agent's question, marks the session attended and
+    /// resumes it as `Human`. The same two routes and fire-and-forget contract
+    /// as [`Self::deliver_manager_question_answer`].
+    pub async fn deliver_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver_terminal_control(
+            session_id,
+            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
+        )
+        .await
     }
 
     /// Ask the runner of `session_id` to prepare an agent upgrade
@@ -10456,6 +10513,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::DeliverManagerQuestionAnswer(_) => "DeliverManagerQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
@@ -10469,6 +10527,8 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
+        TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
+        TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11403,7 +11463,8 @@ async fn handle_recorder_connection(
                 }
             }
             Ok(TaskManagerMessage::SendPrompt(_))
-            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_))
+            | Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(_)) => {
                 // SendPrompt / DeliverQuestionAnswer are task-manager → recorder
                 // controls. The REST executor's read half receives recorder→server
                 // frames, so we should never see these here. Drop them.
@@ -11438,6 +11499,14 @@ async fn handle_recorder_connection(
                 // Only the remote-session daemon's command-exec channel
                 // carries it, to the recorder that reads that channel.
                 debug!(session = %session_id, "Received a PtyExitSignal frame on REST executor socket; ignoring");
+            }
+            Ok(
+                TaskManagerMessage::SessionControlAckRequest(_)
+                | TaskManagerMessage::SessionControlAck(_),
+            ) => {
+                // Acknowledgements of session-socket commands travel between a
+                // recorder and its followers only.
+                debug!(session = %session_id, "Received a session-socket acknowledgement frame on REST executor socket; ignoring");
             }
             Ok(
                 TaskManagerMessage::PrepareUpgrade(_)

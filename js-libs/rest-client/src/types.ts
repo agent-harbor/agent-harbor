@@ -2659,6 +2659,118 @@ export interface RepositoryBranchesResponse {
 }
 
 // =============================================================================
+// Autocomplete (specs/REST-Service/API.md "Repository Autocomplete" and
+// "Composer Autocomplete")
+// =============================================================================
+
+/** `GET /api/v1/repositories/{id}/autocomplete` query (the contract's `AutocompleteQuery`). */
+export interface RepositoryAutocompleteQuery {
+  q?: string;
+  /** Any of `files`, `workflows`, `workspace-terms`, `paths`, `commands`. */
+  types?: Array<'files' | 'workflows' | 'workspace-terms' | 'paths' | 'commands'>;
+  limit?: number;
+  includeHidden?: boolean;
+  currentPath?: string;
+}
+
+/** The contract's `AutocompleteResponse`: each list present when its type was asked for. */
+export interface RepositoryAutocompleteResponse {
+  repositoryId: string;
+  query: string;
+  files?: Array<{
+    path: string;
+    type?: 'file' | 'directory' | string;
+    basename?: string;
+    relevanceScore: number;
+  }>;
+  workflows?: Array<{
+    name: string;
+    path: string;
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+  'workspace-terms'?: Array<{ term: string; context?: string | null; relevanceScore: number }>;
+  paths?: Array<{ path: string; type: string; basename: string; relevanceScore: number }>;
+  commands?: Array<{
+    command: string;
+    subcommands?: string[];
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+}
+
+/** The composer's trigger (API.md "Composer Autocomplete"). */
+export type ComposerAutocompleteTrigger = 'at' | 'slash' | 'backtick' | 'term';
+
+/**
+ * `GET /api/v1/autocomplete` query: the token (`trigger` + `needle`, or
+ * `line` + `cursor` for the server to tokenize) and what it completes
+ * against (exactly one of `repositoryId`, `sessionId`, `workspaceId`).
+ */
+export interface ComposerAutocompleteQuery {
+  trigger?: ComposerAutocompleteTrigger;
+  needle?: string;
+  line?: string;
+  cursor?: number;
+  /** `new-task` (default without `sessionId`) or `session`. */
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  /** With `repositoryId`: the branch the new task starts from (default: the default branch). */
+  branch?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export type ComposerAutocompleteItemKind =
+  | 'workspace-file'
+  | 'file'
+  | 'directory'
+  | 'workflow'
+  | 'agent-command'
+  | 'command'
+  | 'term';
+
+export interface ComposerAutocompleteItem {
+  label: string;
+  /** Replaces the token, the trigger included. */
+  replacement: string;
+  kind: ComposerAutocompleteItemKind;
+  detail?: string | null;
+  score: number;
+  /** Accepting it keeps the menu open (a directory, a command with subcommands). */
+  keepOpen?: boolean;
+}
+
+export interface ComposerAutocompleteResponse {
+  trigger: ComposerAutocompleteTrigger | null;
+  needle: string;
+  /** Offsets into `line` (UTF-16 code units); null in the `trigger`/`needle` form. */
+  tokenStart: number | null;
+  tokenEnd: number | null;
+  mode: 'new-task' | 'session';
+  items: ComposerAutocompleteItem[];
+  /** The two-part ghost text after the typed token; null when none. */
+  ghost: { shared: string; shortest: string } | null;
+  /** The file or term index is still being built: the list may grow; ask again. */
+  indexing: boolean;
+}
+
+/** `GET /api/v1/prompt-history` (API.md "Prompt History"). */
+export interface PromptHistoryQuery {
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export interface PromptHistoryResponse {
+  /** Newest first, without consecutive duplicates. */
+  items: Array<{ text: string; at: string; sessionId?: string | null }>;
+}
+
+// =============================================================================
 // Extras Management Types (EX5 — `/api/v1/extras`)
 // =============================================================================
 // These mirror the Rust contract types in
@@ -6719,6 +6831,13 @@ export interface RespondToFeedbackResponse {
   response: unknown;
   /** Optional user response comment */
   comment?: string;
+  /**
+   * `false` when the server took the request but could not deliver the answer;
+   * the client throws `AnswerNotAcceptedError` for it, so a caller never sees it.
+   */
+  accepted?: boolean;
+  /** Why the answer was not accepted (a machine-readable code), with `accepted: false`. */
+  reason?: string;
 }
 
 // =============================================================================
@@ -9205,6 +9324,13 @@ export interface AccountLimits {
    * predates it, which reads as `unknown`.
    */
   five_hour_limit?: AccountFiveHourLimit;
+  /**
+   * The latest decision by which a new session was bound to the account, as
+   * a proxy host reported it (EWS10; spec § REST API, "`latest_binding`").
+   * Absent for an account never bound through a proxy and from a hub that
+   * predates it: show nothing then.
+   */
+  latest_binding?: AccountLatestBinding;
   /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
   plan?: AccountPlan;
   /**
@@ -9733,6 +9859,29 @@ export interface AccountLimitObservationsBatch {
   roster?: AccountLimitsRoster;
   /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
   device_status?: AccountLimitsDeviceStatus;
+  /**
+   * A proxy host's latest binding per account since the hub last acknowledged
+   * them (EWS10): accepted only from a proxy credential, at most one element
+   * per account.
+   */
+  bindings?: AccountBindingUpload[];
+}
+
+/**
+ * An account's latest binding (EWS10): the decision reason and whether the
+ * weekly reset ordering decided it (`ah_rest_api_contract::AccountLatestBinding`).
+ */
+export interface AccountLatestBinding {
+  /** `policy`, `load_fallback`, `only_account`, … */
+  reason: string;
+  reset_ordering_decided: boolean;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  at_ms: number;
+}
+
+/** One element of a batch's `bindings` (EWS10): the account and its latest binding. */
+export interface AccountBindingUpload extends AccountLatestBinding {
+  account_id: string;
 }
 
 /**

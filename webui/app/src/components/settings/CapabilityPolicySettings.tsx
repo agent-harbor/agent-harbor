@@ -22,12 +22,13 @@ import {
   describeSource,
   type CapabilityPolicyApi,
 } from '@agent-harbor/webui-shared/viewmodel/capability-policy-vm';
-import { apiClient } from '~/lib/api';
+import { useSettingsServices } from '~/pages/settings/services-context';
+import type { SettingsApi } from '~/pages/settings/services';
 
 const EFFECTS: PolicyEffect[] = ['unattended', 'approval', 'denied'];
 
-/** The REST calls of the page, over the WebUI's client. */
-export function capabilityPolicyApi(): CapabilityPolicyApi {
+/** The REST calls of the page, over the Settings page's API. */
+export function capabilityPolicyApi(apiClient: SettingsApi): CapabilityPolicyApi {
   return {
     getPolicy: workspace => apiClient.getCapabilityPolicy(workspace),
     listCapabilities: workspace => apiClient.listCapabilities(workspace),
@@ -56,7 +57,8 @@ export interface CapabilityPolicySettingsProps {
 }
 
 export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): JSX.Element {
-  const vm = props.vm ?? new CapabilityPolicyVM(capabilityPolicyApi(), props.workspace);
+  const services = useSettingsServices();
+  const vm = props.vm ?? new CapabilityPolicyVM(capabilityPolicyApi(services.api), props.workspace);
   const [tick, setTick] = createSignal(0);
   const read = <T,>(get: () => T): T => {
     void tick();

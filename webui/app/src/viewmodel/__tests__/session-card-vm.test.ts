@@ -31,7 +31,7 @@ import {
   formatSessionDate,
   getRepoName,
   shouldShowActivity,
-} from '../session-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import type { Session } from '~/lib/api';
 
 // =============================================================================

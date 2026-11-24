@@ -137,6 +137,10 @@ impl RefreshTokenSemantics {
             // is unmeasured (specs/3rd-Party-Agents/Zai-ZCode.md § Credentials,
             // `rotation: unknown`).
             | AgentSoftware::Zcode
+            // MiniMax Code (MiniMax account OAuth): refresh and rotation are
+            // unmeasured (specs/3rd-Party-Agents/MiniMax-Code.md § Credentials,
+            // `rotation: unknown`, campaign M3).
+            | AgentSoftware::MinimaxCode
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

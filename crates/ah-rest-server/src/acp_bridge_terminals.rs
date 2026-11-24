@@ -345,7 +345,7 @@ mod tests {
     #[serial_test::serial(env)]
     async fn a_terminal_inherits_no_server_secret_and_keeps_the_requests_env() {
         const PLANTED: &str = "planted-server-secret-5c2e";
-        let previous = std::env::var_os("AH_VAULT_PASSPHRASE");
+        let previous = ah_proc_contain::server_secrets::var_os("AH_VAULT_PASSPHRASE");
         // SAFETY: `serial(env)`; restored below.
         unsafe { std::env::set_var("AH_VAULT_PASSPHRASE", PLANTED) };
         let dir = TempDir::new().unwrap();

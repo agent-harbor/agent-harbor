@@ -1037,8 +1037,18 @@ fn version_probe(program: &str) -> ProbeSpec {
 /// An ACP adapter entry: the session resumes by `session/load`, only when the
 /// adapter negotiates `loadSession` (§6: "never infer support from a display
 /// name").
+///
+/// An ACP session has no self-completion path (SS-16, operator decision
+/// 2026-11-23): the protocol has no session-terminal event (a `stopReason`
+/// ends one prompt turn, which is a wait for the operator, SS-11), so the
+/// entry accepts no completion proof. It ends only by an authorized terminal
+/// action of the operator, or of the main manager examining a turn-ended
+/// session.
 fn acp_entry(software: AgentSoftware, launch: &str) -> RecoveryCapability {
     let mut entry = base(software, Backend::AcpAdapter, IdentityKind::ProtocolSession);
+    // r2 (2026-11-23, M3 P4): `protocol_terminal` is no longer an accepted
+    // completion proof (SS-16).
+    entry.revision = 2;
     entry.identity.discovery = DiscoveryMethod::ProtocolNegotiation;
     entry.materialization = Materialization::ProtocolLoad;
     entry.operations.resume = Operation::Protocol {
@@ -1046,10 +1056,7 @@ fn acp_entry(software: AgentSoftware, launch: &str) -> RecoveryCapability {
         reference: s(ACP_SESSION_LOAD),
     };
     entry.prompt_transport = PromptTransport::ProtocolMessage;
-    entry.completion.accepted_proofs = vec![
-        CompletionProofKind::ProtocolTerminal,
-        CompletionProofKind::AuthorizedTerminalDecision,
-    ];
+    entry.completion.accepted_proofs = vec![CompletionProofKind::AuthorizedTerminalDecision];
     entry.active_execution = ActiveExecutionProof::ProtocolSession;
     entry.probe = ProbeSpec::ProtocolNegotiation {
         required_capabilities: vec![s("loadSession")],
@@ -1137,6 +1144,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         muse_native(),
         muse_native_1_4_14(),
         zcode_native(),
+        minimax_code_native(),
         antigravity_cli_native(),
         antigravity_cli_native_1_2_3(),
         gui_entry(
@@ -2130,6 +2138,45 @@ fn zcode_native() -> RecoveryCapability {
         s("ah-agents zcode.rs ZcodeLaunchMode::Tui { resume } (`zcode --resume <id>`)"),
         s("zcode 0.18.0 --help: `--resume <sessionId>  Resume a persisted session by sessionId`"),
         s("specs/3rd-Party-Agents/Zai-ZCode.md § Session continuation (same data dir and cwd)"),
+    ];
+    entry
+}
+
+/// MiniMax Code (`mcode`): a native-id resume through the TUI, `mcode
+/// [--model <provider/model>] --session <mvs_…>`, which takes the prompt from
+/// the terminal. No version is matrix-proven yet (MiniMax Code campaign M14);
+/// the recipe is stated by `mcode --help` (0.7.6) and was exercised headlessly
+/// (`mcode exec --session <id>`) in the M1 PoC. The TUI has no approval or
+/// sandbox flag (`--permission` is `exec`-only), so neither is preserved by
+/// argv.
+fn minimax_code_native() -> RecoveryCapability {
+    let software = AgentSoftware::MinimaxCode;
+    let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    let store = "~/.minimax/v2/sessions/";
+    entry.identity.discovery = DiscoveryMethod::NativeStore { location: s(store) };
+    entry.materialization = Materialization::NativeStore { location: s(store) };
+    entry.operations.resume = Operation::Launch {
+        recipe: LaunchRecipe {
+            program: s("mcode"),
+            argv: vec![ArgPart::Model, id_option("--session")],
+            env: Vec::new(),
+            cwd: CwdPolicy::ExactRecordedDirectory,
+            model: OptionPreservation::value_flag("--model"),
+            sandbox: OptionPreservation::undeclared("mcode has no sandbox flag"),
+            approval: OptionPreservation::undeclared(
+                "the mcode TUI has no approval flag (`--permission` is exec-only)",
+            ),
+            parser: ParserConventions::UNKNOWN,
+        },
+    };
+    entry.prompt_transport = PromptTransport::TerminalInput;
+    entry.probe = version_probe("mcode");
+    entry.sources = vec![
+        s(
+            "ah-agents minimax_code.rs MinimaxCodeLaunchMode::Tui { session } (`mcode --session <id>`)",
+        ),
+        s("mcode 0.7.6 --help: `--session [id]  open a Session by id`"),
+        s("specs/3rd-Party-Agents/MiniMax-Code.md § Session continuation"),
     ];
     entry
 }

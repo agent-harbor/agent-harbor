@@ -16,10 +16,16 @@
 import { createSignal } from 'solid-js';
 import { userEvent, waitFor } from 'storybook/test';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
-import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import {
+  SessionBreadcrumbs,
+  type SessionPathEntry,
+} from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
+import {
+  buildSessionGraph,
+  type SessionInfo,
+} from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { ManagerPopupHeader } from './ManagerPopupHeader';
-import { InstructionsCard } from './InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import { mockAvailableModels } from '~/stories/fixtures/task-details';
 
 // =============================================================================

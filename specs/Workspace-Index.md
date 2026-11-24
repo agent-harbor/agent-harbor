@@ -1,6 +1,6 @@
 ---
 title: Workspace Index (issues and AREQs per workspace)
-status: Draft, Needs-Implementation
+status: Partly implemented (WebUI built; the daemon's index pending)
 last_updated: 2026-11-24
 ---
 
@@ -40,17 +40,22 @@ stay the source of truth; nothing here is a record store.
 
 ## Implementation Status
 
-| Surface                                                 | Status                                                                                                                                             |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Counters in the workspace selector (WSIX-AREQ1, 2)      | ☐ implemented in the WebUI                                                                                                                         |
-| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ☐ implemented in the WebUI                                                                                                                         |
-| Status rules (WSIX-AREQ5, 6)                            | ☐ drafted for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`); not committed: no Rust build below the disk floor on 2026-11-23 |
-| Counters in the breadcrumb (8)                          | ☐ implemented in the WebUI (2026-11-24)                                                                                                            |
-| Endpoints (WSIX-AREQ7)                                  | ☐ drafted with `crates/ah-rest-server/tests/workspace_index.rs`; not committed, not compiled or run (the disk floor, 2026-11-23)                   |
+| Surface                                                 | Status                                                                                                                                                           |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Counters in the workspace selector (WSIX-AREQ1, 2)      | ✓ implemented in the WebUI (`WorkspaceSwitcher`, `WorkspaceIndexCounters`); against a daemon without the endpoints a count is unknown and not shown (WSIX-AREQ2) |
+| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ✓ implemented in the WebUI (`WorkspaceIndexPageView`, `workspace-index-page-vm.ts`)                                                                              |
+| Status rules (WSIX-AREQ5, 6)                            | ☐ planned for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`, not in the tree; no Rust build below the disk floor, 2026-11-23/24)            |
+| Counters in the breadcrumb (8)                          | ✓ implemented in the WebUI (2026-11-24; TOP-60..TOP-62)                                                                                                          |
+| Endpoints (WSIX-AREQ7)                                  | ☐ planned with `crates/ah-rest-server/tests/workspace_index.rs` (not in the tree; the disk floor, 2026-11-23/24)                                                 |
+
+The operator asked for WSIX-AREQ1..4 and 8 (2026-11-23 and 2026-11-24), so
+their cards are `[status:approved]`; the ledger reads them `implemented` once a
+completed milestone cites them. WSIX-AREQ5..7 stay `[status:proposed]` until
+the daemon's index is built.
 
 ## Requirements
 
-### WSIX-AREQ1: Each workspace in the selector popup shows its issue count and its outstanding-AREQ count `[status:proposed]`
+### WSIX-AREQ1: Each workspace in the selector popup shows its issue count and its outstanding-AREQ count `[status:approved]`
 
 Origin: operator, 2026-11-23 (the words quoted in § Summary).
 
@@ -70,7 +75,7 @@ down by status. The counters use the shared design tokens (`text-muted`,
 Observed (☐ not yet): in the selector story with counters, each row shows both
 counters, and a screen reader names them as above.
 
-### WSIX-AREQ2: A count that is not known is not shown `[status:proposed]`
+### WSIX-AREQ2: A count that is not known is not shown `[status:approved]`
 
 While a workspace's counts load, its row shows a skeleton in the counters' place,
 of the counters' width, so the row does not shift when they arrive. When the
@@ -86,7 +91,7 @@ Observed (☐ not yet): a vitest renders a row whose counts are loading (a
 skeleton with `aria-busy`), one whose counts failed (no counter, no skeleton),
 and one whose counts are zero (`0 live issues`).
 
-### WSIX-AREQ3: Clicking a counter opens the browse page on the matching tab and closes the popup `[status:proposed]`
+### WSIX-AREQ3: Clicking a counter opens the browse page on the matching tab and closes the popup `[status:approved]`
 
 Clicking the issues counter goes to `/workspaces/:id/issues`, and the AREQs
 counter to `/workspaces/:id/areqs`, where `:id` is the workspace's identity
@@ -97,7 +102,7 @@ ordinary links, so a middle click opens the page in a new tab.
 Observed (☐ not yet): a vitest clicks the AREQs counter of a non-current
 workspace and sees the link's target, the popup closed and no `onSwitch` call.
 
-### WSIX-AREQ4: The browse page lists, filters, sorts and shows one item in detail `[status:proposed]`
+### WSIX-AREQ4: The browse page lists, filters, sorts and shows one item in detail `[status:approved]`
 
 The operator, 2026-11-23, reviewing the first version (verbatim): "The search in
 the upper right corner should remain global (i.e. the same control and behavior
@@ -249,7 +254,7 @@ checks the counts and listings over a real checkout, that an unchanged checkout
 keeps its revision, that an added and a deleted issue file show at the next
 read, and the `409` and `404` answers.
 
-### WSIX-AREQ8: The breadcrumb's workspace item shows the selected workspace's counters `[status:proposed]`
+### WSIX-AREQ8: The breadcrumb's workspace item shows the selected workspace's counters `[status:approved]`
 
 Origin: operator, 2026-11-24 (verbatim, typos kept), first as a variant:
 

@@ -1,4 +1,4 @@
-<!-- cspell:words cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps -->
+<!-- cspell:words topbar hte cardless keycap keycaps Keycaps sessionbreadcrumbs visibile breadcrumps harmburger -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Top bar — design brief (prefix `TOP`)
@@ -19,9 +19,11 @@ Components: `PageTopBar`, `TopBarIconButton`, `TopBarSearch`
 `SessionBreadcrumbs` and `ActiveAgentsPill`, `ShareControl`,
 `OpenInIdeButton`, `ActivityStrip`; on the dashboard and secondary pages the
 app layout's `Navbar`. Legacy, not mounted by any route today:
-`GlobalSearchPanel` (the full-screen search retired by TDP-AREQ20),
-`NotificationPanel`, `AccountMenu`, `SessionTimelineScrubber` (its body
-replaced by `ActivityStrip`).
+`AccountMenu` (its entries move to the hamburger menu, TOP-36) and
+`SessionTimelineScrubber` (its body replaced by `ActivityStrip`). Removed
+(2026-11-24): `GlobalSearchPanel` (replaced by the search box's completion
+popup, TDP-AREQ20) and `NotificationPanel` (replaced by the status bar's
+inbox, TDP-AREQ21).
 
 ## 1. Purpose and top workflows
 
@@ -69,6 +71,48 @@ conversation and the new-conversation page show only the "every page" slots
   ≥ 360 px; the title is the only `flex-1 min-w-0` element and truncates
   first; no absolute positioning in the row
   ([TDP-AREQ9](../../WebUI-Task-Details-Page.md#tdp-areq9-header-controls-never-overlap)).
+- **TOP-67 Spacing and edges.** The bar follows the border rule
+  ([Design-System.md, "Borders"](../Design-System.md#borders)): its one
+  bottom rule (TOP-1) is the only line between the bar and the page — no
+  column header, tab bar or toolbar under it draws a second rule or frame
+  edge within 8 px of it. The trailing controls (`PageTopBar`'s `actions`
+  slot and the `Navbar`'s primary nav) sit **8 px apart**, so two bordered
+  controls (Settle or Reopen and the search box on the conversation page,
+  the executor-fleet button and the search box on the `Navbar` pages) never
+  draw edges 2–4 px apart; the search box to the right separator is 8 px
+  too. Icon buttons without a frame (Share and Open in IDE, the crumb
+  buttons) keep their tight 2 px clusters. Key caps — the search box's
+  `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
+  a 11 px mono label on a tonal fill, no edge.
+- **TOP-68 The menu sits evenly between its neighbors, as the eye sees
+  it.** The operator, 2026-11-24 (verbatim): "The chevron before the
+  workspace in the top bar appears a bit too far from the hamburger menu on
+  its left. I think the space around the menu should be equal with regard to
+  the sidebar button on the left and the chevron on the right", and, after a
+  fix that measured button boxes, "The chevron in the top bar is still far
+  from the hamburger menu." The gaps are measured between what is
+  **visible**: from the left toggle's pressed fill (its state whenever the
+  left sidebar is shown; its glyph when it is not) to the menu's glyph, and
+  from the menu's glyph to the workspace crumb's ▾ (TOP-65). Then, the
+  operator, 2026-11-24 (verbatim): "slightly increase the distances between
+  the sidebar button, the harmburger menu and the workspace picker
+  chevron." Both are **18 px** at every width (equal within 1 px, each
+  17–20 px). The menu is the bar's 28 px icon button
+  (TOP-7), its glyph 6 px inside its box like the toggles'; the spacing
+  tokens `topbar-toggle` (10 px, between the toggle's and the menu's boxes)
+  and `topbar-leading` (6 px, between the menu's box and the crumb) and the
+  crumb's 2 px of padding before its ▾ make the two visible gaps equal once
+  the glyphs' own insets (about 2 px in a 16 px icon, 2.25 px in the 12 px ▾)
+  are counted. With the left sidebar hidden the first gap is measured from
+  the toggle's glyph and is wider by the toggle's 6 px inset. `PageTopBar`
+  applies the tokens to its `left` and `crumbs` slots, so every page with
+  its own top bar (task, home, conversation, workspace index) and every page
+  in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
+  only moves where the toggle starts. The `TopBarSpacing` story renders the
+  shell's own bar (`AppShellView` in the story frame) at two widths and
+  under each OS's window controls, and measures the glyphs' and the fill's
+  drawn boxes, not the buttons', and fails when the two differ by more
+  than 1 px or either leaves 17–20 px.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
@@ -99,6 +143,22 @@ conversation and the new-conversation page show only the "every page" slots
 - **TOP-6** The left toggle sits horizontally inside the left sidebar's
   column when that sidebar is shown, the right toggle inside the right
   sidebar's column (alignment across columns).
+- **TOP-66 Both toggles on every page, at the same places.** The operator,
+  2026-11-24: "The sidebar buttons should remain drawn in the top bar, so the
+  top bar contents don't move around when the user moves between screens.
+  When a particular page doesn't have a right sidebar, we can gray its button
+  out." Every page in the shell — the pages with their own `PageTopBar`
+  (task, home, conversation, workspace index) and every page in the shell's
+  `Navbar` (settings, arena, leaderboard, marketplace, dashboard, org chart,
+  portal, admin, …) — draws the left toggle at the row's start (before the
+  hamburger) and the right toggle at its end after the 1 px separator
+  (TOP-2, TOP-5). A page without a right sidebar (WUI-SH-11) draws the right
+  toggle disabled: the bar buttons' shared disabled style (muted glyph, no
+  hover fill, `cursor-not-allowed`), not pressed, with the tooltip "This page
+  has no side panel". Neither toggle is ever left out, so moving between
+  pages never shifts the hamburger, the crumbs or the search. The user's
+  open/closed choice is remembered per sidebar across pages (`ui.sidebar.left`,
+  `ui.sidebar.right`; LSB-58).
 
 ### 2.3 Hamburger menu
 
@@ -107,7 +167,8 @@ conversation and the new-conversation page show only the "every page" slots
   ([TDP-AREQ8](../../WebUI-Task-Details-Page.md#tdp-areq8-the-brand-label-is-a-hamburger-menu-of-every-destination)).
 - **TOP-8** Its panel: the shared popup surface, anchored below the button,
   left edges aligned, 4 px gap; sections Dashboard; Portal (with Account
-  limits pinned); Analytics; Org & Heartbeat; Settings; group labels 11 px
+  limits pinned); Analytics; Org & Heartbeat; Settings; the "Theme ▸" row
+  and its submenu (TOP-64); group labels 11 px
   600 uppercase; items in the **sans** UI font at the popup item size
   (13 px), 16 px icons, rows ≥ 28 px; the current page marked
   (`aria-current="page"`: brand text + a 2 px leading indicator or a check,
@@ -116,6 +177,43 @@ conversation and the new-conversation page show only the "every page" slots
 - **TOP-9** Keyboard: Enter/Space/↓ open and focus the first link, ↑/↓ wrap,
   Home/End, Escape closes and returns focus, Tab out closes; a route change
   closes it. Max height 70 vh, scrolls inside with the quiet scrollbar.
+- **TOP-64 Theme picker.** Below the destinations, after a divider, a
+  "Theme ▸" row (the shared `.popup-item`, a palette icon, the current choice
+  as its trailing meta text, a chevron; `aria-haspopup="menu"`,
+  `aria-expanded`) opens a traditional cascading submenu beside the panel
+  (a `role="menu"` named "Theme", the shared `.popup-surface`), on the
+  panel's right, else its left, its first row level with the row and kept
+  inside the viewport (`submenuPosition` in the shared popup-position
+  helper). Its items are `menuitemradio`s, the chosen one `aria-checked`
+  with a leading brand check in its own 16 px column: "System (dark/light)"
+  first (the default, following `prefers-color-scheme`), then every theme of
+  [Themes.md](../Themes.md), each its name, the editor scheme it is modelled
+  on as muted meta text, and a live preview of the UI in that theme
+  (`ThemePreview`, 176 px, 6 px rounded: the page and a card, a primary
+  button, an input, chips in four status tones, a code line in the syntax
+  colours, an added diff line, all as that theme's fills with no frame
+  around the preview or its card; the theme scoped to the preview by `data-theme`, plus the
+  `light` class for a light-based theme, which app.css's theme blocks also
+  key on below the root; no screenshots), in two columns read top to bottom.
+  Keyboard, as a native menu: a click, Enter, Space or → on the row opens it
+  and focuses the checked item; ↑/↓ move (wrapping), Home/End; Enter or
+  Space picks; ← or Escape closes it back to the row; Tab closes the whole
+  menu. Hovering the row opens it (without moving focus); hovering another
+  entry closes it after 250 ms, so the pointer can cross entries on its way
+  in. A pick applies the theme at once, saves the personal setting
+  `ui.theme` and keeps the submenu open, so the next theme can be tried.
+  The submenu is the shared `ThemeList` in its `menu` layout; the Settings
+  page's General tab shows the same component as a grid of radio cards
+  ([settings.md SET-51](settings.md)), on the same state, so a choice in
+  either is checked in both.
+  Where the submenu fits beside the panel on neither side (a phone), it
+  opens in place below the row, one column, with the same items and keys
+  (hover does not open it there). The page itself does not preview a
+  hovered theme: the previews show it. The operator, 2026-11-24: "A theme
+  switched can be added to the hamburger menu in the top bar." and "I think
+  the theme selector should be drawn as more traditional menu (except
+  perhaps on narrow screens) and it can show a grid of small representative
+  example of the UI elements under the theme".
 
 ### 2.4 Workspace switcher (first crumb)
 
@@ -123,10 +221,20 @@ conversation and the new-conversation page show only the "every page" slots
   crumbs' chevron, shown once on the page
   ([TDP-AREQ2](../../WebUI-Task-Details-Page.md#tdp-areq2-one-top-bar-one-breadcrumb),
   [Workspace Navigation](../../WebUI-PRD.md#workspace-navigation)). Trigger
-  24–28 px tall, name at the breadcrumb size (13 px, 500), max 160 px then
-  truncated with a tooltip; a ▾ glyph that reads as a dropdown; a
-  single-workspace deployment shows the name without the ▾ and without
-  hover.
+  24–28 px tall, the name at the breadcrumb size, **13 px, 500, sans,
+  `--text-primary`** (the operator, 2026-11-24: "I think hte workspace label
+  got smaller for some reason as well. Looks a bit wrong now": a change to
+  the sans font had left it at 12 px in the icons' quieter grey), max 160 px then
+  truncated with a tooltip; a ▾ glyph that reads as a dropdown, drawn on the
+  left of the label (TOP-65); a single-workspace deployment shows the name
+  without the ▾ and without hover.
+- **TOP-65 The ▾ leads the workspace label.** The operator, 2026-11-24:
+  "the chevron hinting for the drop down menu for the workspace should be on
+  the left side of the workspace label." The ▾ is the first thing inside the
+  switcher's trigger, before the initials avatar and the name: `[▾ AG name]`,
+  then the counters (TOP-60) after the name. It is part of the trigger (one
+  tab stop, one hover fill), not a second button; there is no ▾ after the
+  name or after the counters.
 - **TOP-11** Dropdown: shared popup, 320 px wide (with the issue and AREQ
   counters beside each name, 256 px left the name about 76 px; design
   campaign, 2026-11-24), anchored below; each entry
@@ -155,12 +263,12 @@ implementation) and taking the chip fill off the counters:
 > black background on the issues and areqs counters in the top bar.
 
 ```text
-[AG workspace ◎ 809 ▤ 430 ▾] › title (pie) (priority) … agents | share IDE
+[▾ AG workspace ◎ 809 ▤ 430] › title (pie) (priority) … agents | share IDE
 ```
 
 - **TOP-60 Counters in the crumb.** The selected workspace's live issues and
-  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed))
-  sit between the workspace name and its ▾ on every page whose switcher can
+  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
+  sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
   digits, `1.2k` compaction, accessible names and status-breakdown tooltips,
@@ -168,8 +276,7 @@ implementation) and taking the chip fill off the counters:
   bar's own background — no chip fill, no border — with a hover fill and the
   focus ring as their link affordance; the popup rows use the same look. Each is
   a link to `/workspaces/:id/issues` or `/areqs` and does not open the popup;
-  the name (the one tab stop) and the ▾ (a pointer target the keyboard skips)
-  open it. They belong to the workspace item, before the crumbs' chevron, so
+  the trigger (the ▾ and the name, one tab stop) opens it. They belong to the workspace item, before the crumbs' chevron, so
   they are not "counters back in the row" (§ 8).
 - **TOP-61 Width.** The workspace item never shrinks; its name yields first:
   at most 120 px (160 px from 1280 px), and below 1024 px only the initials
@@ -179,9 +286,9 @@ implementation) and taking the chip fill off the counters:
   (TOP-40).
 - **TOP-62 States.** Loading: two skeletons of the counters' size
   (`aria-busy`), no shift when they arrive; unknown (409, a failure): nothing,
-  only the name and its ▾; a known zero: `0`. From 1024 px the counters keep
+  only the ▾ and the name; a known zero: `0`. From 1024 px the counters keep
   the popup's 44 px minimum width; below it they hug their digits.
-- **TOP-63 Title first.** The title follows the workspace item's chevron, then
+- **TOP-63 Title first.** The title follows the workspace item (after the crumbs' chevron), then
   the pie and the priority chevrons, then the live agents, the separator and
   the icons (TOP-2). The title is still the only element that truncates; the
   pie and the priority keep their popups and sizes. Pages without a pie or
@@ -199,11 +306,20 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 - **TOP-12** The pie is the one progress/activity ring of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
-  a 10 px coloured outline with an empty centre, the activity colour (green
-  running, yellow waiting, the other states' tones) with the milestone arc in
+  a 10 px coloured outline with an empty centre, the state's status token
+  (running `--status-active` blue, waiting `--status-waiting` amber, the
+  other states' tones as in LSB-13) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
-  states. Tooltip "2 of 5 milestones"; accessible name says it opens the
-  milestones and sessions. A running ring rotates slowly; static under
+  states. The arc counts the plan's deliverables checked over all its
+  deliverables, falling back to its milestones when no deliverable is known
+  (WHOME-AREQ8; operator, 2026-11-24: "We can count the deliverables for the
+  circles. We should probably print both milestones and deliverable rations
+  in tooltips and detailed progress popups."). Tooltip "9 of 19 deliverables
+  · 0 of 3 milestones", then " · now <current milestone>" when one is under
+  way ("2 of 5 milestones" alone when the deliverables are not known);
+  accessible name gives the same ratios and says it opens the milestones and
+  sessions; the popup's overall progress (TOP-13) shows the same percentage
+  and both ratios. A running ring rotates slowly; static under
   reduced motion and while the terminal is shown (TDP-AREQ15).
 - **TOP-13** Its popup (Task Progress Viewer) is anchored below the pie,
   left-aligned, 448 px wide (≤ viewport − 16 px), ≤ 70 vh, **never full
@@ -225,8 +341,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.6 Priority chevrons
 
-- **TOP-16** Three chevrons side by side in a 24 px crumb button between the
-  pie and the title; lit count = level (`urgent` 3, `high` 2, `normal` 1,
+- **TOP-16** Three chevrons side by side in a 24 px crumb button right after
+  the pie, which follows the title (TOP-63); lit count = level (`urgent` 3, `high` 2, `normal` 1,
   `low` 0); unlit chevrons visible at ≥ 3:1 against the bar so the control is
   recognizable at `low`; one small level-coloured dot as the only accent;
   `aria-label="Priority: <level>"`
@@ -272,8 +388,11 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   dimmed non-mouse over state"). Share shows "pressed" while a link is active
   or its popup is open; a small viewer badge (≥ 11 px number) never overlaps
   a neighbour. Open in IDE uses a glyph that reads "open in an editor".
-- **TOP-23** Share popup: shared popup, 320 px, anchored below (left-aligned
-  for the crumb trigger, full-width minus 16 px on phones), sections Mode
+- **TOP-23** Share popup: shared popup, 320 px, placed by the shared popup
+  helper below its trigger (left-aligned for the crumb trigger, clamped 8 px
+  inside the viewport, so full-width minus 16 px on phones) with its edges
+  settled against the columns and cards under it (POP-54: its top edge on
+  the bar's bottom rule, a side never 1–7 px beside a card edge), sections Mode
   (View only / Can suggest / Can drive as a segmented control, only View for
   a completed session with a note), Scope, TTL, **Copy link** as the primary
   button (brand token, not `bg-cyan-500/80 text-black`), Manage (active links
@@ -316,11 +435,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.11 Activity strip (session timeline)
 
-- **TOP-29** A thin strip flush with the viewport's top edge, above the row,
+- **TOP-29** A thin strip flush with the viewport's top edge, above the row
+  (operator, 2026-11-18: "a setting, easy to flip back": `PageTopBar`'s
+  `edgePlacement`, `top` by default, `bottom` puts it under the row),
   full width less the row's padding
   ([TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
-  at rest a 1–2 px bar in low-contrast theme tones (active a muted cyan fill,
-  idle a fainter hatch, gaps outside sessions), ticks dimmer than the bar;
+  at rest a 2 px bar in low-contrast theme tones (active a brand tint, idle a
+  muted hatch, both on an interactive-border track; gaps outside sessions),
+  ticks dimmer than the bar;
   on hover or focus it grows (≤ 4 px drawn, ≥ 16 px hit area) in ≤ 200 ms.
   It never carries text. The viewing position is a bright marker; a live
   session shows a "now" end marker that does **not** ping infinitely (today
@@ -332,7 +454,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   with the event's label (13 px, 500), time and relative time (11 px,
   tabular), the active/idle state at that instant ("Idle for 12 min: waiting
   for your answer"; "approximate" marked), its links (brand text, underline on
-  hover/focus), and for a snapshot moment **Create Branch** with its one-line
+  hover/focus), and for a snapshot moment (a fork point) **Fork here** with its one-line
   explanation; the scrub-mode switch (click / hover) in its footer. It stays
   open while the pointer moves into it. No `backdrop-blur` on the popup.
 - **TOP-32** Keyboard: the strip is focusable; ←/→ step between events,
@@ -344,8 +466,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.12 The dashboard and secondary pages' `Navbar`
 
-- **TOP-34** Same height (44 px row; 54 px with the edge where the page has
-  one), padding, hamburger position, icon-button size and states, and
+- **TOP-34** The shell's `PageTopBar` itself (WUI-SH-3), with the two
+  sidebar toggles of TOP-66: same height (44 px row; 54 px with the edge), padding, hamburger position, icon-button size and states, and
   background as `PageTopBar`; no `backdrop-blur`, no `flex-wrap` to a second
   row, no 20 px bell with an 8 px-offset badge. The workspace switcher and
   breadcrumbs follow the same type sizes as the shell bar.
@@ -355,9 +477,10 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.13 Legacy surfaces (only if remounted)
 
-- **TOP-36** `AccountMenu`, `NotificationPanel` and `GlobalSearchPanel` are
-  not mounted by any route. They are captured in the `popups` group for
-  consistency only; if one is remounted it must meet TOP-8/TOP-27 (shared
+- **TOP-36** `AccountMenu` is not mounted by any route (`NotificationPanel`
+  and `GlobalSearchPanel` were removed, 2026-11-24: the status bar's inbox
+  and the search completion popup replaced them). It is captured in the
+  `popups` group for consistency only; if it is remounted it must meet TOP-8/TOP-27 (shared
   popup, 13 px items, 11 px labels, no 9–10 px uppercase actions, no
   full-screen search overlay) and its placement must be specified first
   (see the spec audit).
@@ -450,8 +573,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   `--border-popup` #b8c2d0 is 1.80:1 — strengthen or rely on a stronger
   shadow); lit priority chevrons and the pie keep ≥ 3:1 against white
   (`--status-warning` #ca8a04 is 2.94:1 — use a darker tone for strokes).
-- **TOP-56** Both themes: the same slots, sizes and states; a screenshot pair
-  differs only in colour.
+- **TOP-56** Every theme (the two above and those of [Themes.md](../Themes.md)):
+  the same slots, sizes and states; a screenshot pair differs only in colour.
 
 ## 8. Anti-patterns that fail the review
 
@@ -498,25 +621,28 @@ just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
   --story pages-settings--default --round <round> --storybook-url <url>
 ```
 
-| Group            | Stories (Storybook ids)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Sizes                 | Themes      |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ----------- |
-| `shell`          | `shell-top-bar--task-page`, `shell-top-bar--conversation`, `pages-taskdetails--default`, `pages-home--new-conversation`, `pages-home--conversation`, `pages-dashboard--default`, `components-layout-navbar--default`                                                                                                                                                                                                                                                                                                                                                                                            | 900, 1280, 1600, 1920 | dark, light |
-| `states-top-bar` | `shell-top-bar--task-page-six-agents`, `shell-top-bar--task-page-strip-below`, `pages-taskdetails--one-agent`, `pages-taskdetails--six-agents`, `pages-taskdetails--narrow`, `components-layout-navbar--narrow-viewport`                                                                                                                                                                                                                                                                                                                                                                                        | 900, 1280             | dark, light |
-| `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `task-details-taskprogressviewer--milestones-view`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`, `prototypes-manager-followup-final-chevron-popup-ctrl-m--manager-popup-open`                                                                           | 1280, 1600            | dark, light |
-| strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events`                                                                                                                       | 1280                  | dark, light |
-| `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                                                                                                                                           | 1280 (zoom 2×)        | dark, light |
-| legacy (popups)  | `components-layout-accountmenu--local-mode`, `components-layout-accountmenu--platform-mode`, `components-layout-accountmenu--no-executors`; `components-layout-notificationpanel--default`, `components-layout-notificationpanel--with-unread`, `components-layout-notificationpanel--empty`; `components-layout-globalsearchpanel--with-results`, `components-layout-globalsearchpanel--empty`, `components-layout-globalsearchpanel--loading`, `components-layout-globalsearchpanel--no-results`; `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points` | 1280                  | dark        |
+| Group            | Stories (Storybook ids)                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Sizes                 | Themes      |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ----------- |
+| `shell`          | `shell-top-bar--task-page`, `shell-top-bar--conversation`, `pages-taskdetails--default`, `pages-home--new-conversation`, `pages-home--conversation`, `pages-dashboard--default`, `components-layout-navbar--default`                                                                                                                                                                                                                                                                      | 900, 1280, 1600, 1920 | dark, light |
+| `states-top-bar` | `shell-top-bar--task-page-six-agents`, `pages-taskdetails--one-agent`, `pages-taskdetails--six-agents`, `pages-taskdetails--narrow`, `components-layout-navbar--narrow-viewport`                                                                                                                                                                                                                                                                                                          | 900, 1280             | dark, light |
+| `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `task-details-taskprogressviewer--milestones-view`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                   | 1280, 1600            | dark, light |
+| strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events` | 1280                  | dark, light |
+| `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                     | 1280 (zoom 2×)        | dark, light |
+| legacy (popups)  | `components-layout-accountmenu--local-mode`, `components-layout-accountmenu--platform-mode`, `components-layout-accountmenu--no-executors`; `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points`                                                                                                                                                                                                                                   | 1280                  | dark        |
 
 Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents`,
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for
 the crumbs in isolation at 1280.
 
-**Needs a popup-open story** (the capture-tooling agent adds them; the
-`Shell/Top bar` frame must be ≥ 640 px tall so popups are not cut — it is
-22 rem today):
+**Needs a popup-open story** (the capture-tooling agent adds them). The
+`Shell/Top bar` stories are the task details and home pages themselves
+(their Views and ViewModels over the stand-ins), so a popup has the whole
+page's height:
 
-- `shell-top-bar--hamburger-open` — the menu panel open, a destination
-  focused (TOP-8, TOP-9).
+- `shell-top-bar--hamburger-open` — the menu panel open with its Theme
+  submenu beside it (TOP-8, TOP-64); `-light`, the same in the light theme;
+  `-narrow` and `-narrow-light`, at phone width, the submenu in place.
+  `pages-taskdetails--hamburger-menu-open` shows the panel alone in the page.
 - `shell-top-bar--priority-menu-open` and `shell-top-bar--priority-change-fails`
   (TOP-17).
 - `shell-top-bar--share-open` (GUI: Markdown + HTML downloads) and

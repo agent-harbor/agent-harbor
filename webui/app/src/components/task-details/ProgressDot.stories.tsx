@@ -11,7 +11,10 @@
 import { For } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ProgressDot, type ProgressDotTone } from './ProgressDot';
+import {
+  ProgressDot,
+  type ProgressDotTone,
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
 
 const meta = {
   title: 'Components/TaskDetails/ProgressDot',

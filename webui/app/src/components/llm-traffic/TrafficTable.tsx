@@ -37,9 +37,12 @@ import {
  */
 export const LANE_COLORS = [1, 2, 3, 4, 5, 6].map(n => `var(--lane-${n})`);
 export const laneColor = (lane: number) => LANE_COLORS[lane % LANE_COLORS.length]!;
-/** A thread chip in its lane's colour: a tint, and text mixed toward the primary text for AA. */
+/**
+ * A thread chip in its lane's colour: a tint, and text mixed toward the
+ * primary text (as the `.chip`'s tone) so it is AA on the tint in both themes.
+ */
 export const laneChipStyle = (lane: number): JSX.CSSProperties => ({
-  color: `color-mix(in oklab, ${laneColor(lane)} 70%, var(--text-primary))`,
+  color: `color-mix(in oklab, ${laneColor(lane)} 55%, var(--text-primary))`,
   'background-color': `color-mix(in oklab, ${laneColor(lane)} 14%, transparent)`,
 });
 
@@ -189,7 +192,7 @@ function statusGlyph(row: TrafficRowModel): string {
 
 function rowTint(row: TrafficRowModel, selected: boolean): string {
   // A selected row keeps the selected fill; its status cell still says the state.
-  if (selected) return 'border-brand bg-brand/15';
+  if (selected) return 'bg-brand/15 shadow-[inset_0_0_0_1px_var(--brand-primary)]';
   if (row.summary.state === 'error') return 'bg-status-error/10';
   if (row.summary.state === 'partial' || row.summary.state === 'incomplete')
     return 'bg-status-warning/10';
@@ -268,7 +271,7 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
       role="row"
       aria-selected={props.selected}
       tabindex={props.selected ? 0 : -1}
-      class={`relative flex h-6 cursor-pointer items-center gap-1.5 border-l-2 px-1 text-xs ${rowTint(props.row, props.selected)}`}
+      class={`relative flex h-6 cursor-pointer items-center gap-1.5 px-1 text-xs ${rowTint(props.row, props.selected)}`}
       classList={{
         'border-transparent hover:bg-surface-hover': !props.selected,
         'opacity-60': !s().inference || props.row.thread?.kind === 'other',

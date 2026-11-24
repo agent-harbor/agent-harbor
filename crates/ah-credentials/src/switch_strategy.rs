@@ -912,6 +912,7 @@ mod tests {
             AgentSoftware::Cursor,
             AgentSoftware::Muse,
             AgentSoftware::Zcode,
+            AgentSoftware::MinimaxCode,
             AgentSoftware::Acp,
         ] {
             let selected = table().lookup(agent, Some("1.0.0"));

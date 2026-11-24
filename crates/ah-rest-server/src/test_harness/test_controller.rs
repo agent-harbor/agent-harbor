@@ -19,6 +19,9 @@ use async_trait::async_trait;
 pub enum InjectedFrame {
     Bytes(Vec<u8>),
     Resize(u16, u16),
+    /// The Manager's answer to a question the session's recorder parked
+    /// (`TaskController::deliver_manager_question_answer`).
+    ManagerQuestionAnswer(Vec<u8>),
 }
 
 /// Lightweight TaskController for tests that need PTY/CommandChunk fanout
@@ -75,6 +78,17 @@ impl TaskController for TestTaskController {
             .entry(session_id.to_string())
             .or_default()
             .push(InjectedFrame::Bytes(message.as_bytes().to_vec()));
+        Ok(())
+    }
+
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        self.injected.lock().await.entry(session_id.to_string()).or_default().push(
+            InjectedFrame::ManagerQuestionAnswer(answer.as_bytes().to_vec()),
+        );
         Ok(())
     }
 

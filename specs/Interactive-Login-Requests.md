@@ -126,7 +126,8 @@ The feedback request record and REST resource are the template for the
 The WebUI already renders parked work as **Input-Required inbox** entries: the
 "AGENT QUESTION" blocked-bucket card and the Input-Required Modal
 ([WebUI-PRD](WebUI-PRD.md) §Input Required Modal / §Blocking Question Activity
-Card), backed by `FeedbackInbox.tsx`, routed through
+Card), backed by the inbox (`InboxContext`, the status bar's
+`InboxNavigation`; the older `FeedbackInbox.tsx` was removed), routed through
 [Notification-Routing](Notification-Routing.md)'s `webui_inbox` sink and its
 inbox state machine. The static feedback `content_dir` iframe is the direct
 precedent for embedding provider-supplied UI inside a card. A `LoginRequest`
@@ -557,15 +558,16 @@ Agent Harbor; it is the default for a capability of class `read` or `local`
 (APR-AREQ9).
 
 ☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
-P and O):_ the list of capabilities also holds the connector capabilities of
+P and O; revised 2026-11-24 to APR-AREQ7 to APR-AREQ9):_ the list of
+capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
-(`cms.draft.create`, `contracts.send`, …), each with a bundle (the category a
-person needs) and a class. A session can be granted only a connector
-capability of class `draft`, and the policies and grant requests refuse the
-others. When such a grant covers a held connector call, the call is settled by
-the grant: it is announced, waits the cancel window and is audited as a use of
-the grant. Granting a capability, and approving a request whose step needs one,
-requires a person who holds the capability
+(`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
+(the category a person needs) and a class. A session can be granted a connector
+capability of any class, within the organization cap and the workspace ceiling
+(APR-AREQ9 item 4). When such a grant covers a held connector call, the call is
+settled by the grant: it is announced, waits the cancel window and is audited
+as a use of the grant. Granting a capability, and approving a request whose
+step needs one, requires a person who holds the capability
 ([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
 directly, through a grant bundle or through its category, rather than only
 the category.

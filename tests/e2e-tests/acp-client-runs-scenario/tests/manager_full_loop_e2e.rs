@@ -22,17 +22,27 @@
 //! long-lived ACP host on claude-code-acp (`FM-AREQ37`). The leaf stays a
 //! native TUI session in both runs.
 //!
-//! Case 1 is an ended turn, continued. The cases of a blocking question and a
-//! permission request are not here yet:
-//! - a task-launched session, the only kind that carries the Manager's
-//!   consent (`manager.autoAnswer`), is single-turn;
-//! - a direct session, which is interactive, cannot carry that consent.
+//! The cases:
+//! - Case 1: an ended turn, continued.
+//! - Case 2: a blocking question, answered. The leaf is an interactive
+//!   session that carries the Manager's consent (`manager.autoAnswer` on
+//!   `POST /api/v1/sessions`, `specs/Manager-Agent.md` FM-AREQ8). Its
+//!   recorder parks Claude's `AskUserQuestion`, and the Manager's answer
+//!   reaches it through that recorder's question pipe
+//!   (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+//! - Case 3: a permission request, approved. The leaf's workspace asks
+//!   before every `Bash` call, so Claude Code shows its tool-permission
+//!   dialog. The recorder parks it as a permission gate. The session lets the
+//!   Manager answer permissions, and the Manager's approval is mapped onto
+//!   the gate's allow-once option.
 //!
-//! See `issues/2026-11-18-a-task-launched-acp-leaf-cannot-be-continued-or-have-its-questions-answered-by-the-manager.org`.
+//! The leaf is a session the server launches, so the headless passthrough
+//! recorder records it; its control bridge runs the question pipe
+//! (`crates/ah-tui/src/passthrough_control_bridge.rs`).
 //!
-//! One scenario scripts both sides
-//! (`scenarios/manager/manager-full-loop-native-continue.yaml`): the leaf's
-//! turns and the Manager fork's turn, routed by what each request says.
+//! One scenario per case scripts both sides
+//! (`scenarios/manager/manager-full-loop-native-*.yaml`): the leaf's turns and
+//! the Manager fork's turn, routed by what each request says.
 //!
 //! Stand-ins, and why each is needed:
 //! - The LLM is the scenario mock. No test calls a real provider, and the API
@@ -53,12 +63,13 @@ use std::time::Duration;
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use acp_client_runs_scenario::agent_fork_harness::require_binary;
 use acp_client_runs_scenario::agent_types::AgentType;
-use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::orchestrator::{ProxySpawnDiagnostics, TestOrchestrator};
 use acp_client_runs_scenario::workspace_binaries::{resolve_or_build_binary, workspace_root};
 use ah_core::agent_selection::ManagerAgentChoice;
 use ah_domain_types::{AgentSoftware, AgentUiStyle};
 use ah_manager_agent::seed::JournalWindow;
 use ah_manager_agent::spawn::ManagerContextSource;
+use ah_process_output::ReliableOutput as _;
 use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
 use anyhow::{Context, Result, bail, ensure};
@@ -88,9 +99,93 @@ const POLL: Duration = Duration::from_secs(2);
 /// The Manager's session role label (`ah_rest_server::manager_session`).
 const MANAGER_ROLE_LABEL: &str = "ah.manager.role";
 
-fn scenario() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("scenarios/manager/manager-full-loop-native-continue.yaml")
+/// What the leaf waits on when the Manager acts, and so what the Manager
+/// does about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    /// Case 1: the leaf ends its turn; the Manager continues it.
+    EndedTurn,
+    /// Case 2: the leaf holds on a genuine `AskUserQuestion`; the Manager,
+    /// which the session lets answer questions, answers it.
+    Question,
+    /// Case 3: the leaf holds on Claude Code's tool-permission dialog; the
+    /// Manager, which the session lets answer permissions, approves it.
+    Permission,
+}
+
+/// What the Manager is asked, as each case's scenario routes it: the
+/// heading of the Manager's prompt template for the situation.
+const MANAGER_PROMPT_MARKERS: [&str; 2] = ["Heartbeat Decision", "Answer Implementer Question"];
+
+/// Case 2: what the leaf is asked to do.
+const QUESTION_LEAF_PROMPT: &str = "FULL-LOOP-LEAF-QUESTION-TASK";
+/// Case 2: the Manager's answer, the option that is not the recommended one.
+const QUESTION_ANSWER: &str = "Sessions";
+/// Case 2: the leaf's reply once it has the answer.
+const QUESTION_ANSWERED: &str = "FULL-LOOP-LEAF-QUESTION-ANSWERED";
+/// Case 3: what the leaf is asked to do.
+const PERMISSION_LEAF_PROMPT: &str = "FULL-LOOP-LEAF-PERMISSION-TASK";
+/// Case 3: what the approved command writes to the leaf's `notes.md`.
+const PERMISSION_RAN: &str = "FULL-LOOP-PERMISSION-RAN";
+/// Case 3: the leaf's reply once the command ran.
+const PERMISSION_DONE: &str = "FULL-LOOP-LEAF-PERMISSION-DONE";
+
+impl Case {
+    /// The scenario scripting both sides of this case.
+    fn scenario(self) -> PathBuf {
+        let file = match self {
+            Case::EndedTurn => "manager-full-loop-native-continue.yaml",
+            Case::Question => "manager-full-loop-native-question.yaml",
+            Case::Permission => "manager-full-loop-native-permission.yaml",
+        };
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/manager").join(file)
+    }
+
+    fn leaf_prompt(self) -> &'static str {
+        match self {
+            Case::EndedTurn => LEAF_PROMPT,
+            Case::Question => QUESTION_LEAF_PROMPT,
+            Case::Permission => PERMISSION_LEAF_PROMPT,
+        }
+    }
+
+    /// The leaf's `manager` block (`specs/Manager-Agent.md` FM-AREQ8). An
+    /// ended turn needs no consent: `continue` is allowed under every set.
+    fn consent(self) -> Option<Value> {
+        match self {
+            Case::EndedTurn => None,
+            Case::Question => Some(json!({ "autoAnswer": ["questions"] })),
+            Case::Permission => Some(json!({ "autoAnswer": ["permissions"] })),
+        }
+    }
+
+    /// How far the clock moves to reach the Manager's evaluation: past the
+    /// ended turn's acting point (54 minutes), or well past the question's.
+    fn clock_move(self) -> ChronoDuration {
+        match self {
+            Case::EndedTurn => ChronoDuration::minutes(55),
+            Case::Question | Case::Permission => ChronoDuration::hours(2),
+        }
+    }
+}
+
+/// The version Claude Code at `claude` reports (`claude --version` prints
+/// `2.1.322 (Claude Code)`).
+fn claude_code_version(claude: &Path) -> Result<String> {
+    let output = std::process::Command::new(claude)
+        .arg("--version")
+        .env_remove("CLAUDE_CODE_CHILD_SESSION")
+        .reliable_output()
+        .context("run claude --version")?;
+    ensure!(
+        output.status.success(),
+        "claude --version failed: {output:?}"
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+        .context("claude --version printed nothing")
 }
 
 fn path(p: &Path) -> String {
@@ -212,12 +307,59 @@ fn mock_served(request_log: &Path, text: &str) -> bool {
     })
 }
 
-/// Whether a request that is not the Manager's (no heartbeat decision in it)
-/// carried `text`: the leaf sent it to the model.
-fn leaf_sent(request_log: &Path, text: &str) -> bool {
+/// Whether the mock served a response calling the tool `name`: the
+/// scenario's scripted tool call was played.
+fn mock_served_tool_call(request_log: &Path, name: &str) -> bool {
     mock_records(request_log).iter().any(|record| {
-        let body = record["body"].to_string();
-        record["type"] != "response" && !body.contains("Heartbeat Decision") && body.contains(text)
+        record["type"] == "response"
+            && record["sse_data"].as_str().is_some_and(|sse| {
+                sse.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .any(|event| {
+                        event["content_block"]["type"] == "tool_use"
+                            && event["content_block"]["name"] == name
+                    })
+            })
+    })
+}
+
+/// The leaf's requests: those that are not the Manager's (none carries a
+/// Manager prompt's heading).
+fn leaf_requests(request_log: &Path) -> Vec<Value> {
+    mock_records(request_log)
+        .into_iter()
+        .filter(|record| {
+            let body = record["body"].to_string();
+            record["type"] != "response"
+                && !MANAGER_PROMPT_MARKERS.iter().any(|marker| body.contains(marker))
+        })
+        .collect()
+}
+
+/// Whether the leaf sent `text` to the model.
+fn leaf_sent(request_log: &Path, text: &str) -> bool {
+    leaf_requests(request_log)
+        .iter()
+        .any(|record| record["body"].to_string().contains(text))
+}
+
+/// Whether the leaf sent the model a tool result carrying `text`: what its
+/// question tool returned once the question was answered
+/// (<https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/implement-tool-use#handling-tool-use-and-tool-result-content-blocks>).
+/// The option labels are in the leaf's earlier tool call too, so only a
+/// `tool_result` block shows the answer.
+fn leaf_tool_result_carries(request_log: &Path, text: &str) -> bool {
+    leaf_requests(request_log).iter().any(|record| {
+        let body = match &record["body"] {
+            Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+            body => body.clone(),
+        };
+        body["messages"].as_array().into_iter().flatten().any(|message| {
+            message["content"].as_array().into_iter().flatten().any(|block| {
+                block["type"] == "tool_result" && block["content"].to_string().contains(text)
+            })
+        })
     })
 }
 
@@ -274,7 +416,7 @@ enum ManagerUi {
 /// service by value through each layer: it overflows a test thread's default
 /// 2 MiB stack
 /// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
-fn on_entrypoint_stack(ui: ManagerUi) -> Result<()> {
+fn on_entrypoint_stack(case: Case, ui: ManagerUi) -> Result<()> {
     ah_core::async_entrypoint::run_on_entrypoint_stack("manager-full-loop", move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -282,7 +424,7 @@ fn on_entrypoint_stack(ui: ManagerUi) -> Result<()> {
             .enable_all()
             .build()
             .context("build the test's runtime")?
-            .block_on(Box::pin(ended_turn_continued(ui)))
+            .block_on(Box::pin(full_loop(case, ui)))
     })
     .context("start the test's thread")?
 }
@@ -296,7 +438,36 @@ fn on_entrypoint_stack(ui: ManagerUi) -> Result<()> {
 /// @spec specs/Manager-Agent.md#mechanism-selection-follows-the-session-ui-style
 #[test]
 fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
-    on_entrypoint_stack(ManagerUi::Native)
+    on_entrypoint_stack(Case::EndedTurn, ManagerUi::Native)
+}
+
+/// Case 2: the leaf, an interactive session whose consent lets the Manager
+/// answer questions (`manager.autoAnswer` on `POST /api/v1/sessions`), asks
+/// a genuine `AskUserQuestion` and holds on it. Its recorder parks the
+/// question. The native Manager answers it with the option that is not the
+/// recommended one. The answer reaches Claude's question dialog through the
+/// recorder's question pipe, and the leaf's tool result carries it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
+#[test]
+fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
+    on_entrypoint_stack(Case::Question, ManagerUi::Native)
+}
+
+/// Case 3: the leaf's workspace asks before every `Bash` call
+/// (`permissions.ask`, which Claude Code honours under
+/// `--dangerously-skip-permissions` too), so its `Bash` call shows the
+/// tool-permission dialog. Its recorder parks the dialog as a permission
+/// gate, and the session lets the Manager answer permissions. The Manager
+/// approves in words. The server maps that onto the gate's allow-once
+/// option, the recorder selects it, and the command really runs.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[test]
+fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
+    on_entrypoint_stack(Case::Permission, ManagerUi::Native)
 }
 
 /// Case 1 in the ACP mode: the same leaf, but the server's UI style is `ah`,
@@ -311,11 +482,11 @@ fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
 #[ignore = "claude-code-acp refuses its capture proxy's CA: \
             issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org"]
 fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
-    on_entrypoint_stack(ManagerUi::Acp)
+    on_entrypoint_stack(Case::EndedTurn, ManagerUi::Acp)
 }
 
-/// The body of both cases.
-async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
+/// The body of every case.
+async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     let claude = require_binary("claude")?;
     let acp_command = match ui {
         ManagerUi::Native => None,
@@ -341,6 +512,15 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
     let leaf_workspace = dir.join("leaf");
     std::fs::create_dir_all(&leaf_workspace)?;
     std::fs::write(leaf_workspace.join("README.md"), "full loop\n")?;
+    if case == Case::Permission {
+        // Claude Code asks before every Bash call in this project, whatever
+        // its permission mode (<https://code.claude.com/docs/en/settings#permission-settings>).
+        std::fs::create_dir_all(leaf_workspace.join(".claude"))?;
+        std::fs::write(
+            leaf_workspace.join(".claude/settings.json"),
+            r#"{"permissions":{"ask":["Bash"]}}"#,
+        )?;
+    }
     let seed_root = dir.join("seed");
     seed_workspace(&seed_root)?;
     let home = dir.join("home");
@@ -352,13 +532,23 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
     let request_log = dir.join("llm-api-proxy-requests.jsonl");
+    // The mock scripts a question only for an agent version its capability
+    // registry knows, and `AgentType::ClaudeCode` would detect the ACP
+    // adapter's version: the leaf is native Claude Code, so its own version
+    // is pinned.
+    let claude_version = claude_code_version(&claude)?;
+    progress.record(format!("Claude Code {claude_version}"));
     let proxy = orchestrator
-        .spawn_proxy_for_agent_with_options(
-            scenario(),
+        .spawn_proxy_for_agent_with_diagnostics(
+            case.scenario(),
             0,
             AgentType::ClaudeCode,
             None,
-            Some(&request_log),
+            ProxySpawnDiagnostics {
+                request_log: Some(&request_log),
+                pinned_agent_version: Some(&claude_version),
+                process_log: Some(&dir.join("llm-api-proxy.log")),
+            },
         )
         .await
         .context("spawn the LLM API Proxy")?;
@@ -441,7 +631,7 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
         .model(MODEL)
         .working_dir(leaf_workspace.clone())
         .timeout(TURN_TIMEOUT)
-        .prompt(LEAF_PROMPT)
+        .prompt(case.leaf_prompt())
         .log_dir(dir.join("logs"))
         .warmth_clock(clock.clone())
         // The recorders' state, the AHRs and Claude's transcripts, kept for
@@ -478,17 +668,21 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
         // The leaf: a direct session, interactive, so it outlives its turn
         // and takes the Manager's message as its next one. (A task's session
         // is single-turn.)
+        let mut request = json!({
+            "prompt": case.leaf_prompt(),
+            "agent": {
+                "agent": {"software": "claude", "version": "latest"},
+                "model": MODEL,
+            },
+            "output": {"format": "text", "flavor": "native", "nonInteractive": false},
+            "workspace_path": path(&leaf_workspace),
+        });
+        if let Some(consent) = case.consent() {
+            request["manager"] = consent;
+        }
         let created: Value = http()?
             .post(format!("{base_url}/api/v1/sessions"))
-            .json(&json!({
-                "prompt": LEAF_PROMPT,
-                "agent": {
-                    "agent": {"software": "claude", "version": "latest"},
-                    "model": MODEL,
-                },
-                "output": {"format": "text", "flavor": "native", "nonInteractive": false},
-                "workspace_path": path(&leaf_workspace),
-            }))
+            .json(&request)
             .send()
             .await
             .context("create the leaf session")?
@@ -501,21 +695,44 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
         progress.record(format!("leaf session {leaf}"));
         *leaf_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(leaf.clone());
 
+        match case {
+            Case::EndedTurn => {
+                wait_until(
+                    "the mock served the leaf's first turn",
+                    TURN_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(mock_served(&log, LEAF_TURN_1)) }
+                    },
+                )
+                .await?;
+            }
+            Case::Permission => {
+                wait_until("the leaf called Bash", TURN_TIMEOUT, &progress, || {
+                    let log = request_log.clone();
+                    async move { Ok(mock_served_tool_call(&log, "Bash")) }
+                })
+                .await?;
+            }
+            Case::Question => {
+                wait_until(
+                    "the leaf called its question tool",
+                    TURN_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(mock_served_tool_call(&log, "AskUserQuestion")) }
+                    },
+                )
+                .await?;
+            }
+        }
+        // Moved only once the wait is an inbox item: an item first seen after
+        // the move would be timed from the moved clock, and its acting point
+        // would be as far on again.
         wait_until(
-            "the mock served the leaf's first turn",
-            TURN_TIMEOUT,
-            &progress,
-            || {
-                let log = request_log.clone();
-                async move { Ok(mock_served(&log, LEAF_TURN_1)) }
-            },
-        )
-        .await?;
-        // Moved only once the ended turn is an inbox item: an item first
-        // seen after the move would be timed from the moved clock, and its
-        // acting point would be another 54 minutes on.
-        wait_until(
-            "the leaf's ended turn is in the inbox",
+            "the leaf's wait is in the inbox",
             TURN_TIMEOUT,
             &progress,
             || {
@@ -524,33 +741,92 @@ async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
             },
         )
         .await?;
+        progress.record(format!(
+            "inbox: {}",
+            get_text(&base_url, "/api/v1/inbox").await?
+        ));
 
-        // The scheduler's first evaluation of the ended turn is at its acting
-        // point. The clock is moved there once and left, so the claim taken
-        // when the evaluation starts does not lapse while the Manager runs.
-        clock.set(Utc::now() + ChronoDuration::minutes(55));
-        progress.record("clock moved 55 minutes on");
+        // The scheduler's first evaluation is at the item's acting point. The
+        // clock is moved there once and left, so the claim taken when the
+        // evaluation starts does not lapse while the Manager runs.
+        clock.set(Utc::now() + case.clock_move());
+        progress.record(format!(
+            "clock moved {} minutes on",
+            case.clock_move().num_minutes()
+        ));
 
-        wait_until(
-            "the leaf sent the Manager's message",
-            LOOP_TIMEOUT,
-            &progress,
-            || {
-                let log = request_log.clone();
-                async move { Ok(leaf_sent(&log, CONTINUE_MESSAGE)) }
-            },
-        )
-        .await?;
-        wait_until(
-            "the mock served the leaf's second turn",
-            TURN_TIMEOUT,
-            &progress,
-            || {
-                let log = request_log.clone();
-                async move { Ok(mock_served(&log, LEAF_TURN_2)) }
-            },
-        )
-        .await?;
+        match case {
+            Case::EndedTurn => {
+                wait_until(
+                    "the leaf sent the Manager's message",
+                    LOOP_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(leaf_sent(&log, CONTINUE_MESSAGE)) }
+                    },
+                )
+                .await?;
+                wait_until(
+                    "the mock served the leaf's second turn",
+                    TURN_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(mock_served(&log, LEAF_TURN_2)) }
+                    },
+                )
+                .await?;
+            }
+            Case::Question => {
+                wait_until(
+                    "the leaf's question tool returned the Manager's answer",
+                    LOOP_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(leaf_tool_result_carries(&log, QUESTION_ANSWER)) }
+                    },
+                )
+                .await?;
+                wait_until(
+                    "the mock served the leaf's reply to the answer",
+                    TURN_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(mock_served(&log, QUESTION_ANSWERED)) }
+                    },
+                )
+                .await?;
+            }
+            Case::Permission => {
+                let notes = leaf_workspace.join("notes.md");
+                wait_until(
+                    "the approved command ran in the leaf's workspace",
+                    LOOP_TIMEOUT,
+                    &progress,
+                    || {
+                        let notes = notes.clone();
+                        async move {
+                            Ok(std::fs::read_to_string(&notes)
+                                .is_ok_and(|text| text.contains(PERMISSION_RAN)))
+                        }
+                    },
+                )
+                .await?;
+                wait_until(
+                    "the mock served the leaf's reply after the command",
+                    TURN_TIMEOUT,
+                    &progress,
+                    || {
+                        let log = request_log.clone();
+                        async move { Ok(mock_served(&log, PERMISSION_DONE)) }
+                    },
+                )
+                .await?;
+            }
+        }
 
         // The Manager's sessions: the baseline's start is the Manager
         // session, and the evaluation is its sub-agent session.

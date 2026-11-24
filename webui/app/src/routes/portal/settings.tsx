@@ -7,7 +7,8 @@
  * Gates on the `teams` platform capability (UpgradeCTA in local/non-platform
  * mode) and, in commercial mode, renders the real `OrgSettingsPage` from the
  * platform submodule via the `@agent-harbor/platform-contract/settings` seam.
- * The shell injects the `apiClient` and the org id resolved from the platform
+ * (pages/portal/OrgSettingsPageView). The shell supplies the settings calls
+ * (`usePortalPlatformServices`) and the org id resolved from the platform
  * context; all settings logic (load, name/logo/defaults edit, the type-to-
  * confirm deletion SAGA + its cutover/retained/failure/completion status) lives
  * in the commercial component + its viewmodel.
@@ -18,39 +19,22 @@
  * calling the API with an empty org id.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { OrgSettingsPage } from '@agent-harbor/platform-contract/settings';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function SettingsContent() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="mx-auto max-w-3xl px-4 py-8">
-          <h1 class="text-xl font-semibold text-heading">Organization Settings</h1>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <OrgSettingsPage api={apiClient} orgId={orgId()} />
-    </Show>
-  );
-}
+import { OrgSettingsPageView } from '~/pages/portal/OrgSettingsPageView';
+import { createOrgPlatformPageVM } from '~/pages/portal/org-platform-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function SettingsRoute() {
+  const { user } = usePlatform();
+  const vm = createOrgPlatformPageVM(usePortalPlatformServices().orgSettings, {
+    orgId: () => user()?.orgId ?? '',
+  });
   return (
     <>
       <Title>Organization Settings - Agent Harbor</Title>
-      <PlatformOnly feature="teams" featureLabel="Organization Settings">
-        <SettingsContent />
-      </PlatformOnly>
+      <OrgSettingsPageView vm={vm} />
     </>
   );
 }
