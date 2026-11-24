@@ -30,6 +30,8 @@ use tracing::{debug, warn};
 const AH_TASK_MANAGER_DIRECT_SOCKET_ENV: &str = "AH_TASK_MANAGER_DIRECT_SOCKET";
 const DIRECT_SOCKET_DAEMON_PID_FILE_ENV: &str =
     ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV;
+const DIRECT_SOCKET_DAEMON_OBSERVED_ENV: &str =
+    ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV;
 
 /// ACP client executor that launches an external ACP-compliant agent binary
 pub struct AcpAgent {
@@ -502,6 +504,7 @@ impl AgentExecutor for AcpAgent {
         // that also has a task-manager socket.
         cmd.env_remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
         cmd.env_remove(DIRECT_SOCKET_DAEMON_PID_FILE_ENV);
+        cmd.env_remove(DIRECT_SOCKET_DAEMON_OBSERVED_ENV);
         for key in ah_core::task_manager_wire::AcpClientDaemon::ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -529,6 +532,14 @@ impl AgentExecutor for AcpAgent {
                     .filter(|pid_file| !pid_file.is_empty())
                 {
                     cmd.env(DIRECT_SOCKET_DAEMON_PID_FILE_ENV, pid_file);
+                    // Whether the launch could see that daemon's state, which
+                    // tells the wrapper's own view of it apart when no lock
+                    // file is visible from there (`ah_core::task_manager_wire`).
+                    if let Some(observed) = env::var_os(DIRECT_SOCKET_DAEMON_OBSERVED_ENV)
+                        .filter(|observed| !observed.is_empty())
+                    {
+                        cmd.env(DIRECT_SOCKET_DAEMON_OBSERVED_ENV, observed);
+                    }
                 }
             } else if let Some(daemon) = ah_core::task_manager_wire::AcpClientDaemon::from_env() {
                 // The daemon-client route's daemon, which `ah agent start`
@@ -995,6 +1006,8 @@ mod tests {
                 DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
                 &daemon_pid_file,
             );
+            let _observed =
+                crate::test_support::EnvVarGuard::set(DIRECT_SOCKET_DAEMON_OBSERVED_ENV, "1");
             agent
                 .prepare_launch(
                     AgentLaunchConfig::new(temp.path())
@@ -1011,6 +1024,8 @@ mod tests {
                 DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
                 &daemon_pid_file,
             );
+            let _observed =
+                crate::test_support::EnvVarGuard::set(DIRECT_SOCKET_DAEMON_OBSERVED_ENV, "1");
             agent
                 .prepare_launch(
                     AgentLaunchConfig::new(temp.path())
@@ -1020,6 +1035,7 @@ mod tests {
                             DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
                             daemon_pid_file.to_string_lossy(),
                         )
+                        .env(DIRECT_SOCKET_DAEMON_OBSERVED_ENV, "1")
                         .task_manager_socket(&socket_path),
                 )
                 .await
@@ -1053,6 +1069,16 @@ mod tests {
         assert!(
             !unrequested_env.contains_key(DIRECT_SOCKET_DAEMON_PID_FILE_ENV),
             "the route's daemon coordinates travel only with the route itself; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            (
+                requested_env.get(DIRECT_SOCKET_DAEMON_OBSERVED_ENV).map(String::as_str),
+                unrequested_env.get(DIRECT_SOCKET_DAEMON_OBSERVED_ENV).map(String::as_str)
+            ),
+            (Some("1"), None),
+            "whether the launch saw the daemon travels with the route's daemon, and only with \
+             it; log={}",
             log_path.display()
         );
     }
