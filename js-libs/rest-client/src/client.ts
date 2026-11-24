@@ -206,6 +206,12 @@ import type {
   CreateLoginRequest,
   ApprovalRequest,
   ApprovalRequestListResponse,
+  CapabilityPolicy,
+  CapabilityPolicyUpdate,
+  CapabilitySummary,
+  PendingSettlements,
+  PolicyPreview,
+  PresetDescription,
   ApprovalDecisionRequest,
   PersonPasskeyAssertion,
   PersonPasskeyAssertionOptionsRequest,
@@ -6474,6 +6480,116 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The capability policy (specs/Interactive-Login-Requests.md APR-AREQ7 to
+  // APR-AREQ11)
+  // ===========================================================================
+
+  /**
+   * The organization's policy and a workspace's (the tenant default without
+   * `workspace`). Backed by `GET /api/v1/capability-policy`.
+   */
+  async getCapabilityPolicy(workspace?: string): Promise<CapabilityPolicy[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy${query}`);
+  }
+
+  /**
+   * Sets the fields `update` names; the others keep their values. `revision`
+   * goes in `If-Match`, so a change based on an older revision is refused
+   * with 409. Backed by `PUT /api/v1/capability-policy/{scope}`.
+   */
+  async putCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    update: CapabilityPolicyUpdate,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PUT',
+      body: JSON.stringify(update),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /**
+   * A JSON merge patch of the policy, in which `null` removes an entry.
+   * Backed by `PATCH /api/v1/capability-policy/{scope}`.
+   */
+  async patchCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+      headers: {
+        'Content-Type': 'application/merge-patch+json',
+        ...(options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` }),
+      },
+    });
+  }
+
+  /**
+   * What a merge patch of the policy would change, without writing it: every
+   * capability whose effective effect would change, whether saving needs the
+   * person's confirmation (`os` or `passkey`), and the unattended entries with
+   * no limits. Backed by `POST /api/v1/capability-policy/{scope}/preview`.
+   */
+  async previewCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<PolicyPreview> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}/preview${query}`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /** The presets and their entries. Backed by `GET /api/v1/capability-policy/presets`. */
+  async listPolicyPresets(): Promise<PresetDescription[]> {
+    return this.request('/capability-policy/presets');
+  }
+
+  /**
+   * The capability registry; with `workspace` (`ws_<ULID>` or `default`)
+   * each capability's effects. Backed by `GET /api/v1/capabilities`.
+   */
+  async listCapabilities(workspace?: string): Promise<CapabilitySummary[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capabilities${query}`);
+  }
+
+  /**
+   * The pending requests the policy in force would settle. Backed by
+   * `GET /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async listPendingSettlements(workspace?: string): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`);
+  }
+
+  /**
+   * Settles the selected ones, each as the caller's own approval (with the
+   * per-request confirmation an approval by hand needs); nothing else is
+   * settled. Backed by `POST /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async settlePendingRequests(
+    requestIds: string[],
+    workspace?: string,
+  ): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`, {
+      method: 'POST',
+      body: JSON.stringify({ requestIds }),
     });
   }
 

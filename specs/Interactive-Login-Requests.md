@@ -636,6 +636,17 @@ The step capabilities of APR-AREQ4 have these classes: `solve_captcha`,
 `message_approved` and `message_new` are `outward`; `accept_offer`,
 `accept_transfer_token` and `pay` are `spend`; `sign` is `binding`.
 
+A message step is `message_approved` when its counterparty is approved, and
+`message_new` otherwise. As
+[Communication-Channels.md EML-AREQ2](Communication-Channels.md) puts it, the
+first message to a counterparty the person has not approved waits on an
+approval request; so a counterparty is approved when a person approved it:
+(i) a person approved a message to that address (the thread it started is
+bound), or (ii) the address is on the `counterparties` limit of a grant or of a
+policy entry, which a person set. A message the policy or a grant settled on
+its own does not make its address approved; only a person does (manager,
+2026-11-24, settled from EML-AREQ2).
+
 **Operations.** The policy resolves an **operation**: the capability of the
 step plus the attributes Agent Harbor knows about it. Today the only attribute
 is the **tier** of a connector tool, which says where the call runs. One
@@ -915,6 +926,18 @@ revision it was based on; a write based on an older revision is refused with
     and its source;
   - `GET /api/v1/sessions/{id}/capability-policy` serves the session's
     effective policy, to the session's own agent credential or a person;
+  - `POST /api/v1/capability-policy/{scope}/preview` takes a merge patch and
+    changes nothing: it answers the effects the change would alter, computed by
+    the server's own resolution, and whether saving it needs the APR-AREQ6
+    confirmation; the WebUI's review step before a save shows this;
+  - `GET /api/v1/capability-policy/{scope}/pending-settlements` lists the
+    pending requests the policy in force would settle, and `POST` settles only
+    those the caller selects, each taking exactly what approving that request by
+    hand takes (the capability, the spend envelope and the APR-AREQ6
+    confirmation for that request) and recorded as the caller's own approval
+    (APR-AREQ10's "settle the N pending requests");
+  - the preview and the pending settlements need the person credential and
+    refuse an agent credential (manager, 2026-11-24);
   - a step refused by `denied` is `403` with problem type `capability-denied`,
     naming the capability and the key.
 - CLI: `ah capabilities list [--family F] [--class K] [--json]` and

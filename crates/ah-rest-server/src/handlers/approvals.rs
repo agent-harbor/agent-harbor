@@ -167,6 +167,24 @@ pub(crate) async fn caller_holds(
     authority.authenticated && authority.bound_identity && authority.holds(category)
 }
 
+/// Whether the caller holds `category` in catalog workspace `workspace_uid`'s
+/// org configuration (APR-AREQ11): a workspace's capability policy is changed
+/// under `org.change` there, not under the tenant's alone. `None` is the
+/// tenant's configuration ([`caller_holds`]).
+pub(crate) async fn caller_holds_in_workspace(
+    state: &AppState,
+    tenant: &TenantContext,
+    principal: &RequestPrincipal,
+    category: RequestCategory,
+    workspace_uid: Option<&str>,
+) -> bool {
+    let (_role, authority) = state
+        .grantee_resolver
+        .resolve_in_workspace(principal.0.as_ref(), tenant, workspace_uid)
+        .await;
+    authority.authenticated && authority.bound_identity && authority.holds(category)
+}
+
 // =============================================================================
 // Documents and conversions
 // =============================================================================
@@ -262,6 +280,7 @@ fn request_links(id: &str) -> ApprovalRequestLinks {
 pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<ApprovalRequest> {
     let document = approval_document(record)?;
     let id = record.id.0.to_string();
+    let settled_by = document.decision.as_ref().map(ApprovalDecisionRecord::settled_by_label);
     Ok(ApprovalRequest {
         links: request_links(&id),
         id,
@@ -280,8 +299,47 @@ pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<Appr
         covered_by: document.covered_by,
         also_covered_by: document.also_covered_by,
         pending_grant: document.pending_grant,
+        pending_policy: document.pending_policy,
+        settled_by,
+        policy_revision: None,
         audit: document.audit,
     })
+}
+
+/// `response` with the current revision of the capability policy its step's
+/// workspace reads, when it answers an agent (APR-AREQ11): every answer to an
+/// agent or the gateway acting for it about a held step carries it, so the
+/// gateway notices a change at its next exchange with the server. A person's
+/// answer carries none: the person reads the policy itself, and the lookup
+/// would only add transactions to the person's decision path.
+pub(crate) async fn with_policy_revision(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    mut response: ApprovalRequest,
+) -> ApprovalRequest {
+    if caller.kind == ApprovalActorKind::Person {
+        return response;
+    }
+    let workspace = match response.session_id.as_deref() {
+        Some(session) => crate::handlers::capability_policy::session_workspace(
+            state.db.as_ref(),
+            tenant,
+            session,
+        )
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    response.policy_revision = crate::handlers::capability_policy::policy_revision(
+        state.db.as_ref(),
+        tenant,
+        workspace.as_deref(),
+    )
+    .await
+    .ok();
+    response
 }
 
 /// Whether `expires_at` (a store timestamp) is before now. A missing expiry
@@ -303,6 +361,7 @@ pub(crate) fn audit_entry(
         actor_kind: caller.map(|caller| caller.kind).unwrap_or(ApprovalActorKind::System),
         grant: grant.map(str::to_string),
         detail,
+        policy_change: None,
     }
 }
 
@@ -417,6 +476,7 @@ pub(crate) async fn expire_record(
 ) -> Option<LoginRequestRecord> {
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let pending_grant = approval_document(record).ok().and_then(|d| d.pending_grant);
+    let pending_policy = approval_document(record).ok().and_then(|d| d.pending_policy);
     let detail = record.expires_at.clone().map(|at| format!("expired at {at}"));
     let entry = audit_entry(ApprovalAuditEvent::Expired, None, None, detail);
     let updated = store
@@ -430,6 +490,7 @@ pub(crate) async fn expire_record(
             push_audit(document, &entry)?;
             if current.kind == RequestKind::Approval {
                 set_field(document, "pendingGrant", &serde_json::Value::Null)?;
+                set_field(document, "pendingPolicy", &serde_json::Value::Null)?;
             }
             Ok(Some(DbStatus::Expired))
         })
@@ -456,6 +517,15 @@ pub(crate) async fn expire_record(
             )
             .await;
         }
+        if let Some(pending) = &pending_policy {
+            Box::pin(give_back_policy_uses(
+                state,
+                tenant,
+                pending,
+                &updated.id.to_string(),
+            ))
+            .await;
+        }
         if let Some(session_id) = updated.session_id.as_deref() {
             let message = format!(
                 "Approval request {} expired without a decision. The step was not approved; do not take it.",
@@ -464,7 +534,7 @@ pub(crate) async fn expire_record(
             release_session(
                 state,
                 session_id,
-                pending_grant.is_some(),
+                pending_grant.is_some() || pending_policy.is_some(),
                 Some(&message),
                 &updated.id.to_string(),
             )
@@ -511,7 +581,15 @@ pub async fn create_approval_request(
 ) -> ServerResult<Json<ApprovalRequest>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     let record = raise_approval(&state, &tenant, &caller, sdk.as_ref().map(|s| &s.0), body).await?;
-    Ok(Json(request_response(&record)?))
+    Ok(Json(
+        Box::pin(with_policy_revision(
+            &state,
+            &tenant,
+            &caller,
+            request_response(&record)?,
+        ))
+        .await,
+    ))
 }
 
 /// The session an approval request is raised for, and so whose capability
@@ -705,10 +783,23 @@ async fn raise_approval_for_session_with(
     // the workspace's approved template; text the agent wrote itself, even
     // under a template's name, stays free text and is never covered by a
     // template-limited grant (APR-AREQ4).
+    // The step's workspace (APR-AREQ11): its templates, its policy.
+    let workspace = match session_id.as_deref() {
+        Some(session) => {
+            Box::pin(crate::handlers::capability_policy::session_workspace(
+                state.db.as_ref(),
+                tenant,
+                session,
+            ))
+            .await?
+        }
+        None => None,
+    };
     let mut body = body;
     body.step.rendered_from_template = false;
     if let Some(values) = body.step.template_fields.clone() {
-        render_step_from_template(state, tenant, &mut body.step, &values).await?;
+        render_step_from_template(state, tenant, workspace.as_deref(), &mut body.step, &values)
+            .await?;
     }
     let step = &body.step;
     if step.summary.trim().is_empty() {
@@ -731,6 +822,31 @@ async fn raise_approval_for_session_with(
         validate_surface(surface, &body.step)?;
     }
 
+    // The capability policy of the step's workspace (APR-AREQ9): a denied
+    // step is refused and raises no request; an unattended one is settled by
+    // the policy once the request exists.
+    let verdict = Box::pin(crate::handlers::capability_policy::judge_step(
+        state,
+        tenant,
+        session_id.as_deref(),
+        workspace.as_deref(),
+        category,
+        &extras.also_requires,
+        &body.step,
+    ))
+    .await?;
+    if let Some(denied) = verdict.denied_error() {
+        warn!(
+            target: "ah_audit",
+            event = "capability_denied",
+            actor = %caller.id,
+            session = session_id.as_deref().unwrap_or(""),
+            reason = %denied,
+            "a step the capability policy denies was refused"
+        );
+        return Err(denied);
+    }
+
     let document = ApprovalDocument {
         category: category.as_str().to_string(),
         step: body.step.clone(),
@@ -740,6 +856,7 @@ async fn raise_approval_for_session_with(
         decision: None,
         covered_by: None,
         pending_grant: None,
+        pending_policy: None,
         also_requires: extras
             .also_requires
             .iter()
@@ -767,10 +884,45 @@ async fn raise_approval_for_session_with(
         })
         .await?;
 
+    // The policy settles an unattended step within its entries' limits; a
+    // step outside them goes to a person (or a grant), and says why.
+    let mut record = record;
+    let mut settled_by_policy = false;
+    let request_id = record.id.0.to_string();
+    match &verdict {
+        crate::handlers::capability_policy::StepVerdict::Unattended(plan) => {
+            match Box::pin(crate::handlers::capability_policy::reserve_plan(
+                state,
+                tenant,
+                plan,
+                &request_id,
+                body.step.amount_minor,
+            ))
+            .await?
+            {
+                Ok(keys) => {
+                    if let Some(updated) =
+                        Box::pin(apply_policy(state, tenant, &record, plan, &keys)).await
+                    {
+                        record = updated;
+                        settled_by_policy = true;
+                    }
+                }
+                Err(why) => {
+                    record = Box::pin(note_policy_outcome(state, tenant, &record, &why)).await;
+                }
+            }
+        }
+        crate::handlers::capability_policy::StepVerdict::Approval { outside: Some(why) } => {
+            record = Box::pin(note_policy_outcome(state, tenant, &record, why)).await;
+        }
+        _ => {}
+    }
     // A session's capabilities may cover the step, when they cover every
     // category it requires; a step without a session has no grants.
-    let mut record = record;
-    if let Some(session_id) = record.session_id.clone() {
+    if settled_by_policy {
+        // Settled: no grant is spent on it.
+    } else if let Some(session_id) = record.session_id.clone() {
         let request_id = record.id.0.to_string();
         if let Some(covered) = reserve_covers(
             state,
@@ -794,7 +946,7 @@ async fn raise_approval_for_session_with(
     if let Some(surface) = &body.surface {
         let covered_payment = record.status == DbStatus::Completed
             && surface.payment_method.is_some()
-            && approval_document(&record).is_ok_and(|d| d.covered_by.is_some());
+            && approval_document(&record).is_ok_and(|d| settled_without_person(&d));
         if record.is_pending() || covered_payment {
             crate::handlers::login::maybe_auto_provision_approval_surface(
                 state,
@@ -867,6 +1019,7 @@ pub(crate) fn retire_surface(state: &AppState, tenant: &TenantContext, request_i
 async fn render_step_from_template(
     state: &AppState,
     tenant: &TenantContext,
+    workspace: Option<&str>,
     step: &mut ApprovalStep,
     values: &std::collections::BTreeMap<String, String>,
 ) -> ServerResult<()> {
@@ -886,13 +1039,14 @@ async fn render_step_from_template(
             "templateFields need the template's name (step.template)".to_string(),
         )
     })?;
-    let template = crate::handlers::session_capabilities::workspace_template(state, tenant, &name)
-        .await?
-        .ok_or_else(|| {
-            ServerError::BadRequest(format!(
-                "'{name}' is not an approved template of the workspace policy"
-            ))
-        })?;
+    let template =
+        crate::handlers::session_capabilities::workspace_template(state, tenant, workspace, &name)
+            .await?
+            .ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "'{name}' is not an approved template of the workspace policy"
+                ))
+            })?;
     let text = template.render(values).map_err(ServerError::BadRequest)?;
     step.text = Some(text);
     step.rendered_from_template = true;
@@ -998,6 +1152,470 @@ async fn apply_cover(
     }
 }
 
+/// Whether a completed request was settled without a person: by a grant, or
+/// by the policy (APR-AREQ9). Agent Harbor then fills a payment's vault fields
+/// itself.
+pub(crate) fn settled_without_person(document: &ApprovalDocument) -> bool {
+    document.covered_by.is_some()
+        || document.decision.as_ref().is_some_and(|decision| {
+            decision.settled_by() == ah_rest_api_contract::DecisionKind::Policy
+        })
+}
+
+/// Record on `record` why the policy did not settle it (policy outcome
+/// `limit_exceeded`, or APR-AREQ6 not met for a payment): it goes to a
+/// person, or a grant.
+async fn note_policy_outcome(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    why: &str,
+) -> LoginRequestRecord {
+    let entry = audit_entry(
+        ApprovalAuditEvent::LimitExceeded,
+        None,
+        None,
+        Some(format!("policy outcome {why}; a person decides")),
+    );
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    match store
+        .update_approval(record.id, |_current, document| {
+            push_audit(document, &entry)?;
+            Ok(None)
+        })
+        .await
+    {
+        Ok(updated) => updated,
+        Err(error) => {
+            warn!(request_id = %record.id, error = %error, "a policy outcome could not be audited");
+            record.clone()
+        }
+    }
+}
+
+/// Complete `current` on the authority of the workspace policy: the decision
+/// (`kind = policy`, the entry that decided), and the audit entry.
+fn complete_on_policy(
+    current: &LoginRequestRecord,
+    document: &mut serde_json::Value,
+    subject: &str,
+    settlement: &ah_rest_api_contract::PolicySettlement,
+    entry: &ApprovalAuditEntry,
+) -> ah_local_db::Result<Option<DbStatus>> {
+    if !current.is_pending() {
+        return Err(ah_local_db::Error::generic(format!(
+            "Cannot transition login request in '{}' status",
+            current.status
+        )));
+    }
+    let text = document
+        .pointer("/step/text")
+        .and_then(|text| text.as_str())
+        .map(str::to_string);
+    let decision = ApprovalDecisionRecord {
+        outcome: ApprovalOutcome::Approved,
+        decided_by: subject.to_string(),
+        decided_at: now_timestamp(),
+        approved_text: text,
+        edited: false,
+        reason: None,
+        kind: Some(ah_rest_api_contract::DecisionKind::Policy),
+        subject: Some(subject.to_string()),
+        policy: Some(Box::new(settlement.clone())),
+    };
+    set_field(document, "decision", &decision)?;
+    set_field(document, "pendingPolicy", &serde_json::Value::Null)?;
+    push_audit(document, entry)?;
+    Ok(Some(DbStatus::Completed))
+}
+
+/// Carry out a policy settlement of `request` (APR-AREQ9): a window of `0`
+/// completes it at once (still recorded); a longer one announces it in the
+/// inbox and sets when it runs. On failure the uses are given back and the
+/// request stays pending for a person.
+async fn apply_policy(
+    state: &AppState,
+    tenant: &TenantContext,
+    request: &LoginRequestRecord,
+    plan: &crate::handlers::capability_policy::PolicyPlan,
+    keys: &[String],
+) -> Option<LoginRequestRecord> {
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let request_id = request.id.0.to_string();
+    let settlement = plan.settlement();
+    let subject = plan.subject();
+    let result = if plan.window_seconds == 0 {
+        let entry = audit_entry(
+            ApprovalAuditEvent::PolicySettled,
+            None,
+            None,
+            Some(format!("{}; no cancel window", plan.note())),
+        );
+        store
+            .update_approval(request.id, |current, document| {
+                complete_on_policy(current, document, &subject, &settlement, &entry)
+            })
+            .await
+    } else {
+        let runs_at = timestamp(
+            Utc::now()
+                + chrono::Duration::seconds(
+                    i64::try_from(plan.window_seconds).unwrap_or(i64::MAX / 2),
+                ),
+        );
+        let pending = ah_rest_api_contract::PendingPolicy {
+            policy_id: plan.policy_id.0.to_string(),
+            settlement: settlement.clone(),
+            capabilities: plan
+                .items
+                .iter()
+                .map(|item| item.capability.name().to_string())
+                .collect(),
+            uses: keys.to_vec(),
+            runs_at: runs_at.clone(),
+        };
+        let announced = audit_entry(
+            ApprovalAuditEvent::PolicySettled,
+            None,
+            None,
+            Some(format!(
+                "{}; runs at {runs_at} unless cancelled",
+                plan.note()
+            )),
+        );
+        store
+            .update_approval(request.id, |current, document| {
+                if !current.is_pending() {
+                    return Err(ah_local_db::Error::generic(
+                        "Cannot transition: not pending",
+                    ));
+                }
+                set_field(document, "pendingPolicy", &pending)?;
+                push_audit(document, &announced)?;
+                Ok(None)
+            })
+            .await
+    };
+    match result {
+        Ok(updated) => {
+            if plan.window_seconds > 0 {
+                if let (Some(session_id), Ok(document)) =
+                    (updated.session_id.as_deref(), approval_document(&updated))
+                {
+                    announce_to_session(
+                        state,
+                        session_id,
+                        &updated,
+                        &document,
+                        plan.window_seconds,
+                    )
+                    .await;
+                }
+            }
+            Some(updated)
+        }
+        Err(error) => {
+            warn!(request_id = %request_id, error = %error, "a policy settlement could not be applied; a person must approve it");
+            crate::handlers::capability_policy::give_back_uses(
+                state,
+                tenant,
+                &plan.policy_id.0.to_string(),
+                keys,
+                &request_id,
+            )
+            .await;
+            None
+        }
+    }
+}
+
+/// Give back the uses a step the policy settled recorded, when it is
+/// cancelled, decided by a person, rejected, expired or withdrawn before it ran.
+async fn give_back_policy_uses(
+    state: &AppState,
+    tenant: &TenantContext,
+    pending: &ah_rest_api_contract::PendingPolicy,
+    request_id: &str,
+) {
+    crate::handlers::capability_policy::give_back_uses(
+        state,
+        tenant,
+        &pending.policy_id,
+        &pending.uses,
+        request_id,
+    )
+    .await;
+}
+
+/// A step the policy settled whose cancel window has run out (APR-AREQ10):
+/// the effect is resolved again before the step runs. Still `unattended`, it
+/// completes on the policy's authority; `approval`, it returns to a person
+/// with nothing run; `denied`, it is rejected with "denied by policy,
+/// revision N". `None`: nothing was due.
+pub(crate) async fn settle_policy_step(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    now: &str,
+) -> Option<LoginRequestRecord> {
+    if record.kind != RequestKind::Approval || !record.is_pending() {
+        return None;
+    }
+    let document = approval_document(record).ok()?;
+    let pending = document.pending_policy.clone()?;
+    if pending.runs_at.as_str() > now {
+        return None;
+    }
+    let category = parse_category(&document.category).ok()?;
+    let also: Vec<RequestCategory> = document
+        .also_requires
+        .iter()
+        .filter_map(|raw| RequestCategory::parse(raw))
+        .collect();
+    let workspace = match record.session_id.as_deref() {
+        Some(session) => crate::handlers::capability_policy::session_workspace(
+            state.db.as_ref(),
+            tenant,
+            session,
+        )
+        .await
+        .ok()?,
+        None => None,
+    };
+    let verdict = crate::handlers::capability_policy::judge_step(
+        state,
+        tenant,
+        record.session_id.as_deref(),
+        workspace.as_deref(),
+        category,
+        &also,
+        &document.step,
+    )
+    .await
+    .ok()?;
+    let request_id = record.id.0.to_string();
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let still_windowed = |stored: &serde_json::Value| {
+        stored.get("pendingPolicy").is_some_and(|value| !value.is_null())
+    };
+    match verdict {
+        crate::handlers::capability_policy::StepVerdict::Unattended(plan) => {
+            let settlement = plan.settlement();
+            let subject = plan.subject();
+            let entry = audit_entry(
+                ApprovalAuditEvent::Used,
+                None,
+                None,
+                Some(format!(
+                    "the cancel window ran out; the step runs. {}",
+                    plan.note()
+                )),
+            );
+            let updated = store
+                .update_approval(record.id, |current, stored| {
+                    // A person's decision or a cancellation that won the race
+                    // cleared the window.
+                    if !still_windowed(stored) {
+                        return Err(ah_local_db::Error::generic(
+                            "Cannot transition: window already settled",
+                        ));
+                    }
+                    complete_on_policy(current, stored, &subject, &settlement, &entry)
+                })
+                .await
+                .ok()?;
+            if approval_document(&updated)
+                .is_ok_and(|d| d.surface.as_ref().is_some_and(|s| s.payment_method.is_none()))
+            {
+                retire_surface(state, tenant, &updated.id.0.to_string());
+            }
+            if let (Some(session_id), Ok(document)) =
+                (updated.session_id.as_deref(), approval_document(&updated))
+            {
+                let decision = document.decision.as_ref()?;
+                let message = decision_message(&updated, &document, decision);
+                release_session(state, session_id, true, Some(&message), &request_id).await;
+            }
+            Some(updated)
+        }
+        crate::handlers::capability_policy::StepVerdict::Denied { revision, .. } => {
+            let updated = reject_by_policy(state, tenant, record, revision).await?;
+            Some(updated)
+        }
+        crate::handlers::capability_policy::StepVerdict::Approval { .. } => {
+            let revision = crate::handlers::capability_policy::policy_revision(
+                state.db.as_ref(),
+                tenant,
+                workspace.as_deref(),
+            )
+            .await
+            .unwrap_or(0);
+            let entry = audit_entry(
+                ApprovalAuditEvent::ReturnedToPerson,
+                None,
+                None,
+                Some(format!(
+                    "the cancel window ran out and the capability is no longer unattended under \
+                     policy revision {revision}: nothing ran, a person decides"
+                )),
+            );
+            let updated = store
+                .update_approval(record.id, |current, stored| {
+                    if !current.is_pending() || !still_windowed(stored) {
+                        return Err(ah_local_db::Error::generic(
+                            "Cannot transition: window already settled",
+                        ));
+                    }
+                    set_field(stored, "pendingPolicy", &serde_json::Value::Null)?;
+                    push_audit(stored, &entry)?;
+                    Ok(None)
+                })
+                .await
+                .ok()?;
+            give_back_policy_uses(state, tenant, &pending, &request_id).await;
+            Some(updated)
+        }
+    }
+}
+
+/// Reject a pending request whose capability the policy now denies
+/// (APR-AREQ10), with the note "denied by policy, revision N": nothing is
+/// sent, the uses it reserved are given back and its session is told.
+pub(crate) async fn reject_by_policy(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    revision: u64,
+) -> Option<LoginRequestRecord> {
+    let document = approval_document(record).ok()?;
+    let note = format!("denied by policy, revision {revision}");
+    let decision = ApprovalDecisionRecord {
+        outcome: ApprovalOutcome::Rejected,
+        decided_by: format!("policy@{revision}"),
+        decided_at: now_timestamp(),
+        approved_text: None,
+        edited: false,
+        reason: Some(note.clone()),
+        kind: Some(ah_rest_api_contract::DecisionKind::Policy),
+        subject: None,
+        policy: None,
+    };
+    let entry = audit_entry(ApprovalAuditEvent::Rejected, None, None, Some(note));
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let updated = store
+        .update_approval(record.id, |current, stored| {
+            if !current.is_pending() {
+                return Err(ah_local_db::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            set_field(stored, "decision", &decision)?;
+            set_field(stored, "pendingGrant", &serde_json::Value::Null)?;
+            set_field(stored, "pendingPolicy", &serde_json::Value::Null)?;
+            push_audit(stored, &entry)?;
+            Ok(Some(DbStatus::Completed))
+        })
+        .await
+        .ok()?;
+    let request_id = updated.id.0.to_string();
+    if let Some(pending) = &document.pending_policy {
+        give_back_policy_uses(state, tenant, pending, &request_id).await;
+    }
+    if let Some(pending) = &document.pending_grant {
+        cancel_uses(
+            state,
+            tenant,
+            &pending.grant_id,
+            &pending.also_grant_ids,
+            &request_id,
+            "denied by policy",
+        )
+        .await;
+    }
+    if document.surface.is_some() {
+        retire_surface(state, tenant, &request_id);
+    }
+    if let (Some(session_id), Ok(updated_document)) =
+        (updated.session_id.as_deref(), approval_document(&updated))
+    {
+        if let Some(decision) = updated_document.decision.as_ref() {
+            let message = decision_message(&updated, &updated_document, decision);
+            release_session(
+                state,
+                session_id,
+                document.pending_policy.is_some() || document.pending_grant.is_some(),
+                Some(&message),
+                &request_id,
+            )
+            .await;
+        }
+    }
+    Some(updated)
+}
+
+/// After a policy change (APR-AREQ10): every pending request whose capability
+/// the policy of its workspace now denies is rejected. A loosening settles
+/// nothing already pending; a step in its cancel window is resolved again
+/// when the window ends.
+pub(crate) async fn after_policy_change(state: &AppState, tenant: &TenantContext) {
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let pending = match store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::Approval),
+            status: Some(DbStatus::Pending),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(error = %error, "after a policy change: pending requests could not be listed");
+            return;
+        }
+    };
+    for record in pending {
+        let Ok(document) = approval_document(&record) else {
+            continue;
+        };
+        let Ok(category) = parse_category(&document.category) else {
+            continue;
+        };
+        let also: Vec<RequestCategory> = document
+            .also_requires
+            .iter()
+            .filter_map(|raw| RequestCategory::parse(raw))
+            .collect();
+        let workspace = match record.session_id.as_deref() {
+            Some(session) => crate::handlers::capability_policy::session_workspace(
+                state.db.as_ref(),
+                tenant,
+                session,
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        let Ok(verdict) = crate::handlers::capability_policy::judge_step(
+            state,
+            tenant,
+            record.session_id.as_deref(),
+            workspace.as_deref(),
+            category,
+            &also,
+            &document.step,
+        )
+        .await
+        else {
+            continue;
+        };
+        if let crate::handlers::capability_policy::StepVerdict::Denied { revision, .. } = verdict {
+            let _ = reject_by_policy(state, tenant, &record, revision).await;
+        }
+    }
+}
+
 /// Give back the uses a granted step reserved on its grant `grant_id` and on
 /// the grants of the further categories it required (`also_grant_ids`), when
 /// the step is cancelled, rejected, expired or could not be applied.
@@ -1042,6 +1660,9 @@ fn complete_on_grant(
         approved_text: text,
         edited: false,
         reason: None,
+        kind: Some(ah_rest_api_contract::DecisionKind::Grant),
+        subject: None,
+        policy: None,
     };
     set_field(document, "decision", &decision)?;
     set_field(document, "coveredBy", &grant_id)?;
@@ -1148,6 +1769,9 @@ pub async fn run_granted_step_sweep_at(state: &AppState, now: String) -> Vec<Str
     let mut ran = Vec::new();
     for record in pending {
         if let Some(done) = settle_granted_step(state, &tenant, &record, &now).await {
+            ran.push(done.id.0.to_string());
+        } else if let Some(done) = Box::pin(settle_policy_step(state, &tenant, &record, &now)).await
+        {
             ran.push(done.id.0.to_string());
         }
     }
@@ -1283,7 +1907,15 @@ pub async fn get_approval_request(
 ) -> ServerResult<Json<ApprovalRequest>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     let record = load_request(&state, &tenant, &caller, &id).await?;
-    Ok(Json(request_response(&record)?))
+    Ok(Json(
+        Box::pin(with_policy_revision(
+            &state,
+            &tenant,
+            &caller,
+            request_response(&record)?,
+        ))
+        .await,
+    ))
 }
 
 // =============================================================================
@@ -1541,6 +2173,34 @@ pub async fn decide_approval_request(
             break;
         }
     }
+    // A step the policy settled can also be cancelled in its window by a
+    // policy admin: a person holding org.change in its workspace (APR-AREQ9).
+    if missing.is_some()
+        && document.pending_policy.is_some()
+        && body.decision == ApprovalVerdict::Reject
+    {
+        let workspace = match record.session_id.as_deref() {
+            Some(session) => {
+                Box::pin(crate::handlers::capability_policy::session_workspace(
+                    state.db.as_ref(),
+                    &tenant,
+                    session,
+                ))
+                .await?
+            }
+            None => None,
+        };
+        if Box::pin(crate::handlers::capability_policy::is_policy_admin(
+            &state,
+            &tenant,
+            &principal,
+            workspace.as_deref(),
+        ))
+        .await
+        {
+            missing = None;
+        }
+    }
     if let Some(missing) = missing {
         return Err(refuse(
             &state,
@@ -1643,6 +2303,9 @@ pub async fn decide_approval_request(
         approved_text: approved_text.clone(),
         edited,
         reason: reason.clone(),
+        kind: Some(ah_rest_api_contract::DecisionKind::Person),
+        subject: None,
+        policy: None,
     };
     let entry = audit_entry(
         event,
@@ -1660,8 +2323,9 @@ pub async fn decide_approval_request(
                 )));
             }
             set_field(stored, "decision", &decision)?;
-            // A person's answer ends a granted step's cancel window.
+            // A person's answer ends a granted or settled step's cancel window.
             set_field(stored, "pendingGrant", &serde_json::Value::Null)?;
+            set_field(stored, "pendingPolicy", &serde_json::Value::Null)?;
             push_audit(stored, &entry)?;
             Ok(Some(DbStatus::Completed))
         })
@@ -1678,6 +2342,17 @@ pub async fn decide_approval_request(
             &updated.id.to_string(),
             "rejected",
         )
+        .await;
+    }
+    // A person's answer in a policy settlement's window: the policy did not
+    // settle it, so its uses no longer count.
+    if let Some(pending) = &document.pending_policy {
+        Box::pin(give_back_policy_uses(
+            &state,
+            &tenant,
+            pending,
+            &updated.id.to_string(),
+        ))
         .await;
     }
     // The person's answer ends the surface, and their confirmation with it.
@@ -1706,13 +2381,21 @@ pub async fn decide_approval_request(
         release_session(
             &state,
             session_id,
-            document.pending_grant.is_some(),
+            document.pending_grant.is_some() || document.pending_policy.is_some(),
             Some(&message),
             &updated.id.to_string(),
         )
         .await;
     }
-    Ok(Json(request_response(&updated)?))
+    Ok(Json(
+        Box::pin(with_policy_revision(
+            &state,
+            &tenant,
+            &caller,
+            request_response(&updated)?,
+        ))
+        .await,
+    ))
 }
 
 /// What the resumed agent is told.
@@ -1729,11 +2412,11 @@ fn decision_message(
             document.step.summary
         ),
         ApprovalOutcome::Approved if document.surface.is_some() => {
-            if document.covered_by.is_some() {
-                // A payment grant covered the step: Agent Harbor fills it, the
-                // agent only asks.
+            if settled_without_person(document) {
+                // A payment grant or the workspace policy settled the step:
+                // Agent Harbor fills it, the agent only asks.
                 format!(
-                    "Approval request {id} is covered by your payment grant. Fill the payment on the prepared page with the `fill_payment` surface action (POST /api/v1/approval-requests/{id}/surface/actions); Agent Harbor fills the payment fields from the vault and you never see the details: {summary}",
+                    "Approval request {id} is settled by your payment grant or the workspace policy. Fill the payment on the prepared page with the `fill_payment` surface action (POST /api/v1/approval-requests/{id}/surface/actions); Agent Harbor fills the payment fields from the vault and you never see the details: {summary}",
                     id = record.id,
                     summary = document.step.summary
                 )
@@ -1803,7 +2486,15 @@ pub async fn withdraw_approval_request(
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty());
     let updated = withdraw_loaded(&state, &tenant, &caller, &record, reason).await?;
-    Ok(Json(request_response(&updated)?))
+    Ok(Json(
+        Box::pin(with_policy_revision(
+            &state,
+            &tenant,
+            &caller,
+            request_response(&updated)?,
+        ))
+        .await,
+    ))
 }
 
 /// Withdraw the pending approval request `record` on behalf of `caller`: the
@@ -1818,9 +2509,16 @@ pub(crate) async fn withdraw_loaded(
     record: &LoginRequestRecord,
     reason: Option<String>,
 ) -> ServerResult<LoginRequestRecord> {
-    // Cancelling a granted step in its window is its own audit event.
+    // Cancelling a granted or settled step in its window is its own audit
+    // event, noted "cancelled in the cancel window" (APR-AREQ9).
     let pending = approval_document(record)?.pending_grant;
-    let event = if pending.is_some() {
+    let pending_policy = approval_document(record)?.pending_policy;
+    let reason = match (&pending_policy, reason) {
+        (Some(_), Some(reason)) => Some(format!("cancelled in the cancel window: {reason}")),
+        (Some(_), None) => Some("cancelled in the cancel window".to_string()),
+        (None, reason) => reason,
+    };
+    let event = if pending.is_some() || pending_policy.is_some() {
         ApprovalAuditEvent::Cancelled
     } else {
         ApprovalAuditEvent::Withdrawn
@@ -1836,6 +2534,7 @@ pub(crate) async fn withdraw_loaded(
                 )));
             }
             set_field(document, "pendingGrant", &serde_json::Value::Null)?;
+            set_field(document, "pendingPolicy", &serde_json::Value::Null)?;
             push_audit(document, &entry)?;
             Ok(Some(DbStatus::Withdrawn))
         })
@@ -1850,6 +2549,15 @@ pub(crate) async fn withdraw_loaded(
             &updated.id.to_string(),
             "cancelled",
         )
+        .await;
+    }
+    if let Some(pending) = &pending_policy {
+        Box::pin(give_back_policy_uses(
+            state,
+            tenant,
+            pending,
+            &updated.id.to_string(),
+        ))
         .await;
     }
     if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
@@ -1868,7 +2576,7 @@ pub(crate) async fn withdraw_loaded(
         release_session(
             state,
             session_id,
-            pending.is_some(),
+            pending.is_some() || pending_policy.is_some(),
             message.as_deref(),
             &updated.id.to_string(),
         )

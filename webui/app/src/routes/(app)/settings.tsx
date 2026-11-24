@@ -19,6 +19,7 @@ import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdow
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
+import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import {
   apiClient,
   buildDisabledCard,
@@ -58,6 +59,7 @@ const TABS = [
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
   { id: 'extras', label: 'Extras' },
+  { id: 'capability-policy', label: 'Capability policy' },
   { id: 'telemetry', label: 'Telemetry' },
   { id: 'badge', label: 'Public Badge' },
 ] as const;
@@ -256,6 +258,9 @@ export default function Settings(props: { initialTab?: TabId }) {
           </Show>
           <Show when={activeTab() === 'agents'}>
             <AgentSettings />
+          </Show>
+          <Show when={activeTab() === 'capability-policy'}>
+            <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'active'}>
             <ActiveAgentsSettings />
