@@ -13,6 +13,8 @@ pub mod model_check;
 pub mod oom_evidence;
 pub mod production_inventory;
 pub mod production_launch;
+#[cfg(target_os = "linux")]
+pub mod recorded_execution;
 pub mod recovery_decision;
 pub mod recovery_instruction_text;
 pub mod recovery_registry_report;

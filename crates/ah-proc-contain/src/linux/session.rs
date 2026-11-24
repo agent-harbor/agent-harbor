@@ -76,6 +76,21 @@
 //! ([`SessionContainedProcess::record_root_termination`]), and it counts as
 //! ended once that status is known or its identity is gone from `/proc`.
 //!
+//! # An execution a runner recorded
+//!
+//! A supervisor that lost its memory knows an execution only from the
+//! runner's manifest: the session cgroup, the root's PID and start time, the
+//! boot. [`read_recorded_execution`] reads where that execution stands
+//! without signalling anything (§4 step 3), and
+//! [`SessionContainer::reattach_cgroup`] with
+//! [`SessionContainer::adopt_recorded_root`] fences it (§4 step 6): the
+//! recorded identity is used as recorded, so a process that reuses the PID
+//! is never taken for the root, and a root present outside the session
+//! cgroup is refused, since its descendants would be out of the boundary a
+//! confirmation reads. The recorded path is checked before anything is
+//! signalled through it (it is under the cgroup mount, a plain session name,
+//! not a unit, and not this process's cgroup or an ancestor of it).
+//!
 //! # What dropping does
 //!
 //! Nothing is killed on drop: a runner must survive the loss of whoever held
@@ -983,6 +998,180 @@ impl SessionContainer {
         })
     }
 
+    /// The session cgroup at `dir`, which another process created: the
+    /// runner of a session whose supervisor lost its memory and knows the
+    /// execution only from the runner's manifest (Agent Session Supervision
+    /// §4 steps 3 and 6, §9.2). It is for fencing that execution
+    /// ([`Self::adopt_recorded_root`]); unlike [`Self::with_cgroup`] it
+    /// creates nothing and accepts an occupied cgroup, since its members are
+    /// what the fence is for.
+    ///
+    /// `dir` comes from a file, so it is checked before anything can be
+    /// signalled through it: an absolute path under the cgroup v2 mount with
+    /// no `.` or `..` component, a plain session name as its last component
+    /// (as [`Self::with_cgroup`] requires), a cgroup v2 directory, and
+    /// neither this process's own cgroup nor one of its ancestors
+    /// (`cgroup.kill` there would kill this process and everything beside
+    /// it).
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::ContainerNotFound`] when `dir` does not exist,
+    /// [`ContainError::IoError`] when that cannot be told or `dir` cannot be
+    /// resolved, [`ContainError::NotSupported`] for a path that fails the
+    /// checks above (including one that is not its own canonical form, or
+    /// when this process's own cgroup cannot be read to rule it out) or when
+    /// `/proc` is not this process's own PID namespace's.
+    pub fn reattach_cgroup(dir: &Path) -> Result<Self, ContainError> {
+        validate_recorded_cgroup(dir)?;
+        require_own_proc()?;
+        match dir.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Err(ContainError::not_found(dir.display().to_string())),
+            Err(error) => {
+                return Err(ContainError::IoError(format!(
+                    "cannot tell whether {} exists: {error}",
+                    dir.display()
+                )));
+            }
+        }
+        // cgroupfs has no symlinks, so the recorded path must be its own
+        // canonical form: nothing on it may redirect a kill elsewhere.
+        match fs::canonicalize(dir) {
+            Ok(canonical) if canonical == dir => {}
+            Ok(canonical) => {
+                return Err(ContainError::not_supported(format!(
+                    "{} resolves to {}; a recorded session cgroup is not followed through a link",
+                    dir.display(),
+                    canonical.display()
+                )));
+            }
+            Err(error) => {
+                return Err(ContainError::IoError(format!(
+                    "cannot resolve {}: {error}",
+                    dir.display()
+                )));
+            }
+        }
+        if !dir.join("cgroup.procs").is_file() {
+            return Err(ContainError::not_supported(format!(
+                "{} is not a cgroup v2 directory",
+                dir.display()
+            )));
+        }
+        let container = Self {
+            memory_events: dir.join("memory.events").is_file(),
+            kill_available: dir.join("cgroup.kill").exists(),
+            freeze_available: dir.join("cgroup.freeze").exists(),
+            label: format!("cgroup:{}", dir.display()),
+            boundary: Boundary::Cgroup {
+                dir: dir.to_path_buf(),
+            },
+            serial: AtomicU64::new(0),
+            previous: Mutex::new(None),
+        };
+        debug!(container = %container.label, "reattached a recorded session cgroup");
+        Ok(container)
+    }
+
+    /// Take over, for a fence, the execution a runner recorded in its
+    /// manifest: its root's PID and start time (`root_start_ticks`, `proc(5)`
+    /// field 22). This process neither started nor reaps the root. Use it on
+    /// a container from [`Self::reattach_cgroup`]; then
+    /// [`ContainedProcess::kill`] and [`ContainedProcess::wait_empty`] stop
+    /// and confirm the exact tree as for any other execution.
+    ///
+    /// The recorded identity is used as recorded, never re-read: a process
+    /// that now holds the PID with another start time is not the root, is
+    /// never signalled, and the root counts as gone. A root that is present
+    /// under its identity must be in the session cgroup; one that is not
+    /// (it never joined, or moved out) is refused, because its descendants
+    /// are outside the boundary this controller reads and so a confirmation
+    /// could not cover them (Agent Session Supervision §12.1: replacement is
+    /// blocked when control over the old execution cannot be established).
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::NotSupported`] for the process-group tier and for a
+    /// root present outside the session cgroup,
+    /// [`ContainError::NotConfirmedGone`] when an execution this container
+    /// already holds is not confirmed gone, [`ContainError::IoError`] when
+    /// the root's `/proc` entry cannot be read, and
+    /// [`ContainError::SpawnFailed`] for a PID that cannot be a root.
+    pub fn adopt_recorded_root(
+        &self,
+        pid: u32,
+        root_start_ticks: u64,
+    ) -> Result<SessionContainedProcess, ContainError> {
+        let Boundary::Cgroup { dir } = &self.boundary else {
+            return Err(ContainError::not_supported(
+                "a recorded execution is fenced through its session cgroup",
+            ));
+        };
+        let me = std::process::id() as i32;
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1 && *pid != me)
+            .ok_or_else(|| ContainError::spawn_failed(format!("{pid} is not a root pid")))?;
+        if let Some(previous) = lock(&self.previous, "previous").clone() {
+            if !previous.confirmed.load(Ordering::SeqCst) {
+                return Err(ContainError::NotConfirmedGone(format!(
+                    "execution rooted at pid {} of {} was not confirmed gone",
+                    previous.root.pid, self.label
+                )));
+            }
+        }
+        let root = Identity {
+            pid,
+            start: root_start_ticks,
+        };
+        // Pin first, then compare, so the process checked is the process a
+        // later signal reaches (as `signal_identity` does).
+        let pin = if pidfd_available() {
+            PidFd::open(pid as u32).ok()
+        } else {
+            None
+        };
+        let root_pidfd = match recorded_root_in(dir, root) {
+            RecordedRoot::InSessionCgroup => pin,
+            RecordedRoot::Gone => None,
+            RecordedRoot::OutsideSessionCgroup => {
+                return Err(ContainError::not_supported(format!(
+                    "the recorded root {pid} is running outside {}; its tree is out of this \
+                     boundary's reach",
+                    dir.display()
+                )));
+            }
+            RecordedRoot::Unreadable => {
+                return Err(ContainError::IoError(format!(
+                    "cannot read /proc/{pid} to tell whether it is the recorded root"
+                )));
+            }
+        };
+        let execution = Arc::new(Execution {
+            root,
+            boundary: self.boundary.clone(),
+            root_pidfd,
+            child: Mutex::new(None),
+            members: Mutex::new(vec![root]),
+            root_exit: Mutex::new(None),
+            confirmed: AtomicBool::new(false),
+            reaped_elsewhere: true,
+        });
+        *lock(&self.previous, "previous") = Some(Arc::clone(&execution));
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let id = ContainerId::new(format!(
+            "linux-session:{}:{}@{}#{serial}",
+            self.label, root.pid, root.start
+        ));
+        debug!(container = %id.as_str(), "adopted a recorded session execution for a fence");
+        Ok(SessionContainedProcess {
+            id,
+            execution,
+            freeze_available: self.freeze_available,
+        })
+    }
+
     /// Remove the session cgroup once the last execution is confirmed gone.
     /// The process-group tier has nothing to remove.
     ///
@@ -1006,6 +1195,154 @@ impl SessionContainer {
         }
         Ok(())
     }
+}
+
+/// Where a recorded root is now, read by its recorded identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedRoot {
+    /// The process with the recorded PID and start time is a member of the
+    /// session cgroup.
+    InSessionCgroup,
+    /// It is present under its identity but not in the session cgroup.
+    OutsideSessionCgroup,
+    /// No process has the recorded identity (none has the PID, or the one
+    /// that has it has another start time).
+    Gone,
+    /// Its `/proc` entry cannot be read, so it cannot be told.
+    Unreadable,
+}
+
+/// What one reading of a recorded execution found
+/// ([`read_recorded_execution`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedExecutionReading {
+    /// The recorded root.
+    pub root: RecordedRoot,
+    /// Whether the session cgroup still exists. A cgroup v2 directory cannot
+    /// be removed while it holds a process, so a missing one holds none.
+    pub cgroup_exists: bool,
+    /// The PIDs in the session cgroup's `cgroup.procs`; `None` when it
+    /// exists but cannot be read.
+    pub members: Option<Vec<u32>>,
+    /// The session cgroup's `populated` flag (descendant cgroups included);
+    /// `None` when it exists but cannot be read.
+    pub populated: Option<bool>,
+}
+
+/// Read, without signalling anything, the execution a runner recorded: its
+/// root by its recorded identity and the session cgroup `dir` (Agent Session
+/// Supervision §4 step 3, "validate process start time, boot identity …
+/// containment"). The boot is the caller's to compare: start times count
+/// from the boot.
+///
+/// # Errors
+///
+/// [`ContainError::NotSupported`] for a `dir` [`SessionContainer::reattach_cgroup`]
+/// would refuse, or a `/proc` of another PID namespace;
+/// [`ContainError::IoError`] when whether `dir` exists cannot be told.
+pub fn read_recorded_execution(
+    dir: &Path,
+    root_pid: u32,
+    root_start_ticks: u64,
+) -> Result<RecordedExecutionReading, ContainError> {
+    validate_recorded_cgroup(dir)?;
+    require_own_proc()?;
+    let root = match i32::try_from(root_pid) {
+        Ok(pid) if pid > 1 => recorded_root_in(
+            dir,
+            Identity {
+                pid,
+                start: root_start_ticks,
+            },
+        ),
+        _ => RecordedRoot::Gone,
+    };
+    // Only a definite "not found" reads as removed; a cgroup that cannot be
+    // stat'ed is not assumed empty.
+    let cgroup_exists = dir.try_exists().map_err(|error| {
+        ContainError::IoError(format!(
+            "cannot tell whether {} exists: {error}",
+            dir.display()
+        ))
+    })?;
+    let (members, populated) = if cgroup_exists {
+        (
+            Boundary::cgroup_pids(dir)
+                .map(|pids| pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()).collect()),
+            Boundary::cgroup_populated(dir),
+        )
+    } else {
+        (Some(Vec::new()), Some(false))
+    };
+    Ok(RecordedExecutionReading {
+        root,
+        cgroup_exists,
+        members,
+        populated,
+    })
+}
+
+/// Where the process with identity `root` is, against the session cgroup
+/// `dir`. The membership is read between two identity checks, so the
+/// reading is the root's.
+fn recorded_root_in(dir: &Path, root: Identity) -> RecordedRoot {
+    match identity_present(root) {
+        Some(false) => return RecordedRoot::Gone,
+        None => return RecordedRoot::Unreadable,
+        Some(true) => {}
+    }
+    let Some(wanted) = cgroup_relative_path(dir) else {
+        return RecordedRoot::OutsideSessionCgroup;
+    };
+    let inside = match fs::read_to_string(format!("/proc/{}/cgroup", root.pid)) {
+        Ok(text) => text.lines().any(|line| line.strip_prefix("0::") == Some(&wanted)),
+        Err(error) => match error.raw_os_error() {
+            Some(libc::ENOENT) | Some(libc::ESRCH) => return RecordedRoot::Gone,
+            _ => return RecordedRoot::Unreadable,
+        },
+    };
+    match identity_present(root) {
+        Some(true) if inside => RecordedRoot::InSessionCgroup,
+        Some(true) => RecordedRoot::OutsideSessionCgroup,
+        Some(false) => RecordedRoot::Gone,
+        None => RecordedRoot::Unreadable,
+    }
+}
+
+/// The checks [`SessionContainer::reattach_cgroup`] makes of a recorded
+/// session cgroup path before anything is read or signalled through it.
+fn validate_recorded_cgroup(dir: &Path) -> Result<(), ContainError> {
+    use std::path::Component;
+    let refuse = |why: &str| {
+        Err(ContainError::not_supported(format!(
+            "{} is not a recorded session cgroup: {why}",
+            dir.display()
+        )))
+    };
+    let Ok(relative) = dir.strip_prefix(CGROUP_ROOT) else {
+        return refuse("not under the cgroup v2 mount");
+    };
+    if !dir.is_absolute() || relative.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return refuse("not a normalized absolute path");
+    }
+    let name_ok = dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        // A session cgroup is never a systemd unit or slice: `cgroup.kill`
+        // on one would reach a whole service.
+        valid_session_name(name)
+            && ![".service", ".scope", ".slice"].iter().any(|unit| name.ends_with(unit))
+    });
+    if !name_ok {
+        return refuse("its last component is not a plain session name");
+    }
+    // Fail closed: when this process's own cgroup cannot be read, nothing
+    // shows that `dir` does not contain it.
+    let Some(own) = super::cgroup::own_cgroup_dir() else {
+        return refuse("this process's own cgroup cannot be read to rule it out");
+    };
+    if own.starts_with(dir) {
+        return refuse("it is this process's own cgroup or one of its ancestors");
+    }
+    Ok(())
 }
 
 /// Refuse when `/proc` describes another PID namespace (`walk::proc_is_own`):
@@ -1248,6 +1585,48 @@ mod tests {
         assert!(valid_session_name("ah-session-1.e2"));
         for bad in ["", ".", "..", "a/b", "cgroup.procs", "a b"] {
             assert!(!valid_session_name(bad), "{bad:?}");
+        }
+    }
+
+    /// A recorded session cgroup path comes from a file, so nothing is read
+    /// or signalled through one that is not under the cgroup mount, not
+    /// normalized, names a unit or a slice, or contains this process.
+    #[test]
+    fn a_recorded_session_cgroup_path_is_checked_before_use() {
+        let base = "/sys/fs/cgroup/user.slice/user-1.slice/user@1.service/app.slice";
+        assert!(
+            validate_recorded_cgroup(Path::new(&format!("{base}/ah-runner-s-1/session"))).is_ok()
+        );
+        for bad in [
+            "/tmp/session".to_string(),
+            "relative/session".to_string(),
+            "/sys/fs/cgroup".to_string(),
+            format!("{base}/ah-runner-s-1/../session"),
+            format!("{base}/ah-daemon.service"),
+            format!("{base}/run-x.scope"),
+            "/sys/fs/cgroup/user.slice".to_string(),
+            format!("{base}/ah-runner-s-1/cgroup.procs"),
+        ] {
+            assert!(
+                validate_recorded_cgroup(Path::new(&bad)).is_err(),
+                "{bad} accepted"
+            );
+        }
+        if let Some(own) = super::super::cgroup::own_cgroup_dir() {
+            // This process's own cgroup and its ancestors are refused even
+            // when their names would pass.
+            let mut current = Some(own.as_path());
+            while let Some(dir) = current {
+                if dir == Path::new(CGROUP_ROOT) {
+                    break;
+                }
+                assert!(
+                    validate_recorded_cgroup(dir).is_err(),
+                    "{} contains this process and was accepted",
+                    dir.display()
+                );
+                current = dir.parent();
+            }
         }
     }
 

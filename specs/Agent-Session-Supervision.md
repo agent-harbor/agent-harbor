@@ -653,6 +653,35 @@ the agent runs as before and the manifest says why. A runner that is lost
 leaves the baseline and the identity in its manifest, from which a
 supervisor collects the evidence. _Amendment (M4 P2, 2026-11-24)._
 
+From that record alone a supervisor that lost its memory tells the execution
+(§4 step 3, the containment part) and fences it (§4 step 6)
+(`crates/ah-session-supervision/src/recorded_execution.rs`, through the
+controller's `SessionContainer::reattach_cgroup` and `adopt_recorded_root`):
+
+- An execution recorded in another boot is gone, and nothing is signalled:
+  no process or cgroup survives a reboot, and whatever now holds its PID or
+  its cgroup path belongs to this boot.
+- The root is the process with the recorded PID and start time. A process
+  that holds the PID with another start time is not the root and is never
+  signalled; the root then counts as gone.
+- A root present under its identity outside the recorded session cgroup (it
+  never joined, or it moved out), and an execution whose `/proc` entry or
+  cgroup cannot be read, are not fenced and not confirmed gone: the boundary
+  the confirmation reads would not cover the tree, so replacement stays
+  blocked (§12.1).
+- The recorded cgroup path is read from a file, so before anything is read
+  or signalled through it, it must be under the cgroup v2 mount, normalized,
+  end in a plain name that is not a systemd unit or slice, and not be the
+  supervisor's own cgroup or an ancestor of it; when the supervisor's own
+  cgroup cannot be read, the path is refused. Before a fence signals through
+  it, the path must also be its own canonical form (nothing on it is a link),
+  and a cgroup whose existence cannot be read is not taken as removed.
+- The fence kills the session cgroup's members and the root by identity and
+  confirms the tree gone as for any execution; it leaves the cgroup in place.
+
+Deciding to fence is not part of this: the recovery claim and epoch advance
+come first (§4 step 5). _Amendment (M4 P2b, 2026-11-24)._
+
 Recovery messages are system-authored instructions, not anonymous user input.
 They carry a stable instruction identity, cause, recovery generation, and
 participant attribution. Prompt-based agents receive at most one AH recovery

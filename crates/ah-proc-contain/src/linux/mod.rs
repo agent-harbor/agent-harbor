@@ -67,7 +67,8 @@ pub use cgroup::{
 };
 
 pub use session::{
-    RootTermination, SessionContainedProcess, SessionContainer, SessionContainmentKind,
+    RecordedExecutionReading, RecordedRoot, RootTermination, SessionContainedProcess,
+    SessionContainer, SessionContainmentKind, read_recorded_execution,
 };
 
 // Re-export pidfd types for convenience
