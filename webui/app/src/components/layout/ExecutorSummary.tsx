@@ -11,10 +11,10 @@
 
 import { createResource, createSignal, For, Show } from 'solid-js';
 
-import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
+import { readExecutorSummary } from '~/services/executor-summary';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   total: 0,
@@ -26,11 +26,9 @@ async function fetchExecutorSummary(
   activeTeam: string | undefined,
 ): Promise<ExecutorSummaryResponse> {
   try {
-    // setActiveTeam already makes this the default on the singleton client; the
-    // source argument is intentionally read so Solid refreshes the fleet badge
-    // after a team switch on any route.
-    apiClient.setActiveTeam(activeTeam);
-    return await apiClient.getExecutorSummary();
+    // The one shared read (services/executor-summary.ts): the fleet pulse
+    // strip's executor count reads the same.
+    return await readExecutorSummary(activeTeam);
   } catch (error) {
     console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
     return EMPTY_EXECUTOR_SUMMARY;

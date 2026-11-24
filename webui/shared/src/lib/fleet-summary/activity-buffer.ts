@@ -39,8 +39,11 @@ export class ActivityBuffer {
     return Math.floor(t / this.bucketMs) * this.bucketMs;
   }
 
-  /** Records a frame received at `at`. */
-  push(frame: ActivityFrame, at: number): void {
+  /**
+   * Records a frame received at `at`, with the sessions waiting for input at
+   * that moment (the inbox), when known.
+   */
+  push(frame: ActivityFrame, at: number, waiting?: number | null): void {
     if (this.firstFrameAt === null) this.firstFrameAt = at;
     const bucket: Bucket = {
       t: this.key(at),
@@ -48,6 +51,7 @@ export class ActivityBuffer {
       tokensPerSec: frame.tokensPerSec,
       targetTokensPerSec: frame.targetTokensPerSec,
     };
+    if (waiting != null) bucket.waiting = waiting;
     if (frame.executors) {
       bucket.devices = {};
       for (const e of frame.executors) {
@@ -76,11 +80,12 @@ export class ActivityBuffer {
   samples(): ActivitySample[] {
     return [...this.buckets.values()]
       .sort((a, b) => a.t - b.t)
-      .map(({ t, activeAgents, tokensPerSec, targetTokensPerSec }) => ({
+      .map(({ t, activeAgents, tokensPerSec, targetTokensPerSec, waiting }) => ({
         t,
         activeAgents,
         tokensPerSec,
         targetTokensPerSec,
+        ...(waiting !== undefined ? { waiting } : {}),
       }));
   }
 
@@ -109,14 +114,14 @@ export class ActivityBuffer {
  */
 export function sampleSeries(
   samples: readonly ActivitySample[],
-  field: 'activeAgents' | 'tokensPerSec' | 'targetTokensPerSec',
+  field: 'activeAgents' | 'tokensPerSec' | 'targetTokensPerSec' | 'waiting',
   bucketMs = DEFAULT_BUCKET_MS,
 ): SeriesPoint[] {
   const out: SeriesPoint[] = [];
   let prev: number | null = null;
   for (const s of samples) {
     if (prev !== null && s.t - prev > 2 * bucketMs) out.push({ t: prev + bucketMs, v: null });
-    out.push({ t: s.t, v: s[field] });
+    out.push({ t: s.t, v: s[field] ?? null });
     prev = s.t;
   }
   return out;
