@@ -11,7 +11,7 @@
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { LaunchOptionsModal } from '../LaunchOptionsModal';
+import { LaunchOptionsModal } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 afterEach(() => cleanup());
 

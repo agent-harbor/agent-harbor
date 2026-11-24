@@ -30,8 +30,8 @@ import {
   formatElapsedTime,
   canStopCardType,
   calculateElapsedMs,
-} from '../hero-card-vm';
-import type { ActivityCardType } from '../activity-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
+import type { ActivityCardType } from '@agent-harbor/webui-shared/viewmodel/activity-card-vm';
 
 // =============================================================================
 // Test Fixtures

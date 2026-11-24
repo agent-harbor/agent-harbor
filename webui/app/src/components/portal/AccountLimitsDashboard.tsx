@@ -89,9 +89,9 @@ import type {
   WindowFreshness,
   WindowMeterModel,
   AccountGuidanceModel,
-} from '../../viewmodel/account-limits-vm';
-import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
-import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
+import { SORT_OPTIONS } from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
+import type { UrgencySeverity } from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================

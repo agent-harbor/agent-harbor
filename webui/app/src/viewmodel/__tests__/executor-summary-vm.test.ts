@@ -20,7 +20,7 @@ import {
   getOsBadgeColor,
   getAvailabilityStatus,
   getOsLabel,
-} from '../executor-summary-vm';
+} from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 
 // =============================================================================

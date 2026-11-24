@@ -1032,7 +1032,7 @@ Execution is tracked in
   and [`crates/ah-rest-server/src/handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs):
   local daemon credential endpoints, open-server blind vault relay, and request-scoped login
   surface lifecycle.
-- [`webui/app/src/viewmodel/credentials-vm.ts`](../webui/app/src/viewmodel/credentials-vm.ts) and
+- [`webui/shared/src/viewmodel/credentials-vm.ts`](../webui/shared/src/viewmodel/credentials-vm.ts) and
   [`crates/ah-tui/src/view/credentials_view.rs`](../crates/ah-tui/src/view/credentials_view.rs):
   secret-free WebUI and TUI credentials, factors, and per-executor status matrix views.
 

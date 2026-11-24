@@ -10,7 +10,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
-import { getCategoryLabel } from '../../viewmodel/arena-vm';
+import { getCategoryLabel } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 import {
   CODING_LANGUAGES,
   formatElo,
@@ -18,7 +18,7 @@ import {
   formatWinRate,
   getTrendColor,
   LEADERBOARD_CATEGORIES,
-} from '../../viewmodel/leaderboard-vm';
+} from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 
 export type LeaderboardTimeRange = '7d' | '30d' | 'all';
 

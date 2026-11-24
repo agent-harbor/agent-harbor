@@ -31,7 +31,7 @@ import { apiClient } from '../lib/api';
 import { createRestComposerAutocomplete } from '../lib/composer-autocomplete';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { useFocus } from './FocusContext';
-import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
+import { useDraftPromptAutoSave } from '@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave';
 import type {
   LaunchAccountChoice,
   LaunchAccountSource,
@@ -39,9 +39,12 @@ import type {
   LaunchFleetSource,
   LaunchOptions,
   LaunchSchedulingSource,
-} from '../components/task-feed/draft/LaunchOptionsModal';
-import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
-import type { DraftCardInteraction, SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import { SpecSuggestionsVM } from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
+import type {
+  DraftCardInteraction,
+  SpecSuggestionsProps,
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -53,13 +56,16 @@ import {
   type AgentSelection,
   type DraftFleetTarget,
   type DraftRepository,
-} from '../components/task-feed/draft/draftCardUtils';
-import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
+import type { SaveStatusType } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
 import { getLiveClock } from '~/services/clock';
 import { getLiveStore } from '~/state/live-store';
 import { Effect } from 'effect';
 import { useNavigate } from '@solidjs/router';
-import { SchedulingVM, resolveBrowserTimezone } from '~/viewmodel/scheduling-vm';
+import {
+  SchedulingVM,
+  resolveBrowserTimezone,
+} from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
 import { ScheduledTasksClient } from '~/services/scheduled-tasks-client';
 import { API_BASE_URL } from '~/lib/scheduled-tasks-base-url';
 import {

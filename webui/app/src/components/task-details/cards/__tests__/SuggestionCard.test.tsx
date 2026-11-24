@@ -22,8 +22,8 @@ import { render, screen, cleanup, fireEvent, waitFor, within } from '@solidjs/te
 import { createSignal } from 'solid-js';
 
 import type { Suggestion } from '@agent-harbor/rest-client';
-import { SuggestionCard } from '../SuggestionCard';
-import { SuggestionVM } from '~/viewmodel/suggestion-vm';
+import { SuggestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/SuggestionCard';
+import { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 
 function suggestion(overrides: Partial<Suggestion> = {}): Suggestion {
   return {

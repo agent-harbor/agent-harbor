@@ -19,7 +19,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { fireEvent, waitFor } from 'storybook/test';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
-import { Tooltip } from './Tooltip';
+import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
 
 // =============================================================================
 // Meta

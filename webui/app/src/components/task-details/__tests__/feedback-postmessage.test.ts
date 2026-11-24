@@ -4,11 +4,11 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import * as webuiRenderer from '../feedback-postmessage';
-import { createFeedbackMessageHandler, FEEDBACK_PROTOCOL } from '../feedback-postmessage';
-// The entry point the editor extensions build against
-// (ide-plugins/vscode depends on @agent-harbor/webui-shared).
+// The one renderer: the WebUI and the editor extensions (ide-plugins/vscode
+// depends on @agent-harbor/webui-shared) both import this entry.
 import * as editorRenderer from '@agent-harbor/webui-shared/lib/feedback-postmessage';
+
+const { createFeedbackMessageHandler, FEEDBACK_PROTOCOL } = editorRenderer;
 
 describe('custom feedback iframe postMessage validation', () => {
   it('test_feedback_iframe_postmessage_security', () => {
@@ -224,21 +224,19 @@ describe('annotated feedback across renderers', () => {
    * Both consumers of the postMessage contract handle annotated responses
    * identically.
    *
-   * The WebUI hosts feedback iframes through `../feedback-postmessage`; the
-   * editor extensions reach the contract through the
-   * `@agent-harbor/webui-shared/lib/feedback-postmessage` entry. The spec
-   * requires one renderer shared at parity, so the two must be the SAME
-   * implementation (identity, not a copy), and the same stream of annotated
-   * envelopes must produce the same submissions through each: annotations
-   * merged into `response.annotations` after any the page put there, and
-   * malformed annotations dropping the whole message rather than being
-   * stripped. Fails if annotation forks the single shared renderer the spec
+   * The WebUI and the editor extensions both import the contract from the
+   * `@agent-harbor/webui-shared/lib/feedback-postmessage` entry, so in source
+   * they are one implementation (the WebUI keeps no copy or re-export). The
+   * same stream of annotated envelopes must produce the expected
+   * submissions: annotations merged into `response.annotations` after any
+   * the page put there, and malformed annotations dropping the whole message
+   * rather than being stripped. Fails if annotation forks the single shared renderer the spec
    * requires.
    *
-   * Inside this suite both import specifiers resolve to webui-shared's
-   * sources (see the aliases in vitest.config.ts), but the editor extension
-   * does not: its bundler resolves the package `exports` map to the BUILT
-   * module in `webui/shared/dist/client`. So the same envelope stream is also
+   * Inside this suite the entry resolves to webui-shared's sources (see the
+   * aliases in vitest.config.ts), but the editor extension does not: its
+   * bundler resolves the package `exports` map to the BUILT module in
+   * `webui/shared/dist/client`. So the same envelope stream is also
    * driven through that built artifact, which is exactly the code the editor
    * ships; a stale or diverging build fails here rather than in the editor.
    * (`just webui-test-unit` builds the libraries before running this suite.)
@@ -247,19 +245,6 @@ describe('annotated feedback across renderers', () => {
    * @spec specs/Agent-Feedback.md
    */
   it('test_the_webui_and_editor_renderers_stay_at_parity', async () => {
-    // No fork: the WebUI exposes exactly the shared contract, and every
-    // export is the shared implementation itself rather than a copy.
-    expect(Object.keys(webuiRenderer).sort()).toEqual(Object.keys(editorRenderer).sort());
-    expect(webuiRenderer.createFeedbackMessageHandler).toBe(
-      editorRenderer.createFeedbackMessageHandler,
-    );
-    expect(webuiRenderer.isValidFeedbackIframeMessage).toBe(
-      editorRenderer.isValidFeedbackIframeMessage,
-    );
-    expect(webuiRenderer.submittedResponse).toBe(editorRenderer.submittedResponse);
-    expect(webuiRenderer.FEEDBACK_PROTOCOL).toBe(editorRenderer.FEEDBACK_PROTOCOL);
-    expect(webuiRenderer.FEEDBACK_PARENT_INIT_TYPE).toBe(editorRenderer.FEEDBACK_PARENT_INIT_TYPE);
-
     const feedbackId = 'fb-annotated';
     const expectedOrigin = 'null';
     const pin = (attachmentId: string, comment?: string) => ({
@@ -317,7 +302,6 @@ describe('annotated feedback across renderers', () => {
       envelopes.forEach(envelope => handler(envelope));
       return onSubmit.mock.calls.map(call => call[0]);
     };
-    const fromWebui = run(webuiRenderer.createFeedbackMessageHandler);
     const fromEditor = run(editorRenderer.createFeedbackMessageHandler);
     // The build the editor bundles (the package's browser `exports` target).
     // `__dirname` is provided by vitest's module runner; the URL must be a
@@ -336,9 +320,7 @@ describe('annotated feedback across renderers', () => {
       { verdict: 'redo', annotations: [stroke, pin('hero')] },
       { verdict: 'ship' },
     ];
-    expect(fromWebui).toEqual(expected);
     expect(fromEditor).toEqual(expected);
-    expect(fromEditor).toEqual(fromWebui);
     expect(fromEditorBuild).toEqual(expected);
   });
 });

@@ -10,8 +10,8 @@
  * sidebar, and the open or closed choice holds on the next page.
  *
  * The real `AppShellView` renders. Mock justification: the router (the bar
- * only reads the path), the executor summary and the footer (their own tests;
- * they read the API and the app's contexts) and the left sidebar's tree (a marker: the test sees only whether the
+ * only reads the path), the footer (its own tests; it reads the API and the
+ * app's contexts) and the left sidebar's tree (a marker: the test sees only whether the
  * shell draws it).
  */
 
@@ -24,13 +24,13 @@ import { ShellSidePanel } from '../ShellSidePanel';
 import { FakeInboxProvider } from '../../../stand-ins/inbox';
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFakeWorkspaceSwitcher } from '../../../stand-ins/workspaces';
+import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 
 vi.mock('@solidjs/router', () => ({
   A: (props: { href: string; children: JSX.Element }) => <a href={props.href}>{props.children}</a>,
   useLocation: () => ({ pathname: '/settings' }),
   useNavigate: () => () => {},
 }));
-vi.mock('../ExecutorSummary', () => ({ ExecutorSummary: () => null }));
 vi.mock('../Footer', () => ({ Footer: () => <footer /> }));
 vi.mock('../../sidebar/WorkspaceSidebar', () => ({
   WorkspaceSidebar: () => <nav data-testid="shell-tree">tree</nav>,
@@ -46,6 +46,7 @@ function renderShell(page: () => JSX.Element, navbar = true) {
         title="Settings"
         workspaceSwitcher={createFakeWorkspaceSwitcher()}
         search={{ complete: async () => [], onSelect: () => {} }}
+        executors={createStandInExecutorSummary()}
         sidebar={createStandInWorkspaceSidebarServices({ fleet: false })}
       >
         <>{page()}</>

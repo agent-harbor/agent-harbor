@@ -38,6 +38,7 @@ import { InboxProvider } from '../../contexts/InboxContext';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
 import { treeSearchCompletions } from '../sidebar/tree-search';
+import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 
 export interface AppShellViewProps {
   /** False for a page that carries its own top bar (default: the shell's bar). */
@@ -48,6 +49,11 @@ export interface AppShellViewProps {
   workspaceSwitcher: NonNullable<NavbarProps['workspaceSwitcher']>;
   /** The bar's search completion. */
   search: NonNullable<NavbarProps['search']>;
+  /**
+   * The executor-summary service: the bar's executor button reads it, and so
+   * does the sidebar's fleet pulse when the shell builds its services.
+   */
+  executors: NavbarProps['executors'];
   /**
    * The left sidebar's services: the workspace tree, open by default on every
    * page of the shell (WUI-SH-10). Absent: no left sidebar (its toggle stays,
@@ -153,6 +159,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
         navbar={
           <Show when={shellBar()}>
             <Navbar
+              executors={props.executors}
               workspaceSwitcher={props.workspaceSwitcher}
               search={props.search}
               title={props.title}
@@ -195,12 +202,16 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   );
 }
 
-export type AppShellProps = Omit<AppShellViewProps, 'workspaceSwitcher' | 'search' | 'sidebar'>;
+export type AppShellProps = Omit<
+  AppShellViewProps,
+  'workspaceSwitcher' | 'search' | 'sidebar' | 'executors'
+>;
 
 /** The running app's shell: {@link AppShellView} over the live services, in the live inbox. */
 export function AppShell(props: AppShellProps): JSX.Element {
   const navigate = useNavigate();
   const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
+  const executors: ExecutorSummaryService = team => readExecutorSummary(team);
   // The shell bar's search, as on the home page: conversations and sessions.
   const search = {
     complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
@@ -213,7 +224,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
         title={props.title}
         workspaceSwitcher={workspaceSwitcher}
         search={search}
-        sidebar={createLiveWorkspaceSidebarServices(path => navigate(path))}
+        executors={executors}
+        sidebar={createLiveWorkspaceSidebarServices(path => navigate(path), undefined, executors)}
       >
         {props.children}
       </AppShellView>

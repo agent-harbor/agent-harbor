@@ -20,7 +20,7 @@ import {
   AutocompleteVM,
   type ComposerMode,
 } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
-import { InstructionsCard } from './InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import {
   createStandInComposerAutocomplete,
   type StandInComposerAutocompleteOptions,
