@@ -532,6 +532,33 @@ fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn Backg
                     drop(stream);
                     continue;
                 }
+                // The listener is non-blocking so that `Drop` is noticed
+                // promptly (the poll below). On macOS the socket `accept`
+                // returns INHERITS that flag, where on Linux it does not, so
+                // this connection has to be put back into blocking mode
+                // before it is read: `read_request` gives it a
+                // `READ_DEADLINE` and then reads a line, and a read timeout
+                // does nothing for a non-blocking socket -- the read returns
+                // EAGAIN at once if the client's bytes have not landed yet,
+                // which is a race against a client that has only just
+                // connected. It refused a well-formed request that way on the
+                // aarch64-darwin shard of run 45300517689:
+                //
+                //   Refused { message: "the request could not be read:
+                //   Resource temporarily unavailable (os error 35)" }
+                //
+                // 0.3 s into a test, against a 5 s deadline -- which is how
+                // the flag, and not the deadline, is identifiable as the
+                // cause. The write of the answer has the same exposure.
+                if let Err(error) = stream.set_nonblocking(false) {
+                    tracing::warn!(
+                        component = "ah-background-proc",
+                        operation = "control_endpoint",
+                        error = %error,
+                        "a control connection could not be put into blocking mode; \
+                         reading it may fail with EAGAIN"
+                    );
+                }
                 in_flight.fetch_add(1, Ordering::SeqCst);
                 let handler = Arc::clone(handler);
                 let held = Arc::clone(&in_flight);
@@ -967,19 +994,38 @@ mod tests {
         .map(|op| request(&socket, op).expect("the recorder answers"))
         .collect();
 
-        assert!(matches!(
-            answers.first(),
-            Some(ControlAnswer::Background { session_id, .. }) if session_id == "ses_control"
-        ));
-        assert!(matches!(
-            answers.get(1),
-            Some(ControlAnswer::Snapshot { lines, .. }) if lines == &["Proceed? [y/N] ".to_string()]
-        ));
-        assert!(matches!(
-            answers.get(2),
-            Some(ControlAnswer::KeysSent { bytes, .. }) if *bytes == keys.to_bytes().len()
-        ));
-        assert!(matches!(answers.get(3), Some(ControlAnswer::Killed { .. })));
+        // Every assertion here prints what came back. The first one failed
+        // on the aarch64-darwin shard of run 45300517689 with nothing but
+        // `assertion failed: matches!(...)`, and an answer this endpoint can
+        // only have produced one way -- `ControlAnswer::Refused`, carrying the
+        // reason `read_request` gave -- was unreadable from the verdict. The
+        // refusal names its cause; the test has to pass it on.
+        assert!(
+            matches!(
+                answers.first(),
+                Some(ControlAnswer::Background { session_id, .. }) if session_id == "ses_control"
+            ),
+            "the listing was answered for this session: {answers:?}"
+        );
+        assert!(
+            matches!(
+                answers.get(1),
+                Some(ControlAnswer::Snapshot { lines, .. })
+                    if lines == &["Proceed? [y/N] ".to_string()]
+            ),
+            "the snapshot came back with the screen: {answers:?}"
+        );
+        assert!(
+            matches!(
+                answers.get(2),
+                Some(ControlAnswer::KeysSent { bytes, .. }) if *bytes == keys.to_bytes().len()
+            ),
+            "the keys were reported sent: {answers:?}"
+        );
+        assert!(
+            matches!(answers.get(3), Some(ControlAnswer::Killed { .. })),
+            "the kill was answered: {answers:?}"
+        );
 
         let seen = handler.seen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
         assert_eq!(seen.len(), 4, "every request reached the handler");
@@ -990,6 +1036,54 @@ mod tests {
                 keys
             }),
             "the key sequence crosses the wire unchanged"
+        );
+    }
+
+    /// A client that connects and writes a moment later is answered, not
+    /// refused.
+    ///
+    /// This is the race above made deterministic. The endpoint's listener is
+    /// non-blocking, and on macOS the accepted socket inherits that, so a
+    /// read issued before the request line arrives used to return EAGAIN and
+    /// the endpoint answered `Refused { "the request could not be read:
+    /// Resource temporarily unavailable" }`. A client is under no obligation
+    /// to have its bytes ready at the instant it connects; the 100 ms here
+    /// only makes a window that was microseconds wide impossible to miss.
+    #[test]
+    fn a_request_written_after_its_connection_is_still_read() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let handler = Arc::new(Recorded {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let endpoint =
+            ControlEndpoint::bind_in(dir.path(), "ses_control", handler.clone()).expect("bind");
+
+        let stream = UnixStream::connect(endpoint.socket_path()).expect("connect");
+        stream.set_read_timeout(Some(CLIENT_DEADLINE)).expect("read deadline");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let mut line = serde_json::to_vec(&ControlRequest::new(ControlOp::ListBackground {}))
+            .expect("serialize the request");
+        line.push(b'\n');
+        {
+            let mut writer = &stream;
+            writer.write_all(&line).expect("write the request");
+            writer.flush().expect("flush the request");
+        }
+        let mut answer = String::new();
+        BufReader::new(&stream).read_line(&mut answer).expect("read the answer");
+        let response: ControlResponse =
+            serde_json::from_str(answer.trim_end()).expect("the answer is a control response");
+        // `Recorded` answers every listing for `ses_control`, as its sibling
+        // above asserts; what is under test here is that the request was read
+        // at all rather than refused unread.
+        assert!(
+            matches!(
+                &response.answer,
+                ControlAnswer::Background { session_id, .. } if session_id == "ses_control"
+            ),
+            "a request written 100 ms after connecting is answered: {:?}",
+            response.answer
         );
     }
 
