@@ -7,7 +7,7 @@ import { For, Show, createMemo } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 
 import type { TaskResponse } from '../../../lib/api.js';
-import { CARD_GRID_COLUMNS } from '../session/SessionCardView';
+import { CARD_GRID } from '../session/SessionCardView';
 import {
   TaskCard,
   type ActivityLine,
@@ -176,12 +176,9 @@ export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
   return (
     <Show when={sortedTasks().length > 0}>
       <div class="mt-1">
-        {/* The card grid (CARD_GRID_COLUMNS): as many 320 px columns as fit; a
-            single hero card takes the row. */}
-        <ul
-          role="list"
-          class={`grid items-start gap-3 ${size() === 'hero' ? 'grid-cols-1' : CARD_GRID_COLUMNS}`}
-        >
+        {/* The masonry card grid (CARD_GRID): as many 320 px columns as fit; a
+            single hero card takes the width. */}
+        <ul role="list" class={size() === 'hero' ? '' : CARD_GRID}>
           <For each={sortedTasks()}>
             {task => (
               <li>

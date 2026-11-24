@@ -264,7 +264,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                         <div class="flex items-center justify-end gap-1">
                           <button
                             type="button"
-                            class="btn btn-secondary btn-sm"
+                            class="btn btn-ghost btn-sm"
                             onClick={() => props.onTestChannel?.(channel)}
                             disabled={isTesting()}
                           >

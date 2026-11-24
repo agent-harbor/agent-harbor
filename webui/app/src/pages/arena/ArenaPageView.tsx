@@ -160,7 +160,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
 
       {/* Main content */}
       <div class="flex-1 overflow-y-auto p-6">
-        <div class="mx-auto max-w-6xl space-y-4">
+        <div class="max-w-6xl space-y-4">
           <textarea
             value={props.prompt}
             onInput={e => props.onPromptInput(e.currentTarget.value)}

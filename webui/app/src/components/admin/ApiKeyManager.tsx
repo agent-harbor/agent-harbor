@@ -501,7 +501,8 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:opacity-80"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>
