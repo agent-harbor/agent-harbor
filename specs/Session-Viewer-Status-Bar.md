@@ -216,7 +216,9 @@ configuration, naming each widget by its name
 [default templates](#layout). A template can omit any widget except the relay
 notice and the leader-mode row, which Agent Harbor always shows because the
 operator must not lose them. A template that names an unknown widget is a
-configuration error that names it; the row shows the rest. _Why_: users want
+configuration error that names it, except that a contributed widget no
+enabled Extension declares is a warning in `ah config` (operator, 2026-11-23;
+[Configuration](#configuration)); the row shows the rest. _Why_: users want
 different things in the row, and extensions add their own. _Observed_: a
 template of `{cost} {spacer} {context}` renders exactly those two widgets.
 
@@ -1412,8 +1414,19 @@ fault ([Configuration.md § A layer that does not load](Configuration.md#a-layer
 Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
 viewer learns from the plugin host's `hello`
 ([Contributed widgets](#contributed-widgets)), so the viewer rejects a
-template naming an undeclared one; `ah config` checks only the name's shape
-(issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org). The viewer says a
+template naming an undeclared one. `ah config` checks it too, as a warning
+(decided by the operator on 2026-11-23): it reads the enabled Extensions'
+plugin manifests (each `[[ui_plugins]]` part's `ah-plugin.json`, which the
+Extension's install already validates) and their `contributes.slots[]` of
+location `session-viewer.status-bar`, and reports each template key,
+`drop-order` entry or `tiers` key of the user file that names a contributed
+widget no enabled Extension declares as a line
+`warning: <file>: tui.status-bar.<key> names the status row widget {<plugin-id>.<widget-id>}, which no enabled Extension contributes; ...`
+on standard error. It is a warning and not a fault: the configuration still
+loads, because a shared configuration may name an Extension that is not
+installed on every machine. As implemented (M9b):
+`ah_extensions::status_bar_widgets`, called by `ah config` and
+`ah config show`. The viewer says a
 template was rejected for 10 seconds from the first frame it is rejected in,
 as `tui.status-bar.<key> rejected: <reason>`, and not again while the
 rejection is the same. A template is the widgets' names in braces, in order,
@@ -1442,12 +1455,13 @@ separated by spaces:
 
 A widget in a view where it means nothing (`leader` outside the native live
 recorder and the `.ahr` replay viewer, `switch` in either of them) is shown
-nowhere and is not an error. A name that is
-neither built in nor contributed by an enabled Extension, a third `{spacer}`,
-or text outside braces is a configuration error: `ah config` reports it with
-the key's origin, the viewer shows the default template's widgets for that
-view and says once, in the relay-notice place, that the template was
-rejected. A widget named twice is shown once, at its first place.
+nowhere and is not an error. A third `{spacer}`, text outside braces, or a
+name that is neither built in nor of the `<plugin-id>.<widget-id>` shape is a
+configuration error: `ah config` reports it with the key's origin. A
+contributed name that no enabled Extension declares is a warning in
+`ah config`, as above. In every one of these cases the viewer shows the
+default template's widgets for that view and says once, in the relay-notice
+place, that the template was rejected. A widget named twice is shown once, at its first place.
 
 ## Contributed widgets
 
