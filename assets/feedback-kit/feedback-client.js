@@ -50,6 +50,9 @@
       return;
     initialized = true;
     context = data.payload || {};
+    // Hosted: the WebUI shows the question as the form's title, so the
+    // page's restated title (<h2 data-ah-title>) hides (feedback-kit.css).
+    document.documentElement.setAttribute('data-ah-hosted', '');
     // The kit's tokens follow the theme the parent sends.
     if (context.theme === 'dark' || context.theme === 'light') {
       document.documentElement.setAttribute('data-theme', context.theme);
