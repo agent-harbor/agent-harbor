@@ -12998,6 +12998,7 @@ timeline:
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
                 usage_headers: Default::default(),
+                local_answer: false,
             })
             .expect("capture receiver must be live");
 

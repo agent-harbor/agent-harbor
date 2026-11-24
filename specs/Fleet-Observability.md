@@ -266,7 +266,7 @@ presence state machine; this requirement adds no states of its own.
 
 ### FOBS-AREQ12: A connection attempt that gets no answer ends
 
-⚠ Partial: the 15 s bound is implemented for the executor's dial to the fleet endpoint; the setting that changes it is planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
+⚠ Partial: the bound is implemented for the executor's dial to the fleet endpoint, 15 s unless `network.quic-handshake-timeout` sets it machine-wide ([Configuration.md](Configuration.md#keys)); the per-hub override of §7 is not implemented, because the daemon dials the hubs of `enrollments.toml` and no `[servers.<name>]` (later `[hubs.<name>]`) entry names them. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
 
 A QUIC handshake to a server that does not answer gives up after a bounded
 time and is retried with the existing back-off. The bound is a setting,
