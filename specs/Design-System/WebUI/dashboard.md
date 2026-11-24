@@ -31,8 +31,8 @@ Surfaces covered:
   context is [activity-feed.md](activity-feed.md), its timer and stop styling
   are judged here with the cards).
 - Dashboard-family views: `TaskFeedHeader` (the filter bar),
-  `ExecutorSummary` (fleet badge and its dropdown), `Views/OrgChartView`
-  (`/org-chart`), the Promotion Monitor plugin panel, inbox items and TUI band
+  `ExecutorSummary` (fleet badge and its dropdown), `Pages/Org Chart`
+  (`/org-chart`, in the app frame), the Promotion Monitor plugin panel, inbox items and TUI band
   stories (panels on the Analytics/dashboard panel grid,
   [Plugin-Framework.md → PF-AREQ1](../../Plugin-Framework.md#pf-areq1-a-panel-can-ask-for-the-whole-row)).
 
@@ -240,7 +240,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   executors" in `--text-muted` (fixed to ≥ 4.5:1). Today it uses `gray-300/
 400/500` and `gray-800` hover — replace with tokens (light theme fails
   otherwise).
-- **DASH-39** **OrgChartView**: page heading 24 px bold, summary `<dl>` on
+- **DASH-39** **OrgChartPageView**: in the app frame (title "Org & Heartbeat" in
+  the top bar as the `h1`), content heading 24 px bold `h2`, summary `<dl>` on
   one wrapped line, topology graph, escalation highlight, spend/breaker gauge,
   heartbeat timeline, inspection drawer. States: live, zero-human unobserved,
   tripped breaker (red gauge + text "tripped"), escalation highlighted
@@ -456,7 +457,7 @@ Session card states side by side with the task card and the sidebar's cards:
 
 ### `secondary-pages` (dashboard-family views)
 
-`views-orgchartview--department-owner-live`, `--zero-human-unobserved`,
+`pages-org-chart--department-owner-live`, `--zero-human-unobserved`,
 `--tripped-breaker`, `--escalation-highlighted`, `--no-workspaces`,
 `--load-error` (1280, 1920);
 `promotion-monitor-web-panel--real-snapshot`, `--real-filtered-pr-red`,
