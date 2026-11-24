@@ -16,6 +16,7 @@ import type {
   ThinkingLevel,
 } from '@agent-harbor/rest-client';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   getArenaModeLabel,
   getCategoryLabel,
@@ -92,10 +93,10 @@ function AnswerPane(props: {
 }): JSX.Element {
   return (
     <section
-      class={`rounded-lg border bg-surface-card p-4 ${
+      class={`rounded-lg border p-4 ${
         props.winner
-          ? 'border-status-success outline outline-1 outline-status-success'
-          : 'border-bdr'
+          ? 'border-status-success bg-surface-elevated outline outline-1 outline-status-success'
+          : SESSION_CARD_SURFACE
       }`}
       aria-label={props.label}
     >
@@ -141,16 +142,12 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
           Arena
         </h2>
-        <nav class="flex gap-0" aria-label="Arena category tabs" role="tablist">
+        <nav class="-ml-2 flex gap-1" aria-label="Arena category tabs" role="tablist">
           <For each={ARENA_CATEGORIES}>
             {cat => (
               <button
                 onClick={() => props.onCategoryChange(cat)}
-                class={`border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-                  props.category === cat
-                    ? 'border-brand text-brand'
-                    : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
-                }`}
+                class="tab"
                 aria-selected={props.category === cat}
                 role="tab"
               >
@@ -171,7 +168,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               props.category === 'research' ? 'Enter your research brief…' : 'Enter your question…'
             }
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
-            class="input w-full p-4 text-sm"
+            class="input w-full p-4 text-sm disabled:text-primary"
             rows={4}
             disabled={props.battle.phase !== 'idle'}
           />
@@ -199,7 +196,6 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               <select
                 value={props.mode}
                 onChange={e => props.onModeChange(e.currentTarget.value as ArenaMode)}
-                class="h-8 cursor-pointer rounded-lg border border-bdr-interactive bg-surface-input px-2 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none"
               >
                 <For each={ARENA_MODES}>
                   {m => <option value={m}>{getArenaModeLabel(m)}</option>}

@@ -468,11 +468,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                     aria-label={t.label}
                     title={t.label}
                     data-testid={`changes-tab-${t.id}`}
-                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-[color,opacity] data-clipped:opacity-0 @[560px]:px-2 ${
-                      currentTab() === t.id
-                        ? 'border-brand font-medium text-heading'
-                        : 'border-transparent text-secondary hover:text-heading'
-                    }`}
+                    class="tab px-1.5 data-clipped:opacity-0 @[560px]:px-2"
                     onClick={() => {
                       setUserPickedTab(true);
                       setTab(t.id);
