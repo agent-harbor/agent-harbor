@@ -342,7 +342,12 @@ ViewModel object, a layout or a variant of a component.
   API, the sidebar, the changes sidebar, the workspace index, workspaces,
   inbox, search, the LLM traffic scenarios, the platform capabilities); its
   `index.ts` names them and `standInServices` puts a page's bundle under the
-  selected network profile (WTA-AREQ12). For a page, the stand-in is the
+  selected network profile (WTA-AREQ12). A page story frames its page with
+  `stories/app-page-frame.tsx` (`AppPageFrame`): the shell's View,
+  `AppShellView` (`components/layout/AppShell.tsx`), over the stand-in
+  workspace switcher, search and inbox, the very frame `AppShell` gives the
+  live routes. The bar stories (`Shell/Top bar`) are the task details and
+  home pages in one state of their bars, not bars assembled by the story. For a page, the stand-in is the
   page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
   `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
   synthetic data stay in `webui/app/src/stories/fixtures/`. No route or entry

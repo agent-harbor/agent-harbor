@@ -104,7 +104,8 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   column, reading surfaces (Arena) at most `max-w-6xl`, and tables and
   dashboards at the full content width.
   Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
-  `AppPageFrame` around `SectionTabsPage` with the hosted nav-registry items
+  `AppPageFrame` (the shell's View, `AppShellView`, over the stand-ins)
+  around `SectionTabsPage` with the hosted nav-registry items
   (the route's `<A>` links; a story names its current section).
 - **PORT-6 Alignment with the app.** Crossing from `/settings` to
   `/portal/credentials` changes only the content: the same top bar, header
