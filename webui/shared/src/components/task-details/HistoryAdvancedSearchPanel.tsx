@@ -100,7 +100,7 @@ function localDateOf(instant: string, timeZone: string | undefined): string {
 function Section(props: { title: string; children: JSX.Element }): JSX.Element {
   return (
     <div class="space-y-1">
-      <div class="text-[10px] font-semibold tracking-wider text-muted uppercase">{props.title}</div>
+      <div class="popup-section-label px-0 pt-0">{props.title}</div>
       {props.children}
     </div>
   );
@@ -113,12 +113,7 @@ function Segmented<T extends string>(props: {
   onSelect: (value: T) => void;
 }): JSX.Element {
   return (
-    <div
-      class="grid gap-1 rounded-lg border border-bdr-subtle bg-surface-page p-0.5"
-      style={{ 'grid-template-columns': `repeat(${props.options.length}, minmax(0, 1fr))` }}
-      role="group"
-      aria-label={props.name}
-    >
+    <div class="segmented flex w-full" role="group" aria-label={props.name}>
       <For each={props.options}>
         {option => (
           <button
@@ -126,11 +121,7 @@ function Segmented<T extends string>(props: {
             aria-pressed={props.selected === option.value}
             data-testid={`history-panel-${props.name}-${option.value}`}
             onClick={() => props.onSelect(option.value)}
-            class={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-              props.selected === option.value
-                ? 'bg-brand/15 text-brand'
-                : 'text-secondary hover:text-primary'
-            }`}
+            class="segmented-item"
           >
             {option.label}
           </button>
