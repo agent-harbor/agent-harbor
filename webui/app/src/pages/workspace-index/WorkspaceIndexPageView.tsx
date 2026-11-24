@@ -452,22 +452,15 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       */}
       <div class="flex flex-col gap-2 border-b border-bdr-subtle p-2">
         <div class="flex min-w-0 items-center gap-3">
-          <div
-            role="tablist"
-            aria-label="Index"
-            class="flex flex-none rounded-md border border-bdr-interactive p-0.5"
-          >
+          {/* The page-level switch: the app's one underline tab (`.tab`). */}
+          <div role="tablist" aria-label="Index" class="flex flex-none gap-1">
             <For each={['issues', 'areqs'] as const}>
               {tab => (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={vm.tab() === tab}
-                  class={`h-7 rounded px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                    vm.tab() === tab
-                      ? 'bg-brand-primary/15 text-heading shadow-[inset_0_-2px_0_var(--brand-primary)]'
-                      : 'text-secondary hover:bg-surface-hover hover:text-heading'
-                  }`}
+                  class="tab"
                   onClick={() => vm.setTab(tab)}
                   data-testid={`workspace-index-tab-${tab}`}
                 >
