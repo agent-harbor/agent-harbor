@@ -12,7 +12,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Brand accent: the brand-primary token
  * - Dark surface backgrounds
  * - Source colors: gray (default), red (system), blue (user), green (repo), amber (env)
  */
@@ -137,7 +137,7 @@ function ConfigRow(props: {
 
   return (
     <div
-      class="flex items-center gap-3 py-2 px-3 border-b border-bdr/50 last:border-b-0 group hover:bg-white/[0.02]"
+      class="flex items-center gap-3 py-2 px-3 border-b border-bdr/50 last:border-b-0 group hover:bg-surface-hover/30"
       data-testid={`config-row-${props.entry.key}`}
     >
       {/* Key */}

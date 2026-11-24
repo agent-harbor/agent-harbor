@@ -97,17 +97,7 @@ export const DraftExecutionControls = (props: DraftExecutionControlsProps) => {
             void state.submit();
           }}
           disabled={Boolean(!state.canSubmit() || state.isSubmitting())}
-          class={`
-            rounded-md px-5 py-1.5 text-sm font-medium whitespace-nowrap
-            transition-colors
-          `}
-          classList={{
-            'bg-blue-600 text-heading hover:bg-blue-700 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-500 cursor-pointer':
-              Boolean(state.canSubmit() && !state.isSubmitting()),
-            'bg-slate-300 text-slate-500 cursor-not-allowed': Boolean(
-              !state.canSubmit() || state.isSubmitting(),
-            ),
-          }}
+          class="btn btn-primary px-5"
           aria-label="Create task"
         >
           {state.isSubmitting() ? '...' : 'Go'}

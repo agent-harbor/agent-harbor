@@ -31,6 +31,8 @@ const apiClientMock = vi.hoisted(() => ({
   answerQuestion: vi.fn(),
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 function writeTestLog(name: string, body: string): string {
@@ -464,9 +466,12 @@ describe('TaskDetails durable activity timeline integration', () => {
         { optionIds: ['pg'] },
       ),
     );
-    expect(screen.queryByText('Postgres — Chosen')).toBeNull();
+    // The resolved card marks the chosen option (its row reads "label — Chosen").
+    const chosenOptions = () =>
+      [...document.querySelectorAll('[data-chosen]')].map(li => li.textContent ?? '');
+    expect(chosenOptions()).toEqual([]);
     receive({ type: 'session_resumed', deliverer: 'human', timestamp: 1783293433000 });
-    await screen.findByText('Postgres — Chosen');
+    await waitFor(() => expect(chosenOptions()).toEqual(['Postgres — Chosen']));
     expect(apiClientMock.answerQuestion).toHaveBeenCalledTimes(2);
   });
 });

@@ -444,10 +444,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       </Show>
       <Show when={props.inputState === 'feedback'}>
         <div
-          class={`flex items-center gap-1.5 mb-1.5 ml-6 px-2 py-1 rounded bg-cyan-500/8 border border-cyan-500/15`}
+          class={`flex items-center gap-1.5 mb-1.5 ml-6 px-2 py-1 rounded bg-brand-primary/8 border border-brand/15`}
         >
-          <span class="w-1.5 h-1.5 rounded-full bg-cyan-400" />
-          <span class={`${metaSize()} text-cyan-400 font-medium`}>Feedback</span>
+          <span class="w-1.5 h-1.5 rounded-full bg-brand-primary" />
+          <span class={`${metaSize()} text-brand font-medium`}>Feedback</span>
           <Show when={props.feedbackPreview}>
             <span class={`${metaSize()} text-secondary truncate flex-1`}>
               — {props.feedbackPreview}

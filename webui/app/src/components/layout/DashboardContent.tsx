@@ -110,7 +110,7 @@ export function DashboardContent(props: DashboardContentProps) {
               <h3 class="mb-2 text-xl font-bold text-heading">No tasks yet</h3>
               <p class="text-sm text-secondary max-w-md">
                 Press{' '}
-                <span class="font-mono text-primary bg-gray-800 px-1.5 py-0.5 rounded text-xs">
+                <span class="font-mono text-primary bg-surface-hover px-1.5 py-0.5 rounded text-xs">
                   Ctrl+N
                 </span>{' '}
                 to create your first draft task and start an agent session.

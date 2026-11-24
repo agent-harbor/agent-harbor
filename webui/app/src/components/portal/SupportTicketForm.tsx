@@ -330,7 +330,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
           <div class="flex justify-end">
             <button type="submit" disabled={submitting()} class="btn btn-primary">
               <Show when={submitting()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {submitting() ? 'Submitting...' : 'Submit Ticket'}
             </button>

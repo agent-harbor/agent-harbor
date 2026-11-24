@@ -26,10 +26,10 @@ export interface AuditLogViewerProps {
  */
 const EVENT_TYPE_COLORS: Record<string, string> = {
   fs_access_decision: 'bg-brand/20 text-brand',
-  api_call: 'bg-green-900/30 text-green-400',
-  login: 'bg-purple-900/30 text-purple-400',
+  api_call: 'bg-status-success-bg text-status-success-text',
+  login: 'bg-status-queued-bg text-status-queued-text',
   logout: 'bg-surface-hover text-primary',
-  permission_change: 'bg-yellow-900/30 text-yellow-400',
+  permission_change: 'bg-status-waiting-bg text-status-waiting-text',
   default: 'bg-surface-hover text-primary',
 };
 
@@ -424,7 +424,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -492,7 +492,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 {entry => (
                   <>
                     <tr
-                      class={`cursor-pointer hover:bg-surface-hover/50 ${!entry.allowed ? 'bg-red-900/10' : ''}`}
+                      class={`cursor-pointer hover:bg-surface-hover/50 ${!entry.allowed ? 'bg-status-error/5' : ''}`}
                       onClick={() => toggleExpand(entry.id)}
                     >
                       <td class="whitespace-nowrap px-4 py-3 text-sm text-secondary">
@@ -520,8 +520,8 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         <span
                           class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
                             entry.allowed
-                              ? 'bg-green-900/30 text-green-400'
-                              : 'bg-red-900/30 text-red-400'
+                              ? 'bg-status-success-bg text-status-success-text'
+                              : 'bg-status-error-bg text-status-error-text'
                           }`}
                         >
                           {entry.allowed ? 'Allowed' : 'Denied'}

@@ -28,7 +28,7 @@ export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Elem
         <span class={`inline-flex min-w-0 flex-wrap items-center gap-1.5 ${props.class ?? ''}`}>
           <Show when={state().reconnecting}>
             <span
-              class={`${BADGE} border-violet-500/25 bg-violet-500/10 text-violet-300`}
+              class={`${BADGE} border-status-queued/25 bg-status-queued-bg text-status-queued-text`}
               title="The daemon restarted; the session's recorder still runs and is expected to reconnect"
               data-testid="session-reconnecting"
             >
@@ -41,7 +41,7 @@ export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Elem
                 class={`${BADGE} ${
                   upgrade().kind === 'agent-pending'
                     ? 'border-status-warning/25 bg-status-warning-bg text-status-warning-text'
-                    : 'border-white/[0.08] bg-white/[0.04] text-secondary'
+                    : 'border-bdr bg-surface-hover text-secondary'
                 }`}
                 title={
                   upgrade().kind === 'agent-pending'

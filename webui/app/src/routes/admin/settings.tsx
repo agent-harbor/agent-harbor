@@ -239,7 +239,7 @@ export default function AdminSettingsPage() {
           <div class="flex justify-end">
             <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {saving() ? 'Saving...' : 'Save Settings'}
             </button>

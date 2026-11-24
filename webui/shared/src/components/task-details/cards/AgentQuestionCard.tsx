@@ -310,8 +310,8 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                         cursor-pointer
                         ${
                           single() === key
-                            ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
-                            : 'bg-surface-hover border-bdr text-secondary hover:border-amber-500/30 hover:text-primary'
+                            ? 'bg-question-bg-open border-question-edge text-question-fg'
+                            : 'bg-surface-hover border-bdr text-secondary hover:border-question-border hover:text-primary'
                         }
                       `}
                       onClick={() => setSingle(key)}
@@ -321,11 +321,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       <span class="flex items-center gap-2">
                         <span
                           class={`w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 ${
-                            single() === key ? 'border-amber-400' : 'border-gray-600'
+                            single() === key ? 'border-question-edge' : 'border-bdr-interactive'
                           }`}
                         >
                           <Show when={single() === key}>
-                            <span class="w-2 h-2 rounded-full bg-amber-400" />
+                            <span class="w-2 h-2 rounded-full bg-question-edge" />
                           </Show>
                         </span>
                         {option.label}
@@ -360,8 +360,8 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                         cursor-pointer
                         ${
                           multi().has(key)
-                            ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
-                            : 'bg-surface-hover border-bdr text-secondary hover:border-amber-500/30 hover:text-primary'
+                            ? 'bg-question-bg-open border-question-edge text-question-fg'
+                            : 'bg-surface-hover border-bdr text-secondary hover:border-question-border hover:text-primary'
                         }
                       `}
                       onClick={() => toggleMulti(key)}
@@ -372,12 +372,12 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                         <span
                           class={`w-4 h-4 rounded border-2 flex items-center justify-center flex-shrink-0 ${
                             multi().has(key)
-                              ? 'border-amber-400 bg-amber-400/20'
-                              : 'border-gray-600'
+                              ? 'border-question-edge bg-question-chip-bg'
+                              : 'border-bdr-interactive'
                           }`}
                         >
                           <Show when={multi().has(key)}>
-                            <span class="text-amber-300 text-[10px]">✓</span>
+                            <span class="text-question-fg text-[10px]">✓</span>
                           </Show>
                         </span>
                         {option.label}
@@ -401,7 +401,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <div class="mb-1" data-testid="agent-question-free-form">
               <textarea
                 aria-labelledby={promptId}
-                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/30 focus:outline-none resize-y min-h-[60px] font-sans"
+                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus:ring-1 focus:ring-question-border focus:outline-none resize-y min-h-[60px] font-sans"
                 placeholder="Type your answer..."
                 value={text()}
                 onInput={e => setText(e.currentTarget.value)}
@@ -422,7 +422,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <div class="flex gap-3" data-testid="agent-question-confirmation">
               <button
                 type="button"
-                class="flex-1 text-sm px-4 py-2.5 rounded-lg bg-green-500/15 text-green-400 cursor-pointer hover:bg-green-500/25 transition-colors border border-green-500/20"
+                class="flex-1 text-sm px-4 py-2.5 rounded-lg bg-status-success/15 text-status-success cursor-pointer hover:bg-status-success/25 transition-colors border border-status-success/20"
                 onClick={() => submit({ confirm: true })}
                 data-testid="agent-question-approve"
               >
@@ -430,7 +430,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
               </button>
               <button
                 type="button"
-                class="flex-1 text-sm px-4 py-2.5 rounded-lg bg-red-500/15 text-red-400 cursor-pointer hover:bg-red-500/25 transition-colors border border-red-500/20"
+                class="flex-1 text-sm px-4 py-2.5 rounded-lg bg-status-error/15 text-status-error cursor-pointer hover:bg-status-error/25 transition-colors border border-status-error/20"
                 onClick={() => submit({ confirm: false })}
                 data-testid="agent-question-reject"
               >
@@ -466,7 +466,7 @@ function SubmitButton(props: {
         ${
           props.disabled
             ? 'bg-surface-hover text-muted border border-bdr cursor-not-allowed'
-            : 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 hover:border-amber-400/60 cursor-pointer'
+            : 'bg-question-chip-bg text-question-fg border border-question-border hover:bg-status-waiting/30 hover:border-question-edge cursor-pointer'
         }
       `}
       disabled={props.disabled}

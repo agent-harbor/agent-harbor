@@ -27,7 +27,7 @@ export default {
     layout: 'fullscreen',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#1a1a2e' },
+        dark: { name: 'dark', value: 'var(--surface-page)' },
       },
     },
   },
