@@ -25,7 +25,7 @@ import type {
   SudoApproval,
 } from '@agent-harbor/rest-client';
 import { SudoApprovalCard } from '../SudoApprovalCard';
-import { SudoApprovalVM } from '~/viewmodel/sudo-approval-vm';
+import { SudoApprovalVM } from '@agent-harbor/webui-shared/viewmodel/sudo-approval-vm';
 
 // A minimal stand-in for the rest-client's resolve endpoint that records each
 // decision POST exactly as the api client would send it.

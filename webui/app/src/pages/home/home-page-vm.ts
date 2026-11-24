@@ -37,7 +37,7 @@ import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplet
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';

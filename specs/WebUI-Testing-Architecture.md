@@ -622,7 +622,7 @@ stand-in services instead:
 // Example: SessionCard with 3 activity rows (active state)
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionCardView } from './SessionCardView';
-import type { SessionCardVM } from '~/viewmodel/session-card-vm';
+import type { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 
 export default {
   title: 'Components/SessionCard',

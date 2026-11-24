@@ -18,7 +18,7 @@ import {
   getChannelStatusColor,
   getChannelStatusLabel,
   formatLastUsed,
-} from '../../viewmodel/channels-vm';
+} from '@agent-harbor/webui-shared/viewmodel/channels-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================

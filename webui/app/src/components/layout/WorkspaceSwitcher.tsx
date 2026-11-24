@@ -33,7 +33,7 @@ import {
   formatRepoCount,
   getWorkspaceInitials,
   sortWorkspaces,
-} from '../../viewmodel/workspace-vm';
+} from '@agent-harbor/webui-shared/viewmodel/workspace-vm';
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { WorkspaceTemplatePicker } from './WorkspaceTemplatePicker';
 import { WorkspaceIndexCounters } from './WorkspaceIndexCounters';

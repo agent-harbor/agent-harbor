@@ -28,7 +28,7 @@ import { ActivityFeed, type ActivityFeedProps } from './ActivityFeed';
 import { ModifiedFiles } from './ModifiedFiles';
 import { FileDiff } from './FileDiff';
 import { SuggestComposer } from './SuggestComposer';
-import type { SuggestionVM } from '~/viewmodel/suggestion-vm';
+import type { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 import {
   SharedSessionTimeline,
   type SharedSessionRecordingBoundary,

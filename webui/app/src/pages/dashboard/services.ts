@@ -26,7 +26,10 @@ import type {
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
 import type { PluginInboxTransport } from '../../components/plugins/LivePluginInbox';
-import type { HandoffResponseBody, RoutedNotification } from '../../viewmodel/browser-handoff-vm';
+import type {
+  HandoffResponseBody,
+  RoutedNotification,
+} from '@agent-harbor/webui-shared/viewmodel/browser-handoff-vm';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
 export type AgentsResponse = Awaited<ReturnType<typeof apiClient.listAgents>>;

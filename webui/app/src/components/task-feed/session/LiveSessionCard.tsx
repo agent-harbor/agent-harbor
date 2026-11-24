@@ -20,8 +20,8 @@ import { useSessionCardServices } from '../../../contexts/SessionCardServicesCon
 import { useSessionLiveActivity } from './useSessionLiveActivity';
 import { useSessionCardWatch } from './useSessionCardWatch';
 import { SessionCardView } from './SessionCardView';
-import { SessionCardVM } from '../../../viewmodel/session-card-vm';
-import { formatDiffSummary } from '../../../viewmodel/task-diff-summary-vm';
+import { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
+import { formatDiffSummary } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 
 export interface LiveSessionCardProps {
   session: Session;

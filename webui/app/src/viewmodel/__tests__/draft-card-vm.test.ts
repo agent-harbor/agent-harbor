@@ -28,7 +28,7 @@ import {
   truncateDraftPrompt,
   countTotalAgentInstances,
   formatAgentSummary,
-} from '../draft-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import type { DraftTask } from '~/lib/api';
 import type { SaveStatusType } from '~/components/task-feed/draft/SaveStatus';
 

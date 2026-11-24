@@ -17,7 +17,7 @@ import { createEffect, createMemo } from 'solid-js';
 import { type DraftTask } from '../../../lib/api.js';
 import { DraftCardStateProvider, useDraftCardState } from '../../../contexts/DraftContext';
 import { DraftTaskCardView } from './DraftTaskCardView';
-import { DraftCardVM } from '../../../viewmodel/draft-card-vm';
+import { DraftCardVM } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import type { DraftRepository } from './draftCardUtils';
 
 export type DraftTaskCardProps = {

@@ -17,7 +17,10 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { FileContextSelectorPanel } from './FileContextSelectorPanel';
-import type { FileEntry, MarkdownSection } from '~/viewmodel/file-context-selector-vm';
+import type {
+  FileEntry,
+  MarkdownSection,
+} from '@agent-harbor/webui-shared/viewmodel/file-context-selector-vm';
 
 export default {
   title: 'Components/TaskDetails/FileContextSelectorPanel',

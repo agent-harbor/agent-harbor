@@ -7,8 +7,8 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { TaskProgressViewer } from './TaskProgressViewer';
-import type { Milestone } from '~/viewmodel/milestone-vm';
-import type { SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import type { Milestone } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 
 const mockMilestones: Milestone[] = [
   {

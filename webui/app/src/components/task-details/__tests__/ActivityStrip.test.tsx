@@ -12,7 +12,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
 import { ActivityStrip } from '../ActivityStrip';
-import type { ActivityEvent, IdleSpan } from '~/viewmodel/activity-strip-vm';
+import type {
+  ActivityEvent,
+  IdleSpan,
+} from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 
 const START = Date.parse('2026-01-01T10:00:00Z');
 const MIN = 60_000;

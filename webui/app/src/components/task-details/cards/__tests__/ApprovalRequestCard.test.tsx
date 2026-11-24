@@ -13,7 +13,7 @@ import { render, screen, cleanup, fireEvent, waitFor, within } from '@solidjs/te
 
 import type { ApprovalDecisionRequest, ApprovalRequest } from '@agent-harbor/rest-client';
 import { ApprovalRequestCard } from '../ApprovalRequestCard';
-import { ApprovalRequestVM } from '~/viewmodel/approval-request-vm';
+import { ApprovalRequestVM } from '@agent-harbor/webui-shared/viewmodel/approval-request-vm';
 
 const NOW = Date.parse('2026-11-13T10:00:00.000Z');
 

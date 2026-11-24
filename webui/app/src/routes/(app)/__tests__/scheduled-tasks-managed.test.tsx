@@ -30,8 +30,8 @@ import {
   managedByLabel,
   type ScheduledTaskDto,
 } from '~/services/scheduled-tasks-client';
-import { ScheduledTasksListVM } from '~/viewmodel/scheduled-tasks-list-vm';
-import { ScheduledTaskDetailVM } from '~/viewmodel/scheduled-task-detail-vm';
+import { ScheduledTasksListVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-tasks-list-vm';
+import { ScheduledTaskDetailVM } from '@agent-harbor/webui-shared/viewmodel/scheduled-task-detail-vm';
 
 const BASE = 'http://server.test/api/v1';
 

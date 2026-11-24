@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 
 import { SessionUpgradeBadges } from '../SessionUpgradeBadges';
-import { sessionUpgradeState } from '../../../viewmodel/session-upgrade-state-vm';
+import { sessionUpgradeState } from '@agent-harbor/webui-shared/viewmodel/session-upgrade-state-vm';
 
 describe('SessionUpgradeBadges', () => {
   afterEach(() => {

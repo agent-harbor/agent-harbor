@@ -54,7 +54,7 @@ import type {
   VoicePermissionState,
   VoiceScreenContextMode,
   VoiceTtsEngine,
-} from '~/viewmodel/voice-vm';
+} from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';

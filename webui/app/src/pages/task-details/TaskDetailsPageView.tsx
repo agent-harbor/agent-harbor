@@ -99,7 +99,7 @@ import { DomainApprovalCard } from '../../components/task-details/cards/DomainAp
 import { SuggestionCard } from '../../components/task-details/cards/SuggestionCard';
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
-import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { promptDisplayTitle } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';

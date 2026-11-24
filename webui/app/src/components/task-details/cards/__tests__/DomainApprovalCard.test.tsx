@@ -22,7 +22,7 @@ import type {
   ResolveDomainApprovalResponse,
 } from '@agent-harbor/rest-client';
 import { DomainApprovalCard } from '../DomainApprovalCard';
-import { DomainApprovalVM } from '~/viewmodel/domain-approval-vm';
+import { DomainApprovalVM } from '@agent-harbor/webui-shared/viewmodel/domain-approval-vm';
 
 interface RecordedDecision {
   sessionId: string;

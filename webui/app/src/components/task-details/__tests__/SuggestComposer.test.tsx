@@ -24,7 +24,7 @@ import type {
   SubmitSuggestionResponse,
 } from '@agent-harbor/rest-client';
 import { SuggestComposer } from '../SuggestComposer';
-import { SuggestionVM } from '~/viewmodel/suggestion-vm';
+import { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 
 function submitResponse(autoApproved: boolean, input: string): SubmitSuggestionResponse {
   const suggestion: Suggestion = {
