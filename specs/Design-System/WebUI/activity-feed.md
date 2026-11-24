@@ -212,7 +212,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
 | LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
-| Question inline (`AgentQuestionCard`), feedback request (`FeedbackRequestCard`)                                                       | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
+| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
 | Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | left accent `border-l-2 border-l-cyan-400`, elapsed and Stop on hover               |
@@ -643,7 +643,6 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-cards-plancard--{in-progress,all-completed,plan-update,large-plan,long-items,with-high-priority,dimmed}`
 - `task-details-cards-taskcompletedcard--{one-liner,simple-summary,with-code-block,with-headers,long-content,dimmed-with-content}`
 - `task-details-cards-llmrequestcard--{session-tied-text-only,session-tied-with-tool-calls,auxiliary-inline,short-model-names,high-token-count,empty-summary}`
-- `task-details-cards-feedbackrequestcard--{pending-with-choices,pending-free-text,with-context,long-question,responded}`
 - `task-details-cards-harnessactivitycards--{sub-agent-spawned,sub-agent-running,sub-agent-completed,sub-agent-failed,sub-agent-with-drill-down,parallel-sub-agents,delegation-started,delegation-step,delegation-completed,orch-session-created,orch-prompt-sent,orch-branch-created,orch-review-requested,combined-timeline}`
 - `task-details-branchinsertionpoint--{default,timeline,mixed-states,disabled,always-visible}`
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`

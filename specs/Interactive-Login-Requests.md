@@ -126,7 +126,8 @@ The feedback request record and REST resource are the template for the
 The WebUI already renders parked work as **Input-Required inbox** entries: the
 "AGENT QUESTION" blocked-bucket card and the Input-Required Modal
 ([WebUI-PRD](WebUI-PRD.md) §Input Required Modal / §Blocking Question Activity
-Card), backed by `FeedbackInbox.tsx`, routed through
+Card), backed by the inbox (`InboxContext`, the status bar's
+`InboxNavigation`; the older `FeedbackInbox.tsx` was removed), routed through
 [Notification-Routing](Notification-Routing.md)'s `webui_inbox` sink and its
 inbox state machine. The static feedback `content_dir` iframe is the direct
 precedent for embedding provider-supplied UI inside a card. A `LoginRequest`
