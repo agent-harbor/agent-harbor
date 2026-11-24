@@ -129,7 +129,11 @@ Top workflows:
   ring drawn as a coloured outline with an empty centre; its colour is the
   state (green running, yellow waiting, red failed/stalled, neutral idle,
   done tone completed) and the progress is an arc of a subtly different
-  shade of the same hue. The ring stays crisp at 1× and 2× DPR (stroke
+  shade of the same hue: the deliverables checked over all the row's
+  deliverables, the milestones when no deliverable is known (WHOME-AREQ8;
+  operator, 2026-11-24: "We can count the deliverables for the circles.");
+  its tooltip and accessible name give both ratios, "9 of 19 deliverables ·
+  0 of 3 milestones". The ring stays crisp at 1× and 2× DPR (stroke
   ≥ 1.5 px). Its states are distinguishable for colour-blind viewers by the
   tooltip and accessible name, and running is additionally marked by its
   slow animation (2.8 s cycle).

@@ -25,7 +25,7 @@ import {
 } from '../../lib/popup-position.js';
 import { MilestoneTracker } from './MilestoneTracker.js';
 import { SessionGraph } from './SessionGraph.js';
-import type { Milestone } from '../../viewmodel/milestone-vm.js';
+import type { Milestone, PlanProgress } from '../../viewmodel/milestone-vm.js';
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm.js';
 
 // =============================================================================
@@ -44,6 +44,11 @@ export interface TaskProgressViewerProps {
   /** Milestones data */
   milestones: Milestone[];
   currentMilestone?: string;
+  /**
+   * The overall progress when `milestones` cannot tell it (a plan known by its
+   * counts); default: from `milestones`.
+   */
+  progress?: PlanProgress | undefined;
   /** Sessions data */
   sessions: SessionInfo[];
   currentSessionId: string;
@@ -197,6 +202,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
         <div class="p-4">
           <MilestoneTracker
             milestones={props.milestones}
+            progress={props.progress}
             {...(props.currentMilestone ? { currentMilestone: props.currentMilestone } : {})}
           />
         </div>

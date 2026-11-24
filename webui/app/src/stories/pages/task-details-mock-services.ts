@@ -28,6 +28,7 @@ import {
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import { createStandInAccountServices, type StandInAccountFixture } from './task-details-account';
 import {
   createBranchSessionFixture,
   createMockChangesApi,
@@ -176,6 +177,8 @@ export interface TaskDetailsFixture {
   llmTraffic?: StandInLlmTraffic;
   /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /** The runway chip's and the account popup's answers; absent: the page has no account service. */
+  account?: StandInAccountFixture;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -1333,6 +1336,8 @@ export function createMockTaskDetailsServices(
       : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: fixture.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
+    // The runway chip's and the account popup's stand-in, only for a fixture that has accounts.
+    ...(fixture.account ? { account: createStandInAccountServices(fixture.account) } : {}),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
     // (approve, reword, reject and comments change what later reads return).
     changes: createMockChangesApi({

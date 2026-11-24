@@ -334,15 +334,19 @@ Onboarding seals a `KeyPlan::Zai` key under the OpenCode `auth.json` member
 `api: https://api.z.ai/api/coding/paas/v4`, models `glm-4.7 … glm-5.4`,
 models.dev 2026-11-23), so — unlike `kimi-code`
 (issue `2026-11-22-a-launched-opencode-kimi-code-membership-account-has-no-provider-opencode-can-resolve`)
-— OpenCode can resolve it. Remaining gaps, tracked as M22 of the campaign:
+— OpenCode can resolve it. M22 of the campaign closed the gaps it had:
 
-- `crates/ah-agents/src/opencode.rs` `provider_env_keys` has no
-  `zai-coding-plan`/`zai` → `ZHIPU_API_KEY` row, so the no-credential warning
-  misses an env-provided Z.ai key.
-- `native_model_policy::opencode_policy_model_for_provider` pins no model for
-  `zai-coding-plan`, so an account launch relies on OpenCode's default model.
-- The mainland-China plan (`zhipuai-coding-plan`, `open.bigmodel.cn`) has no
-  `KeyPlan`.
+- `crates/ah-agents/src/opencode.rs` `provider_env_keys` maps `zai-coding-plan`
+  and `zai` to `ZHIPU_API_KEY`, so an env-provided Z.ai key counts as an
+  OpenCode provider credential and an exported one is blanked beside a held
+  `zai-coding-plan` account.
+- `native_model_policy::opencode_policy_model_for_provider` pins
+  `<provider>/<model_defaults::ZAI>` for both, so an account launch on a fresh
+  configuration runs GLM rather than OpenCode's own first choice (Zen).
+- The mainland-China plan (`zhipuai-coding-plan`, `open.bigmodel.cn`) gets no
+  `KeyPlan` for now: onboarding has no BigModel key route and that entry's key
+  variable is unverified. ZCode's own `bigmodel` login reaches the mainland
+  account; the question returns with credentials parity (M18).
 
 ### Agent Harbor Output Options Mapping
 

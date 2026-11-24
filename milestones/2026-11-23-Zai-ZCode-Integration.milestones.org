@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Spec approved 2026-11-23. M5 (AgentSoftware::Zcode + adapter) in progress, then M6 (ah zcode launcher); M1 PoC findings are recorded in the spec (§ Measured behaviour).
-  :last_updated: 2026-11-23
+  :next_steps: M5 landed 2026-11-24 (96b45a5bb4) and M22 with it; M6 (ah zcode launcher, --zcode-model, tool profiles) next; M1 PoC findings are recorded in the spec (§ Measured behaviour).
+  :last_updated: 2026-11-24
   :current_milestone: M6
   :manager: @subs-mgr
   :landing_branch: agents
@@ -451,22 +451,22 @@
 
 ** M22: OpenCode zai-coding-plan Mapping Repair
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
    Independent of the native adapter (spec § OpenCode provider-mapping path).
 
 *** Deliverables
-    - [ ] =provider_env_keys=: =zai-coding-plan= / =zai= → =ZHIPU_API_KEY=
-    - [ ] Pinned model for =zai-coding-plan= in =native_model_policy=
-    - [ ] Decide whether to add a China plan (=zhipuai-coding-plan=, open.bigmodel.cn) =KeyPlan=
-    - [ ] Regression test: a launched =zai-coding-plan= account resolves a provider and model in OpenCode
+    - [X] =provider_env_keys=: =zai-coding-plan= / =zai= → =ZHIPU_API_KEY= (also counted by =launch_has_provider_credential=, and blanked beside a held =zai-coding-plan= account)
+    - [X] Pinned model for =zai-coding-plan= / =zai= in =native_model_policy= (=model_defaults::ZAI=)
+    - [X] Decide whether to add a China plan (=zhipuai-coding-plan=, open.bigmodel.cn) =KeyPlan= — decided: not now. Onboarding has no BigModel key route and the models.dev entry's key variable is unverified; revisit with M18 (credentials parity), where ZCode's own =bigmodel= login brings the mainland account anyway
+    - [X] Regression test: a launched =zai-coding-plan= account resolves a provider and model in OpenCode
 
 *** Verification
     - test_name: opencode_zai_coding_plan_account_resolves
       description: A launched zai-coding-plan account resolves provider and model in OpenCode
-      status: pending
+      status: passing
       file: crates/ah-agents/src/opencode.rs
 
 ** M16: Documentation and Campaign Sign-off

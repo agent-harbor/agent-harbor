@@ -82,8 +82,11 @@ DEFAULT_IMMEDIATE_PHRASES = ("go ahead right away", "go ahead without confirmati
                              "do it right away", "no need to confirm")
 DEFAULT_REVIEW_PHRASES = ("ask for confirmation before sending", "ask for confirmation before executing",
                           "ask for confirmation first", "ask me before sending", "confirm with me first")
-DEFAULT_PAUSE_MS = 400
-DEFAULT_HOLD_MS = 800
+# end_command_pause_ms / end_command_hold_ms: 200 / 1200 since VUC-R6 (the
+# spec's 400 / 800 gave false ends on the R6 corpus). R6's corpus, bench and
+# checker never take these defaults: they sweep explicit values.
+DEFAULT_PAUSE_MS = 200
+DEFAULT_HOLD_MS = 1200
 
 _APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "`": "'"})
 _NOT_WORD = re.compile(r"[^a-z0-9' ]+")

@@ -92,6 +92,10 @@ const ChipGlyph = (props: { d: string }) => (
   </svg>
 );
 
+/** The accessible names of a model's − and +, shared by its chip and its list row. */
+const fewerLabel = (name: string) => `Fewer ${name} agents`;
+const moreLabel = (name: string) => `More ${name} agents`;
+
 /**
  * A selected agent: [− count +] name [×] in one chip with the >= 3:1
  * interactive edge (an arena pair in the warning hue).
@@ -107,7 +111,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         type="button"
         class={CHIP_BUTTON}
         onClick={() => props.decrement(props.model)}
-        aria-label={`Fewer ${name()} agents`}
+        aria-label={fewerLabel(name())}
         title="Fewer"
       >
         <ChipGlyph d="M6 12h12" />
@@ -119,7 +123,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
         type="button"
         class={CHIP_BUTTON}
         onClick={() => props.increment(props.model)}
-        aria-label={`More ${name()} agents`}
+        aria-label={moreLabel(name())}
         title="More"
       >
         <ChipGlyph d="M12 6v12M6 12h12" />
@@ -454,6 +458,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                         e.stopPropagation();
                         decrementModelCount(model);
                       }}
+                      aria-label={fewerLabel(modelChoiceLabel(model.model))}
                     >
                       −
                     </button>
@@ -467,6 +472,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                         e.stopPropagation();
                         incrementModelCount(model);
                       }}
+                      aria-label={moreLabel(modelChoiceLabel(model.model))}
                     >
                       +
                     </button>

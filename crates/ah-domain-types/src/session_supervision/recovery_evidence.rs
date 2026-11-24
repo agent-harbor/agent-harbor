@@ -33,11 +33,13 @@
 //!   (`ah-recovery-capability`).
 //!
 //! A zero exit without a completion proof is its own class,
-//! [`RecoveryEvidenceClass::ZeroExitWithoutProof`]. The specification settles
-//! only what it is not: it is not completion (SS-2, §8) and it is not OOM or
-//! crash evidence (§5). Whether it is recovered from, and how, is an open
-//! question of the specification (milestone M3, Outstanding Tasks), so the
-//! class proves no [`RecoveryCause`] until that is decided.
+//! [`RecoveryEvidenceClass::ZeroExitWithoutProof`]. It is not completion
+//! (SS-2, §8) and it is not OOM or crash evidence (§5). By the operator
+//! decision of 2026-11-23 (SS-15) it is a wait for the manager, in the family
+//! of the turn end (SS-11): the session waits for the operator or the main
+//! manager, its obligation stays open, and nothing restarts it. So the class
+//! proves no [`RecoveryCause`], and [`RecoveryEvidenceClass::waits_for_operator`]
+//! says what it is instead.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -46,6 +48,16 @@ use super::{
     CompletionProof, Initiator, RecoveryCause, TerminalAction, require_non_empty,
     validate_completion_proof, validate_initiator, validate_terminal_action,
 };
+
+/// The request under which a supervised session whose execution exited with
+/// status 0 without a completion proof waits for the manager (SS-15): the
+/// `request` of its awaiting-input pair, which names the reason of the inbox
+/// item.
+pub const ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST: &str =
+    "supervision:exited-0-without-completion-proof";
+
+/// The reason shown to the operator for that wait (SS-15).
+pub const ZERO_EXIT_WITHOUT_PROOF_REASON: &str = "exited 0 without a completion proof";
 
 /// A recovery-evidence record that does not carry the facts its §5 row
 /// requires.
@@ -463,9 +475,10 @@ pub enum RecoveryEvidenceClass {
     ConfirmedOom,
     Crash,
     VanishedProcess,
-    /// The execution exited with status 0 and no completion proof. Not a §5
-    /// row: the specification has not yet decided how it is recovered (see
-    /// [`RecoveryEvidenceClass::recovery_cause`]).
+    /// The execution exited with status 0 and no completion proof. A wait
+    /// for the manager (SS-15, operator decision 2026-11-23): kept dormant
+    /// like a turn end, never completed and never restarted automatically
+    /// ([`RecoveryEvidenceClass::waits_for_operator`]).
     ZeroExitWithoutProof,
     PlannedMaintenanceCheckpoint,
     Ambiguous,
@@ -495,13 +508,9 @@ impl RecoveryEvidenceClass {
     /// a surviving execution, or preserve state while ambiguous: none of
     /// them is a cause to recover from.
     ///
-    /// [`Self::ZeroExitWithoutProof`] proves no cause either, for a different
-    /// reason: its recovery classification is an open decision of the
-    /// specification, and choosing a cause here (an unexpected termination,
-    /// awaiting input, or anything else) would make that decision. A caller
-    /// must not read its `None` as "closed" or "dormant": the obligation
-    /// stays open (SS-2) and the end is not acted on until the decision is
-    /// made.
+    /// [`Self::ZeroExitWithoutProof`] proves no cause either: it is a wait
+    /// for the manager (SS-15), which nothing recovers from automatically
+    /// ([`Self::waits_for_operator`]).
     pub fn recovery_cause(self) -> Option<RecoveryCause> {
         match self {
             Self::HostBootIdentityChanged => Some(RecoveryCause::SystemRestart),
@@ -519,6 +528,20 @@ impl RecoveryEvidenceClass {
             | Self::ZeroExitWithoutProof
             | Self::Ambiguous => None,
         }
+    }
+
+    /// Whether this evidence is a wait for the operator or the main manager:
+    /// the session is kept dormant and addressable awaiting input, its
+    /// obligation stays open, and no recovery starts (§5 row "awaiting input
+    /// or suspended").
+    ///
+    /// A turn end ([`Self::AwaitingInput`], SS-11) and an exit with status 0
+    /// without a completion proof ([`Self::ZeroExitWithoutProof`], SS-15,
+    /// operator decision 2026-11-23) are both such waits. The manager or the
+    /// operator then resumes the session with an instruction or closes it
+    /// through an authorized terminal action (SS-2).
+    pub fn waits_for_operator(self) -> bool {
+        matches!(self, Self::AwaitingInput | Self::ZeroExitWithoutProof)
     }
 
     /// Whether this class may be committed as the session's terminal fact
@@ -795,8 +818,8 @@ impl From<RecoveryEvidence> for RecoveryEvidenceRecord {
 /// 2. Panic evidence, a crash signal (delivered, or reported as a `128 + N`
 ///    exit status), or a non-zero exit status that names no signal is a crash.
 /// 3. Exit status 0 is [`RecoveryEvidenceClass::ZeroExitWithoutProof`]: not
-///    completion (SS-2), not OOM or crash evidence, and no recovery cause
-///    until the specification decides how it is recovered.
+///    completion (SS-2), not OOM or crash evidence, and no recovery cause: a
+///    wait for the manager (SS-15).
 /// 4. Everything else is a generic unexpected termination: `SIGKILL` or exit
 ///    status 137 without OOM evidence, any other signal sent from outside
 ///    (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and a process that vanished
@@ -977,5 +1000,51 @@ impl TerminalObservation {
 impl fmt::Display for TerminalObservation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.kind_name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SS-15 (operator decision 2026-11-23): an exit with status 0 without a
+    /// completion proof is a wait for the manager, as a turn end is (SS-11).
+    /// It is classified as its own class, which is no completion candidate
+    /// and proves no recovery cause, and it is the only class besides the
+    /// turn end that waits for the operator.
+    #[test]
+    fn a_zero_exit_without_proof_waits_for_the_operator() {
+        let evidence = classify_termination(&TerminationObservation {
+            pid: Some(4242),
+            termination: Some(ProcessTermination::Exited { code: 0 }),
+            oom_evidence: Vec::new(),
+            panic: None,
+        });
+        let class = evidence.class();
+        assert_eq!(class, RecoveryEvidenceClass::ZeroExitWithoutProof);
+        assert!(
+            class.waits_for_operator(),
+            "{class:?} waits for the operator"
+        );
+        assert!(
+            !class.is_terminal_candidate(),
+            "{class:?} completes nothing"
+        );
+        assert_eq!(class.recovery_cause(), None, "{class:?} restarts nothing");
+        let waiting: Vec<_> = RecoveryEvidenceClass::ALL
+            .into_iter()
+            .filter(|class| class.waits_for_operator())
+            .collect();
+        assert_eq!(
+            waiting,
+            [
+                RecoveryEvidenceClass::AwaitingInput,
+                RecoveryEvidenceClass::ZeroExitWithoutProof
+            ]
+        );
+        // A wait is never also a cause to recover from or a terminal fact.
+        for class in waiting {
+            assert!(class.recovery_cause().is_none() && !class.is_terminal_candidate());
+        }
     }
 }

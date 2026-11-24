@@ -1,0 +1,47 @@
+#+TITLE: A reimport during the SDS3 migration can leave a stale session-index entry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: the SDS3 background-open fix on =agents= (=fix(hub): open the session index and migrate SDS3 history in the background=); found by the independent review of its port, by reading the code, not by a failing run
+  :area: =crates/ah-rest-server/src/session_index.rs= (=delete_entry=, =refresh_session=), =crates/ah-rest-server/src/session_import.rs= (=complete_reimport=)
+  :END:
+
+* Expected
+
+  A reimport of a session replaces what search and chat history show for it:
+  the index entry built from the old recording is deleted, and the next
+  catch-up rebuilds it from the new one.
+
+* Observed
+
+  While the history store is still opening (on the first start after an
+  upgrade this includes the SDS3 migration of the legacy history, which can
+  take hours), =delete_entry= cannot reach =history.sqlite=. It falls back to
+  deleting only the legacy =session_index= row and returns success. The entry
+  in =history.sqlite=, if the migration already copied one, stays.
+
+  =refresh_session= then skips a rebuild when the stored sequence is not behind
+  the acknowledged one. If the reimported recording's acknowledged sequence is
+  not greater than the stored one, the old entry is never rebuilt, and search
+  and chat history show the content from before the reimport.
+
+  Deleting a session is not affected: readers skip deleted sessions.
+
+* Why it was left
+
+  The fix this was found in makes the open run once in a background task and
+  answers "not ready" at once instead of holding the =session_index.store=
+  lock across the migration, which is what hung the fleet hub. Making
+  =delete_entry= fail or wait while the store opens would bring the wait back
+  into =complete_reimport=, which holds the events lock and a daemon
+  transaction, the deadlock cycle the fix removes.
+
+* Suggested fix
+
+  Record the deletion as pending and apply it when the store opens, or have
+  =refresh_session= rebuild an entry whose recording was reimported even when
+  the stored sequence is not behind. A test: reimport a session while the
+  migration lock is held, let the open finish, and check that the entry shows
+  the new recording.

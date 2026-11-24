@@ -73,7 +73,7 @@ export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props 
       when={vm().hasData}
       fallback={<div class="text-xs text-muted">No milestone data available.</div>}
     >
-      <div class="milestone-progress-bar" data-state={vm().barState}>
+      <div class="milestone-progress-bar" data-state={vm().barState} title={vm().progressSummary}>
         {/* The track and the part done, in the theme's tokens: brand while
             under way, success when done, error when a milestone is blocked. */}
         <div class="h-1 w-full overflow-hidden rounded-full bg-[var(--ring-track)]">
@@ -131,9 +131,8 @@ export const MilestoneDetailView: Component<MilestoneDetailViewProps> = props =>
             return (
               <div class="space-y-2">
                 <h4 class="text-sm font-semibold text-heading">{file.title}</h4>
-                <div class="mb-2 text-xs text-secondary">
-                  Progress: {file.summary.progressPercent}% ({file.summary.completedMilestones}/
-                  {file.summary.totalMilestones} milestones)
+                <div class="mb-2 text-xs text-secondary" data-testid="milestone-detail-progress">
+                  Progress: {fileVM().progressPercent}% ({fileVM().progressSummary})
                 </div>
                 <For each={fileVM().milestoneItems}>
                   {item => (
