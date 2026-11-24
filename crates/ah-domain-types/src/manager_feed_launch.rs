@@ -219,6 +219,7 @@ impl ManagerFeedLaunch {
             state_dir: self.state_dir.clone(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         }
         .validated()
     }

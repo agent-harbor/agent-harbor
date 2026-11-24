@@ -8879,6 +8879,7 @@ from-env = ["DATABASE_URL"]
             state_dir: "/var/lib/ah/feed/conv".into(),
             fork_margin_blocks: 5,
             never_warm: false,
+            seed: None,
         };
         let args: Vec<String> = [
             "raw-tls-mitm-launch",

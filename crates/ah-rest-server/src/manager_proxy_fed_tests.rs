@@ -479,6 +479,7 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
         state_dir: dir.path().join("feed"),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: true,
+        seed: None,
     };
     let stage = FeedStage::new(
         spec,

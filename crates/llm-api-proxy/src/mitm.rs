@@ -7212,6 +7212,17 @@ async fn apply_manager_feed_stage(
         stage.observe_forwarded(method, path, headers, &payload);
         return FeedStageOutcome::Forward(body);
     };
+    // The seeded start (FM-AREQ36): a baseline with a seed script is
+    // answered with the script's turns, then with the fixed reply below.
+    match stage.seed_answer(&conversation, &payload) {
+        None | Some(crate::manager_feed::SeedAnswer::FixedReply) => {}
+        Some(crate::manager_feed::SeedAnswer::Respond(response)) => {
+            return FeedStageOutcome::Respond(response);
+        }
+        Some(crate::manager_feed::SeedAnswer::Refuse(status, reason)) => {
+            return FeedStageOutcome::Refuse(status, reason);
+        }
+    }
     let turn = stage.turn_of(&conversation, &payload);
     let warm = if turn.warm {
         warm_feed_turn(
