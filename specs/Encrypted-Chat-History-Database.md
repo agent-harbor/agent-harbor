@@ -2553,8 +2553,14 @@ to a local deployment and back, and the commercial platform can be licensed
 on-premise. Milestone FSA12 of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org)
 implements it. Moving a tenant's data between deployments is specified in
-[Tenant-Data-Moves.md](./Tenant-Data-Moves.md) (draft, awaiting operator
-approval).
+[Tenant-Data-Moves.md](./Tenant-Data-Moves.md) (approved by the operator,
+2026-11-24).
+
+**Approved by the operator (Zahary Karadjov) on 2026-11-24**, relayed by
+the fleet manager: this section, with the PostgreSQL content store and its
+amendments made while building it (search as candidates, then masking,
+then ranking; the query compiler; the chat-session seam; the strict owner
+of `history_sync_cursors`).
 
 Operator decisions (2026-11-17, Zahary Karadjov), each applied below:
 
