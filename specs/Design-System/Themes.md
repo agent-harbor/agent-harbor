@@ -72,6 +72,16 @@ own. The two original themes keep their own files,
   sets (layout tokens aside), so nothing leaks from its base. The lightbox's
   `--overlay-*` tokens stay dark in every theme (POP-28); the terminal stays
   a dark panel in the light-based themes (VIEW-4).
+- A theme can also be scoped to a subtree (the theme picker's previews,
+  [top-bar.md TOP-64](WebUI/top-bar.md)): each block's selector list also
+  names the bare attribute (`:root, :where([data-theme])`,
+  `:root.light, :where([data-theme].light)`,
+  `:root[data-theme='<id>'], [data-theme='<id>']`), so the same values,
+  never a copy, apply to an element with `data-theme` (and the `light`
+  class); the base blocks are `:where()` there, so the theme's own block
+  wins as on the root. Inside such a subtree only the raw tokens follow it
+  (`var(--surface-card)`, the `.btn`, `.input` and `.chip` classes): the
+  Tailwind colour utilities' `--color-*` are resolved on the root.
 - The registry (id, name, base, inspiration) is
   `webui/shared/src/lib/themes.ts`; the app, Storybook and the capture script
   read it.
@@ -111,8 +121,9 @@ own. The two original themes keep their own files,
   `prefers-color-scheme` between Neon Cyan and Figma Clean and follows a
   change of it live. The old key `agent-harbor-theme` (dark or light) is read
   when `ui.theme` is unset.
-- It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md))
-  and on the Settings page's General tab (the same list). Both show the
+- It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md):
+  a submenu with a live preview of each theme) and on the Settings page's
+  General tab (the same list, a select). Both show the
   choice in effect: the saved one, unless the theme on screen is not the one
   it gives (the root was themed from outside the setting, e.g. Storybook's
   toolbar), then the theme on screen.

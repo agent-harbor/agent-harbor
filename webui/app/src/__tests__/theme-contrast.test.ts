@@ -37,7 +37,11 @@ const CSS = readFileSync(resolve(__dirname, '../app.css'), 'utf8').replace(/\/\*
 
 type Tokens = Record<string, string>;
 
-/** The custom properties of every top-level rule whose selector is exactly `selector`. */
+/**
+ * The custom properties of every top-level rule whose selector list has
+ * `selector` (a block is also keyed for a scoped preview: `:root,
+ * :where([data-theme])`).
+ */
 function tokensOf(selector: string): Tokens | null {
   const tokens: Tokens = {};
   let found = false;
@@ -48,7 +52,11 @@ function tokensOf(selector: string): Tokens | null {
     if (ch === '{') {
       if (depth === 0) {
         const head = CSS.slice(start, i).trim();
-        if (head.replace(/"/g, "'") === selector) {
+        const selectors = head
+          .replace(/"/g, "'")
+          .split(',')
+          .map(part => part.trim());
+        if (selectors.includes(selector)) {
           found = true;
           const end = CSS.indexOf('}', i);
           for (const decl of CSS.slice(i + 1, end).split(';')) {
@@ -321,12 +329,27 @@ describe('themes', () => {
       if (theme.id === 'dark' || theme.id === 'light') continue;
       expect(tokensOf(blockSelector(theme)), theme.id).not.toBeNull();
     }
-    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*\{/g)].map(m => m[1]);
+    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*[,{]/g)].map(m => m[1]);
     for (const id of keyed)
       expect(
         THEMES.map(t => t.id),
         id,
       ).toContain(id);
+  });
+
+  it('every block also applies to a scoped element (the theme picker previews)', () => {
+    // The dark base and its syntax colours (not the layout-only `:root` blocks).
+    const scopedDark = tokensOf(':where([data-theme])')!;
+    expect(DARK).toMatchObject(scopedDark);
+    expect(scopedDark).toHaveProperty('--surface-page');
+    expect(scopedDark).toHaveProperty('--syntax-token-keyword');
+    expect(tokensOf(':where([data-theme].light)')).toEqual(LIGHT);
+    for (const theme of THEMES) {
+      if (theme.id === 'dark' || theme.id === 'light') continue;
+      expect(tokensOf(`[data-theme='${theme.id}']`), theme.id).toEqual(
+        tokensOf(blockSelector(theme)),
+      );
+    }
   });
 
   it('an added theme sets every token the dark theme sets', () => {

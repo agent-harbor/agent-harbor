@@ -42,7 +42,8 @@
  * Components use Tailwind utility classes mapped to these tokens.
  */
 
-:root {
+:root,
+:where([data-theme]) {
   /* Surfaces — aligned to website's blue-tinted dark palette */
   --surface-page: #05070d;
   --surface-card: #0a101f;
@@ -269,7 +270,8 @@
  * (data-theme="light") and the base of every light-based theme below.
  */
 
-:root.light {
+:root.light,
+:where([data-theme].light) {
   /* Output rows: the status hue over white (srgb), not a translucent tint
      over the grey inset, which turned mauve and khaki. */
   --output-error-bg: color-mix(in srgb, var(--status-error) 7%, white);
@@ -414,11 +416,21 @@
  * the `light` class (for color-scheme and the other `.light` rules).
  * The lightbox's overlay tokens stay dark in every theme. Contrast is checked
  * by src/__tests__/theme-contrast.test.ts.
+ *
+ * Every block (the dark `:root`, `:root.light`, these) also applies to any
+ * element with the attribute (and the class), so a theme can be scoped to a
+ * subtree: the theme picker's live previews (ThemePreview). The scoped base
+ * blocks are `:where()` (no specificity), so a scoped theme's own block wins
+ * over them as its `:root` twin does over `:root.light`. The tokens are
+ * resolved on that element, so a scoped subtree reads the raw tokens
+ * (`var(--surface-card)`, the `.btn`/`.input`/`.chip` classes), not the
+ * Tailwind colour utilities, whose `--color-*` are resolved on the root.
  */
 
 /* Nocturne (dark): inspired by Dracula, MIT licence, https://github.com/dracula/dracula-theme.
    Dracula's purple-grey background and its pastel accents; the purple is the brand. */
-:root[data-theme='nocturne'] {
+:root[data-theme='nocturne'],
+[data-theme='nocturne'] {
   --surface-page: #1b1c24;
   --surface-card: #21222c;
   --surface-overlay: #282a36;
@@ -537,7 +549,8 @@
 
 /* Fjord (dark): inspired by Nord, MIT licence, https://github.com/nordtheme/nord.
    Nord's Polar Night surfaces, Snow Storm text and Frost cyan brand; the Aurora hues as statuses. */
-:root[data-theme='fjord'] {
+:root[data-theme='fjord'],
+[data-theme='fjord'] {
   --surface-page: #242933;
   --surface-card: #2a2f3a;
   --surface-overlay: #2e3440;
@@ -656,7 +669,8 @@
 
 /* Onyx (dark): inspired by Atom One Dark, MIT licence, https://github.com/atom/atom/tree/master/packages/one-dark-ui.
    One Dark's grey-blue editor and sidebar, its blue as the brand and its syntax hues as statuses. */
-:root[data-theme='onyx'] {
+:root[data-theme='onyx'],
+[data-theme='onyx'] {
   --surface-page: #1b1e23;
   --surface-card: #21252b;
   --surface-overlay: #282c34;
@@ -775,7 +789,8 @@
 
 /* Solar Dark (dark): inspired by Solarized (dark), MIT licence, https://github.com/altercation/solarized.
    Solarized base03/base02 surfaces and its accents, lightened where a word needs 4.5:1. */
-:root[data-theme='solar-dark'] {
+:root[data-theme='solar-dark'],
+[data-theme='solar-dark'] {
   --surface-page: #00212b;
   --surface-card: #002630;
   --surface-overlay: #002b36;
@@ -894,7 +909,8 @@
 
 /* Solar Light (light): inspired by Solarized (light), MIT licence, https://github.com/altercation/solarized.
    Solarized base3/base2 surfaces; its accents darkened for AA, green and red pulled apart from yellow and orange. */
-:root[data-theme='solar-light'] {
+:root[data-theme='solar-light'],
+[data-theme='solar-light'] {
   --surface-page: #fdf6e3;
   --surface-card: #f6efdb;
   --surface-overlay: #fdf6e3;
@@ -1013,7 +1029,8 @@
 
 /* Daylight (light): inspired by GitHub Light (Primer primitives), MIT licence, https://github.com/primer/primitives.
    Primer's light canvas, foreground and functional colours (accent, success, attention, severe, danger, done). */
-:root[data-theme='daylight'] {
+:root[data-theme='daylight'],
+[data-theme='daylight'] {
   --surface-page: #ffffff;
   --surface-card: #ffffff;
   --surface-overlay: #ffffff;
@@ -1481,10 +1498,12 @@ h3 {
    purpose, so a call site's leftover fill/border utilities cannot undo it
    (its height, inline padding and text utilities still apply: the 32 px /
    13 px default is in the base layer). */
-:root {
+:root,
+:where([data-theme]) {
   color-scheme: dark;
 }
-:root.light {
+:root.light,
+:where([data-theme].light) {
   color-scheme: light;
 }
 input[type='range'],
@@ -1807,7 +1826,8 @@ select option {
  * command line are one palette per theme, each >= 4.5:1 on the surfaces
  * (theme-contrast.test.ts); a theme changes them by changing its --cmd-*.
  */
-:root {
+:root,
+:where([data-theme]) {
   --syntax-foreground: var(--text-primary);
   --syntax-token-keyword: var(--cmd-op);
   --syntax-token-string: var(--cmd-string);
