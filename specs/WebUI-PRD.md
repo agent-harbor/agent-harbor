@@ -1174,7 +1174,7 @@ in this section differs from them, they win.
         - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
       - **Session Navigator** (☐ amended 2026-11-18: the title no longer opens a dropdown; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): the **Sessions** view of the Task Progress Viewer, which the pie opens, is a grouped navigator showing all sessions for the current task:
         - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
-        - **Status indicators**: Colored dots (green=completed, cyan-pulse=active, red=failed, gray=queued)
+        - **Status indicators**: Colored dots (`--status-success` completed, pulsing `--status-active` running, `--status-error` failed, `--status-queued` queued)
         - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
         - **Merge indicators**: Sessions with multiple parents show a merge icon; hover reveals parent names
         - **Indentation**: Child sessions indented under parents within the same role group
@@ -1294,7 +1294,7 @@ in this section differs from them, they win.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
-          - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
+          - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, pulsing `--cmd-running` (the running colour, `--status-active-text`) for currently running
           - **Pipeline Byte Indicators**: For pipelines (`cmd1 | ~1.2 KB cmd2`), the pipe symbol is drawn normally and immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer, at most a subtle background, no border, no doubled pipes), in human-friendly units rounded to about two significant digits and marked `~` when rounded (`213 B`, `~1.2 KB`, `~14 KB`); the next command follows with normal spacing. Clicking it opens the output inspector on that pipe's bytes; the tooltip gives exact bytes, tokens and lines. One shared renderer draws it everywhere (Agent-Activity-TUI-PRD, activity-feed-gui.md FST-B-32/33).
           - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
           - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)

@@ -604,7 +604,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
             <Show when={hunk[0]?.type === 'hunk' && index() > 0}>
               <HunkExpander />
             </Show>
-            <div class="overflow-x-auto" role="rowgroup" data-testid="diff-hunk">
+            <div class="scrollbar-visible overflow-x-auto" role="rowgroup" data-testid="diff-hunk">
               <div class="w-max min-w-full">
                 <For each={hunk}>{line => <DiffLine line={line} digits={gutterDigits()} />}</For>
               </div>

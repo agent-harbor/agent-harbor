@@ -90,16 +90,17 @@ export const FileDiff = (props: FileDiffProps) => {
       `}
     >
       {/* RSB-31/37: the status chip, the path (breaking at "/") and the line
-          counts; the actions are buttons that wrap under the path when the
+          counts on one line (the path wraps, never the counts); the actions
+          (Previous / Next as 24 px icon buttons) wrap under the path when the
           panel is narrow, never over it. */}
       <div class="sticky top-0 z-10 border-b border-bdr-subtle bg-surface-card px-3 py-2">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-testid="file-diff-header">
-          <div class="flex min-w-0 flex-[1_1_14rem] flex-wrap items-center gap-x-2 gap-y-1">
-            <span class={`chip ${badge().chip}`} data-testid="file-diff-status">
+          <div class="flex min-w-0 flex-[1_1_14rem] items-start gap-x-2">
+            <span class={`chip flex-none ${badge().chip}`} data-testid="file-diff-status">
               {badge().label}
             </span>
             <h3
-              class="min-w-0 break-words font-mono text-[13px] font-semibold leading-snug text-heading"
+              class="min-w-0 flex-1 break-words font-mono text-[13px] font-semibold leading-snug text-heading"
               data-testid="file-diff-path"
               title={file().path}
             >
@@ -114,7 +115,7 @@ export const FileDiff = (props: FileDiffProps) => {
                 )}
               </For>
             </h3>
-            <span class="flex-none whitespace-nowrap font-mono text-[11px] text-secondary">
+            <span class="flex-none whitespace-nowrap font-mono text-[11px] leading-[1.375rem] text-secondary">
               {file().binary ? (
                 <span>binary</span>
               ) : (
@@ -139,13 +140,14 @@ export const FileDiff = (props: FileDiffProps) => {
             </Show>
             <button
               type="button"
-              class="btn btn-ghost btn-sm whitespace-nowrap"
+              class="btn btn-ghost btn-sm w-6 px-0"
+              aria-label="Previous file"
               disabled={props.index === 0}
               onClick={() => props.onNavigate('prev', props.index)}
               title="Previous file"
             >
               <svg
-                class="h-3 w-3"
+                class="h-3.5 w-3.5"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -158,17 +160,17 @@ export const FileDiff = (props: FileDiffProps) => {
                   d="M5 15l7-7 7 7"
                 />
               </svg>
-              Previous
             </button>
             <button
               type="button"
-              class="btn btn-ghost btn-sm whitespace-nowrap"
+              class="btn btn-ghost btn-sm w-6 px-0"
+              aria-label="Next file"
               disabled={props.index === props.totalFiles - 1}
               onClick={() => props.onNavigate('next', props.index)}
               title="Next file"
             >
               <svg
-                class="h-3 w-3"
+                class="h-3.5 w-3.5"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -181,7 +183,6 @@ export const FileDiff = (props: FileDiffProps) => {
                   d="M19 9l-7 7-7-7"
                 />
               </svg>
-              Next
             </button>
           </div>
         </div>

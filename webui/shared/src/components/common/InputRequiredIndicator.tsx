@@ -44,9 +44,9 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
     props.open
       ? barIconToneClass(true)
       : hasBlocked()
-        ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
+        ? `${BAR_ICON_TONE_CLASS} text-status-waiting hover:bg-status-waiting-bg`
         : totalCount() > 0
-          ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
+          ? `${BAR_ICON_TONE_CLASS} text-brand hover:bg-brand-subtle`
           : barIconToneClass();
   const title = () =>
     totalCount() > 0
@@ -69,7 +69,7 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
     </svg>
   );
   const countClass = () =>
-    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-amber-400/85' : 'bg-cyan-500/85'}`;
+    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-status-waiting-text' : 'bg-brand'}`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
@@ -95,10 +95,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
         }
       >
         {/* The status bar's bell: its number inside the button, after the
-            bell, so it never runs over a neighbour (the operator, 2026-11-19). */}
+            bell, so it never runs over a neighbour (the operator, 2026-11-19);
+            one width for no, one or two digits, so the hints after it never
+            shift as items arrive (STAT-8). */}
         <button
           onClick={props.onActivate}
-          class={`flex h-5 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
+          class={`flex h-5 min-w-12 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
           title={title()}
           aria-label={title()}
           aria-expanded={props.open ?? false}
