@@ -160,8 +160,8 @@ describe('M0c platform shell — local mode', () => {
       expect(screen.queryByText('Support')).toBeNull();
 
       // Platform (capability-gated) nav items must be hidden in local mode.
-      expect(screen.queryByText('Team')).toBeNull();
-      expect(screen.queryByText('Billing')).toBeNull();
+      expect(screen.queryByText('Members')).toBeNull();
+      expect(screen.queryByText('Invoices')).toBeNull();
       expect(screen.queryByText('Subscription')).toBeNull();
       expect(screen.queryByText('Executors')).toBeNull();
       // The capability-gated section dividers must be absent too.

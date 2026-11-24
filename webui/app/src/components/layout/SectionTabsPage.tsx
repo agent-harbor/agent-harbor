@@ -63,14 +63,20 @@ export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
                 aria-label={section.title ?? props.label}
               >
                 {/* A titled section follows a divider and its title, so the
-                    groups (Organization, Billing, Compute) stay apparent. */}
+                    groups (Organization, Billing, Compute) stay apparent. The
+                    title is the area label's small uppercase eyebrow, not a
+                    tab: muted, 11 px, never underlined or clickable. */}
                 <Show when={section.title}>
                   {title => (
                     <>
                       <Show when={index() > 0}>
-                        <span class="mx-1 h-4 border-l border-bdr" aria-hidden="true" />
+                        <span class="mx-3 h-4 border-l border-bdr-interactive" aria-hidden="true" />
                       </Show>
-                      <span class="px-1 text-xs text-muted" aria-hidden="true">
+                      <span
+                        class="cursor-default pr-1 text-[11px] font-semibold tracking-wide text-muted uppercase select-none"
+                        aria-hidden="true"
+                        data-testid="section-tabs-group-title"
+                      >
                         {title()}
                       </span>
                     </>
