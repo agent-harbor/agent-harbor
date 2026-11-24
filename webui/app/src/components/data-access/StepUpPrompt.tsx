@@ -15,6 +15,7 @@
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import {
   type StepUpMethod,
@@ -60,51 +61,61 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
   }
 
   return (
-    <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      data-testid="step-up-prompt"
+    <Modal
+      title="Confirm it is you to keep reading your history"
+      onClose={() => props.onDismiss()}
+      dismissible={!busy()}
+      size="sm"
+      backdropTestId="step-up-prompt"
+      footerStart={
+        <a href="/audit/data-sources" class="text-brand underline" data-testid="step-up-audit-link">
+          Review recent reads
+        </a>
+      }
+      footer={
+        <button
+          type="button"
+          class="btn btn-secondary"
+          data-testid="step-up-dismiss"
+          onClick={() => props.onDismiss()}
+        >
+          Not now
+        </button>
+      }
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="step-up-title"
-        class="popup-surface w-full max-w-md p-5"
-      >
-        <h2 id="step-up-title" class="text-base font-semibold text-primary">
-          Confirm it is you to keep reading your history
-        </h2>
-        <p class="mt-2 text-sm text-secondary" data-testid="step-up-detail">
-          {props.requirement.detail}
-        </p>
-        <p class="mt-2 text-xs text-secondary">
-          Secrets in your history stay masked until you confirm, and every read is recorded in the
-          audit log.
-        </p>
+      <p class="text-sm text-secondary" data-testid="step-up-detail">
+        {props.requirement.detail}
+      </p>
+      <p class="mt-2 text-xs text-secondary">
+        Secrets in your history stay masked until you confirm, and every read is recorded in the
+        audit log.
+      </p>
 
-        <Show when={props.requirement.methods.length === 0}>
-          <p class="mt-3 text-sm text-primary" data-testid="step-up-no-method">
-            No way to confirm is set up yet. Set a history passphrase with{' '}
-            <code class="font-mono">ah chat-history passphrase set</code>.
-          </p>
-        </Show>
+      <Show when={props.requirement.methods.length === 0}>
+        <p class="mt-3 text-sm text-primary" data-testid="step-up-no-method">
+          No way to confirm is set up yet. Set a history passphrase with{' '}
+          <code class="font-mono">ah chat-history passphrase set</code>.
+        </p>
+      </Show>
 
-        <Show when={has('history-passphrase')}>
-          <form
-            class="mt-4 space-y-2"
-            onSubmit={event => {
-              event.preventDefault();
-              const value = passphrase();
-              void attempt(() => stepUpWithPassphrase(value));
-            }}
-          >
-            <label class="block text-xs font-medium text-secondary" for="step-up-passphrase">
-              {stepUpMethodLabel('history-passphrase')}
-            </label>
+      <Show when={has('history-passphrase')}>
+        <form
+          class="mt-4 space-y-2"
+          onSubmit={event => {
+            event.preventDefault();
+            const value = passphrase();
+            void attempt(() => stepUpWithPassphrase(value));
+          }}
+        >
+          <label class="block text-xs font-medium text-secondary" for="step-up-passphrase">
+            {stepUpMethodLabel('history-passphrase')}
+          </label>
+          <div class="flex gap-2">
             <input
               id="step-up-passphrase"
               type="password"
               autocomplete="current-password"
-              class="w-full rounded border border-bdr bg-surface-page px-2 py-1.5 text-sm"
+              class="min-w-0 flex-1 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               data-testid="step-up-passphrase-input"
               value={passphrase()}
               onInput={event => setPassphrase(event.currentTarget.value)}
@@ -112,59 +123,41 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
             />
             <button
               type="submit"
-              class="rounded bg-brand px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+              class="btn btn-primary"
               data-testid="step-up-submit"
               disabled={busy() || passphrase().length === 0}
             >
               Confirm
             </button>
-          </form>
-        </Show>
+          </div>
+        </form>
+      </Show>
 
-        <div class="mt-3 flex flex-col gap-2">
-          <For each={(['os-user-presence', 'passkey'] as const).filter(has)}>
-            {method => (
-              <button
-                type="button"
-                class="rounded border border-bdr px-3 py-1.5 text-left text-sm text-primary disabled:opacity-50"
-                data-testid={`step-up-${method}`}
-                disabled={busy()}
-                onClick={() =>
-                  void attempt(() =>
-                    method === 'passkey' ? stepUpWithPasskey() : stepUpWithOsPresence(),
-                  )
-                }
-              >
-                {stepUpMethodLabel(method)}
-              </button>
-            )}
-          </For>
-        </div>
-
-        <Show when={error()}>
-          <p role="alert" class="mt-3 text-sm text-red-600" data-testid="step-up-error">
-            {error()}
-          </p>
-        </Show>
-
-        <div class="mt-4 flex items-center justify-between text-xs">
-          <a
-            href="/audit/data-sources"
-            class="text-brand underline"
-            data-testid="step-up-audit-link"
-          >
-            Review recent reads
-          </a>
-          <button
-            type="button"
-            class="text-secondary underline"
-            data-testid="step-up-dismiss"
-            onClick={() => props.onDismiss()}
-          >
-            Not now
-          </button>
-        </div>
+      <div class="mt-3 flex flex-col gap-2">
+        <For each={(['os-user-presence', 'passkey'] as const).filter(has)}>
+          {method => (
+            <button
+              type="button"
+              class="btn btn-secondary justify-start"
+              data-testid={`step-up-${method}`}
+              disabled={busy()}
+              onClick={() =>
+                void attempt(() =>
+                  method === 'passkey' ? stepUpWithPasskey() : stepUpWithOsPresence(),
+                )
+              }
+            >
+              {stepUpMethodLabel(method)}
+            </button>
+          )}
+        </For>
       </div>
-    </div>
+
+      <Show when={error()}>
+        <p role="alert" class="mt-3 text-sm text-status-error" data-testid="step-up-error">
+          {error()}
+        </p>
+      </Show>
+    </Modal>
   );
 }

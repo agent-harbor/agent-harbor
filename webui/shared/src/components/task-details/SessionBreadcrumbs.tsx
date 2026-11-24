@@ -235,7 +235,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
-                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[700px] popup-surface overflow-hidden"
+                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
                       data-testid="session-navigator"
                     >
                       <SessionGraph
@@ -460,7 +460,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                 ref={el => {
                   managerPopupRef = el;
                 }}
-                class="popup-surface absolute right-0 top-full z-40 mt-2 w-[640px] border-purple-400/30"
+                class="popup-surface absolute right-0 top-full z-50 mt-1 w-[640px] max-w-[calc(100vw-1rem)]"
                 role="dialog"
                 aria-label="Message Manager"
                 data-testid="manager-popover"

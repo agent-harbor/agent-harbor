@@ -15,6 +15,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { userEvent, within } from 'storybook/test';
 import type { BrowserProfile } from '@agent-harbor/rest-client';
 import { BrowserProfileManager } from './BrowserProfileManager';
 
@@ -181,6 +182,11 @@ export const WithExpired: Story = {
  * Click "Add Profile" to see the form.
  */
 export const AddProfileForm: Story = {
+  // The play function opens the add form.
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: /add profile/i }));
+  },
   args: {
     profiles: [chatgptWork, claudePersonal],
     onCheckStatus: p => console.log('Check status:', p.name),

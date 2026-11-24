@@ -235,6 +235,18 @@ export const FeedbackScreenshots: Story = {
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */

@@ -55,15 +55,18 @@ export interface AreqCardProps {
   initialComment?: SelectedRange<AreqField> & { comment?: string };
 }
 
-const BTN =
-  'rounded border border-bdr px-2 py-0.5 text-xs text-secondary transition-colors hover:border-red-500/50 hover:text-red-400 disabled:opacity-50';
-const BTN_PRIMARY =
-  'rounded border border-cyan-500/60 bg-cyan-500/10 px-2 py-0.5 text-xs font-medium text-brand transition-colors hover:bg-cyan-500/20 disabled:opacity-50';
+// The shared buttons (RSB-70/73): Approve the one primary action, Reject a
+// bordered secondary that turns to the error tone on hover, Comment and
+// more/less quiet ghosts — all 24 px targets.
+const BTN = 'btn btn-secondary btn-sm hover:text-status-error';
+const BTN_PRIMARY = 'btn btn-primary btn-sm';
+const BTN_GHOST = 'btn btn-ghost btn-sm';
 
+/** The stage's tone of the shared `.chip` (RSB-18/68). */
 const STAGE_CHIP: Partial<Record<Areq['stage'], string>> = {
-  proposed: 'bg-cyan-500/15 text-cyan-300',
-  approved: 'bg-green-500/15 text-green-300',
-  rejected: 'bg-red-500/15 text-red-300',
+  proposed: 'chip-brand',
+  approved: 'chip-success',
+  rejected: 'chip-error',
 };
 
 /** A click that ended a drag-selection is a selection, not a click. */
@@ -229,7 +232,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         >
           <input
             ref={el => setTimeout(() => el.focus(), 0)}
-            class="min-w-0 flex-1 rounded border border-cyan-500/60 bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
+            class="min-w-0 flex-1 rounded border border-brand bg-surface-card px-1 py-0.5 text-[13px] font-medium text-heading focus:outline-none"
             value={a().title}
             disabled={busy()}
             data-testid={`areq-title-editor-${key()}`}
@@ -239,18 +242,13 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           />
         </Show>
         <span
-          class={`flex-none rounded px-1 text-[10px] uppercase tracking-wide ${
-            STAGE_CHIP[a().stage] ?? 'bg-surface-hover text-secondary'
-          }`}
+          class={`chip ${STAGE_CHIP[a().stage] ?? 'chip-neutral'}`}
           data-testid={`areq-stage-${key()}`}
         >
           {stageLabel(a().stage)}
         </span>
         <Show when={a().stuck}>
-          <span
-            class="flex-none rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
-            data-testid={`areq-stuck-${key()}`}
-          >
+          <span class="chip chip-error" data-testid={`areq-stuck-${key()}`}>
             stuck
           </span>
         </Show>
@@ -296,7 +294,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               el.style.height = `${el.scrollHeight + 2}px`;
             }, 0)
           }
-          class="w-full resize-none rounded border border-cyan-500/60 bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
+          class="w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}
@@ -309,7 +307,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           onKeyDown={editKeys('text')}
           onBlur={blurSave('text')}
         />
-        <p class="text-[10px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
+        <p class="text-[11px] text-muted">Enter saves · Shift+Enter new line · Esc cancels</p>
       </Show>
     </>
   );
@@ -318,7 +316,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     <article
       class="flex min-w-0 flex-col gap-1 rounded-lg border bg-surface-page p-2.5"
       classList={{
-        'border-cyan-500/40': a().stage === 'proposed',
+        'border-brand/60': a().stage === 'proposed',
         'border-bdr-subtle': a().stage !== 'proposed',
       }}
       data-testid={`areq-card-${key()}`}
@@ -396,7 +394,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         </div>
       </Show>
 
-      <Show when={failure()}>{message => <p class="text-[11px] text-red-400">{message()}</p>}</Show>
+      <Show when={failure()}>
+        {message => <p class="text-[11px] text-status-error">{message()}</p>}
+      </Show>
 
       <footer
         ref={el => (actions = el)}
@@ -404,7 +404,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         onMouseDown={e => {
           if (editing()) e.preventDefault();
         }}
-        class="mt-0.5 flex flex-wrap items-center gap-1.5"
+        class="mt-1 flex flex-wrap items-center gap-2"
       >
         <Show when={proposed()}>
           <button
@@ -429,7 +429,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         <Show when={props.onSendComment}>
           <button
             type="button"
-            class="text-[11px] text-brand hover:underline"
+            class={BTN_GHOST}
             data-testid={`areq-comment-${key()}`}
             title={`Comment to the Manager ${a().conversationId ? 'in the conversation it came from' : 'in a new conversation'}: on the selected text, or on the whole AREQ`}
             // Keep the selection: a mouse-down on a button would clear it first.
@@ -442,7 +442,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         <Show when={expanded() || long()}>
           <button
             type="button"
-            class="ml-auto text-[11px] text-muted hover:text-heading"
+            class={`${BTN_GHOST} ml-auto`}
             data-testid={`areq-expand-${key()}`}
             aria-expanded={expanded()}
             onClick={() => setExpanded(v => !v)}
@@ -455,7 +455,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       <Show when={draft()}>
         {d => (
           <div
-            class="mt-1 rounded border border-cyan-500/40 bg-surface-card p-1.5 text-xs"
+            class="mt-1 rounded-md border border-bdr bg-surface-card p-2 text-xs"
             data-testid={`areq-comment-composer-${key()}`}
           >
             <p class="mb-1 line-clamp-2 text-[11px] text-muted">
@@ -464,14 +464,17 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             <Show
               when={draftState() !== 'sent'}
               fallback={
-                <p class="py-1 text-green-400" data-testid={`areq-comment-sent-${key()}`}>
+                <p
+                  class="py-1 text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]"
+                  data-testid={`areq-comment-sent-${key()}`}
+                >
                   Sent to the Manager.
                 </p>
               }
             >
               <textarea
                 ref={el => setTimeout(() => el.focus(), 0)}
-                class="w-full resize-y rounded border border-bdr bg-surface-page p-1.5 text-xs text-heading focus:border-cyan-500/60 focus:outline-none"
+                class="w-full resize-y rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
                 rows={2}
                 placeholder="Your comment for the Manager…"
                 aria-label="Comment for the Manager"
@@ -489,12 +492,12 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
                 }}
               />
               <Show when={draftError()}>
-                {message => <p class="mt-1 text-red-400">{message()}</p>}
+                {message => <p class="mt-1 text-status-error">{message()}</p>}
               </Show>
-              <div class="mt-1 flex items-center justify-end gap-1.5">
+              <div class="mt-1.5 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading"
+                  class="btn btn-secondary btn-sm"
                   onClick={() => setDraft(undefined)}
                 >
                   Cancel

@@ -34,10 +34,8 @@ function SettingsContent() {
       when={orgId()}
       fallback={
         <div class="mx-auto max-w-3xl px-4 py-8">
-          <h1 class="font-mono text-2xl font-bold text-primary">Organization Settings</h1>
-          <p class="mt-4 font-mono text-sm text-secondary">
-            You are not part of an organization yet.
-          </p>
+          <h1 class="text-xl font-semibold text-heading">Organization Settings</h1>
+          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }
     >

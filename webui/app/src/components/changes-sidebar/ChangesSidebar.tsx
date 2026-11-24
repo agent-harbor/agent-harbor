@@ -38,6 +38,7 @@ import type {
   ManagerCommentResult,
   MilestoneReview,
   ReviewRecord,
+  AreqChangeKind,
 } from './changes-api';
 import { createHttpChangesApi } from './changes-api';
 import { sortVerifications } from './milestone-review';
@@ -62,6 +63,7 @@ import { HistorySearch } from '../task-details/HistorySearch';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
+import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
 import {
   areqFilterItem,
   areqsInScope,
@@ -153,6 +155,49 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
+  // The tab row scrolls where even the short labels do not fit; a fade marks a clipped edge.
+  let tabList: HTMLDivElement | undefined;
+  const [tabOverflow, setTabOverflow] = createSignal({ start: false, end: false });
+  // Below 420 px (the tab bar's short-label width) the filter box's placeholder
+  // takes the short noun too, so "Type ? for help" is never clipped (RSB-6).
+  const [narrow, setNarrow] = createSignal(false);
+  const updateTabOverflow = () => {
+    if (!tabList) return;
+    const bar = tabList.parentElement;
+    if (bar) setNarrow(bar.clientWidth < 420);
+    const { scrollLeft, scrollWidth, clientWidth } = tabList;
+    const next = { start: scrollLeft > 1, end: scrollLeft + clientWidth < scrollWidth - 1 };
+    const prev = tabOverflow();
+    if (prev.start !== next.start || prev.end !== next.end) setTabOverflow(next);
+  };
+  const tabListFade = (): JSX.CSSProperties | undefined => {
+    const { start, end } = tabOverflow();
+    if (!start && !end) return undefined;
+    const mask = `linear-gradient(to right, ${start ? 'transparent, black 16px' : 'black'}, ${
+      end ? 'black calc(100% - 16px), transparent' : 'black'
+    })`;
+    return { 'mask-image': mask, '-webkit-mask-image': mask };
+  };
+  // Keep the selected tab in view in a scrolled row; scroll only the row
+  // (scrollIntoView would also move the shell's clipped ancestors).
+  const revealSelectedTab = () => {
+    const el = tabList?.querySelector<HTMLElement>(`[data-testid="changes-tab-${currentTab()}"]`);
+    if (tabList && el) {
+      const left = el.offsetLeft - tabList.offsetLeft;
+      const right = left + el.offsetWidth;
+      if (left < tabList.scrollLeft) tabList.scrollLeft = left;
+      else if (right > tabList.scrollLeft + tabList.clientWidth)
+        tabList.scrollLeft = right - tabList.clientWidth;
+    }
+    updateTabOverflow();
+  };
+  onMount(() => {
+    if (!tabList || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(revealSelectedTab);
+    observer.observe(tabList);
+    onCleanup(() => observer.disconnect());
+  });
+  createEffect(on(currentTab, revealSelectedTab));
   const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
   const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
@@ -320,10 +365,21 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           left sidebar's (under its New Conversation button), so the two line up
           (the operator, 2026-11-19). */}
       <div
-        class="flex min-h-[42px] items-end border-b border-bdr px-2"
+        class="@container flex min-h-[42px] items-end border-b border-bdr px-2"
         data-testid="changes-tab-bar"
       >
-        <div role="tablist" class="flex w-full flex-wrap gap-x-1" aria-label="Changes">
+        {/* One row at every width (RSB-3): below 420 px the tabs take their short
+            labels, and where even those do not fit the row scrolls sideways, its
+            clipped edge faded; the selected tab is kept in view. Tabs are as wide
+            as their labels, not stretched across a wide sidebar. */}
+        <div
+          ref={tabList}
+          role="tablist"
+          class="-mb-px flex w-full flex-nowrap gap-x-0.5 overflow-x-auto [scrollbar-width:none] @[420px]:gap-x-1"
+          style={tabListFade()}
+          aria-label="Changes"
+          onScroll={updateTabOverflow}
+        >
           <For each={tabs}>
             {t => {
               // Each category counts under its own filter.
@@ -341,8 +397,10 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   type="button"
                   role="tab"
                   aria-selected={currentTab() === t.id}
+                  aria-label={t.label}
+                  title={t.label}
                   data-testid={`changes-tab-${t.id}`}
-                  class={`flex-auto border-b-2 px-1.5 py-1 text-center text-xs whitespace-nowrap ${
+                  class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-colors @[420px]:px-2 ${
                     currentTab() === t.id
                       ? 'border-brand font-medium text-heading'
                       : 'border-transparent text-secondary hover:text-heading'
@@ -352,9 +410,19 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                     setTab(t.id);
                   }}
                 >
-                  {t.label}
+                  <Show when={t.short !== t.label} fallback={t.label}>
+                    <span class="hidden @[420px]:inline">{t.label}</span>
+                    <span class="@[420px]:hidden">{t.short}</span>
+                  </Show>
                   <Show when={count() > 0}>
-                    <span class="ml-1 rounded bg-surface-hover px-1 text-[10px] text-muted">
+                    {/* The Requirements count is what waits on the operator: brand-tinted. */}
+                    <span
+                      class={`rounded px-1 text-[11px] leading-4 font-medium tabular-nums ${
+                        t.id === 'areqs'
+                          ? 'bg-brand/15 text-brand'
+                          : 'bg-surface-hover text-secondary'
+                      }`}
+                    >
                       {count()}
                     </span>
                   </Show>
@@ -376,7 +444,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           value={filter()}
           onChange={setFilter}
           facets={NO_FACETS}
-          placeholder={filterPlaceholder(currentTab())}
+          placeholder={filterPlaceholder(currentTab(), narrow())}
           inputLabel="Filter the changes"
           advancedLabel="Filter options"
           testId="changes-filter"
@@ -464,12 +532,15 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 }
 
-/** The filter box's placeholder for a category: "Filter requirements… Type ? for help". */
-function filterPlaceholder(tab: SidebarTabId): string {
+/**
+ * The filter box's placeholder for a category: "Filter requirements… Type ? for
+ * help"; a narrow sidebar shortens the noun, never the help (RSB-6).
+ */
+function filterPlaceholder(tab: SidebarTabId, narrow = false): string {
   const what: Record<SidebarTabId, string> = {
-    areqs: 'requirements',
+    areqs: narrow ? 'reqs' : 'requirements',
     spec: 'specs',
-    implementation: 'implementation details',
+    implementation: narrow ? 'details' : 'implementation details',
     tests: 'tests',
     code: 'code',
   };
@@ -497,6 +568,13 @@ function tabCount(
   }
   return groups.reduce((n, g) => n + filesForTab(g.record, tab).length, 0);
 }
+
+/** An AREQ change kind's tone of the shared `.chip`: the word and a tone (RSB-20). */
+const CHANGE_CHIP: Record<AreqChangeKind, string> = {
+  added: 'chip-success',
+  modified: 'chip-brand',
+  removed: 'chip-error',
+};
 
 const STATUS_DOT: Record<string, string> = {
   passing: 'bg-status-success',
@@ -544,9 +622,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                     {summary.file.path}
                   </span>
                   <Show when={summary.wideBlastRadius}>
-                    <span class="rounded bg-amber-500/15 px-1 text-[9px] uppercase text-amber-400">
-                      wide blast radius
-                    </span>
+                    <span class="chip chip-warning">wide blast radius</span>
                   </Show>
                   <span class="flex-none text-[10px] text-muted">{group.label}</span>
                 </div>
@@ -556,10 +632,10 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                     <For each={summary.areqs}>
                       {a => (
                         <span
-                          class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-secondary"
+                          class="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary"
                           data-testid={`spec-areq-${a.id}`}
                         >
-                          <span class="uppercase text-muted">{a.change}</span> {a.id}
+                          <span class={`chip ${CHANGE_CHIP[a.change]}`}>{a.change}</span> {a.id}
                         </span>
                       )}
                     </For>
@@ -613,9 +689,7 @@ function TestsByMilestone(props: {
                           />
                           <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>
                           <Show when={v.added}>
-                            <span class="rounded bg-brand/15 px-1 text-[9px] uppercase text-brand">
-                              added
-                            </span>
+                            <span class="chip chip-brand">added</span>
                           </Show>
                           <span class="flex-none text-[10px] text-muted">{v.status}</span>
                         </div>
@@ -792,7 +866,7 @@ const PROSE_CARD_GRID = 'prose-card-grid';
 
 function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
   return (
-    <h3 class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-secondary">
+    <h3 class={`mb-1.5 ${SIDEBAR_HEADING}`}>
       {props.children}
       <span class="ml-1 text-muted">{props.count}</span>
     </h3>
@@ -859,10 +933,11 @@ function AreqsTab(props: {
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
-                    <span class="rounded bg-surface-hover px-1 text-[10px] uppercase text-muted">
-                      {scoped.change}
+                    <span class={`chip ${CHANGE_CHIP[scoped.change]}`}>{scoped.change}</span>
+                    {/* An id never breaks at its hyphens; the title truncates instead. */}
+                    <span class="flex-none whitespace-nowrap font-mono text-heading">
+                      {scoped.id}
                     </span>
-                    <span class="font-mono text-heading">{scoped.id}</span>
                     <Show when={scoped.areq}>
                       {a => <span class="min-w-0 truncate text-secondary">{a().title}</span>}
                     </Show>
@@ -985,10 +1060,8 @@ function FilesTab(props: {
                 commentDestination={props.commentDestination}
                 notice={
                   <Show when={wide(g.record).length > 0}>
-                    <div class="border-b border-bdr-subtle bg-amber-500/5 px-3 py-1">
-                      <div class="text-[10px] font-semibold uppercase text-amber-400">
-                        Wide blast radius
-                      </div>
+                    <div class="border-b border-bdr-subtle bg-[color-mix(in_oklab,var(--status-warning)_8%,transparent)] px-3 py-1.5">
+                      <span class="chip chip-warning">Wide blast radius</span>
                       <For each={wide(g.record)}>
                         {f => (
                           <div class="truncate font-mono text-[11px] text-secondary">{f.path}</div>

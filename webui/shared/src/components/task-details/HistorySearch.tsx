@@ -327,13 +327,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="popup-surface absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden"
+            class="popup-surface absolute top-full left-0 z-50 mt-1 w-full max-w-[20rem] overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>
               {error => (
                 <div
-                  class="border-b border-bdr-subtle px-2.5 py-1.5 text-[11px] text-status-error"
+                  class="border-b border-bdr-subtle px-2.5 py-1.5 text-xs text-status-error"
                   data-testid="history-completion-error"
                 >
                   {error().message}
@@ -344,7 +344,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               id={listboxId}
               role="listbox"
               aria-label="Completions"
-              class="max-h-60 overflow-y-auto py-1"
+              class="popup-list max-h-60 overflow-y-auto"
             >
               <For each={completion().items}>
                 {(item, index) => (
@@ -355,9 +355,8 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                     data-testid="history-completion-option"
                     data-kind={item.kind}
                     data-value={item.label}
-                    class={`flex cursor-pointer items-center gap-2 px-2.5 py-1 text-xs ${
-                      index() === activeIndex() ? 'bg-brand/15 text-primary' : 'text-secondary'
-                    }`}
+                    class="popup-item cursor-pointer"
+                    data-highlighted={index() === activeIndex() ? '' : undefined}
                     // mousedown, not click: the input must keep focus.
                     onMouseDown={event => {
                       event.preventDefault();
@@ -365,12 +364,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                     }}
                     onMouseEnter={() => setActiveIndex(index())}
                   >
-                    <span class="truncate font-mono">{item.label}</span>
+                    <span class="truncate font-mono text-xs">{item.label}</span>
                     <Show when={item.detail}>
-                      <span class="truncate text-[10px] text-muted">{item.detail}</span>
+                      <span class="popup-item-meta truncate">{item.detail}</span>
                     </Show>
                     <Show when={item.count !== undefined && item.count > 0}>
-                      <span class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted">
+                      <span class="popup-item-meta ml-auto flex-shrink-0 tabular-nums">
                         {item.count}
                       </span>
                     </Show>
