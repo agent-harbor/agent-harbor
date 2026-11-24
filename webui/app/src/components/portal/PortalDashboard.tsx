@@ -86,7 +86,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-bdr-subtle bg-surface-overlay px-6 py-5 hover:border-white/[0.08] hover:bg-surface-hover/30 transition-all duration-200"
+      class="group relative flex items-center space-x-3 rounded-lg border border-bdr-subtle bg-surface-overlay px-6 py-5 hover:border-bdr hover:bg-surface-hover/30 transition-all duration-200"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/15 text-brand group-hover:bg-brand/25">
@@ -217,7 +217,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                     value={formatBytes(summary().usage.storage_bytes_used)}
                     subtitle="Total data stored"
                     icon="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"
-                    color="bg-purple-500/15"
+                    color="bg-status-queued-bg"
                   />
                   <StatCard
                     title="Active Sessions"
@@ -231,7 +231,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                     value={summary().active_api_keys}
                     subtitle="Active keys"
                     icon="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
-                    color="bg-orange-500/15"
+                    color="bg-status-warning-bg"
                   />
                 </div>
 
