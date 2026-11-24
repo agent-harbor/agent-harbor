@@ -1,7 +1,7 @@
 ---
 title: 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
@@ -475,6 +475,40 @@ reports `database: sqlite` or `database: postgresql`. `GET /api/v1/healthz` keep
 endpoint, and the endpoint answers only when the hub runs, which (§4, §6) it does only after a
 successful selection. `ah server status` also prints the recorded choice, its source (the launcher
 document, or a volume adopted without a record) and any drift (§5).
+
+_Amended 2026-11-24 (M6; stage 6 of the runtime selector; wording proposed by the implementer, the
+operator reviews it):_ the lines are, in this order, each one `label: value` (the `tls` lines repeat
+once per fact of the mode):
+
+```text
+tls: acme | custom | internal-ca
+tls domain: <domain>                                (acme)
+tls certificate subject: <subject>                  (custom)
+tls root fingerprint: <sha256 of the root's SPKI>   (internal-ca)
+tls root expires: <RFC 3339> (in N days)            (internal-ca)
+tls certificate expires: <RFC 3339> (in N days | EXPIRED N days ago)
+tls certificate: none issued yet (port 443 serves a placeholder)   (acme, before the first issuance)
+acme: last run ok|failed at <time>: <message> | no run has finished yet   (acme)
+database: sqlite | postgresql
+database connectivity: ok (<detail>) | FAILED (<reason>)
+selection: recorded <time>, from the launcher document | from a volume adopted without a record
+selection drift: none | changed <KEY>...; the recorded choice stays in force | the launcher file is invalid now (<reason>); ...
+```
+
+A refused selection (§6) replaces all of it with `selection: refused` and the message of the refusal
+on the next line. The drift is computed when `status` runs, from the launcher file as it is now
+against the record (so an edit made after the boot shows at once, not only after the next boot);
+without the privilege to read the record, `status` falls back to the tmpfs outputs of the selection
+unit and says that the record is not readable. The `acme:` line reports the last run of
+`ah-hub-acme.service` from the one-line file `/run/ah-hub/acme-status` that the unit writes
+(`<ok|failed> <RFC 3339 time> <message>`; it lives on tmpfs, so after a boot it reads "no run has
+finished yet" until the unit has run). The exit status is `1` when the hub is not running, when the
+selection was refused, or when the selected database does not answer; a failed ACME run alone does
+not change it (above). The SQLite check is `PRAGMA quick_check` on a read-only connection; an
+encrypted `daemon.sqlite` (no plain SQLite header) is reported as not checked here, because its key
+is the hub's. When `status` runs as root it makes the database probes as the account that owns the
+file (SQLite) or as the role named by the URL (PostgreSQL, whose `peer` authentication needs that
+account), never as root, so a probe cannot leave root-owned files in the hub's data.
 
 ### 4. Ordering
 
@@ -1098,7 +1132,9 @@ Every deployed appliance exposes:
   Not implemented: implementation is test-first after this wording is reviewed.
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
-  reports connected fleet executors. It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
+  reports connected fleet executors (the selection block, the certificate expiry and the connectivity
+  of the selected database are implemented, M6 stage 6; the mount check, the SVID CA validity and the
+  executor count are not yet printed). It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
   `/var/lib/ah`) when the user's standard PID file does not exist
   ([`CLI/server.md` § `ah server status`](CLI/server.md#ah-server-status)), so `sudo ah server status`
   works on an appliance without any environment.

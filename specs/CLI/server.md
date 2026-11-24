@@ -629,6 +629,24 @@ user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
 
+On the OSS Hub appliance (where `/run/ah-hub/selection/` or the record
+`<state dir>/config/hub-selection.toml` exists) `status` appends the selection
+block of
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#3-observable-outcomes):
+the selected TLS mode with its certificate facts (`acme`: the domain, the
+certificate's expiry and the state of the last `ah-hub-acme.service` run;
+`custom`: subject and expiry; `internal-ca`: the root's fingerprint and expiry),
+the selected database and its connectivity (the selected one only), the
+recorded choice with its source, and any drift of the launcher file; a refused
+selection prints its message instead. With `--json` the same facts are the
+`selection` object of the output. Exit status `1` additionally when the
+selection was refused or the selected database does not answer. A workstation
+daemon has neither path and prints no block. Run `sudo ah server status` on the
+appliance: the record, the certificates and the database are the hub account's.
+The hidden `--probe-database <sqlite|postgresql> --probe-target <PATH|URL>`
+runs one probe in this process and prints `ok: <detail>` or `error: <detail>`;
+`status` starts it as the owning account when it runs as root.
+
 ### ah server footprint
 
 ```text
