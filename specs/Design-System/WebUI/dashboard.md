@@ -155,8 +155,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   identifiable in greyscale (chip text + glyph).
 - **DASH-18** **Completed / merged:** a compact two-line card (glyph · title ·
   actions / repo · branch · agent · time · change summary), dimmed surface,
-  title still ≥ 4.5:1. **Failed:** compact with a 2 px red left accent and the
-  failure reason in text.
+  title still ≥ 4.5:1. **Failed:** compact with the failed status pill and
+  the failure reason in text, no left-edge accent (Design-System.md, "Borders", rule 7).
 - **DASH-19** **Actions** (Share, Stop, Cancel; Stop only while running):
   ≥ 24 px tall, ≥ 12 px label, one shared icon-button/ghost-button style;
   Stop's destructive hover is red; focus ring visible.
@@ -342,7 +342,9 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   timestamp (`zinc-400`), and `--text-muted` (dark `#475c85` is 2.6:1 —
   fails until the token is fixed by the WebUI brief).
 - **DASH-56** Filter control boundaries, progress fill vs track, and the
-  waiting/failed left accents: ≥ 3:1 against adjacent colours in both themes.
+  status pills and "Needs input" banner that carry the waiting, failed and
+  paused states (no left-edge accents (Design-System.md, "Borders", rule 7)): ≥ 3:1 against adjacent
+  colours in both themes.
   Card boundaries are the structural hairline (`--border-default`,
   1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
   raised fill, its title and its hairline, and its bordered buttons stay

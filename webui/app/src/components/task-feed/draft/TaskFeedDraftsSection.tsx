@@ -4,7 +4,7 @@
  */
 
 import { For, Show, createEffect, createMemo } from 'solid-js';
-import type { RepositoryCatalog } from '../../../state/repository-catalog';
+import type { RepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 
 import { DraftTaskCard } from './DraftTaskCard';
 import {

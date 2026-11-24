@@ -294,8 +294,11 @@ given its services through `useOrgChartPageServices`), Marketplace
 the list, `createScheduledTaskPageVM` for one task, over
 `stand-ins/scheduled-tasks.ts`), Session Analytics
 (`createSessionAnalyticsPageVM`, the scope tiers over
-`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`) and the
-read-only shared-session page
+`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`), the
+data-source audit (`createDataSourceAuditPageVM`, over
+`stand-ins/data-source-audit.ts`), onboarding (`createOnboardingPageVM`:
+what the platform's wizard is handed, over `stand-ins/onboarding.ts`) and
+the read-only shared-session page
 (`createSharedSessionPageVM`: the session stream and the recording boundary,
 over `stand-ins/shared-session.ts`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
@@ -303,7 +306,18 @@ its services, and its stand-in in `stand-ins/`. The other storied admin and port
 (tenants, audit logs; the portal dashboard, API keys, documentation,
 support) are page Views over components that read the admin or portal API
 through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
-which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`.
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`. The
+platform's admin pages (customers, a customer, the executor fleet, revenue)
+are page Views over the `@agent-harbor/platform-contract/admin` pages, given
+the admin calls through `useAdminPlatformApi`
+(`pages/admin/platform-services-context.tsx`); a story gives them
+`createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
+platform submodule they show the contract's notice. The hosted account
+forms (sign-in, sign-up, password reset) are one page View,
+`AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
+behind the `@agent-harbor/platform-contract/auth` seam, given the account
+calls through the auth page services (`api`, `stand-ins/auth.ts` in
+stories).
 
 ### Components Needing ViewModel Extraction
 

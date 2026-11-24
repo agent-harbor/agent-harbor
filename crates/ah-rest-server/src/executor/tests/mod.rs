@@ -16256,8 +16256,8 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
 }
 
 /// A stop kept for a recorder that never attached reaches only the execution
-/// it was made for (issue
-/// `2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution`).
+/// it was made for (`specs/Session-Activity-States.md` § "How an execution
+/// ends (operator decisions, 2026-11-12)").
 ///
 /// The operator stops a session whose recorder has not attached; that
 /// recorder never does. Within the stop's bound a resume starts a new

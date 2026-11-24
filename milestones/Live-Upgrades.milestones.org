@@ -1482,9 +1482,23 @@
         itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
       - [ ] From LU-M4: =ViewerUpgradeRequested=, sent by step (2) of
         =apply= and acted on by every viewer (today viewers follow the
-        activation pointer only).
+        activation pointer only). Amended (proposed, awaiting approval;
+        supported by the lead ah-live-upgrades, 2026-11-24): a request file in
+        each session's run directory reaching every local viewer, not a frame
+        (§ Viewer Upgrades, LU-M7 amendment). The viewer side is built by
+        worker session lu-m3 as a follow-up to LU-M4. Not built before
+        approval.
       - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
         agent upgrade states in the column (the ones a policy acting gives).
+      - [ ] From infra's executor hosts (infra issue
+        =2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply=,
+        infra PR #2491): =nix/nixos-modules/ah-user-daemon.nix='s user
+        activation runs =ah upgrade apply= after its
+        =activate-installed-version= (not instead: =apply= repeats the
+        activation the pointer records), each with the Home Manager module's
+        report-don't-abort rule (§ Fleet Procedure, LU-M7 amendment, proposed,
+        awaiting approval). Added 2026-11-24 at the lead's request. Not built
+        before approval.
     - [ ] dotfiles: =ah upgrade apply= after the per-user activation on
       =home-switch= (that activation is LU-M2's, done).
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.

@@ -15,7 +15,13 @@ import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as admin from '../pages/Admin.stories';
+import * as login from '../auth/LoginPage.stories';
+import * as resetPassword from '../auth/ResetPasswordPage.stories';
+import * as signup from '../auth/SignupPage.stories';
+import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
+import * as onboarding from '../pages/Onboarding.stories';
 import * as plan from '../pages/Plan.stories';
 import * as scheduledTasks from '../pages/ScheduledTasks.stories';
 import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
@@ -33,7 +39,19 @@ interface StoryLike {
 
 /** Each story file and a test id its page always draws. */
 const files: [string, Record<string, unknown>, string][] = [
+  // The admin layout's section tabs frame every admin page.
+  ['admin', admin, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
+  [
+    'data-source audit',
+    dataSourceAudit,
+    '[data-testid="data-source-audit-chain"], [data-testid="data-source-audit-unavailable"]',
+  ],
+  ['login', login, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
+  ['signup', signup, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
+  ['reset password', resetPassword, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['marketplace', marketplace, '[role="tablist"]'],
+  // The wizard (the platform's, or the contract's notice) or the upgrade card.
+  ['onboarding', onboarding, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['plan', plan, '[data-testid="plan-page"]'],
   [
     'scheduled tasks',

@@ -1201,7 +1201,7 @@ function AccountRow(props: {
       <tr
         class={`align-middle transition-colors hover:bg-surface-hover ${
           props.focused
-            ? 'border-l-2 border-brand-primary bg-brand-primary/10'
+            ? 'bg-brand-primary/10 shadow-[inset_0_0_0_1px_var(--brand-primary)]'
             : props.open
               ? 'bg-surface-hover'
               : ''

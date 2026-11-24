@@ -3593,17 +3593,30 @@ impl AgentLaunch {
         // foreground) records the level, and writing it back into the flag
         // hands every later consumer (the Direct API request, the re-exec'd
         // child) the same answer.
+        let launch_config = crate::config::load_config(
+            self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+            None,
+            None,
+        )?;
         let resolved_priority =
             crate::session_priority::resolve_session_priority_with_source_from_config(
                 self.common.priority,
-                &crate::config::load_config(
-                    self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                    None,
-                    None,
-                )?,
+                &launch_config,
             )?;
         let priority = resolved_priority.level;
         self.common.priority = Some(priority);
+        // The session's consent to the Manager (`specs/Manager-Agent.md`
+        // FM-AREQ8): `--auto-answer` > `AH_AUTO_ANSWER` > `[manager]
+        // auto-answer`, with `--auto-answer-timing` alike. Resolved here with
+        // the priority, so an invalid timing refuses the launch before any
+        // work, and recorded on the session row the launch registers. A launch
+        // that grants nothing records no block.
+        let manager = crate::auto_answer::resolve_launch_manager_request(
+            self.common.auto_answer.clone(),
+            self.common.auto_answer_timing,
+            self.common.task_executor,
+            &launch_config,
+        )?;
 
         // Self-Hosted-Fleet M14: a launch with a server target (`--server`,
         // `--api-base-url`) creates its session on that server, exactly as
@@ -3645,7 +3658,7 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = self.detachable_work(empty_start, json, priority);
+        let work = self.detachable_work(empty_start, json, priority, manager);
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
         let launch_session = work.launch_session();
@@ -3677,6 +3690,7 @@ impl AgentLaunch {
         empty_start: bool,
         json: bool,
         priority: ah_domain_types::SessionPriority,
+        manager: Option<ah_rest_api_contract::ManagerRequest>,
     ) -> crate::detach::DetachableWork {
         let agent = self.agent;
         crate::detach::DetachableWork {
@@ -3713,6 +3727,7 @@ impl AgentLaunch {
             priority: Some(priority),
             description: self.common.description.clone(),
             name: self.common.requested_name(),
+            manager,
         }
     }
 
@@ -5369,6 +5384,7 @@ mod tests {
                         false,
                         false,
                         ah_domain_types::SessionPriority::default(),
+                        None,
                     );
                     assert_eq!(
                         work.launch_session().name.as_ref(),

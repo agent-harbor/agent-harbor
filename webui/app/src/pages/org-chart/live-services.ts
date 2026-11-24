@@ -8,7 +8,7 @@
 
 import { apiClient } from '../../lib/api';
 import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
-import { ScheduledTasksClient } from '../../services/scheduled-tasks-client';
+import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import type { OrgChartApi, OrgChartScheduler } from '../../viewmodel/org-chart-vm';
 
 export interface OrgChartPageServices {

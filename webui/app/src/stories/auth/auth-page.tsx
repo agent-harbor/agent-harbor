@@ -9,14 +9,18 @@
 
 import type { JSX } from 'solid-js';
 
-import { FixedPlatformProvider } from '../../contexts/PlatformContext';
+import { FixedPlatformProvider, type PlatformCapabilities } from '../../contexts/PlatformContext';
 import { HOSTED_CAPABILITIES } from '../../stand-ins/capabilities';
 import { StorybookProviders } from '../MockProviders';
 
-export function AuthPageFrame(props: { children: JSX.Element }): JSX.Element {
+export function AuthPageFrame(props: {
+  children: JSX.Element;
+  /** The deployment's capabilities; default: hosted. */
+  capabilities?: PlatformCapabilities;
+}): JSX.Element {
   return (
     <StorybookProviders>
-      <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
+      <FixedPlatformProvider capabilities={props.capabilities ?? HOSTED_CAPABILITIES}>
         {props.children}
       </FixedPlatformProvider>
     </StorybookProviders>
