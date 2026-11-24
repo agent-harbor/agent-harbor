@@ -193,9 +193,7 @@ export function Modal(props: ModalProps): JSX.Element {
             </svg>
           </button>
         </header>
-        <div class={`min-h-0 flex-1 overflow-y-auto ${props.bodyClass ?? 'px-5 py-4'}`}>
-          {props.children}
-        </div>
+        <div class={`popup-scroll flex-1 ${props.bodyClass ?? 'px-5 py-4'}`}>{props.children}</div>
         <Show when={footer() || footerStart()}>
           <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
             <Show when={footerStart()}>

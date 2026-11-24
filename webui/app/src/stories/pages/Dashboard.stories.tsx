@@ -35,7 +35,7 @@ function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
       {/* The dashboard routes render the app's Navbar above the page (DASH-1). */}
-      <AppPageFrame>
+      <AppPageFrame title="Dashboard">
         <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
       </AppPageFrame>
     </StorybookProviders>

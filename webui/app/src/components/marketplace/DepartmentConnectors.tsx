@@ -234,7 +234,7 @@ function ConnectorCardView(props: {
       />
       <button
         type="button"
-        class="mt-2 rounded border border-cyan-400/40 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/10 focus-visible:ring-2 focus-visible:ring-cyan-400"
+        class="btn btn-secondary btn-sm mt-2"
         aria-expanded={wizardOpen()}
         aria-controls={`configure-credentials-${card().name}`}
         onClick={() => setWizardOpen(open => !open)}

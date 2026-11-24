@@ -52,7 +52,7 @@ export default function AdminSettingsPage() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Admin Settings</h1>
+          <h1 class="text-xl font-semibold text-heading">Admin Settings</h1>
           <p class="mt-1 text-sm text-secondary">
             Configure global admin preferences and default settings.
           </p>

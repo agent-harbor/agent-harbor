@@ -125,7 +125,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-xl font-medium text-heading">Contact Support</h1>
+        <h1 class="text-xl font-semibold text-heading">Contact Support</h1>
         <p class="mt-1 text-sm text-muted">
           Submit a support ticket and we'll get back to you as soon as possible.
         </p>

@@ -133,6 +133,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
   const [filterText, setFilterText] = createSignal('');
   const [highlightedIndex, setHighlightedIndex] = createSignal(0);
   const [dropdownPosition, setDropdownPosition] = createSignal<'below' | 'above'>('below');
+  const [dropdownMaxHeight, setDropdownMaxHeight] = createSignal(320);
 
   let filterInputRef: HTMLInputElement | undefined;
   let controlRef: HTMLDivElement | undefined;
@@ -196,8 +197,12 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
     const rect = controlRef.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
-    const dropdownHeight = 320; // approximate max dropdown height
-    setDropdownPosition(spaceBelow < dropdownHeight && spaceAbove > spaceBelow ? 'above' : 'below');
+    const dropdownHeight = 320; // the least room it opens into without flipping
+    const side = spaceBelow < dropdownHeight && spaceAbove > spaceBelow ? 'above' : 'below';
+    setDropdownPosition(side);
+    // A completion list is at most 60 vh and stays 8 px inside the viewport (POP-8).
+    const room = (side === 'above' ? spaceAbove : spaceBelow) - 12;
+    setDropdownMaxHeight(Math.max(160, Math.min(window.innerHeight * 0.6, room)));
   };
 
   const openDropdown = () => {
@@ -369,7 +374,8 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none popup-surface popup-list max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute left-0 right-0 z-50 list-none popup-surface popup-list overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          style={{ 'max-height': `${dropdownMaxHeight()}px` }}
           role="listbox"
         >
           {/* Filter input */}

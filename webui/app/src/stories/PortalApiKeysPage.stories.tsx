@@ -70,15 +70,7 @@ type Story = StoryObj<typeof PortalApiKeyManager>;
 export const Default: Story = {
   render: () => (
     <PortalPageLayout activeNav="API Keys">
-      <div class="space-y-6">
-        <div>
-          <h1 class="text-2xl font-bold text-heading">API Keys</h1>
-          <p class="mt-1 text-sm text-secondary">
-            Manage your API keys for programmatic access to Agent Harbor.
-          </p>
-        </div>
-        <PortalApiKeyManager initialData={mockApiKeysData} />
-      </div>
+      <PortalApiKeyManager initialData={mockApiKeysData} />
     </PortalPageLayout>
   ),
 };

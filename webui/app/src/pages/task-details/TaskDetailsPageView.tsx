@@ -37,6 +37,7 @@ import { ActivityFeed } from '../../components/task-details/ActivityFeed';
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
@@ -754,35 +755,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // instruction card buttons in TUI mode").
   const watchOnlyToggle = () => (
     <Show when={centerView() === 'terminal' && !terminalEnded()}>
-      <button
-        type="button"
-        aria-pressed={terminalWatchOnly()}
-        data-testid="terminal-watch-only-toggle"
+      {/* A state with its switch (CARD-25, VIEW-8): the label names the mode,
+          the shared Switch shows whether it is on, and the strip above the
+          terminal explains it while it is. */}
+      <label
+        class="flex h-7 flex-none cursor-pointer items-center gap-2 text-xs text-secondary"
         title="Watch the terminal without typing into it"
-        onClick={() => setTerminalWatchOnly(value => !value)}
-        class={`btn btn-secondary btn-sm h-7 flex-none ${
-          terminalWatchOnly()
-            ? 'border-brand-primary bg-brand-primary/15 font-semibold text-heading'
-            : ''
-        }`}
       >
-        {/* A toggle button (CARD-25): the bordered button with an eye; on,
-            the brand edge and tint with heading text. */}
-        <svg
-          class="h-3.5 w-3.5 flex-none"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
-          <circle cx="12" cy="12" r="3" />
-        </svg>
         Watch only
-      </button>
+        <Switch
+          checked={terminalWatchOnly()}
+          onChange={setTerminalWatchOnly}
+          label="Watch only"
+          testId="terminal-watch-only-toggle"
+        />
+      </label>
     </Show>
   );
   // The downloads of what the centre shows, in the Share popup's Download
@@ -1615,7 +1602,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={loginRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="login-required-host"
                   >
                     <LoginRequiredCard
@@ -1628,7 +1615,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={approvalRequests.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="approval-request-host"
                   >
                     <ApprovalRequestCard
@@ -1640,7 +1627,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={sudoApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="sudo-approval-host"
                   >
                     <SudoApprovalCard
@@ -1651,7 +1638,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={domainApprovals.hasPending()}>
                   <div
-                    class="border-t border-bdr-subtle px-3 py-2"
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
                     data-testid="domain-approval-host"
                   >
                     <DomainApprovalCard
@@ -1661,7 +1648,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={suggestions.hasPending()}>
-                  <div class="border-t border-bdr-subtle px-3 py-2" data-testid="suggestion-host">
+                  <div
+                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                    data-testid="suggestion-host"
+                  >
                     <SuggestionCard
                       vm={suggestions.vm}
                       revision={suggestions.suggestions}
@@ -1677,7 +1667,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
-                  class="border-t border-bdr-subtle"
+                  class="center-column border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
                   data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >

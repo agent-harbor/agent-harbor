@@ -85,7 +85,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
   return (
     <div class="flex h-full min-h-0">
       {/* Sidebar */}
-      <div class="flex w-72 shrink-0 flex-col border-r border-bdr-subtle bg-surface-page">
+      <div class="flex w-72 shrink-0 flex-col border-r border-bdr-subtle bg-surface-section">
         {/* Search input */}
         <div class="border-b border-bdr-subtle p-3">
           <div class="relative">
@@ -106,7 +106,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
             <input
               type="text"
               placeholder="Search memory files..."
-              class="w-full rounded-lg border border-bdr-subtle bg-surface-card py-1.5 pl-8 pr-3 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="w-full rounded-lg border border-bdr-interactive bg-surface-input py-1.5 pl-8 pr-3 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
             />
@@ -164,9 +164,12 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
                           return (
                             <button
                               type="button"
+                              aria-current={isSelected() ? 'true' : undefined}
+                              // Selected: a brand tint and the 2 px leading
+                              // brand bar of the other lists (POP-9).
                               class={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors duration-150 ${
                                 isSelected()
-                                  ? 'bg-surface-hover text-heading'
+                                  ? 'bg-brand/10 text-heading shadow-[inset_2px_0_0_var(--brand-primary)]'
                                   : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'
                               }`}
                               onClick={() => props.onSelectFile?.(file)}

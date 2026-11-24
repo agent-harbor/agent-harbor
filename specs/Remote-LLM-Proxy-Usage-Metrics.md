@@ -120,6 +120,13 @@ outside `UsageBreakdown` and outside this spec.
   proxy estimated from streamed text, LRC-AREQ1, is **not**; only wire-reported numbers are counted), or
   `absent` (a non-2xx answer, or a body with no usage object). One upstream response is one exchange; a request
   retried on another account is two exchanges, each under its own account, because each consumed upstream usage.
+  The account is the one the attempt was sent on, even when the answer to it switched the session to another.
+  Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
+  replayed or not. An answer the proxy makes itself in place of an upstream fault (a switch's local answer) is
+  not an upstream response and is not counted; the fault it replaced is. A Gemini answer whose last chunk has no
+  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. _Not yet counted:_ the
+  Codex overload retries (`send_upstream_absorbing_overload`) are upstream responses the proxy does not count
+  (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org).
 - _Measure_: [RUM-T-2](#rum-tests): a cut stream counts `estimated` and adds no estimated output; a 429 counts
   `absent`.
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every
@@ -168,7 +175,9 @@ outside `UsageBreakdown` and outside this spec.
   timestamp. Subscription accounts keep `account_window_utilization_ratio` and
   `account_window_reset_timestamp_seconds` ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)); these
   gauges are added only for accounts whose provider sends the headers above, and none of the fleet's accounts is
-  such an account today, so the family may be empty at first.
+  such an account today, so the family may be empty at first. Each resource's three gauges come from the latest
+  response that carried any of its headers: a field that response lacks is not exported, never taken from an
+  older one.
 - _Measure_: [RUM-T-4](#rum-tests): a recorded response with the headers sets the three gauges to their
   values; a subscription response sets none of them.
 - _Observation_: `remaining / limit` per account and resource.
@@ -180,7 +189,7 @@ outside `UsageBreakdown` and outside this spec.
 - _Outcome_: `account` is the raw account name, written with the same label value the existing
   `ah_llm_proxy_account_*` families use, so the usage series join to them on `account`. (`hash_account_names` is only
   the OTel `[telemetry.otel]` switch, one span attribute; `serve-remote` has no metrics hash setting, and this spec
-  adds none.) `model` is the served model id from a closed allow-list: every model id of the builtin price
+  adds none.) `model` is the model id the request names (the one the price lookup uses) from a closed allow-list: every model id of the builtin price
   table, each allowed only on accounts of its own provider's section (`anthropic`, `openai`, `google`), with
   `other` for every other string and for an id served on an account of another provider, because a client
   chooses its model string (the price lookup uses the real id; only the label is bucketed). `agent` and
@@ -193,9 +202,11 @@ outside `UsageBreakdown` and outside this spec.
   `rate` and `increase` handle.
   Prometheus's `rate` and `increase` do not see the first increment of a series, so a counter that moves rarely
   can lose all of what it counted: `usage_unpriced_exchanges_total`, and the `source="provider_reported"` series of
-  the dollar counter, are therefore exported at `0` for every account and allow-listed model the proxy knows at
-  start (about 405 series each), and a series for a pair first seen later is created at `0` before its first
-  increment is added. The token and exchange counters are not pre-created: one lost exchange per new label set
+  the dollar counter, are therefore exported at `0`, from the first scrape, for every account the proxy serves and
+  every allow-listed model of the provider its agent is served by (about 405 series each). An account first seen
+  in an exchange (its agent speaks to several providers, it was added since the last scrape, or it is served
+  through another provider's host) gets the series of every other model of that exchange's provider at `0` with
+  it; the first increment of its first pair is then not seen by `increase()`, as for any new series. The token and exchange counters are not pre-created: one lost exchange per new label set
   is negligible against their volume.
 - _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`),
   and an OpenAI model id served on a Claude account is `other`;
@@ -255,7 +266,7 @@ Each is seen failing against a deliberate break, then passing.
 | RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                |
 | RUM-T-5 | A thousand model strings add one `other` series; every `account` value equals the one the `ah_llm_proxy_account_*` series carry; no label is a session, request or device id. Break: label by the raw model string.                                                                  |
 | RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                   |
-| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families. Break: a family without its `# TYPE` line.                                                                                                                                                |
+| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families, and every family has its `# TYPE` line. Break: a family without its `# TYPE` line (promtool 3.11 accepts that, so the test checks the line itself).                                       |
 | RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment. |
 
 <a id="rum-open"></a>
@@ -268,4 +279,6 @@ Each is seen failing against a deliberate break, then passing.
 - **RUM-Q2.** Does any entry point other than `serve-remote` carry fleet traffic (see
   [Where it is produced](#rum-code))?
 - **RUM-Q3.** `stream_usage` merges an estimated output into the usage it returns; RUM-AREQ2 needs it to say which
-  fields were estimated.
+  fields were estimated. _Answered (EWS12 S1):_ no change to `stream_usage` is needed. The counts come from
+  `response_usage`, which merges only the usage pieces on the wire, and `stream_usage` is read only for its flag
+  saying the stream was cut.

@@ -644,10 +644,10 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
-| `type`             | Payload                                                    | Meaning                                                                                        |
-| ------------------ | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light" }` | Sent immediately after the iframe posts `ready`. Carries the context the page needs to render. |
-| `ah.feedback.echo` | `{ message: string }`                                      | Optional debug hook for round-trip testing.                                                    |
+| `type`             | Payload                                                           | Meaning                                                                                                                                                                                                                                                                       |
+| ------------------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. |
+| `ah.feedback.echo` | `{ message: string }`                                             | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                   |
 
 ### Helper library
 

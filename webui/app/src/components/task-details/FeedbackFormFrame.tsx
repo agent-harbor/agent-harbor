@@ -25,6 +25,27 @@ import {
   FEEDBACK_PROTOCOL,
 } from './feedback-postmessage';
 
+/**
+ * The WebUI's sans face (app.css), handed to the page in `init`: a sandboxed
+ * page has an opaque origin and cannot fetch the host's font itself, so the
+ * kit would fall back to the platform's sans beside the host's Manrope.
+ */
+const HOST_FONT = {
+  family: 'Manrope',
+  url: '/fonts/Manrope-VariableFont_wght.ttf',
+  weight: '200 800',
+};
+let hostFontData: Promise<ArrayBuffer | null> | undefined;
+function loadHostFont(): Promise<ArrayBuffer | null> {
+  hostFontData ??=
+    typeof fetch === 'function'
+      ? fetch(HOST_FONT.url)
+          .then(response => (response.ok ? response.arrayBuffer() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+  return hostFontData;
+}
+
 /** A sandboxed frame without `allow-same-origin` posts from the opaque origin. */
 const SANDBOXED_IFRAME_ORIGIN = 'null';
 /** The heights a page may ask for (specs/Agent-Feedback.md, `ah.feedback.resize`). */
@@ -60,22 +81,27 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
       feedbackId: props.feedbackId,
       iframeWindow: () => frame?.contentWindow,
       onReady: () => {
-        frame?.contentWindow?.postMessage(
-          {
-            protocol: FEEDBACK_PROTOCOL,
-            version: '1.0.0',
-            type: FEEDBACK_PARENT_INIT_TYPE,
-            feedbackId: props.feedbackId,
-            payload: {
-              taskId: props.taskId,
+        void loadHostFont().then(font =>
+          frame?.contentWindow?.postMessage(
+            {
+              protocol: FEEDBACK_PROTOCOL,
+              version: '1.0.0',
+              type: FEEDBACK_PARENT_INIT_TYPE,
               feedbackId: props.feedbackId,
-              locale: navigator.language,
-              // The WebUI's theme is the `light` class on <html> (ThemeContext).
-              theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
-              context: props.context,
+              payload: {
+                taskId: props.taskId,
+                feedbackId: props.feedbackId,
+                locale: navigator.language,
+                // The WebUI's theme is the `light` class on <html> (ThemeContext).
+                theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
+                ...(font
+                  ? { font: { family: HOST_FONT.family, weight: HOST_FONT.weight, data: font } }
+                  : {}),
+                context: props.context,
+              },
             },
-          },
-          '*',
+            '*',
+          ),
         );
       },
       onResize: size => {

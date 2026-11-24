@@ -97,8 +97,12 @@ function Counter(props: {
 }
 
 export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.Element {
+  // A counter's box with a text-high pulsing bar: it reads as loading, not
+  // as an empty counter, and holds the counters' width (WSIX-AREQ2).
   const skeletonClass = () =>
-    `h-6 animate-pulse rounded bg-surface-hover ${props.dense ? 'w-9 lg:w-11' : 'w-11'}`;
+    `inline-flex h-6 items-center px-1.5 before:h-2.5 before:w-full before:animate-pulse before:rounded-full before:bg-surface-hover before:content-[''] ${
+      props.dense ? 'w-9 lg:w-11' : 'w-11'
+    }`;
   return (
     <Switch>
       <Match when={props.state?.kind === 'loading'}>

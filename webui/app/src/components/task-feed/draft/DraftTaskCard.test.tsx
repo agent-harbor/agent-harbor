@@ -576,7 +576,8 @@ describe('M8: Draft Card Component Tests', () => {
 
       // Button should be disabled when prompt or agents missing
       expect(goButton.disabled).toBe(true);
-      expect(goButton.classList.contains('cursor-not-allowed')).toBe(true);
+      // The shared primary: its disabled look (and not-allowed cursor) is .btn's.
+      expect(goButton.classList.contains('btn-primary')).toBe(true);
     });
   });
 
