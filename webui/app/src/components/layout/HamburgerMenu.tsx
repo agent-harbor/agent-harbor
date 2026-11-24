@@ -32,10 +32,9 @@
  * shows the current choice and opens a cascading submenu beside the panel,
  * the WAI-ARIA menu pattern (https://www.w3.org/WAI/ARIA/apg/patterns/menubar/):
  * the row has `aria-haspopup="menu"` and `aria-expanded`; the submenu is a
- * `role="menu"` of `menuitemradio` items (the chosen one `aria-checked`),
- * "System (dark/light)" first, then every theme of
- * specs/Design-System/Themes.md, each with a live sample of the UI in that
- * theme (ThemePreview), two columns read top to bottom.
+ * `role="menu"` of `menuitemradio` items (the chosen one `aria-checked`):
+ * the shared `ThemeList` in its menu layout, the same list and state the
+ * Settings page shows, two columns read top to bottom.
  *
  * - Hovering the row, a click, Enter, Space or → on it opens the submenu; a
  *   click, Enter, Space or → also moves focus to the checked item. Hovering
@@ -69,15 +68,8 @@ import {
   submenuPosition,
   type SubmenuPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
-import {
-  resolveTheme,
-  SYSTEM_THEME_LABEL,
-  THEMES,
-  themeInfo,
-  themeLabel,
-  type ThemeSetting,
-} from '@agent-harbor/webui-shared/lib/themes';
-import { ThemePreview, THEME_PREVIEW_WIDTH_PX } from '../common/ThemePreview';
+import { themeInfo } from '@agent-harbor/webui-shared/lib/themes';
+import { THEME_CHOICES, THEME_ITEM_WIDTH_PX, ThemeList } from '../common/ThemeList';
 
 export interface HamburgerMenuProps {
   /** The sections to list, already filtered for the current capabilities. */
@@ -86,10 +78,8 @@ export interface HamburgerMenuProps {
   isActive: (href: string) => boolean;
 }
 
-/** A theme item's inline padding (p-1.5) around its preview, both sides. */
-const THEME_ITEM_PAD_PX = 12;
 /** The submenu's width beside the panel: two columns of items, the gap, the list inset and border. */
-export const THEME_SUBMENU_WIDTH_PX = 2 * (THEME_PREVIEW_WIDTH_PX + THEME_ITEM_PAD_PX) + 4 + 8 + 2;
+export const THEME_SUBMENU_WIDTH_PX = 2 * THEME_ITEM_WIDTH_PX + 4 + 8 + 2;
 /** The list's inset above the first item (.popup-list), so it lines up with the row. */
 const POPUP_LIST_INSET_PX = 4;
 /** How long the pointer may cross other entries on its way into the submenu. */
@@ -107,27 +97,13 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   let button: HTMLButtonElement | undefined;
   let panel: HTMLDivElement | undefined;
 
-  const { selection, setSetting } = useTheme();
+  const { selection } = useTheme();
   const submenuId = `${panelId}-themes`;
   let themeRow: HTMLButtonElement | undefined;
   let submenu: HTMLDivElement | undefined;
   const [themesOpen, setThemesOpen] = createSignal(false);
   /** Where the open submenu sits beside the panel; `undefined`: in place (a narrow screen). */
   const [placement, setPlacement] = createSignal<SubmenuPosition | undefined>();
-  const themeChoices: {
-    value: ThemeSetting;
-    label: string;
-    name: string;
-    inspiredBy?: string;
-  }[] = [
-    { value: 'system', label: SYSTEM_THEME_LABEL, name: SYSTEM_THEME_LABEL },
-    ...THEMES.map(theme => ({
-      value: theme.id,
-      label: themeLabel(theme),
-      name: theme.name,
-      ...('inspiredBy' in theme ? { inspiredBy: theme.inspiredBy } : {}),
-    })),
-  ];
   const settingName = () => {
     const current = selection();
     return current === 'system' ? 'System' : themeInfo(current).name;
@@ -276,32 +252,13 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
     }
   };
 
+  /** The submenu's keys beyond the list's own (↑/↓, Home/End, Enter/Space). */
   const onSubmenuKeyDown = (event: KeyboardEvent) => {
-    const items = themeItems();
-    const current = items.indexOf(document.activeElement as HTMLElement);
-    const focusItem = (index: number) =>
-      items[((index % items.length) + items.length) % items.length]?.focus();
     let handled = true;
     switch (event.key) {
-      case 'ArrowDown':
-        focusItem(current + 1);
-        break;
-      case 'ArrowUp':
-        focusItem(current < 0 ? -1 : current - 1);
-        break;
-      case 'Home':
-        focusItem(0);
-        break;
-      case 'End':
-        focusItem(-1);
-        break;
       case 'ArrowLeft':
       case 'Escape':
         closeThemes({ focusRow: true });
-        break;
-      case 'Enter':
-      case ' ':
-        (document.activeElement as HTMLElement | null)?.click();
         break;
       case 'Tab':
         close({ focusButton: true });
@@ -315,78 +272,35 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
     }
   };
 
-  /** The submenu, beside the panel or in place: one item per choice, each with its preview. */
-  const ThemeSubmenu = (menuProps: { beside: boolean }) => {
-    const rows = Math.ceil(themeChoices.length / 2);
-    return (
-      <div
-        ref={submenu}
-        id={submenuId}
-        role="menu"
-        aria-label="Theme"
-        aria-orientation="vertical"
-        class={
-          menuProps.beside
-            ? 'popup-surface popup-list absolute z-50 grid gap-1 overflow-y-auto'
-            : 'grid gap-1 py-1 pl-6'
-        }
-        style={
-          menuProps.beside
-            ? {
-                ...besideStyle(),
-                'grid-template-rows': `repeat(${rows}, auto)`,
-                'grid-auto-flow': 'column',
-                'grid-auto-columns': `${THEME_PREVIEW_WIDTH_PX + THEME_ITEM_PAD_PX}px`,
-              }
-            : {}
-        }
-        data-testid="nav-menu-theme-list"
-        data-placement={menuProps.beside ? placement()?.side : 'inline'}
-        onKeyDown={onSubmenuKeyDown}
-        onPointerEnter={cancelCloseTimer}
-      >
-        <For each={themeChoices}>
-          {choice => (
-            <button
-              type="button"
-              role="menuitemradio"
-              tabindex="-1"
-              aria-checked={selection() === choice.value}
-              aria-label={choice.label}
-              class="popup-item flex-col items-start gap-1 p-1.5"
-              style={{ width: `${THEME_PREVIEW_WIDTH_PX + THEME_ITEM_PAD_PX}px` }}
-              data-testid={`nav-menu-theme-${choice.value}`}
-              onClick={() => setSetting(choice.value)}
-            >
-              <span class="flex w-full min-w-0 items-center gap-1.5">
-                <span class="flex h-4 w-4 flex-none items-center justify-center">
-                  <Show when={selection() === choice.value}>
-                    <svg
-                      class="h-4 w-4 text-brand-primary"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                    </svg>
-                  </Show>
-                </span>
-                <span class="truncate">{choice.name}</span>
-                <Show when={choice.inspiredBy}>
-                  <span class="popup-item-meta ml-auto truncate">{choice.inspiredBy}</span>
-                </Show>
-              </span>
-              <ThemePreview
-                theme={choice.value === 'system' ? resolveTheme('system') : choice.value}
-              />
-            </button>
-          )}
-        </For>
-      </div>
-    );
-  };
+  /** The submenu, beside the panel or in place: the shared theme list in its menu layout. */
+  const ThemeSubmenu = (menuProps: { beside: boolean }) => (
+    <ThemeList
+      layout="menu"
+      itemTestIdPrefix="nav-menu-theme"
+      ref={submenu}
+      id={submenuId}
+      aria-label="Theme"
+      class={
+        menuProps.beside
+          ? 'popup-surface popup-list absolute z-50 grid gap-1 overflow-y-auto'
+          : 'grid gap-1 py-1 pl-6'
+      }
+      style={
+        menuProps.beside
+          ? {
+              ...besideStyle(),
+              'grid-template-rows': `repeat(${Math.ceil(THEME_CHOICES.length / 2)}, auto)`,
+              'grid-auto-flow': 'column',
+              'grid-auto-columns': `${THEME_ITEM_WIDTH_PX}px`,
+            }
+          : {}
+      }
+      data-testid="nav-menu-theme-list"
+      data-placement={menuProps.beside ? placement()?.side : 'inline'}
+      onKeyDown={onSubmenuKeyDown}
+      onPointerEnter={cancelCloseTimer}
+    />
+  );
 
   const onPanelKeyDown = (event: KeyboardEvent) => {
     const all = links();

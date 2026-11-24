@@ -135,8 +135,12 @@ own. The two original themes keep their own files,
   when `ui.theme` is unset.
 - It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md):
   a submenu with a live preview of each theme) and on the Settings page's
-  General tab (the same list, a select). Both show the
-  choice in effect: the saved one, unless the theme on screen is not the one
+  General tab ([settings.md SET-51](WebUI/settings.md): the same list as a
+  grid of preview cards). Both are one component, `ThemeList`
+  (`webui/app/src/components/common/ThemeList.tsx`, a `menu` and a `page`
+  layout) reading and writing the one state (`useTheme`), so a choice in one
+  is checked in the other at once; there is no second chooser and no select.
+  Both show the choice in effect: the saved one, unless the theme on screen is not the one
   it gives (the root was themed from outside the setting, e.g. Storybook's
   toolbar), then the theme on screen.
 - The document's head applies the saved choice before the first paint (an
