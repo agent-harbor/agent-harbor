@@ -107,8 +107,8 @@ expected from the Z.ai (ZCode) and Moonshot (Kimi CLI) onboarding efforts.
 
 Naming: the variant is `MinimaxCode`, not `Minimax`, so the agent is never
 confused with the provider family `ProviderFamily::MiniMax` / `KeyPlan::Minimax`.
-The direct launcher is `ah minimax-code`, with `ah mcode` as an alias _(decide
-at M6)_.
+The direct launcher is `ah minimax-code`, with `ah mcode` as an alias (decided
+at M6).
 
 ### Guide gap (reported to subs-mgr)
 

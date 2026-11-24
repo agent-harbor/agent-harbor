@@ -614,6 +614,11 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::MinimaxCode => LauncherCommand {
+            subcommand: "minimax-code",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::AntiGravity => LauncherCommand {
             subcommand: "agy",
             extra_args: &[],
@@ -654,13 +659,6 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             anyhow::bail!(
                 "ah review launches each reviewer through an agent's direct launcher (`ah claude`, \
                  `ah codex`, …); --agent acp is not supported here"
-            );
-        }
-        AgentSoftware::MinimaxCode => {
-            anyhow::bail!(
-                "ah review launches each reviewer through an agent's direct launcher, and \
-                 MiniMax Code has none yet (`ah minimax-code` arrives with milestone M6 of \
-                 milestones/2026-11-23-MiniMax-Code-Integration.milestones.org)"
             );
         }
         AgentSoftware::Zcode => {
@@ -1247,6 +1245,9 @@ mod tests {
         }
         let muse = launcher_for_agent(AgentSoftware::Muse).expect("ah review --agent muse");
         assert_eq!(muse.subcommand, "muse");
+        let mcode = launcher_for_agent(AgentSoftware::MinimaxCode)
+            .expect("ah review --agent minimax-code (MiniMax Code M6)");
+        assert_eq!(mcode.subcommand, "minimax-code");
     }
 
     #[test]

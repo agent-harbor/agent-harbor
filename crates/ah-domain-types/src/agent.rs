@@ -508,6 +508,7 @@ impl AgentSoftware {
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
                 | AgentSoftware::Muse
+                | AgentSoftware::MinimaxCode
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Cursor
@@ -3951,11 +3952,11 @@ mod tests {
         }
     }
 
-    /// MiniMax Code campaign M5: `AgentSoftware::MinimaxCode` answers every
+    /// MiniMax Code campaign M5/M6: `AgentSoftware::MinimaxCode` answers every
     /// helper with the value specs/3rd-Party-Agents/MiniMax-Code.md gives for
-    /// this stage: ACP over `mcode acp`, no direct launcher until M6 ships
-    /// `ah minimax-code`, and no session pipeline, hooks or credential flow
-    /// until their milestones (M8, M10, M18).
+    /// this stage: ACP over `mcode acp`, the `ah minimax-code` direct launcher
+    /// (M6), and no session pipeline, hooks or credential flow until their
+    /// milestones (M8, M10, M18).
     #[test]
     // Pins the deprecated booleans' values too.
     #[allow(deprecated)]
@@ -3979,6 +3980,7 @@ mod tests {
 
         assert!(mcode.supports_acp());
         assert!(AgentSoftware::acp_capable_variants().contains(&mcode));
+        assert!(mcode.has_direct_launcher());
         assert!(!mcode.supports_resume());
         assert!(!mcode.supports_credentials());
         assert!(!AgentSoftware::credential_capable_variants().contains(&mcode));

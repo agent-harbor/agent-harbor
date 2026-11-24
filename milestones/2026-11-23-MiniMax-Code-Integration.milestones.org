@@ -210,7 +210,7 @@
 
 ** M6: CLI Integration and Direct Launcher
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M5
    :END:
 
@@ -218,9 +218,9 @@
    minimax-code=; =ah minimax-code= direct launcher.
 
 *** Deliverables
-    - [ ] Enum variant, =from_str_flexible= (=minimax-code=, =mcode=), =display_name=, =has_direct_launcher=, =supports_acp=, =acp_binary_name=/=acp_args=, =proxy_agent_type=
-    - [ ] =--minimax-code-model= common flag
-    - [ ] Decide and record the =ah mcode= alias
+    - [X] Enum variant, =from_str_flexible= (=minimax-code=, =mcode=), =display_name=, =has_direct_launcher=, =supports_acp=, =acp_binary_name=/=acp_args=, =proxy_agent_type=
+    - [X] =--minimax-code-model= common flag (=provider/model= or a bare MiniMax id); =ah minimax-code --acp= wraps =mcode acp=; =ah review --agent minimax-code= launches through it
+    - [X] Decide and record the =ah mcode= alias: =ah mcode= is a clap alias of =ah minimax-code= (the binary name operators type; not a separate command)
 
 *** Verification
     - Launcher appears in =test_all_agent_launchers_exist=

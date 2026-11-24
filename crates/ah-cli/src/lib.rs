@@ -675,6 +675,9 @@ pub enum Commands {
     /// Launch Muse Code agent
     #[command(name = "muse")]
     MuseAgent(agent_launchers::MuseArgs),
+    /// Launch MiniMax Code agent
+    #[command(name = "minimax-code", alias = "mcode")]
+    MinimaxCodeAgent(agent_launchers::MinimaxCodeArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -1110,6 +1113,7 @@ impl Cli {
             Some(Commands::GooseAgent(_)) => {}
             Some(Commands::GrokAgent(_)) => {}
             Some(Commands::MuseAgent(_)) => {}
+            Some(Commands::MinimaxCodeAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}
