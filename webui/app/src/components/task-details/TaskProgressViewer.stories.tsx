@@ -6,7 +6,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { TaskProgressViewer } from './TaskProgressViewer';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import type { Milestone } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 

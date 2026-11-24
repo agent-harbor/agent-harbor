@@ -11,7 +11,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { MilestoneTracker } from './MilestoneTracker';
+import { MilestoneTracker } from '@agent-harbor/webui-shared/components/task-details/MilestoneTracker';
 import type { Milestone } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 
 // =============================================================================

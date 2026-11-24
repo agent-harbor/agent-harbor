@@ -9,7 +9,10 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SpecSuggestionsPanel, type SpecSuggestionsPanelProps } from './SpecSuggestionsPanel';
+import {
+  SpecSuggestionsPanel,
+  type SpecSuggestionsPanelProps,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/SpecSuggestionsPanel';
 import type { SpecSuggestionItem } from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
 
 // =============================================================================

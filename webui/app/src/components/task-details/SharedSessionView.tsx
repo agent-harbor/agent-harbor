@@ -25,9 +25,9 @@
 import { For, Show, createSignal } from 'solid-js';
 
 import { ActivityFeed, type ActivityFeedProps } from './ActivityFeed';
-import { ModifiedFiles } from './ModifiedFiles';
-import { FileDiff } from './FileDiff';
-import { SuggestComposer } from './SuggestComposer';
+import { ModifiedFiles } from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import { SuggestComposer } from '@agent-harbor/webui-shared/components/task-details/SuggestComposer';
 import type { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 import {
   SharedSessionTimeline,

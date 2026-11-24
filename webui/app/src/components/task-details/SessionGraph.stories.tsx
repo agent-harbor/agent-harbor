@@ -10,7 +10,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionGraph } from './SessionGraph';
+import { SessionGraph } from '@agent-harbor/webui-shared/components/task-details/SessionGraph';
 import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 
 // =============================================================================

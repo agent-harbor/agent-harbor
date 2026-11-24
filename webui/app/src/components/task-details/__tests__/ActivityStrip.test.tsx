@@ -11,7 +11,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { ActivityStrip } from '../ActivityStrip';
+import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import type {
   ActivityEvent,
   IdleSpan,

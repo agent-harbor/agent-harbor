@@ -16,7 +16,7 @@ import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-
 import type {
   LaunchCodingTaskChoice,
   LaunchOptions,
-} from '../../components/task-feed/draft/LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import {
   CODING_TASK_SEND_TO,
   NO_REPOSITORY_ID,

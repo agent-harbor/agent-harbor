@@ -17,7 +17,7 @@ import {
   type FeaturePriority,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
-import { FeatureCatalog } from './FeatureCatalog';
+import { FeatureCatalog } from '@agent-harbor/webui-shared/components/task-details/FeatureCatalog';
 import {
   AFTER_FEATURES,
   BEFORE_FEATURES,

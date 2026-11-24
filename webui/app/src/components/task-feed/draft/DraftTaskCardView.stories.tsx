@@ -19,13 +19,13 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { DraftTaskCardView } from './DraftTaskCardView';
+import { DraftTaskCardView } from '@agent-harbor/webui-shared/components/task-feed/draft/DraftTaskCardView';
 import type {
   DraftCardViewProps,
   SpecSuggestionsProps,
 } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import { truncateDraftPrompt } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
-import type { SaveStatusType } from './SaveStatus';
+import type { SaveStatusType } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
 import { StorybookProviders } from '../../../stories/MockProviders';
 import {
   mockAvailableRepositories,

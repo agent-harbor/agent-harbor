@@ -25,7 +25,10 @@ import {
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
-import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
+import {
+  VoicePanel,
+  type TranscriptSegment,
+} from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
 import type {

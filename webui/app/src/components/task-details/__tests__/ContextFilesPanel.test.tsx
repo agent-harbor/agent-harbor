@@ -11,7 +11,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { ContextFilesPanel } from '../ContextFilesPanel';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
 import type { ContextFilesGrouped } from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 describe('ContextFilesPanel', () => {
