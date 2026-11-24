@@ -85,7 +85,7 @@ export const Navbar = (props: NavbarProps) => {
         </Show>
       }
       actions={
-        <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
+        <nav class="flex min-w-0 items-center gap-2" aria-label="Primary">
           {/* No inbox controls here: the inbox (its bell and Next in inbox)
               is the status bar's on every page, this one included (the
               footer draws it when the page has no bar of its own); Prev and
