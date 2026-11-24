@@ -15,6 +15,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { AdminDashboardPageView } from '../../pages/admin/AdminDashboardPageView';
 import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-page-vm';
 import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
+import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView';
 import { CustomersPageView } from '../../pages/admin/CustomersPageView';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
@@ -64,6 +65,18 @@ export const Customers: Story = {
   render: () => (
     <AdminPageLayout activeNav="Customers">
       <CustomersPageView api={standInServices(createStandInAdminPlatformApi())} />
+    </AdminPageLayout>
+  ),
+};
+
+/** One customer: Acme's members, its team subscription and two invoices. */
+export const CustomerDetail: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Customers">
+      <CustomerDetailPageView
+        api={standInServices(createStandInAdminPlatformApi())}
+        orgId="org-1"
+      />
     </AdminPageLayout>
   ),
 };

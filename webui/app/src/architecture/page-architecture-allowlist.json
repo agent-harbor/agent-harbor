@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/admin/customers/[orgId].tsx",
     "routes/admin/executors.tsx",
     "routes/admin/revenue.tsx",
     "routes/admin/settings.tsx",
