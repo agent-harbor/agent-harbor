@@ -415,13 +415,13 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         <span class="font-mono text-[11px] tabular-nums text-muted" aria-live="polite">
           {shown()} of {total()}
         </span>
-        <label class="flex items-center gap-1.5 text-[11px] text-muted">
+        <label class="flex items-center gap-1.5 text-xs text-secondary">
           Sort
           <Show
             when={vm.tab() === 'issues'}
             fallback={
               <select
-                class="h-6 rounded border border-bdr bg-surface-input px-1 text-[11px] text-primary"
+                class="h-7 cursor-pointer pl-2.5 text-xs font-medium text-primary"
                 value={vm.areqSort()}
                 onChange={event => vm.setAreqSort(event.currentTarget.value as AreqSort)}
                 data-testid="workspace-index-sort"
@@ -431,7 +431,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             }
           >
             <select
-              class="h-6 rounded border border-bdr bg-surface-input px-1 text-[11px] text-primary"
+              class="h-7 cursor-pointer pl-2.5 text-xs font-medium text-primary"
               value={vm.issueSort()}
               onChange={event => vm.setIssueSort(event.currentTarget.value as IssueSort)}
               data-testid="workspace-index-sort"
