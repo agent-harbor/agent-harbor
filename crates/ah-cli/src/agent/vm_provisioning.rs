@@ -315,6 +315,7 @@ impl AgentStartArgs {
             gemini_model: None,
             grok_model: None,
             muse_model: None,
+            zcode_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: None,
