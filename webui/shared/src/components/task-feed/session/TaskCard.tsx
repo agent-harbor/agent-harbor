@@ -19,12 +19,13 @@
 import { Show, For, type JSX } from 'solid-js';
 
 import {
+  CardStatusGlyph,
   SESSION_CARD_ACTION,
   SESSION_CARD_STOP,
   sessionCardSurface,
   statusPillClass,
 } from './SessionCardView.js';
-import { STATUS_DOT_CLASS, STATUS_ICON_CLASS, statusTone } from '../../common/status-tone.js';
+import { STATUS_DOT_CLASS, statusTone } from '../../common/status-tone.js';
 
 // =============================================================================
 // Types
@@ -97,10 +98,10 @@ const TYPE_ICON: Record<ActivityLine['type'], string> = {
 };
 
 const TYPE_COLOR: Record<ActivityLine['type'], string> = {
-  thinking: 'text-purple-400/80',
-  tool: 'text-cyan-400/80',
-  file_edit: 'text-green-400/80',
-  read: 'text-blue-400/80',
+  thinking: 'text-purple-400',
+  tool: 'text-cyan-400',
+  file_edit: 'text-green-400',
+  read: 'text-blue-400',
 };
 
 const PHASE_LABEL: Record<TaskPhase, string> = {
@@ -302,6 +303,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
     return Math.round((props.progress.completed / props.progress.total) * 100);
   };
 
+  // The progress fill: the running blue, the success green once done (DASH-12).
+  const progressFill = () =>
+    props.status === 'completed' ? 'bg-status-success' : 'bg-status-active';
+
   const activityLimit = () => (isHero() ? 8 : isExpanded() ? 5 : 3);
 
   const titleSize = () =>
@@ -344,30 +349,8 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
       {/* Title row */}
       <div class={`flex items-start gap-2 ${isHero() ? 'mb-3' : 'mb-1.5'}`}>
-        <Show
-          when={props.status !== 'completed'}
-          fallback={
-            <svg
-              class={`${isHero() ? 'w-5 h-5' : 'w-4 h-4'} ${STATUS_ICON_CLASS.success} flex-shrink-0 mt-0.5`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2.5"
-                d="M5 13l4 4L19 7"
-              />
-            </svg>
-          }
-        >
-          <span
-            class={`${isHero() ? 'w-2.5 h-2.5 mt-2' : 'w-2 h-2 mt-1.5'} rounded-full flex-shrink-0 ${STATUS_DOT_CLASS[statusTone(props.status)]} ${
-              props.status === 'running' ? 'animate-pulse' : ''
-            }`}
-          />
-        </Show>
+        {/* The session card's status glyph (one card family, DASH-20). */}
+        <CardStatusGlyph status={props.status} running={props.status === 'running'} />
         <h3
           id={headingId()}
           class={`${titleSize()} text-primary/90 leading-snug flex-1 ${isCompact() ? 'line-clamp-2' : ''}`}
@@ -399,7 +382,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
                 <div
                   class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-surface-inset ring-1 ring-bdr-interactive ring-inset rounded-full overflow-hidden transition-colors`}
                 >
-                  <div class="h-full bg-blue-400 rounded-full" style={{ width: `${pct()}%` }} />
+                  <div
+                    class={`h-full rounded-full ${progressFill()}`}
+                    style={{ width: `${pct()}%` }}
+                  />
                 </div>
                 <span class={`${metaSize()} text-muted font-mono tabular-nums`}>
                   {props.progress!.completed}/{props.progress!.total}
@@ -418,7 +404,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
               <div
                 class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-surface-inset ring-1 ring-bdr-interactive ring-inset rounded-full overflow-hidden transition-colors`}
               >
-                <div class="h-full bg-blue-400 rounded-full" style={{ width: `${pct()}%` }} />
+                <div
+                  class={`h-full rounded-full ${progressFill()}`}
+                  style={{ width: `${pct()}%` }}
+                />
               </div>
               <span
                 class={`${metaSize()} text-muted group-hover:text-secondary font-mono tabular-nums`}
@@ -510,7 +499,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           <For each={props.activity.slice(0, activityLimit())}>
             {line => (
               <div class={`flex items-center gap-1.5 ${metaSize()} leading-snug`}>
-                <span class={`w-3.5 text-center flex-shrink-0 font-mono ${TYPE_COLOR[line.type]}`}>
+                {/* A 12 px glyph in a fixed 14 px column (DASH-50). */}
+                <span
+                  class={`flex w-3.5 flex-shrink-0 justify-center font-mono text-xs leading-none ${TYPE_COLOR[line.type]}`}
+                >
                   {TYPE_ICON[line.type]}
                 </span>
                 <span class="text-secondary truncate flex-1">{line.text}</span>

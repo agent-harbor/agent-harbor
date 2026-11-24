@@ -163,8 +163,10 @@
 
   /* Extended borders. The boundary of a control (a button, an input, a
      select, a toggle track): >= 3:1 against the chrome (WUI-HF-5); was
-     #1e2a3f, 1.2:1, so inputs and secondary buttons did not read as such. */
-  --border-interactive: #56688f;
+     #1e2a3f, 1.2:1, so inputs and secondary buttons did not read as such;
+     #56688f was 2.9:1 on the popup fill, so a select in a dialog fell short.
+     Now 3.4:1 on --surface-popup, 3.8:1 on --surface-input. */
+  --border-interactive: #5f73a0;
 
   /* Extended text */
   --text-ghost: rgba(255, 255, 255, 0.3);
@@ -197,6 +199,25 @@
   --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
+
+  /* Surfaces that are dark in both themes (the lightbox, POP-28): fixed
+     values, never redefined by the light theme, so the light remap cannot
+     turn their controls dark-on-dark. */
+  --overlay-scrim: rgb(0 0 0 / 0.9);
+  --overlay-text: #e5e7eb;
+  --overlay-text-muted: #aab2c2;
+  --overlay-heading: #ffffff;
+  --overlay-control: rgb(255 255 255 / 0.08);
+  --overlay-control-hover: rgb(255 255 255 / 0.16);
+  --overlay-nav: rgb(17 24 39 / 0.85);
+  /* >= 3:1 against the scrim (WUI-HF-5). */
+  --overlay-border: rgb(255 255 255 / 0.42);
+  --overlay-divider: rgb(255 255 255 / 0.12);
+  --overlay-accent: #8ff5ff;
+  --overlay-accent-text: #05070d;
+  /* A count pill's numeral on the amber waiting fill: dark in both themes
+     (white on the light theme's amber is ~4.2:1). */
+  --text-on-waiting: #05070d;
 }
 
 /* =============================================================================
@@ -301,8 +322,9 @@
   --lane-6: #dc2626;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
-  /* Extended borders (>= 3:1 on white, WUI-HF-5) */
-  --border-interactive: #8b95a5;
+  /* Extended borders (>= 3:1 on white and on the input fill, WUI-HF-5:
+     #8b95a5 was 2.9:1 on --surface-input) */
+  --border-interactive: #7f8a9c;
 
   /* Extended text */
   --text-ghost: rgba(0, 0, 0, 0.3);
@@ -312,6 +334,11 @@
   --scrollbar-thumb: #d1d5db;
   --scrollbar-thumb-hover: #9ca3af;
   --scrollbar-thumb-active: #2881ff;
+
+  /* The changed characters inside a diff row: on white the dark theme's 32%
+     reads heavier than the row's other cues; 22% is GitHub's weight. */
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
 }
 
 /* =============================================================================
@@ -584,6 +611,19 @@
   /* Keep existing brand colors for backward compat during migration */
   --color-brand: var(--brand-primary);
 
+  --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-text: var(--overlay-text);
+  --color-overlay-text-muted: var(--overlay-text-muted);
+  --color-overlay-heading: var(--overlay-heading);
+  --color-overlay-control: var(--overlay-control);
+  --color-overlay-control-hover: var(--overlay-control-hover);
+  --color-overlay-nav: var(--overlay-nav);
+  --color-overlay-border: var(--overlay-border);
+  --color-overlay-divider: var(--overlay-divider);
+  --color-overlay-accent: var(--overlay-accent);
+  --color-overlay-accent-text: var(--overlay-accent-text);
+  --color-on-waiting: var(--text-on-waiting);
+
   /* Extended gray scale for backward compat */
   --color-gray-850: #1f2937;
   --color-gray-975: #0a0f1a;
@@ -779,22 +819,88 @@ h3 {
 
 /* Native form controls, styled once (WUI-HF-5; modals-and-popups.md POP-22):
    the browser's own popups, date pickers and scrollbars follow the theme
-   (color-scheme); checkboxes, radios and ranges take the brand colour; every
+   (color-scheme); ranges take the brand colour; checkboxes and radios are
+   the one drawn box/dot (the input fill inside the >= 3:1 interactive
+   boundary; checked: a brand fill with an inverse check or dot); every
    single-line select is an input: the input fill, the >= 3:1 interactive
    boundary, a themed chevron and the brand edge on focus. Unlayered on
    purpose, so a call site's leftover fill/border utilities cannot undo it
-   (its size, padding and text utilities still apply). */
+   (its size, padding and text utilities still apply: the 16 px size is in
+   the base layer). */
 :root {
   color-scheme: dark;
 }
 :root.light {
   color-scheme: light;
 }
-input[type='checkbox'],
-input[type='radio'],
 input[type='range'],
 progress {
   accent-color: var(--brand-primary);
+}
+@layer base {
+  input[type='checkbox'],
+  input[type='radio'] {
+    width: 1rem;
+    height: 1rem;
+  }
+}
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  margin: 0;
+  vertical-align: middle;
+  border: 1px solid var(--border-interactive);
+  border-radius: 0.25rem;
+  background-color: var(--surface-input);
+  color: var(--text-inverse);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 9999px;
+}
+input[type='checkbox']::before,
+input[type='radio']::before {
+  content: '';
+  width: 0.625rem;
+  height: 0.625rem;
+  background-color: currentColor;
+  transform: scale(0);
+  transition: transform 100ms;
+}
+input[type='checkbox']::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5l3.25 3.25L13 4.75'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+input[type='checkbox']:indeterminate::before {
+  mask: none;
+  height: 2px;
+  border-radius: 1px;
+}
+input[type='radio']::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 9999px;
+}
+input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate) {
+  border-color: var(--brand-primary);
+  background-color: var(--brand-primary);
+}
+input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate)::before {
+  transform: scale(1);
+}
+input:is([type='checkbox'], [type='radio']):hover:not(:disabled, :checked, :indeterminate) {
+  border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
+}
+input:is([type='checkbox'], [type='radio']):focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+input:is([type='checkbox'], [type='radio']):disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 select:not([multiple], [size]) {
   appearance: none;
@@ -1105,6 +1211,22 @@ select option {
     background-color: var(--brand-hover);
     border-color: var(--brand-hover);
   }
+  /* The one disabled primary (Go with no text, a dialog's Apply or Switch
+     model before a choice): a neutral fill with the muted label, no brand
+     tint, so it never reads as half-enabled. A primary that is busy (its
+     action in flight, `aria-busy`) keeps the brand fill, faded. */
+  .btn-primary:is(:disabled, [aria-disabled='true']) {
+    background-color: var(--surface-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  .btn-primary[aria-busy='true'] {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-inverse);
+    opacity: 0.7;
+  }
   .btn-secondary {
     background-color: transparent;
     border-color: var(--border-interactive);
@@ -1187,7 +1309,8 @@ select option {
  * blast radius`, `added`): a word in a tinted pill, never colour alone
  * (WUI-HF-6). `.chip` plus one tone. The text mixes the tone with the
  * theme's primary text, so it reaches 4.5:1 on its tint in both themes (a
- * light theme's 600 hues alone do not); 10 px uppercase at 600 (WUI-HF-2).
+ * light theme's 600 hues alone do not); 11 px uppercase at 600, the type
+ * floor (WUI-HF-2).
  */
 @layer components {
   .chip {
@@ -1204,7 +1327,7 @@ select option {
     background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
     color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
     font-family: var(--font-manrope);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.04em;
     line-height: 1;
@@ -1271,6 +1394,61 @@ select option {
     /* Popups are UI: sans, whatever the trigger's container sets (the
        composer and the instruction card are mono). Code inside opts in. */
     font-family: var(--font-manrope);
+    /* ... and they wrap: a popup opened from a nowrap bar (the status bar)
+       must not inherit its single line and clip at its right edge. */
+    white-space: normal;
+  }
+
+  /* A popup's scrolling body (POP-8): room under the last row, and a fade at
+     the bottom edge while more rows are below, so a cut row reads as "this
+     scrolls". The fade goes once the end is reached, and never shows when
+     nothing scrolls (no active scroll timeline). */
+  .popup-scroll {
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: 0.5rem;
+    scroll-padding-bottom: 0.5rem;
+    --popup-scroll-fade: 0px;
+    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--popup-scroll-fade)), transparent);
+  }
+  @supports (animation-timeline: scroll()) {
+    .popup-scroll {
+      animation: popup-scroll-fade linear both;
+      animation-timeline: scroll(self);
+    }
+  }
+  @keyframes popup-scroll-fade {
+    0%,
+    98% {
+      --popup-scroll-fade: 1.5rem;
+    }
+    100% {
+      --popup-scroll-fade: 0px;
+    }
+  }
+
+  /* The one modal backdrop (POP-20): black at 50 % in dark, slate-900 at
+     30 % in light (the Modal frame and the search palette). */
+  .modal-backdrop {
+    background-color: rgb(0 0 0 / 0.6);
+  }
+  :root.light .modal-backdrop {
+    background-color: rgb(15 23 42 / 0.3);
+  }
+
+  /* The chrome of a surface that is dark in both themes (the lightbox bar):
+     the raw tokens the shared controls read (.segmented, .kbd) take the
+     overlay values, so they draw as on the dark theme. */
+  .overlay-chrome {
+    color: var(--overlay-text);
+    --text-primary: var(--overlay-text);
+    --text-secondary: var(--overlay-text-muted);
+    --text-heading: var(--overlay-heading);
+    --text-muted: var(--overlay-text-muted);
+    --brand-primary: var(--overlay-accent);
+    --surface-popup: #111827;
+    --surface-inset: var(--overlay-control);
+    --border-interactive: var(--overlay-border);
   }
 
   /* The inside of every popup (modals-and-popups.md POP-5, POP-6, POP-9):

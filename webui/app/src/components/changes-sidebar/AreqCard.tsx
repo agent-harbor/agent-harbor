@@ -29,7 +29,16 @@ import {
   reflowText,
   stageLabel,
 } from './changes-vm';
-import { SelectionComment, type SelectedRange } from './SelectionComment';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
+import { CommentComposer, SelectionComment, type SelectedRange } from './SelectionComment';
+
+/**
+ * The one card of the changes sidebar (AREQs, spec changes, implementation
+ * details, tests, scope rows): the left sidebar's card surface, a raised fill
+ * inside a >= 3:1 boundary in both themes, so a card reads as a card on the
+ * section, never as a hole cut into it.
+ */
+export const SIDEBAR_CARD = `rounded-lg border ${SESSION_CARD_SURFACE}`;
 
 export type AreqField = 'title' | 'text';
 
@@ -61,11 +70,25 @@ export interface AreqCardProps {
 const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error-text';
 const BTN_PRIMARY = 'btn btn-primary btn-sm h-7';
 const BTN_GHOST = 'btn btn-ghost btn-sm h-7';
+const BTN_SECONDARY = 'btn btn-secondary btn-sm h-7';
 
-/** An editor's height follows its text (the 2 px are its borders). */
+/**
+ * An editor's height follows its text: `field-sizing: content` where the
+ * browser has it (it re-sizes as web fonts load, so no last line is ever
+ * clipped), else measured now and again once the fonts are in (the 2 px are
+ * its borders).
+ */
+const SIZES_ITSELF = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
 function growToFit(el: HTMLTextAreaElement): void {
+  if (SIZES_ITSELF) return;
   el.style.height = 'auto';
   el.style.height = `${el.scrollHeight + 2}px`;
+}
+function fitEditor(el: HTMLTextAreaElement): void {
+  el.focus();
+  growToFit(el);
+  if (!SIZES_ITSELF && typeof document !== 'undefined')
+    void document.fonts?.ready.then(() => growToFit(el));
 }
 
 /** The stage's tone of the shared `.chip` (RSB-18/68). */
@@ -121,6 +144,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       setDraftError(e instanceof Error ? e.message : String(e));
     }
   };
+  const destination = () =>
+    a().conversationId ? 'in the conversation it came from' : 'in a new conversation';
   const paragraphs = () => reflowParagraphs(a().text);
   const excerpt = () => paragraphs().join(' ');
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
@@ -227,7 +252,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           when={editing() === 'title' && proposed()}
           fallback={
             <h4
-              class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
+              class={`min-w-0 flex-1 text-[15px] font-semibold leading-snug text-heading outline-offset-1 ${editable()}`}
               data-areq-field="title"
               data-testid={`areq-title-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -241,14 +266,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               title wraps instead of scrolling its start out of view (RSB-16). */}
           <div class="flex min-w-0 flex-1 flex-col gap-0.5">
             <textarea
-              ref={el =>
-                setTimeout(() => {
-                  el.focus();
-                  growToFit(el);
-                }, 0)
-              }
+              ref={el => setTimeout(() => fitEditor(el), 0)}
               rows={1}
-              class="w-full resize-none rounded border border-brand bg-surface-card px-1 py-0.5 text-[13px] font-medium leading-snug text-heading focus:outline-none"
+              class="w-full resize-none rounded border border-brand bg-surface-input px-1 py-0.5 text-[15px] font-semibold leading-snug [field-sizing:content] text-heading focus:outline-none"
               value={a().title}
               disabled={busy()}
               data-testid={`areq-title-editor-${key()}`}
@@ -307,13 +327,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         }
       >
         <textarea
-          ref={el =>
-            setTimeout(() => {
-              el.focus();
-              growToFit(el);
-            }, 0)
-          }
-          class="w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
+          ref={el => setTimeout(() => fitEditor(el), 0)}
+          class="min-h-24 w-full resize-none rounded border border-brand bg-surface-input p-1.5 [field-sizing:content] text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}
@@ -330,11 +345,10 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
 
   return (
     <article
-      class="flex min-w-0 flex-col gap-1 rounded-lg border bg-surface-page p-2.5"
-      classList={{
-        'border-brand/60': a().stage === 'proposed',
-        'border-bdr-subtle': a().stage !== 'proposed',
-      }}
+      // A proposed card's border is brand-tinted, so a pending card is spotted
+      // in a column of cards (RSB-14); the others have the neutral one.
+      class={`${SIDEBAR_CARD} @container flex min-w-0 flex-col gap-1 p-2.5`}
+      classList={{ 'border-brand/60!': a().stage === 'proposed' }}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >
@@ -345,9 +359,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         {onComment => (
           <SelectionComment<AreqField>
             describe={describe}
-            destination={
-              a().conversationId ? 'in the conversation it came from' : 'in a new conversation'
-            }
+            destination={destination()}
             onSend={(selection, comment) => onComment()(a(), selection, comment)}
             {...(props.initialComment ? { initial: props.initialComment } : {})}
             class="flex min-w-0 flex-col gap-1"
@@ -420,7 +432,8 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         onMouseDown={e => {
           if (editing()) e.preventDefault();
         }}
-        class="mt-1 flex flex-wrap items-center gap-2"
+        // mt-auto: the footers of the cards in a grid row line up (RSB-14).
+        class="mt-auto flex flex-wrap items-center gap-1.5 pt-1"
       >
         <Show when={proposed()}>
           <button
@@ -443,11 +456,13 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           </button>
         </Show>
         <Show when={props.onSendComment}>
+          {/* A quiet ghost beside Approve and Reject; on a card with no
+              other action, a bordered button (a ghost there reads as a label). */}
           <button
             type="button"
-            class={BTN_GHOST}
+            class={proposed() ? BTN_GHOST : BTN_SECONDARY}
             data-testid={`areq-comment-${key()}`}
-            title={`Comment to the Manager ${a().conversationId ? 'in the conversation it came from' : 'in a new conversation'}: on the selected text, or on the whole AREQ`}
+            title={`Comment to the Manager ${destination()}: on the selected text, or on the whole AREQ`}
             // Keep the selection: a mouse-down on a button would clear it first.
             onMouseDown={e => e.preventDefault()}
             onClick={openComment}
@@ -458,12 +473,16 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
         <Show when={expanded() || long()}>
           <button
             type="button"
-            class={`${BTN_GHOST} ml-auto`}
+            class={`${BTN_GHOST} ml-auto @max-[20rem]:w-7 @max-[20rem]:px-0`}
             data-testid={`areq-expand-${key()}`}
             aria-expanded={expanded()}
+            aria-label={expanded() ? 'Show less' : 'Show more'}
+            title={expanded() ? 'Show less' : 'Show the whole text'}
             onClick={() => setExpanded(v => !v)}
           >
-            {expanded() ? 'less ▴' : 'more ▾'}
+            {/* A narrow card keeps its actions on one row: the chevron alone. */}
+            <span class="@max-[20rem]:hidden">{expanded() ? 'less' : 'more'}&nbsp;</span>
+            {expanded() ? '▴' : '▾'}
           </button>
         </Show>
       </footer>
@@ -471,64 +490,23 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       <Show when={draft()}>
         {d => (
           <div
-            class="mt-1 rounded-md border border-bdr bg-surface-card p-2 text-xs"
+            // The popover's surface and paddings, docked in the card (RSB-23).
+            class="mt-1 rounded-lg border border-bdr-popup bg-surface-popup p-2.5 text-xs"
             data-testid={`areq-comment-composer-${key()}`}
           >
-            <p class="mb-1 line-clamp-2 text-[11px] text-muted">
-              {d().quote ? `Regarding "${d().quote}"` : `Regarding the whole AREQ`}
-            </p>
-            <Show
-              when={draftState() !== 'sent'}
-              fallback={
-                <p
-                  class="py-1 text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]"
-                  data-testid={`areq-comment-sent-${key()}`}
-                >
-                  Sent to the Manager.
-                </p>
-              }
-            >
-              <textarea
-                ref={el => setTimeout(() => el.focus(), 0)}
-                class="w-full resize-y rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
-                rows={2}
-                placeholder="Your comment for the Manager…"
-                aria-label="Comment for the Manager"
-                value={draftText()}
-                data-testid={`areq-comment-input-${key()}`}
-                onInput={e => setDraftText(e.currentTarget.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setDraft(undefined);
-                  } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    void sendComment();
-                  }
-                }}
-              />
-              <Show when={draftError()}>
-                {message => <p class="mt-1 text-status-error-text">{message()}</p>}
-              </Show>
-              <div class="mt-1.5 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm h-7"
-                  onClick={() => setDraft(undefined)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class={BTN_PRIMARY}
-                  disabled={draftState() === 'sending' || draftText().trim() === ''}
-                  data-testid={`areq-comment-send-${key()}`}
-                  onClick={() => void sendComment()}
-                >
-                  {draftState() === 'sending' ? 'Sending…' : 'Send'}
-                </button>
-              </div>
-            </Show>
+            <CommentComposer
+              quote={d().quote}
+              whole="the whole AREQ"
+              destination={destination()}
+              value={draftText()}
+              onInput={setDraftText}
+              sending={draftState() === 'sending'}
+              sent={draftState() === 'sent'}
+              error={draftError()}
+              onCancel={() => setDraft(undefined)}
+              onSend={() => void sendComment()}
+              testId={part => `areq-comment-${part}-${key()}`}
+            />
           </div>
         )}
       </Show>

@@ -209,7 +209,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     class={`
                       flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[40rem]
                       ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
-                      hover:bg-surface-hover cursor-pointer
+                      hover:bg-surface-hover cursor-pointer aria-expanded:bg-brand/15
+                      focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60
                     `}
                     title={SESSIONS_OF_THIS_TASK}
                     aria-label={`${session.name}: ${SESSIONS_OF_THIS_TASK.toLowerCase()}`}
@@ -223,7 +224,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     </span>
 
                     <Show when={session.compactionSegment}>
-                      <span class="text-[9px] text-muted font-normal">
+                      <span class="text-[11px] text-muted font-normal">
                         ({session.compactionSegment})
                       </span>
                     </Show>
@@ -238,15 +239,17 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
                       data-testid="session-navigator"
                     >
-                      <SessionGraph
-                        sessions={props.sessions!}
-                        currentSessionId={props.currentSessionId ?? ''}
-                        onNavigate={id => {
-                          props.onNavigate(id);
-                          setIsDropdownOpen(false);
-                        }}
-                        onClose={() => setIsDropdownOpen(false)}
-                      />
+                      <div class="popup-scroll max-h-[70vh]">
+                        <SessionGraph
+                          sessions={props.sessions!}
+                          currentSessionId={props.currentSessionId ?? ''}
+                          onNavigate={id => {
+                            props.onNavigate(id);
+                            setIsDropdownOpen(false);
+                          }}
+                          onClose={() => setIsDropdownOpen(false)}
+                        />
+                      </div>
                     </div>
                   </Show>
                 </div>
@@ -261,7 +264,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Depth indicator */}
       <Show when={props.sessionPath.length > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1 py-0.5 rounded bg-surface-hover/50 text-[9px] text-muted"
+          class="ml-1 flex-shrink-0 px-1 py-0.5 rounded bg-surface-hover/50 text-[11px] text-muted"
           title="Session depth"
           aria-hidden="true"
           data-testid="depth-indicator"
@@ -273,7 +276,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Total sessions count badge */}
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[9px] text-cyan-400 font-mono"
+          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[11px] text-cyan-400 font-mono"
           title={`${props.sessionGraph!.totalCount} sessions in this task`}
           data-testid="session-count-badge"
         >

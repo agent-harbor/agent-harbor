@@ -326,7 +326,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   };
 
   return (
-    <div class="px-4 pt-4" classList={{ 'pb-4': !hostActions() }}>
+    <div
+      class="px-4 pt-4"
+      classList={{
+        'pb-4': !hostActions(),
+        // The agent's form shrinks to the room the open form has, so its own
+        // submit row stays in view (FeedbackFormFrame, FB-28).
+        'flex min-h-0 flex-col items-start': feedbackType() === 'custom_form',
+      }}
+    >
       {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
           2026-11-19, later): the user's side of a feedback request. */}
       <p class="m-0 text-xs text-secondary" data-testid="feedback-response-kind">

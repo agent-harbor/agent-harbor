@@ -15,6 +15,7 @@ import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   total: 0,
@@ -52,21 +53,17 @@ export const ExecutorSummary = () => {
     <div class="relative">
       <button
         type="button"
-        class="flex items-center gap-2 rounded-lg px-2 py-1.5 font-mono text-sm sm:px-3
-               transition-all duration-200 hover:bg-gray-800/50
-               focus-visible:ring-2 focus-visible:ring-cyan-400
-               focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950"
+        // A top-bar control: its 28 px height and tone, a sans label (WUI-SH-3).
+        class={`flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium ${barIconToneClass()}`}
         onClick={() => setOpen(prev => !prev)}
         aria-expanded={open()}
         aria-haspopup="true"
         aria-label={`Executor fleet: ${vm().hasData ? vm().countText : 'loading'}`}
       >
-        <span class={`text-base ${vm().statusColor}`} aria-hidden="true">
+        <span class={`text-[11px] ${vm().statusColor}`} aria-hidden="true">
           {vm().isEmpty ? '\u25CB' : '\u25CF'}
         </span>
-        <span class="hidden text-gray-300 sm:inline">
-          {vm().hasData ? vm().countText : 'Loading...'}
-        </span>
+        <span class="hidden sm:inline">{vm().hasData ? vm().countText : 'Loading...'}</span>
       </button>
 
       <Show when={open()}>

@@ -6,6 +6,9 @@
 import { useLocation } from '@solidjs/router';
 import { Show, type JSX } from 'solid-js';
 
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+
 import { Breadcrumbs } from './Breadcrumbs';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
@@ -67,43 +70,41 @@ export const Navbar = (props: NavbarProps) => {
     !current().isDefault;
 
   return (
-    // `relative z-30`: the backdrop blur makes the header a stacking context,
-    // and without a z-index the page content after it paints over its
-    // dropdowns (the Portal pages menu, the workspace switcher).
-    //
-    // `window-titlebar` and `window-inset:`: in the macOS app the bar is the
-    // window's drag area, starts after the OS window controls and centres its
-    // 36 px row on them (14 + 18 = --window-controls-center-y; TOP-57..TOP-59).
-    <header class="window-titlebar relative z-30 border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4 window-inset:py-3.5 window-inset:pl-[var(--window-controls-inset-start)]">
-      <div class="flex flex-wrap items-center gap-2">
-        {/* The brand label is the hamburger menu (TDP-AREQ8). */}
-        <HamburgerMenu sections={menuSections()} isActive={isActive} />
-        <Show when={shouldShowWorkspaceSwitcher()}>
-          <WorkspaceSwitcher
-            workspaces={workspaces()}
-            currentWorkspace={current()}
-            {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
-            {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
-            {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
-            {...(props.loadIndexSummary ? { loadIndexSummary: props.loadIndexSummary } : {})}
-          />
-        </Show>
-        <Breadcrumbs />
-        <nav
-          class="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1"
-          aria-label="Primary"
-        >
+    // The shell's one top bar (PageTopBar: the task, home and conversation
+    // pages' bar; WUI-SH-3): its chrome surface, its 28 px controls and its
+    // window-controls safe area (TOP-57..TOP-59), not a second bar of its own.
+    <PageTopBar
+      testId="navbar"
+      left={
+        <>
+          {/* The brand label is the hamburger menu (TDP-AREQ8). */}
+          <HamburgerMenu sections={menuSections()} isActive={isActive} />
+          <Show when={shouldShowWorkspaceSwitcher()}>
+            <WorkspaceSwitcher
+              workspaces={workspaces()}
+              currentWorkspace={current()}
+              {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
+              {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
+              {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
+              {...(props.loadIndexSummary ? { loadIndexSummary: props.loadIndexSummary } : {})}
+            />
+          </Show>
+        </>
+      }
+      crumbs={<Breadcrumbs />}
+      actions={
+        <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
           <Show
             when={props.inputRequired}
             fallback={
               <button
                 type="button"
-                class="relative rounded-lg p-2 text-secondary transition-all duration-200 hover:bg-surface-hover/50 hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page"
+                class={`relative ${barIconButtonClass()}`}
                 onClick={() => props.onNotificationClick?.()}
                 aria-label={`Notifications${(props.unreadNotificationCount ?? 0) > 0 ? ` (${props.unreadNotificationCount} unread)` : ''}`}
               >
                 <svg
-                  class="h-5 w-5"
+                  class="h-4 w-4"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
@@ -116,7 +117,7 @@ export const Navbar = (props: NavbarProps) => {
                   />
                 </svg>
                 <Show when={(props.unreadNotificationCount ?? 0) > 0}>
-                  <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-primary px-1 text-[10px] font-bold text-black">
+                  <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-bold tabular-nums text-on-brand">
                     {props.unreadNotificationCount! > 99 ? '99+' : props.unreadNotificationCount}
                   </span>
                 </Show>
@@ -141,7 +142,7 @@ export const Navbar = (props: NavbarProps) => {
             bar keeps only what is relevant to the current work.
           */}
         </nav>
-      </div>
-    </header>
+      }
+    />
   );
 };

@@ -9,6 +9,7 @@
 
 import { Show, For, createMemo, createResource, createSignal } from 'solid-js';
 
+import { FieldRow, INPUT_BASE, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
 import {
@@ -149,13 +150,11 @@ export interface LaunchOptionsModalProps {
    */
   accounts?: LaunchAccountSource;
   /**
-   * The **Send to** choice of the Advanced Launch Task dialog
+   * The **Send to** choice of the Advanced Launch dialog
    * (specs/WebUI-PRD.md, WHOME-AREQ4): where the home page's next message
    * goes. Absent: no Send to section (the dashboard's draft cards).
    */
   sendTo?: LaunchSendToSource;
-  /** The dialog's title; "Advanced Launch Options" when absent. */
-  title?: string;
 }
 
 /** One destination the Send to section offers. */
@@ -434,10 +433,10 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   return (
     <Show when={props.isOpen}>
       <Modal
-        title={props.title ?? 'Advanced Launch Options'}
+        title="Advanced Launch Options"
         onClose={() => props.onClose()}
         size="md"
-        bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-2"
+        bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
         footerStart={
           <>
             <kbd class="font-semibold text-secondary">Enter</kbd> Apply
@@ -529,16 +528,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               onChange={v => updateOption('withDesktop', v)}
             />
             <Show when={options().withDesktop}>
-              <div class="flex items-center justify-between">
-                <span class="text-sm text-primary">Session Name (blank for auto)</span>
+              <FieldRow label="Session name">
                 <input
                   type="text"
+                  aria-label="Session name"
                   value={options().withDesktopName}
                   onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
-                  placeholder="auto"
-                  class="w-36 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+                  placeholder="auto (leave blank)"
+                  class={TEXT_INPUT}
                 />
-              </div>
+              </FieldRow>
               <ToggleOption
                 label="Allow Shared Session"
                 checked={options().allowDesktopSharing}
@@ -553,8 +552,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               <div class="space-y-3" data-testid="launch-account-section">
                 <For each={accountChoices()}>
                   {(entry, index) => (
-                    <div class="flex items-center justify-between gap-3">
-                      <span class="text-sm text-primary">{accountLabels()[index()]}</span>
+                    <FieldRow label={accountLabels()[index()] ?? ''}>
                       <button
                         type="button"
                         ref={element => {
@@ -564,11 +562,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                         aria-haspopup="dialog"
                         aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
                         onClick={() => openAccountPicker(index())}
-                        class="w-44 truncate rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-left text-sm text-primary hover:border-brand/50 focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+                        class={`${TEXT_INPUT} truncate text-left hover:border-brand/50`}
                       >
                         {accountChoiceLabel(entry.choice)}
                       </button>
-                    </div>
+                    </FieldRow>
                   )}
                 </For>
               </div>
@@ -579,14 +577,13 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             {/* Self-Hosted-Fleet M14: launch on a connected server. */}
             <OptionSection title="Fleet">
               <div class="space-y-3" data-testid="launch-fleet-section">
-                <div class="flex items-center justify-between">
-                  <span class="text-sm text-primary">Run on</span>
+                <FieldRow label="Run on">
                   <select
                     data-testid="launch-fleet-server"
                     aria-label="Run on"
                     value={options().fleetServer}
                     onChange={e => chooseFleetServer(e.currentTarget.value)}
-                    class="w-48 py-1.5 pl-3 text-sm"
+                    class={SELECT}
                   >
                     <option value="">This machine</option>
                     <For each={fleetServers()}>
@@ -599,16 +596,15 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       )}
                     </For>
                   </select>
-                </div>
+                </FieldRow>
                 <Show when={options().fleetServer}>
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm text-primary">Executor</span>
+                  <FieldRow label="Executor">
                     <select
                       data-testid="launch-fleet-executor"
                       aria-label="Executor"
                       value={options().fleetExecutor}
                       onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
-                      class="w-48 py-1.5 pl-3 text-sm"
+                      class={SELECT}
                     >
                       <option value="">Server's choice</option>
                       <For each={fleetExecutors() ?? []}>
@@ -621,9 +617,8 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                         )}
                       </For>
                     </select>
-                  </div>
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm text-primary">Required features</span>
+                  </FieldRow>
+                  <FieldRow label="Required features">
                     <input
                       type="text"
                       data-testid="launch-fleet-requires"
@@ -631,9 +626,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       value={requiresText()}
                       onInput={e => setRequiresText(e.currentTarget.value)}
                       placeholder="os.linux, gpu.cuda"
-                      class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+                      class={TEXT_INPUT}
                     />
-                  </div>
+                  </FieldRow>
                 </Show>
               </div>
             </OptionSection>
@@ -656,15 +651,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                 <For each={offeredExtras()}>
                   {extra => (
                     <div class="space-y-2">
-                      <div class="flex items-center justify-between">
-                        <span class="text-sm text-primary">{extra.title ?? extra.name}</span>
+                      <FieldRow label={extra.title ?? extra.name}>
                         <Switch
                           testId={`extra-toggle-${extra.name}`}
                           checked={extraEnabled(extra)}
                           label={extra.title ?? extra.name}
                           onChange={on => setExtraEnabled(extra, on)}
                         />
-                      </div>
+                      </FieldRow>
                       {/* EX13 schema-driven per-task option overrides, shown
                               only while the Extra is enabled for this task. */}
                       <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
@@ -686,7 +680,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                       onInput={e =>
                                         setExtraOption(extra, field.key, e.currentTarget.value)
                                       }
-                                      class="w-36 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+                                      class={`w-36 ${INPUT_BASE}`}
                                     />
                                   }
                                 >
@@ -772,8 +766,6 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   );
 }
 
-/** The one section label of the dialog (POP-22, POP-29): 11 px 600 uppercase. */
-const SECTION_LABEL = 'text-[11px] font-semibold uppercase tracking-[0.04em] text-secondary';
 /** A key in the shortcut lists, a keycap with a >= 3:1 edge. */
 const KEYCAP =
   'min-w-6 rounded border border-bdr-interactive bg-surface-input px-1.5 py-0.5 text-center font-mono text-xs text-primary';
@@ -796,28 +788,26 @@ function SelectOption(props: {
   testId?: string;
 }) {
   return (
-    <div class="flex items-center justify-between gap-3">
-      <span class="text-sm text-primary">{props.label}</span>
+    <FieldRow label={props.label}>
       <select
         aria-label={props.label}
         data-testid={props.testId}
         value={props.value}
         onChange={e => props.onChange(e.currentTarget.value)}
-        class="w-48 py-1.5 pl-3 text-sm"
+        class={SELECT}
       >
         <For each={props.options}>
           {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
         </For>
       </select>
-    </div>
+    </FieldRow>
   );
 }
 
 function ToggleOption(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div class="flex items-center justify-between gap-3">
-      <span class="text-sm text-primary">{props.label}</span>
+    <FieldRow label={props.label}>
       <Switch checked={props.checked} label={props.label} onChange={props.onChange} />
-    </div>
+    </FieldRow>
   );
 }

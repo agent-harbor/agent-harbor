@@ -16,9 +16,11 @@ type SaveStatusProps = {
 
 /**
  * The draft's save status (CARD-38): a glyph in the status hue and a word,
- * 12 px sans; the word is the secondary text (the light theme's warning and
- * success hues are below 4.5:1 as text), red only when the save failed, with
- * Retry then. Used by the draft card and the instructions card alike.
+ * 12 px sans, plain text with no frame in both themes (a frame read as a
+ * button); the word is the secondary text (the light theme's warning and
+ * success hues are below 4.5:1 as text), the error text colour only when the
+ * save failed, with a Retry link button then (when the caller can retry).
+ * Used by the draft card and the instructions card alike.
  */
 export const SaveStatus = (props: SaveStatusProps) => {
   const [currentStatus, setCurrentStatus] = createSignal<SaveStatusType>('saved');
@@ -39,8 +41,8 @@ export const SaveStatus = (props: SaveStatusProps) => {
         return {
           text: 'Save failed',
           icon: '✗',
-          glyph: 'text-status-error',
-          word: 'text-status-error',
+          glyph: 'text-status-error-text',
+          word: 'text-status-error-text',
         };
     }
   };
@@ -50,7 +52,7 @@ export const SaveStatus = (props: SaveStatusProps) => {
   return (
     <div
       role="status"
-      class={`inline-flex h-6 flex-none items-center gap-1 whitespace-nowrap rounded-md border border-bdr bg-surface-overlay px-2 font-manrope text-xs font-medium ${props.class || ''}`}
+      class={`inline-flex h-6 flex-none items-center gap-1 whitespace-nowrap px-1 font-manrope text-xs font-medium ${props.class || ''}`}
       aria-live="polite"
       aria-atomic="true"
       aria-label={`Save status: ${config().text}`}
@@ -63,7 +65,7 @@ export const SaveStatus = (props: SaveStatusProps) => {
       <Show when={currentStatus() === 'error' && props.onRetry}>
         <button
           type="button"
-          class="ml-0.5 rounded px-0.5 font-semibold text-primary underline underline-offset-2 hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          class="ml-1 rounded px-0.5 font-semibold text-brand-primary underline underline-offset-2 hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
           onClick={() => props.onRetry?.()}
           data-testid="save-status-retry"
         >
