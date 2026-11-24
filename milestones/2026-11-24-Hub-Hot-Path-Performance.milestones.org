@@ -396,8 +396,11 @@
     - test_name: reopen_recovers_only_the_tail
       description: Reopening a 100 MB recording after a clean close decodes one block (a decode counter), and after a torn final block truncates only that block.
       status: pending
+    - test_name: bumps_arriving_together_share_a_commit
+      description: ah-local-db group commit, deterministic. 100 high-water-mark bumps queued while one commit is in flight take at most 5 commits. (How many appends share a commit end to end depends on fsync time against the arrival rate, so the handful is asserted here, not over HTTP.)
+      status: pending
     - test_name: append_commits_are_grouped
-      description: 100 appends to 10 sessions within 250 ms make at most a handful of SQLite commits (a commit counter), and every acknowledged frame is in the recording after a restart.
+      description: Over HTTP, appends to 10 sessions make no more commits than appends (a commit counter). Every acknowledged frame is in the recording exactly once after a restart. Retransmits are filtered by the committed marks.
       status: pending
     - harness: append p50/p99/p99.9 and CPU at the reference workload, including the 600 MB recording.
 
