@@ -678,7 +678,7 @@ describe('M8: Draft Card Component Tests', () => {
 
   describe('Visual Selection Styling', () => {
     it('test_draft_card_keyboard_selected_cyan_border', () => {
-      // Verifies cyan/brand border and ring when keyboard-selected (dark theme)
+      // Verifies the brand border and left bar when keyboard-selected (dark theme)
       const draft = createDraft();
       setupMocks({ drafts: [draft], keyboardSelectedIndex: 0 });
 
@@ -686,9 +686,9 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected: the selected session card's brand border and ring
+      // When selected: the selected session card's brand border and left bar
       expect(card.classList.contains('border-brand')).toBe(true);
-      expect(card.classList.contains('ring-1')).toBe(true);
+      expect(card.classList.contains('shadow-[inset_3px_0_0_var(--brand-primary)]')).toBe(true);
     });
 
     it('test_draft_card_keyboard_not_selected_dark_background', () => {
