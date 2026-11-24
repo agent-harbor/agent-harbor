@@ -296,8 +296,8 @@ pub enum SessionFileAgent {
     /// no ZCode store until the ZCode campaign's M10.
     Zcode,
     /// MiniMax Code: `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/messages.jsonl`
-    /// (read-only; `ah_agents::session_watchers::minimax_code`). Agent Harbor
-    /// writes no MiniMax Code session until its campaign's M10.
+    /// (`ah_agents::session_watchers::minimax_code`; written by
+    /// `ah_agents::minimax_code_session`).
     MinimaxCode,
 }
 
@@ -3331,12 +3331,10 @@ pub(crate) fn writer_for_agent(
                  converting or exporting to ZCode is not supported"
             )
         }
+        // Writes a `messages.jsonl`; registering it as a resumable session
+        // is `ah_agents::minimax_code_session::fork_session`'s.
         SessionFileAgent::MinimaxCode => {
-            bail!(
-                "MiniMax Code sessions are read-only here until Agent Harbor's MiniMax Code \
-                 session writer exists (milestones/2026-11-23-MiniMax-Code-Integration.milestones.org \
-                 M10); converting or exporting to MiniMax Code is not supported"
-            )
+            Box::new(ah_agents::minimax_code_session::MinimaxCodeSessionWriter::new())
         }
     };
     Ok(writer)
@@ -3977,7 +3975,6 @@ mod tests {
                             | SessionFileAgent::Zed
                             | SessionFileAgent::Muse
                             | SessionFileAgent::Zcode
-                            | SessionFileAgent::MinimaxCode
                     ),
                     "{}",
                     agent.as_str()
