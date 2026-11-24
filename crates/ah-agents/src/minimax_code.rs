@@ -1712,8 +1712,10 @@ mod tests {
 
     /// Whether a run died of the native-teardown abort the 0.7.6 build
     /// shows in about a third of runs (better-sqlite3's `Statement`
-    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`), before
-    /// it sent any model request. Recorded in
+    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`) before
+    /// it completed: SIGABRT, the assertion on stderr, and no
+    /// `exec.completed` event on stdout. The abort can strike at startup
+    /// (empty stdout) or after `turn.started`. Recorded in
     /// `issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`.
     fn is_upstream_teardown_abort(output: &std::process::Output) -> bool {
         #[cfg(unix)]
@@ -1724,7 +1726,7 @@ mod tests {
         #[cfg(not(unix))]
         let aborted = !output.status.success();
         aborted
-            && output.stdout.is_empty()
+            && !String::from_utf8_lossy(&output.stdout).contains("\"exec.completed\"")
             && String::from_utf8_lossy(&output.stderr).contains("RemoveEnvironmentCleanupHook")
     }
 

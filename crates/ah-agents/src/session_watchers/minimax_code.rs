@@ -684,30 +684,27 @@ mod tests {
 
         let mut watcher = MinimaxCodeSessionWatcher::new(path.clone());
         let mut rx = watcher.start(false).await.expect("start");
-        let mut next = || {
-            let rx = &mut rx;
-            async move {
-                timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .expect("an event in time")
-                    .expect("the channel stays open")
-            }
-        };
-        let header = next().await;
+        async fn next_event(rx: &mut mpsc::Receiver<SessionFileEvent>) -> SessionFileEvent {
+            timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("an event in time")
+                .expect("the channel stays open")
+        }
+        let header = next_event(&mut rx).await;
         assert!(
             matches!(&header.entry_type, SessionEntryType::SessionHeader { session_id, .. } if session_id == SESSION_ID),
             "{:?}",
             header.entry_type
         );
-        assert!(matches!(next().await.entry_type, SessionEntryType::UserMessage { .. }));
+        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::UserMessage { .. }));
 
         let rest: String = lines.map(|line| format!("{line}\n")).collect();
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut file, rest.as_bytes()).unwrap();
-        assert!(matches!(next().await.entry_type, SessionEntryType::ToolUse { .. }));
-        assert!(matches!(next().await.entry_type, SessionEntryType::ToolResult { .. }));
+        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::ToolUse { .. }));
+        assert!(matches!(next_event(&mut rx).await.entry_type, SessionEntryType::ToolResult { .. }));
         assert!(matches!(
-            next().await.entry_type,
+            next_event(&mut rx).await.entry_type,
             SessionEntryType::AgentMessage { .. }
         ));
         watcher.stop().await.unwrap();
