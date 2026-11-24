@@ -132,3 +132,25 @@
 
   The first case is the regression: on today's code it is kept, which is the
   bug.
+
+* Proposed change: CARGO_INCREMENTAL=0 in the dev shell
+
+  /A proposal for the owner of =nix/devshell.nix=, not a defect./ Nothing in
+  the repository sets =CARGO_INCREMENTAL=; the dev shell exports
+  =CARGO_TARGET_DIR= (=:865=) and leaves incremental compilation on. On
+  2026-11-24 two sessions independently filled =debug/incremental= in the
+  same shared root — 40 GiB in one target dir in about two hours, single
+  rustc sessions of 0.5-1 GiB each (=ah_cli= =dep-graph.bin= 763M and 774M,
+  =ah_rest_server= 978M and 967M), several kept per crate — while a third
+  session, which passes =CARGO_INCREMENTAL=0= on every build, held 0 bytes
+  there across a full day of clippy and test runs. The policy already
+  measures incremental at 16% of a checkout's hash
+  (=docs/contributors/Cargo-Target-Disk-Policy.md= § "Measured") and says
+  turning it off trades a cold incremental start for that space.
+
+  Exporting =CARGO_TARGET_DIR= is *not* the thing to change: relocating the
+  target out of the worktree is what it is for, and the defect above is that
+  an *inherited copy* of it counts as a hold, not that it is exported. The
+  decision here is only whether the fleet's default should be
+  =CARGO_INCREMENTAL=0=, with sessions opting back in when they want warm
+  rebuilds.
