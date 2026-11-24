@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M5-M7 land; next M4/M8 (session file format and watcher), M9 (output matcher), then M10-M12.
   :last_updated: 2026-11-24
-  :current_milestone: M8
+  :current_milestone: M9
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -243,7 +243,7 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M4
    :END:
 
@@ -254,7 +254,7 @@
     - [X] Watcher plus path inference; =ah session-file= support (=MinimaxCodeSessionWatcher= over =messages.jsonl=; session id from =manifest.json= or the base64url directory name; =SessionFileAgent::MinimaxCode=, read-only until M10)
 
 *** Verification
-    - Watcher unit tests over captured fixtures
+    - Watcher unit tests over captured fixtures: =test_minimax_code_session_watcher_converts_captured_tool_turn= (0.7.6 tool turn), UTF-16 prompt range, path/id inference, live-follow (ah-agents 30/30; ah-cli session-file/import/audit 142/142)
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
