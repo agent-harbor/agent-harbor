@@ -38,7 +38,7 @@ function CoreUsageView() {
   return (
     <div class="space-y-6" data-testid="core-usage-view">
       <div>
-        <h1 class="text-xl font-semibold text-heading">Usage Statistics</h1>
+        <h2 class="text-xl font-semibold text-heading">Usage Statistics</h2>
         <p class="mt-1 text-sm text-secondary">
           Monitor your resource usage and quota consumption.
         </p>
@@ -57,8 +57,8 @@ function EnhancedUsageContent() {
     <Show
       when={orgId()}
       fallback={
-        <div class="mx-auto max-w-5xl px-4 py-8" data-testid="usage-no-org">
-          <h1 class="text-xl font-semibold text-heading">Usage Statistics</h1>
+        <div class="max-w-2xl" data-testid="usage-no-org">
+          <h2 class="text-xl font-semibold text-heading">Usage Statistics</h2>
           <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }

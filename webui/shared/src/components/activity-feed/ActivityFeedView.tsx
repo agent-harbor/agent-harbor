@@ -1706,7 +1706,7 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
                     placeholder="Type an answer…"
                     class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
                     style={{
-                      border: '1px solid var(--af-edge-strong)',
+                      border: '1px solid var(--border-interactive)',
                       background: 'var(--surface-input)',
                     }}
                   />

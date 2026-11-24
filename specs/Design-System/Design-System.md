@@ -4,8 +4,20 @@
 
 This document is the canonical design system reference for all Agent Harbor products. It defines structural patterns, semantic tokens, typography, spacing, and component conventions that are **theme-agnostic**. Concrete color values live in theme-specific files:
 
-- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (current default)
-- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean)
+- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
+- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
+- [Themes.md](Themes.md) — every WebUI theme: the six added ones inspired by
+  editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
+  Dark and Solar Light/Solarized, Daylight/GitHub Light; all MIT), their token
+  values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
+  rules every theme must pass
+
+A theme is a set of values for the tokens below and nothing else: no
+component has styles of its own for a theme. The user picks one in the top
+bar's hamburger menu or in Settings; "System (dark/light)", the default,
+follows the OS between Neon Cyan and Figma Clean ([Themes.md](Themes.md)
+THM-4, THM-5). Every theme meets the same contrast rules (THM-6), checked by
+a test for every theme.
 
 Visual review sub-agents read this file plus the active theme file to evaluate screenshots.
 
@@ -49,11 +61,55 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 ### Borders
 
-| Token              | Purpose                      |
-| ------------------ | ---------------------------- |
-| `--border-default` | Standard card/table borders  |
-| `--border-subtle`  | Lighter separators, dividers |
-| `--border-active`  | Active/selected state border |
+The operator (2026-11-24): "All in all, the current design feels a bit too
+heavy on high-contrast borders. these look particularly bad when they are
+close to each other, but not aligned".
+
+**The border rule.**
+
+1. **One boundary per separation.** A region is separated from its
+   neighbour by one edge, never by two. Nested or doubled frames are
+   removed: a framed card does not sit in a framed panel with its own edge
+   a few px away, a rule does not repeat the edge of the field above it, and
+   a popover attached to a row shares the row's edge instead of floating
+   below it with its own.
+2. **Group by fill and space first.** Grouping is shown with tonal fills
+   (`bg-surface-elevated`, `bg-surface-hover`, `bg-surface-inset`) and
+   spacing; a border is added only where those do not separate.
+3. **Strong edges (≥ 3:1) only where the edge is the affordance:**
+   inputs, textareas, selects, checkboxes and other focusable fields;
+   buttons without a fill (`.btn-secondary`); and popups, menus and modals
+   (`.popup-surface`), which also carry the popup shadow.
+4. **Cards and panels use the structural hairline or no border.** Cards,
+   panels, tables, grouped lists and section rules use `--border-default`
+   (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
+   badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
+   card's state (waiting, failed, proposed) is an accent bar or a chip, not a
+   full-colour frame.
+5. **Close edges align exactly, or one goes.** Two parallel edges within
+   12 px of each other share the same coordinate, taken from the same inset
+   or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
+   cannot, one of them is removed.
+
+WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
+information needed to _identify_ a component or its state. A container is
+not a component; a control whose fill already contrasts with its
+surroundings (a filled button, a chip) is identified by that fill. So the
+3:1 edge is required on a component's identifying boundary only when nothing
+else (its fill contrast) identifies it.
+
+| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface |
+| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ----------------------- |
+| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1               |
+| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline |
+| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                   |
+| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1                   |
+| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                   |
+
+The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
+bg-surface-elevated`) is the one card look: session, AREQ, approval,
+settings, portal and admin cards all use it. `webui/app/src/__tests__/theme-contrast.test.ts`
+holds every theme to the bands above.
 
 ### Brand
 
@@ -136,17 +192,23 @@ palette classes.
 ### Cards & Surfaces
 
 - Border radius: `rounded-lg` (8px) standard, `rounded-xl` (12px) for main cards
-- Border: `border border-default`
-- Shadow: theme-dependent (see theme files)
-- Background: `bg-surface-card` or `bg-surface-overlay`
+- Border: the structural hairline (`border border-bdr`, via
+  `SESSION_CARD_SURFACE`), or none when a fill or the space around it
+  already separates it. Never the control edge.
+- A card holds controls one level deep at most: a bordered input inside a
+  hairline card is fine; a bordered card inside a bordered card is not.
+- Shadow: theme-dependent (see theme files); popups only.
+- Background: `bg-surface-elevated` (cards), `bg-surface-section` (panels)
 
 ### Buttons
 
-- Primary: `bg-brand-primary text-inverse hover:bg-brand-hover` — filled brand color
-- Secondary: `border border-default text-primary hover:bg-surface-hover`
-- Danger: `bg-red-600 hover:bg-red-700 text-white`
+- Primary (`.btn-primary`): the brand fill, no separate edge.
+- Secondary (`.btn-secondary`): no fill, so the control edge
+  (`--border-interactive`, ≥ 3:1) is its affordance.
+- Ghost (`.btn-ghost`): no edge, a hover fill; for dense rows and for
+  actions inside a framed field.
+- Danger (`.btn-danger`): the error tone as edge and text.
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
-- Rounded: `rounded-md` or `rounded-lg`
 
 ### Focus States
 
@@ -156,6 +218,22 @@ palette classes.
 
 - Width: 10px standard, 8px for code blocks
 - Colors: use scrollbar semantic tokens
+
+## Insets and gutters
+
+One token per distance, so edges that are close line up exactly (the border
+rule, point 5). Tailwind spacing tokens (`@theme` in `webui/app/src/app.css`):
+
+| Token         | Value | Utility examples                  | Used by                                                                                   |
+| ------------- | ----- | --------------------------------- | ----------------------------------------------------------------------------------------- |
+| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids         |
+| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold      |
+| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content     |
+| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns |
+
+A tab bar starts its first tab's underline at the same gutter as the
+content under it. A nested block (a diff inside a changed-files panel, a
+select above it) uses one inset for both, so their edges coincide.
 
 ## Responsive Breakpoints
 

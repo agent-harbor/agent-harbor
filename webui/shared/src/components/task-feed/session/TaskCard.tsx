@@ -19,11 +19,13 @@
 import { Show, For, type JSX } from 'solid-js';
 
 import {
+  CARD_FOCUS,
+  CardActions,
   CardActivityRow,
+  CardNeedsInput,
   CardProgressRow,
   CardStatusGlyph,
-  SESSION_CARD_ACTION,
-  SESSION_CARD_STOP,
+  SESSION_CARD_FRAME,
   sessionCardSurface,
   statusPillClass,
 } from './SessionCardView.js';
@@ -334,9 +336,9 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
   return (
     <article
-      class={`rounded-lg border transition-colors cursor-pointer ${borderClass()} ${
-        isHero() ? 'px-6 py-5' : isExpanded() ? 'px-5 py-4' : 'px-4 py-3'
-      } focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page focus-visible:outline-none`}
+      class={`${SESSION_CARD_FRAME} cursor-pointer ${CARD_FOCUS} ${borderClass()} ${
+        isHero() ? 'px-6! py-5!' : isExpanded() ? 'px-5! py-4!' : ''
+      }`}
       style={{ ...(isTerminal() ? {} : { 'min-height': isHero() ? '200px' : '120px' }) }}
       onClick={() => props.onClick?.()}
       onKeyDown={activateFromKeyboard}
@@ -363,10 +365,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         id={metaId()}
         class={`flex min-w-0 flex-wrap items-center gap-1.5 pl-6 ${isHero() ? 'mb-3' : 'mb-1.5'}`}
       >
-        <span
-          aria-label={`Status: ${statusLabel()}`}
-          class={`${metaSize()} rounded border px-1.5 py-0.5 font-medium ${statusPillClass(props.status)}`}
-        >
+        <span aria-label={`Status: ${statusLabel()}`} class={statusPillClass(props.status)}>
           {statusLabel()}
         </span>
         <span class={`${metaSize()} min-w-0 truncate text-secondary`}>{props.agentName}</span>
@@ -379,8 +378,9 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         </Show>
       </div>
 
-      {/* Progress + milestone: the session card's progress row. */}
-      <Show when={props.progress}>
+      {/* Progress + milestone: the session card's progress row; none while
+          there are no milestones yet (a 0/0 bar reads as broken data). */}
+      <Show when={props.progress && props.progress.total > 0 ? props.progress : undefined}>
         {progress => (
           <div class="mb-1.5 pl-6">
             <CardProgressRow
@@ -428,19 +428,9 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         </Show>
       </Show>
 
-      {/* Input state banner */}
+      {/* Input state banner: the session card's */}
       <Show when={props.inputState === 'blocked'}>
-        <div
-          class={`flex items-center gap-1.5 mb-1.5 ml-6 px-2 py-1 rounded bg-status-waiting-bg border border-status-waiting/25`}
-        >
-          <span class="w-1.5 h-1.5 rounded-full bg-status-waiting animate-pulse" />
-          <span class={`${metaSize()} text-status-waiting-text font-medium`}>Needs input</span>
-          <Show when={props.feedbackPreview}>
-            <span class={`${metaSize()} text-status-waiting-text truncate flex-1`}>
-              — {props.feedbackPreview}
-            </span>
-          </Show>
-        </div>
+        <CardNeedsInput preview={props.feedbackPreview} textClass={metaSize()} />
       </Show>
       <Show when={props.inputState === 'feedback'}>
         <div
@@ -470,20 +460,11 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         </div>
       </Show>
 
-      {/* Stop action */}
-      <Show when={props.onStop && !isTerminal()}>
-        <div class={`flex justify-end ${isHero() ? 'mt-3' : 'mt-1.5'}`}>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              props.onStop?.();
-            }}
-            class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
-          >
-            Stop
-          </button>
-        </div>
-      </Show>
+      {/* Actions: the session card's row (a task offers Stop while it runs). */}
+      <CardActions
+        onStop={props.onStop && !isTerminal() ? () => props.onStop?.() : undefined}
+        class={isHero() ? 'mt-3' : 'mt-1.5'}
+      />
     </article>
   );
 }

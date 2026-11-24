@@ -13,6 +13,7 @@
 import { createSignal, Show, For, onMount, createMemo } from 'solid-js';
 import type { AuditLogEntry, AuditLogQuery, AuditLogResponse } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface AuditLogViewerProps {
   /** Optional tenant ID to pre-filter */
@@ -24,13 +25,14 @@ export interface AuditLogViewerProps {
 /**
  * Event type badge colors.
  */
+/** Each event type's tone of the one `.chip` (app.css). */
 const EVENT_TYPE_COLORS: Record<string, string> = {
-  fs_access_decision: 'bg-brand/20 text-brand',
-  api_call: 'bg-status-success-bg text-status-success-text',
-  login: 'bg-status-queued-bg text-status-queued-text',
-  logout: 'bg-surface-hover text-primary',
-  permission_change: 'bg-status-waiting-bg text-status-waiting-text',
-  default: 'bg-surface-hover text-primary',
+  fs_access_decision: 'chip-brand',
+  api_call: 'chip-success',
+  login: 'chip-queued',
+  logout: 'chip-neutral',
+  permission_change: 'chip-waiting',
+  default: 'chip-neutral',
 };
 
 export function AuditLogViewer(props: AuditLogViewerProps) {
@@ -180,7 +182,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
     // Access 'default' using bracket notation since it comes from index signature
     const defaultColor = EVENT_TYPE_COLORS['default'];
     // Both color and defaultColor could be undefined due to index signature, but we know 'default' exists
-    return color ?? defaultColor ?? 'bg-surface-hover text-primary';
+    return color ?? defaultColor ?? 'chip-neutral';
   }
 
   /**
@@ -268,7 +270,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-xl font-semibold text-heading">Audit Logs</h1>
+          <h2 class="text-xl font-semibold text-heading">Security and admin events</h2>
           <p class="mt-1 text-sm text-secondary">
             Review security events, access decisions, and administrative actions across all tenants.
           </p>
@@ -298,7 +300,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       </div>
 
       {/* Filters */}
-      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-4">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
@@ -448,7 +450,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Audit Log Table */}
       <Show when={!loading() && entries().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -499,9 +501,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         {formatTimestamp(entry.timestamp)}
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
-                        <span
-                          class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${getEventTypeColor(entry.event_type)}`}
-                        >
+                        <span class={`chip ${getEventTypeColor(entry.event_type)}`}>
                           {entry.event_type}
                         </span>
                       </td>
@@ -517,13 +517,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                         {entry.operation}
                       </td>
                       <td class="whitespace-nowrap px-4 py-3">
-                        <span
-                          class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
-                            entry.allowed
-                              ? 'bg-status-success-bg text-status-success-text'
-                              : 'bg-status-error-bg text-status-error-text'
-                          }`}
-                        >
+                        <span class={`chip ${entry.allowed ? 'chip-success' : 'chip-error'}`}>
                           {entry.allowed ? 'Allowed' : 'Denied'}
                         </span>
                       </td>

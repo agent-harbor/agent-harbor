@@ -141,7 +141,7 @@ Replay Pipeline:
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
-- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer.
+- **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer. ☐ Not built (checked 2026-11-24): no `REC_PIPELINE_*` record exists in the code, and the shim does not identify pipes or count reads. The per-stage counts are specified as [Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts).
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
@@ -838,9 +838,19 @@ leader, and the status bar's left group shows the bell with its count
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
 SVSB-AREQ14). While
-no inbox source is attached (a session with no server inbox, and every session
-until `ah inbox` ships) the two widgets are absent and `Alt+]`/`Alt+[` are the
-agent's like any other key. They are listed in the palette while available.
+no inbox source is attached the two widgets are absent and `Alt+]`/`Alt+[` are
+the agent's like any other key. They are listed in the palette while available.
+
+**Not yet wired.** The widgets, the keys, the bell's inbox list and Next's
+focus of an item's own pane are implemented (`SwitchableSession` in
+`crates/ah-tui/src/switchable.rs`), but no production viewer attaches an
+inbox source: `SwitchableSession::set_inbox_source` is called only from
+tests, and the live recorder (`crates/ah-tui/src/record.rs`) attaches none.
+So today every session behaves as one with no inbox source. The server's
+inbox exists (`GET /api/v1/inbox`, read by `ah inbox list`); planned is an
+inbox source adapter over it through the daemon, attached by the live
+recorder and the session viewers
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)).
 
 #### LRK-AREQ8: The mouse follows the agent's mouse tracking
 

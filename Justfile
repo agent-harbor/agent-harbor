@@ -1158,6 +1158,13 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
+# run for real against local release archives: the pinned agent installs only
+# after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
+# "Agent CLIs"). No network, no root.
+test-packer-install-agents:
+    python3 -I ./tests/packer-session-image/test_install_agents.py
+
 # NSP10: the AWS session base image's provisioning scripts on a real local
 # VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
 # local `ah server start` and runs a session (tests/nsp10-session-guest/).

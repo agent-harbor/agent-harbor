@@ -19,6 +19,7 @@ import { A } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
 import { adminApiClient } from '~/services/admin/api';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 /**
  * Fetch dashboard summary data.
@@ -94,7 +95,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-bdr bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
+      class={`group relative flex items-center space-x-3 rounded-lg border ${SESSION_CARD_SURFACE} px-6 py-5 hover:border-brand/40`}
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-inverse group-hover:bg-brand-hover">
@@ -122,7 +123,7 @@ export default function AdminDashboard() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
+          <h2 class="text-xl font-semibold text-heading">Deployment overview</h2>
           <p class="mt-1 text-sm text-secondary">
             Overview of your Agent Harbor multi-tenant deployment.
           </p>
@@ -214,7 +215,7 @@ export default function AdminDashboard() {
                         View all
                       </A>
                     </div>
-                    <div class="mt-4 overflow-hidden rounded-lg border border-bdr bg-surface-overlay shadow-sm">
+                    <div class={`mt-4 overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
                       <Show
                         when={dashboardData().recentTenants.length > 0}
                         fallback={

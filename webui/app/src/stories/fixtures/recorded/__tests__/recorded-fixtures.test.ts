@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { RECORDED_FIXTURES } from '..';
-import { recordedTaskDetailsFixture } from '../../../pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../../../stand-ins/recorded-task-details';
 
 const FIXTURES_DIR = resolve(__dirname, '..');
 const REPO_ROOT = resolve(__dirname, '../../../../../../..');

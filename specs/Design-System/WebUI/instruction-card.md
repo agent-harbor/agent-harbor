@@ -51,8 +51,8 @@ Go/Stop, save status, fork-point label),
 `instructions-card-host`), `webui/shared/src/components/task-details/StatusRowChips.tsx`
 (the chip group, the cost, context and account popups),
 `TaskHealthChips.tsx` (halts prevented, changes recorded),
-`ModelSwitchDialog.tsx`, `ContextWindowIndicator.tsx`,
-`AttachmentManager.tsx`, `FileContextSelector*.tsx`, `VoicePanel.tsx`,
+`ModelSwitchDialog.tsx`, `AttachmentManager.tsx`,
+`FileContextSelectorPanel.tsx`, `VoicePanel.tsx`,
 `webui/shared/src/components/task-feed/draft/` (`DraftTaskCard*`,
 `SaveStatus`, `LaunchOptionsModal`), `components/common/ModelsDropdown`.
 
@@ -94,8 +94,11 @@ its vital signs at a glance. Top workflows:
 ### 2.1 Frame
 
 - **CARD-1** On the task page the card is flush with the centre column
-  (`flush`: no border or rounding of its own, the one background,
-  TDP-AREQ23) and separated from the feed by one subtle 1 px border. In the
+  (`flush`: no rounding of its own, the one background, TDP-AREQ23); its
+  text area's control edge is the one boundary between it and the feed (no
+  rule over it: a rule 9 px above the field doubled that edge;
+  Design-System.md, "Borders"). Collapsed to its bottom row (CARD-4), where
+  there is no field, one subtle 1 px rule separates it from the view above. In the
   standalone contexts (dashboard draft, new-task page, the fork point in
   the feed) it is a bordered card with the shared radius. The two looks are
   intentional and documented, not accidents of two code paths.
@@ -116,9 +119,11 @@ its vital signs at a glance. Top workflows:
 
 - **CARD-5** A segmented control of exactly three options, labelled
   **GUI**, **TUI**, **LLM** (TDP-AREQ24), in that order, as one
-  recognisable control: a container with a ≥ 3:1 boundary or fill, the
-  selected segment filled with a distinct background and a text colour
-  change (not colour alone: weight or fill too), each segment ≥ 28 px high.
+  recognisable control (the shared `.segmented`): an inset track with a
+  hairline edge, the selected segment filled with a distinct brand-tinted
+  background, a brand edge and a text colour and weight change (not colour
+  alone), each segment ≥ 28 px high. The track is not drawn with the control
+  edge: a strong track around the ringed segment drew two edges 3 px apart.
 - **CARD-6** It is a real tablist: ←/→ move, the selected one has
   `aria-selected`, each has a tooltip naming the view ("GUI: the
   conversation and the agent's activity", "TUI: the agent's own terminal",
@@ -410,7 +415,6 @@ Component stories at 1280 × dark, light:
 - `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
 - `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
-- `components-taskdetails-contextwindowindicator--{zero-usage,low-usage,medium-usage,high-usage,full-usage,expanded-tooltip}`
 - `components-taskdetails-attachmentmanager--{empty,collapsed,with-token-budget,with-type-restriction,small-limits}`
 - `components-taskdetails-filecontextselectorpanel--{default,closed,large-file-list,limited-budget,no-budget}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`

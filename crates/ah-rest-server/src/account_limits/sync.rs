@@ -765,6 +765,7 @@ impl SyncWorker {
                 facts: Vec::new(),
                 roster: None,
                 device_status: None,
+                bindings: Vec::new(),
             };
             let ack = match target.transport.post_batch(&deps.device_id, &batch).await {
                 // This device numbers from where an older copy of its
@@ -859,6 +860,7 @@ impl SyncWorker {
                 facts: Vec::new(),
                 roster: None,
                 device_status: None,
+                bindings: Vec::new(),
             };
             // No `local_seq` is acknowledged, and the skew of a batch without
             // observations is not the server's estimate: the answer is only
@@ -1025,6 +1027,7 @@ impl SyncWorker {
                 facts: chunk,
                 roster: roster.take(),
                 device_status: status.take(),
+                bindings: Vec::new(),
             };
             let carried = batch.carried_members();
             // No `local_seq` is acknowledged and the skew is not the hub's
@@ -1963,6 +1966,7 @@ mod tests {
             facts: Vec::new(),
             roster: None,
             device_status: None,
+            bindings: Vec::new(),
         };
         let json = serde_json::to_value(&batch).expect("encode");
         let keys = |value: &serde_json::Value| -> Vec<String> {

@@ -1,7 +1,9 @@
 ---
 status: Draft
-last_updated: 2026-11-19
+last_updated: 2026-11-24
 ---
+
+<!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
 
 # Fleet Balance
 
@@ -29,7 +31,9 @@ resource. This suite adds four things:
 - A **balance model** that puts the three resources in one unit, so the
   operator can see which one binds and how much slack the others have.
 - A **fleet popup** that opens from the tray icon and shows the balance and
-  the fleet's vital statistics at a glance.
+  the fleet's vital statistics at a glance, and the WebUI's **fleet pulse**
+  (the sidebar's top row and its dialog), both presenting one
+  [fleet summary](Fleet-Summary.md).
 - **Remedies** for each kind of deficit. These are offered, prepared or carried
   out by Agent Harbor: buying LLM capacity, adding or renting compute
   (including the Agent Harbor team's managed TEE-based executors), and growing
@@ -166,6 +170,30 @@ until someone watches it fail, and a fix session spent on a suspicion is
 wasted. Observed: every issue a campaign made ready names a test that failed
 for the stated reason, and the fix of each ships that test passing.
 
+### FBAL-AREQ11: The fleet summary is specified once and governs the tray popup and the WebUI
+
+<!-- provenance: developer -->
+
+Stated by the operator on 2026-11-24: "I think we can split the "New
+Conversation" button into an area that displays something close to the
+information that the agent harbor tray icon is supposed to display (number of
+active sessions, are we below or above the desired token burn rate, what's the
+actual burn rate, etc). [...] we can draw the information as time-series
+(similar to a plot). Clicking on this control can open a dialog present
+similar information to what we present in the agent harbor popup dialog (the
+balance between inference capacity, compute capacity and backlog with the
+remedies). When I click one of the factors (e.g. the compute capacity), I can
+see some kind of plot showing the CPU utilization on the executors over time,
+etc, the CPU induced inference losses, etc. When I click the inference factor,
+I can see the idle times where we had CPU capacity, but no accounts to use,
+etc. BTW, what I'm describing here shuold be specified once in the spec and it
+should govern both the tray icon popup and this popup." Rationale: one
+definition keeps the tray and the WebUI from disagreeing. Observed: the WebUI
+sidebar's top row shows active sessions and the burn rate against the target
+as time series beside a + New button; it opens a dialog with the balance and
+remedies; each factor opens its plots over time; the tray popup and the
+dialog read the same sources ([Fleet-Summary.md](Fleet-Summary.md)).
+
 ## Non-Goals
 
 - **Paying and placing orders without a grant.** Agent Harbor enters payment
@@ -186,17 +214,18 @@ for the stated reason, and the fix of each ships that test passing.
 
 ## Documents
 
-| Document                                                 | Owns                                                                                                           |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| [Balance-Model.md](Balance-Model.md)                     | Capacity pools, the common unit, the three supplies, the binding resource, deficits, waste, balance history    |
-| [Fleet-Popup.md](Fleet-Popup.md)                         | The popup window opened from the tray icon: layout, balance visualization, data feed, platform behaviour       |
-| [Remedies.md](Remedies.md)                               | The remedy record and lifecycle, autonomy levels, spend authority, prices, delivery, REST                      |
-| [Inference-Remedies.md](Inference-Remedies.md)           | Adding LLM capacity: reclaiming accounts, plan upgrades, new subscriptions, the purchase request               |
-| [Compute-Remedies.md](Compute-Remedies.md)               | Adding compute: reclaiming executors, enrolling owned machines, managed TEE executors, cloud credits           |
-| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                             |
-| [Fleet-Economics.md](Fleet-Economics.md)                 | Cost inputs and measurements, and acquisition reviews that follow the workspace's compute acquisition document |
-| [Issue-Hunting-Campaigns.md](Issue-Hunting-Campaigns.md) | Campaigns that find issues: spec review, conformance audits, code review sweeps, QA sessions                   |
-| [CLI/fleet.md](../CLI/fleet.md)                          | `ah fleet balance`, `ah fleet remedy`, `ah fleet hunt` and `ah fleet economics`                                |
+| Document                                                 | Owns                                                                                                                                     |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [Balance-Model.md](Balance-Model.md)                     | Capacity pools, the common unit, the three supplies, the binding resource, deficits, waste, balance history                              |
+| [Fleet-Summary.md](Fleet-Summary.md)                     | The fleet summary's content once: vital signs, balance, remedies, drill-downs, losses, data sources and gaps; the WebUI strip and dialog |
+| [Fleet-Popup.md](Fleet-Popup.md)                         | The popup window opened from the tray icon: layout, balance visualization, data feed, platform behaviour                                 |
+| [Remedies.md](Remedies.md)                               | The remedy record and lifecycle, autonomy levels, spend authority, prices, delivery, REST                                                |
+| [Inference-Remedies.md](Inference-Remedies.md)           | Adding LLM capacity: reclaiming accounts, plan upgrades, new subscriptions, the purchase request                                         |
+| [Compute-Remedies.md](Compute-Remedies.md)               | Adding compute: reclaiming executors, enrolling owned machines, managed TEE executors, cloud credits                                     |
+| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                                                       |
+| [Fleet-Economics.md](Fleet-Economics.md)                 | Cost inputs and measurements, and acquisition reviews that follow the workspace's compute acquisition document                           |
+| [Issue-Hunting-Campaigns.md](Issue-Hunting-Campaigns.md) | Campaigns that find issues: spec review, conformance audits, code review sweeps, QA sessions                                             |
+| [CLI/fleet.md](../CLI/fleet.md)                          | `ah fleet balance`, `ah fleet remedy`, `ah fleet hunt` and `ah fleet economics`                                                          |
 
 Terms are defined in the [Glossary](../Glossary.md#fleet-balance): **Capacity
 Pool**, **Sustainable Sessions**, **Binding Resource**, **Deficit**,

@@ -1,0 +1,689 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The fleet pulse's stand-in services (WTA-AREQ10/11) for Storybook and the
+ * tests: deterministic synthetic series shaped like the real feeds, in one
+ * of a few scenarios. Every name is synthetic (machines `build-01`…,
+ * accounts `team-pool-a`…). Storybook alone may show these numbers; the
+ * live services never do.
+ *
+ * - `onTarget`: burning near the target, limited by backlog (the approved
+ *   popup's example).
+ * - `above`: burning over the target, limited by compute (CPU-bound
+ *   executors, CPU-induced inference losses).
+ * - `below`: burning under the target, limited by inference (accounts at
+ *   their limits while executors idle).
+ * - `today`: what a server serves today: live activity and the account
+ *   limits, every other read a gap.
+ * - `unavailable`: a server with no activity stream either.
+ * - `loading`: nothing has answered yet.
+ */
+
+import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
+import {
+  RANGE_MS,
+  type AccountUsageSeries,
+  type ActivityFrame,
+  type ActivitySample,
+  type BalanceHistory,
+  type BalanceSample,
+  type BalanceSnapshot,
+  type ExecutorCpuSeries,
+  type Feed,
+  type FleetGap,
+  type RemedySummary,
+  type SummaryRange,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+
+import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+
+import type {
+  ActivitySink,
+  FleetPulseServices,
+} from '../components/fleet-pulse/fleet-pulse-services';
+
+export type StandInScenario = 'onTarget' | 'above' | 'below' | 'today' | 'unavailable' | 'loading';
+
+export interface StandInFleetOptions {
+  scenario?: StandInScenario;
+  /** The clock (default: a fixed instant, so captures are stable). */
+  now?: () => number;
+  /** Emit a frame every 2 s like the real stream (default: one frame on subscribe). */
+  live?: boolean;
+  navigate?: (path: string) => void;
+  /** The sessions waiting for input now (the inbox's distinct sessions). */
+  waitingOnYou?: number | null;
+  /**
+   * The executors' CPU: `healthy` (near the ideal everywhere), `under`
+   * (half the fleet idle), `overloaded` (CPU pressure past the ideal),
+   * `many` (500 machines, a pixel per several, a tenth offline), `few` (3
+   * machines, none offline), `allOffline` (every machine offline), or
+   * `unavailable` (the server does not report it). Default: by scenario.
+   */
+  cpu?: StandInCpu;
+  /** The median answer time is not recorded (only the oldest wait shows). */
+  noResponseTimes?: boolean;
+}
+
+export type StandInCpu =
+  | 'healthy'
+  | 'under'
+  | 'overloaded'
+  | 'many'
+  | 'few'
+  | 'allOffline'
+  | 'unavailable';
+
+/** A deterministic pseudo-random number in [0, 1) for index `i`. */
+function hash01(i: number, seed: number): number {
+  const x = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+/** The stand-in executors' latest CPU samples for a CPU scenario. */
+export function standInExecutorCpu(kind: Exclude<StandInCpu, 'unavailable'>): ExecutorCpu[] {
+  const linux = (
+    executor: string,
+    cores: number,
+    util: number,
+    psi: number,
+    extra: Partial<ExecutorCpu> = {},
+  ): ExecutorCpu => ({
+    executor,
+    cores,
+    cpu_util: util,
+    load1: Math.round(cores * (util + psi) * 10) / 10,
+    psi_cpu_some: psi,
+    steal: null,
+    online: true,
+    ...extra,
+  });
+  switch (kind) {
+    case 'healthy':
+      return [
+        linux('build-01', 16, 0.78, 0.04),
+        linux('build-02', 16, 0.74, 0.02),
+        linux('build-03', 16, 0.72, 0.01),
+        // macOS: no PSI; load per core is the pressure.
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.7,
+          load1: 7.4,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('gpu-01', 32, 0.69, 0, { steal: 0.01 }),
+        linux('build-04', 16, 0.0, 0, { online: false }),
+      ];
+    case 'under':
+      return [
+        linux('build-01', 16, 0.71, 0.02),
+        linux('build-02', 16, 0.52, 0),
+        linux('build-03', 16, 0.21, 0),
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.12,
+          load1: 1.3,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('gpu-01', 32, 0.04, 0),
+        linux('rent-01', 8, 0.02, 0, { steal: 0 }),
+      ];
+    case 'overloaded':
+      return [
+        linux('build-01', 16, 0.99, 0.46),
+        linux('build-02', 16, 0.98, 0.31),
+        // A VM whose host takes its cores: steal.
+        linux('rent-01', 8, 0.93, 0.05, { steal: 0.18 }),
+        {
+          executor: 'mac-01',
+          cores: 10,
+          cpu_util: 0.97,
+          load1: 17.5,
+          psi_cpu_some: null,
+          steal: null,
+          online: true,
+        },
+        linux('build-03', 16, 0.81, 0.06),
+        linux('gpu-01', 32, 0.64, 0),
+      ];
+    case 'allOffline':
+      return standInExecutorCpu('healthy').map(e => ({ ...e, online: false }));
+    case 'few':
+      return [
+        linux('build-01', 16, 0.83, 0.07),
+        linux('build-02', 16, 0.71, 0.01),
+        linux('mac-mini', 8, 0.38, 0),
+      ];
+    case 'many':
+      return Array.from({ length: 500 }, (_, i) => {
+        const r = hash01(i, 3);
+        // Most near the ideal, a loaded tail, an idle tail.
+        const util =
+          r < 0.08 ? 0.97 : r < 0.8 ? 0.6 + 0.2 * hash01(i, 5) : 0.05 + 0.4 * hash01(i, 7);
+        const psi = r < 0.08 ? 0.2 + 0.3 * hash01(i, 9) : r < 0.15 ? 0.05 : 0;
+        return linux(`node-${String(i + 1).padStart(3, '0')}`, i % 5 === 0 ? 32 : 16, util, psi, {
+          // About one in ten offline: their share of the width is empty slots.
+          online: hash01(i, 11) > 0.1,
+        });
+      });
+  }
+}
+
+/** 2026-11-24 10:15 UTC: the stand-in's fixed "now". */
+export const STAND_IN_NOW = Date.UTC(2026, 10, 24, 10, 15, 0);
+
+const MACHINES = ['build-01', 'build-02', 'build-03', 'mac-01', 'gpu-01'];
+const ACCOUNTS = ['team-pool-a', 'team-pool-b', 'ci-pool', 'review-pool', 'night-pool'];
+
+/** A smooth deterministic wobble in [-1, 1]. */
+function wobble(t: number, seed: number): number {
+  const m = t / 60_000;
+  return (
+    0.55 * Math.sin(m / 7 + seed) +
+    0.3 * Math.sin(m / 2.3 + seed * 2.1) +
+    0.15 * Math.sin(m / 0.9 + seed * 3.7)
+  );
+}
+
+/** A slow deterministic wobble in [-1, 1] for the drill-down histories (periods of hours, a little of minutes). */
+function drift(t: number, seed: number): number {
+  const h = t / 3_600_000;
+  return (
+    0.5 * Math.sin(h / 2.6 + seed) +
+    0.32 * Math.sin(h / 0.85 + seed * 2.3) +
+    0.18 * Math.sin(t / 240_000 + seed * 4.1)
+  );
+}
+
+interface Shape {
+  sessions: number;
+  rate: number;
+  target: number;
+  state: string;
+  supply: { compute: number; inference: number; backlog: number };
+}
+
+const SHAPES: Record<'onTarget' | 'above' | 'below', Shape> = {
+  onTarget: {
+    sessions: 12,
+    rate: 3400,
+    target: 3900,
+    state: 'backlog',
+    supply: { compute: 14, inference: 22, backlog: 6 },
+  },
+  above: {
+    sessions: 16,
+    rate: 6100,
+    target: 3900,
+    state: 'compute',
+    supply: { compute: 9, inference: 24, backlog: 19 },
+  },
+  below: {
+    sessions: 5,
+    rate: 1150,
+    target: 3900,
+    state: 'inference',
+    supply: { compute: 18, inference: 5, backlog: 15 },
+  },
+};
+
+function shapeOf(scenario: StandInScenario): Shape {
+  return scenario === 'above' || scenario === 'below' ? SHAPES[scenario] : SHAPES.onTarget;
+}
+
+function frameAt(shape: Shape, t: number): ActivityFrame {
+  const sessions = Math.max(0, Math.round(shape.sessions + 2.4 * wobble(t, 1)));
+  const rate = Math.max(0, shape.rate * (1 + 0.22 * wobble(t, 4)));
+  const perMachine = MACHINES.map((name, i) => ({
+    deviceName: name,
+    online: i !== MACHINES.length - 1,
+    activeAgents: 0,
+    tokensPerSec: 0,
+  }));
+  for (let s = 0; s < sessions; s++) {
+    const m = perMachine[s % (perMachine.length - 1)]!;
+    m.activeAgents++;
+    m.tokensPerSec += rate / Math.max(1, sessions);
+  }
+  return {
+    activeAgents: sessions,
+    tokensPerSec: Math.round(rate),
+    targetTokensPerSec: shape.target,
+    idleSinceMs: sessions > 0 ? null : t - 60_000,
+    scope: 'fleet',
+    executors: perMachine,
+  };
+}
+
+/** Sessions waiting for input at `t`: a few, rising when the fleet is starved of answers. */
+function waitingAt(scenario: StandInScenario, t: number): number {
+  const base = scenario === 'below' ? 5 : scenario === 'above' ? 2 : 3;
+  return Math.max(0, Math.round(base + 1.8 * wobble(t, 6)));
+}
+
+/** The stand-in's synthetic balance snapshot for a scenario. */
+export function standInBalance(scenario: StandInScenario, now = STAND_IN_NOW): BalanceSnapshot {
+  const shape = shapeOf(scenario);
+  const { compute, inference, backlog } = shape.supply;
+  const throughput = Math.min(compute, inference, backlog);
+  const sorted = [compute, inference, backlog].sort((a, b) => a - b);
+  const waiting = { specs: 1, plans: 2, initiatives: 0, inbox: 3, issues: 0 };
+  return {
+    at: new Date(now).toISOString(),
+    horizon_hours: 5,
+    sample_interval_seconds: 300,
+    pools: [
+      {
+        pool: 'any',
+        label: 'Any',
+        compute,
+        inference,
+        backlog,
+        throughput,
+        state: shape.state,
+        deficit_sessions: sorted[1]! - throughput,
+        waiting_on_operator: waiting,
+        unknown: { executors: 1, accounts: scenario === 'below' ? 0 : 1 },
+      },
+      {
+        pool: 'macos-arm64',
+        label: 'macOS',
+        compute: 2,
+        inference: 18,
+        backlog: 5,
+        throughput: 2,
+        state: 'compute',
+        deficit_sessions: 3,
+        waiting_on_operator: { specs: 0, plans: 0, initiatives: 0, inbox: 0, issues: 0 },
+        unknown: { executors: 0, accounts: 1 },
+      },
+    ],
+    total: {
+      compute: compute + 2,
+      inference,
+      backlog: backlog + 5,
+      throughput: throughput + 2,
+      waiting_on_operator: waiting,
+      unknown: { executors: 1, accounts: 1 },
+    },
+    perishable:
+      scenario === 'below'
+        ? []
+        : [
+            {
+              kind: 'quota_resetting_unused',
+              account: 'team-pool-b',
+              window: 'weekly',
+              session_hours: 31.5,
+              resets_at: new Date(now + 21 * 3_600_000).toISOString(),
+            },
+          ],
+    fleet: {
+      machines: {
+        room: scenario === 'above' ? 0 : 3,
+        ok: scenario === 'above' ? 1 : 0,
+        full: scenario === 'above' ? 3 : 1,
+        unknown: 0,
+        offline: 1,
+        executors: MACHINES.map((name, i) => ({
+          name,
+          status:
+            i === 4
+              ? 'offline'
+              : scenario === 'above' && i < 3
+                ? 'full'
+                : i === 3
+                  ? 'full'
+                  : 'room',
+        })),
+      },
+      accounts: {
+        in_rotation: 5,
+        exhausted: scenario === 'below' ? 3 : 1,
+        soonest_reset_at: new Date(now + 4 * 3_600_000).toISOString(),
+        needs_login: scenario === 'below' ? 1 : 0,
+      },
+      work: {
+        running: shape.sessions,
+        ready: Math.max(0, backlog - shape.sessions),
+        waiting_on_operator: 6,
+      },
+    },
+  };
+}
+
+const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
+  onTarget: [
+    {
+      id: 'rem_unblock',
+      kind: 'backlog',
+      action: 'backlog.unblock',
+      pool: 'any',
+      summary: 'Review 2 plans waiting on you',
+      runs_inline: true,
+      href: '/',
+    },
+    {
+      id: 'rem_hunt',
+      kind: 'backlog',
+      action: 'backlog.hunt',
+      pool: 'any',
+      summary: 'Start a spec-review hunt in agent-harbor',
+      runs_inline: false,
+      href: '/',
+    },
+    {
+      id: 'rem_intake',
+      kind: 'backlog',
+      action: 'backlog.intake',
+      pool: 'any',
+      summary: 'Import 14 untriaged issues from the tracker',
+      runs_inline: false,
+      href: '/',
+    },
+  ],
+  above: [
+    {
+      id: 'rem_reclaim',
+      kind: 'compute',
+      action: 'compute.reclaim_disk',
+      pool: 'any',
+      summary: 'Reclaim 180 GiB of build caches on build-02',
+      runs_inline: true,
+      href: '/',
+    },
+    {
+      id: 'rem_rent',
+      kind: 'compute',
+      action: 'compute.rent_managed',
+      pool: 'any',
+      summary: 'Rent a managed 16-core executor (adds about 4 sessions)',
+      runs_inline: false,
+      href: '/',
+    },
+  ],
+  below: [
+    {
+      id: 'rem_relogin',
+      kind: 'inference',
+      action: 'inference.relogin',
+      pool: 'any',
+      summary: 'Sign in to review-pool again',
+      runs_inline: false,
+      href: '/portal/account-limits',
+    },
+    {
+      id: 'rem_upgrade',
+      kind: 'inference',
+      action: 'inference.upgrade_plan',
+      pool: 'any',
+      summary: 'Upgrade team-pool-a to the next tier (adds about 6 sessions)',
+      runs_inline: false,
+      href: '/',
+    },
+  ],
+};
+
+/** The scenario's balance history over `range` ending at `now`. */
+export function standInHistory(
+  scenario: StandInScenario,
+  range: SummaryRange,
+  now = STAND_IN_NOW,
+): BalanceHistory {
+  const shape = shapeOf(scenario);
+  const step = range === '1h' ? 60 : range === '24h' ? 300 : 3600;
+  const from = now - RANGE_MS[range];
+  const samples: BalanceSample[] = [];
+  for (let t = from; t <= now; t += step * 1000) {
+    const day = Math.sin((((t / 3_600_000) % 24) / 24) * 2 * Math.PI - 1.2);
+    const c = Math.max(1, shape.supply.compute * (1 + 0.25 * drift(t, 2)));
+    const i = Math.max(0, shape.supply.inference * (1 + 0.35 * drift(t, 5) + 0.15 * day));
+    const b = Math.max(0, shape.supply.backlog * (1 + 0.3 * drift(t, 8)));
+    const T = Math.min(c, i, b);
+    const binding = T === c ? 'compute' : T === i ? 'inference' : 'backlog';
+    const others = [c, i, b].filter(v => v !== T);
+    const state = Math.max(...others) <= T * 1.25 ? 'balanced' : binding;
+    samples.push({
+      t,
+      compute: round1(c),
+      inference: round1(i),
+      backlog: round1(b),
+      throughput: round1(T),
+      state,
+      running: Math.round(T),
+      ready: Math.max(0, Math.round(b - T)),
+      waiting_on_operator: Math.max(0, Math.round(4 + 3 * drift(t, 9))),
+    });
+  }
+  return {
+    from,
+    to: now,
+    step_seconds: step,
+    pool: 'any',
+    samples,
+    waste: [
+      { kind: 'quota_expired', at: now - 9 * 3_600_000, amount: 6.5, subject: 'team-pool-b' },
+      { kind: 'executor_idle', at: now - 3 * 3_600_000, amount: 1.5, subject: 'gpu-01' },
+    ],
+  };
+}
+
+function standInExecutors(
+  scenario: StandInScenario,
+  range: SummaryRange,
+  now = STAND_IN_NOW,
+): ExecutorCpuSeries[] {
+  const step = range === '1h' ? 60_000 : range === '24h' ? 300_000 : 3_600_000;
+  const from = now - RANGE_MS[range];
+  const base = scenario === 'above' ? 0.86 : scenario === 'below' ? 0.28 : 0.55;
+  return MACHINES.map((executor, k): ExecutorCpuSeries => {
+    const cores = k === 3 ? 10 : 16;
+    const points = [];
+    const sessions = [];
+    for (let t = from; t <= now; t += step) {
+      const offline = k === 4 && t > now - RANGE_MS[range] / 3;
+      const u = Math.min(1, Math.max(0.02, base + 0.18 * drift(t, k * 1.7) - k * 0.04));
+      points.push({ t, v: offline ? null : round2(u) });
+      sessions.push({ t, v: offline ? null : Math.max(0, Math.round(u * 5)) });
+    }
+    return { executor, ownership: k === 4 ? 'managed' : 'owned', cores, points, sessions };
+  });
+}
+
+function standInAccountHistory(
+  scenario: StandInScenario,
+  range: SummaryRange,
+  now = STAND_IN_NOW,
+): AccountUsageSeries[] {
+  const from = now - RANGE_MS[range];
+  const step = Math.max(60_000, (now - from) / 120);
+  return ACCOUNTS.map((account, k): AccountUsageSeries => {
+    const points = [];
+    const limited: Array<{ from: number; to: number }> = [];
+    let spanStart: number | null = null;
+    const pressure = scenario === 'below' ? 0.25 : scenario === 'above' ? -0.15 : 0;
+    for (let t = from; t <= now; t += step) {
+      // A 5-hour window: climbs, then resets.
+      // Below target the accounts run in step, so they hit their limits together.
+      const offset = scenario === 'below' ? k * 0.25 : k * 1.3;
+      const phase = (((t - from) / 3_600_000 + offset) % 5) / 5;
+      const used = Math.min(
+        100,
+        Math.max(0, (phase * (0.9 + pressure) + 0.08 * drift(t, k)) * 110),
+      );
+      points.push({ t, v: Math.round(used) });
+      if (used >= 100 && spanStart === null) spanStart = t;
+      if (used < 100 && spanStart !== null) {
+        limited.push({ from: spanStart, to: t });
+        spanStart = null;
+      }
+    }
+    if (spanStart !== null) limited.push({ from: spanStart, to: now });
+    return { account, windowKind: 'rolling_5h', points, limited };
+  });
+}
+
+function standInAccounts(scenario: StandInScenario, now = STAND_IN_NOW): AccountsSummary {
+  return scenario === 'below'
+    ? {
+        total: 5,
+        usable: 1,
+        atLimit: 3,
+        soonestAvailableAt: now + 38 * 60_000,
+        needsSignIn: 1,
+        unknown: 0,
+      }
+    : {
+        total: 5,
+        usable: 4,
+        atLimit: 1,
+        soonestAvailableAt: now + 4 * 3_600_000,
+        needsSignIn: 0,
+        unknown: 0,
+      };
+}
+
+function round1(n: number) {
+  return Math.round(n * 10) / 10;
+}
+function round2(n: number) {
+  return Math.round(n * 100) / 100;
+}
+
+export function createStandInFleetPulseServices(
+  options: StandInFleetOptions = {},
+): FleetPulseServices {
+  const scenario = options.scenario ?? 'onTarget';
+  const now = options.now ?? (() => STAND_IN_NOW);
+  const shape = shapeOf(scenario);
+  const pending = <T>(): Promise<Feed<T>> => new Promise<Feed<T>>(() => {});
+  const gap = <T>(g: FleetGap): Promise<Feed<T>> =>
+    Promise.resolve({ state: 'unavailable', gap: g });
+  const ready = <T>(value: T): Promise<Feed<T>> =>
+    Promise.resolve({ state: 'ready', value, asOf: now() });
+  const synthetic = scenario === 'onTarget' || scenario === 'above' || scenario === 'below';
+  const cpuKind = (): StandInCpu =>
+    options.cpu ??
+    (scenario === 'above'
+      ? 'overloaded'
+      : scenario === 'below'
+        ? 'under'
+        : synthetic
+          ? 'healthy'
+          : 'unavailable');
+
+  return {
+    subscribeActivity(sink: ActivitySink) {
+      if (scenario === 'loading') return () => {};
+      if (scenario === 'unavailable') {
+        queueMicrotask(() => sink.unavailable());
+        return () => {};
+      }
+      queueMicrotask(() => sink.frame(frameAt(shape, now())));
+      if (!options.live) return () => {};
+      const timer = setInterval(() => sink.frame(frameAt(shape, now())), 2_000);
+      return () => clearInterval(timer);
+    },
+    activityHistory(from, to) {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('activity-history');
+      const samples: ActivitySample[] = [];
+      // Up to the minute before now: the live frame fills the last bucket.
+      for (let t = from; t < to - 15_000; t += 15_000) {
+        const f = frameAt(shape, t);
+        samples.push({
+          t,
+          activeAgents: f.activeAgents,
+          tokensPerSec: f.tokensPerSec,
+          targetTokensPerSec: f.targetTokensPerSec,
+          waiting: waitingAt(scenario, t),
+        });
+      }
+      return ready(samples);
+    },
+    balance: () =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready(standInBalance(scenario, now()))
+          : gap('balance'),
+    remedies: () =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready(REMEDIES[scenario as 'onTarget' | 'above' | 'below'])
+          : gap('remedies'),
+    balanceHistory: range =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready(standInHistory(scenario, range, now()))
+          : gap('balance-history'),
+    executorHistory: range =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready(standInExecutors(scenario, range, now()))
+          : gap('executor-history'),
+    accounts: () =>
+      scenario === 'loading'
+        ? pending()
+        : scenario === 'unavailable'
+          ? gap('accounts')
+          : ready(standInAccounts(scenario, now())),
+    accountHistory: range =>
+      scenario === 'loading'
+        ? pending()
+        : scenario === 'unavailable'
+          ? gap('account-history')
+          : ready(
+              standInAccountHistory(scenario === 'today' ? 'onTarget' : scenario, range, now()),
+            ),
+    waiting: () => {
+      const n =
+        options.waitingOnYou !== undefined
+          ? options.waitingOnYou
+          : scenario === 'loading'
+            ? null
+            : waitingAt(scenario, now());
+      return n === null
+        ? null
+        : { sessions: n, oldestEnteredAt: n > 0 ? now() - 12 * 60_000 : null };
+    },
+    responseTimes: () =>
+      scenario === 'loading'
+        ? pending()
+        : !synthetic || options.noResponseTimes
+          ? gap('response-times')
+          : ready({
+              window_seconds: 86_400,
+              count: 37,
+              median_seconds: scenario === 'below' ? 1_140 : 250,
+              p90_seconds: scenario === 'below' ? 5_400 : 1_320,
+            }),
+    executorCount: () => {
+      if (scenario === 'loading') return pending();
+      if (scenario === 'unavailable') return gap('executor-cpu');
+      const kind = cpuKind();
+      // The summary is served today even where CPU is not: 4 of 5 then.
+      if (kind === 'unavailable') return ready({ available: 4, total: 5 });
+      const rows = standInExecutorCpu(kind);
+      return ready({ available: rows.filter(r => r.online).length, total: rows.length });
+    },
+    executorCpu: () => {
+      if (scenario === 'loading') return pending();
+      const kind = cpuKind();
+      return kind === 'unavailable' ? gap('executor-cpu') : ready(standInExecutorCpu(kind));
+    },
+    navigate: options.navigate ?? (() => {}),
+    now,
+    pollMs: 0,
+  };
+}

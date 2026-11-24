@@ -349,6 +349,14 @@ export interface ActiveAgentsPillProps {
   renderManagerPopup?: () => JSX.Element;
 }
 
+/**
+ * The live-agents pill's "+N": a neutral counter disc as tall as the avatars,
+ * after the last one with room for its status dot, so the stack reads as
+ * "avatars, then how many more" (the Manager follows in its own group).
+ */
+const MORE_AGENTS_CLASS =
+  'ml-0.5 inline-flex h-5 min-w-5 flex-none items-center justify-center rounded-full border border-bdr-interactive bg-surface-hover px-1 font-sans text-[11px] font-semibold leading-none tabular-nums text-secondary';
+
 /** How many agents' avatars the live-agents pill shows before a "+N". */
 export const LIVE_AGENTS_SHOWN = 3;
 
@@ -425,7 +433,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       </div>
       <Show when={leafAgents().length > 1}>
         <span
-          class="font-mono text-[11px] leading-4 text-secondary lg:hidden"
+          class={`${MORE_AGENTS_CLASS} lg:hidden`}
           aria-hidden="true"
           data-testid="active-agents-more-narrow"
         >
@@ -435,7 +443,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class="h-4 rounded px-0.5 max-lg:hidden font-mono text-[10px] leading-4 text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
           aria-expanded={showAll()}
           title={
             showAll()
@@ -457,7 +465,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
             ref={el => {
               managerChevronRef = el;
             }}
-            class="relative flex-shrink-0"
+            class="relative ml-1 flex-shrink-0"
             data-testid="manager-chevron-group"
           >
             <div

@@ -4749,6 +4749,20 @@ pub async fn create_session(
                     json!(true),
                 );
             }
+            // The Manager's consent, under the key a task's is persisted
+            // under, so a restarted server reads it back the same way
+            // (Manager-Agent.md FM-AREQ8).
+            if let Some(manager) = request.manager.as_ref() {
+                let value = serde_json::to_value(manager).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to serialize the Manager settings of session {session_id}: {err}"
+                    ))
+                })?;
+                map.insert(
+                    crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                    value,
+                );
+            }
         }
         Some(config.to_string())
     };
@@ -4887,7 +4901,8 @@ pub async fn create_session(
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
         extras_request: None,
-        manager_request: None,
+        // The consent the evaluation scheduler enforces, as for a task.
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             cost: None,
@@ -12266,6 +12281,7 @@ mod session_logs_tests {
             continues_from: None,
             name: None,
             replace: false,
+            manager: None,
         }
     }
 

@@ -13,6 +13,7 @@
  */
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
+import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -87,8 +88,15 @@ export function createWorkspaceIndexPageVM(
   // A phone starts with both hidden: the cards alone; opening one shows the sidebar.
   const narrow =
     typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
-  const [treeVisible, setTreeVisible] = createSignal(opts.sidebars?.left ?? !narrow);
-  const [detailVisible, setDetailVisible] = createSignal(opts.sidebars?.right ?? !narrow);
+  // Otherwise as the user keeps them on every page (TOP-66, `ui.sidebar.*`).
+  const [treeVisible, setTreeVisible] = createSidebarPreference(
+    'left',
+    opts.sidebars?.left ?? (narrow ? false : undefined),
+  );
+  const [detailVisible, setDetailVisible] = createSidebarPreference(
+    'right',
+    opts.sidebars?.right ?? (narrow ? false : undefined),
+  );
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
   const layout = () =>
     new TaskDetailsLayoutVM({

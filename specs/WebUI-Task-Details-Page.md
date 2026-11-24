@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox visibile breadcrumps -->
+<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -900,7 +900,11 @@ other popup dialogs triggered from the top bar."
   For a page with no branch (a Manager conversation) the row holds only the
   switch.
 - **Milestones** shows the branch's milestone progress (the campaigns, their
-  milestones and states). This popup is the only place the sidebar's pages show
+  milestones and states), under an **Overall Progress** bar whose percentage
+  is the pie's (deliverables checked over all, else milestones; WHOME-AREQ8)
+  with both ratios under it, "9 of 19 deliverables · 0 of 3 milestones"
+  (operator, 2026-11-24: "We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups."). This popup is the only place the sidebar's pages show
   milestone progress (no sidebar section, WHOME-AREQ2). **Sessions** shows the
   branch's sessions; choosing one opens it.
 - _Observed by:_ a component test (anchored, not full screen, the branch name
@@ -1356,9 +1360,15 @@ implemented once, in the shared feed scroll component that every page uses.
   is enough to signify that auto-follow is not enabled and jumping to latest
   should restore the auto-follow behavior. This button is too transparent
   right now". While follow mode is off, the only sign is the **Jump to latest**
-  button at the bottom centre, with the count of unseen events. A click
-  scrolls to the bottom and restores follow mode. The button is opaque, on the
-  popup surface, so text behind it never shows through.
+  button, with the count of unseen events. A click scrolls to the bottom and
+  restores follow mode. The button is opaque, on the popup surface, so text
+  behind it never shows through. Amended (operator, 2026-11-23): "The Jump to
+  latest button is currently too long and obscrures too much of the content.
+  Making it smaller would be apprecaited." It is a small round icon button
+  (32 px, a down arrow, no text label) in the feed's bottom-right corner, the
+  unseen count a badge on its corner, its words ("Jump to latest (N new)")
+  the tooltip and the accessible name
+  ([activity-feed.md FEED-51](Design-System/WebUI/activity-feed.md)).
 
 ## Re-evaluation against the story design (2026-11-05)
 

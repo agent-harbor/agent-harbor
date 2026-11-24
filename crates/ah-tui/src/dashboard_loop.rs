@@ -835,7 +835,10 @@ fn resolve_rest_context() -> Option<(ah_rest_client::RestClient, String)> {
     }
     let org = std::env::var("AH_PLATFORM_ORG").ok().filter(|s| !s.trim().is_empty())?;
 
-    let auth = match std::env::var("AH_API_KEY").ok().filter(|s| !s.trim().is_empty()) {
+    let auth = match ah_proc_contain::server_secrets::var("AH_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(key) => ah_rest_client::AuthConfig::with_api_key(key),
         None => ah_rest_client::AuthConfig::default(),
     };

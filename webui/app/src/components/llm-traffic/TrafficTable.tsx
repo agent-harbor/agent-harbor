@@ -37,9 +37,12 @@ import {
  */
 export const LANE_COLORS = [1, 2, 3, 4, 5, 6].map(n => `var(--lane-${n})`);
 export const laneColor = (lane: number) => LANE_COLORS[lane % LANE_COLORS.length]!;
-/** A thread chip in its lane's colour: a tint, and text mixed toward the primary text for AA. */
+/**
+ * A thread chip in its lane's colour: a tint, and text mixed toward the
+ * primary text (as the `.chip`'s tone) so it is AA on the tint in both themes.
+ */
 export const laneChipStyle = (lane: number): JSX.CSSProperties => ({
-  color: `color-mix(in oklab, ${laneColor(lane)} 70%, var(--text-primary))`,
+  color: `color-mix(in oklab, ${laneColor(lane)} 55%, var(--text-primary))`,
   'background-color': `color-mix(in oklab, ${laneColor(lane)} 14%, transparent)`,
 });
 

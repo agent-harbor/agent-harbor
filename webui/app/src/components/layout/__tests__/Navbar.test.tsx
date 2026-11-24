@@ -16,7 +16,7 @@ vi.mock('@solidjs/router', () => ({
       {props.children}
     </a>
   ),
-  useLocation: () => ({ pathname: '/' }),
+  useLocation: () => ({ pathname: '/dashboard' }),
 }));
 
 vi.mock('../ExecutorSummary', () => ({

@@ -27,6 +27,9 @@ ah-domain-types = { workspace = true }
 # depending on the other.
 ah-hang-diag = { workspace = true }
 
+# Reads a server secret through `server_secrets::var`, which survives the
+# server taking its secrets out of its environment at start-up.
+ah-proc-contain = { workspace = true }
 # Error handling.
 anyhow = { workspace = true }
 

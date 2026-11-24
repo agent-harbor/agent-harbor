@@ -92,6 +92,7 @@ import type {
 } from '../../viewmodel/account-limits-vm';
 import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
 import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -824,6 +825,33 @@ function AccountDetail(props: {
           <p data-testid={`account-limits-expiry-weekly-${testId()}`}>
             {props.card.expiry.weeklyResetLabel}, {props.card.expiry.unspentLabel}
           </p>
+          {/* EWS10: whether the weekly-reset ordering decided the latest binding, and
+              its reason; nothing when the answer carries no `latest_binding`. */}
+          <Show when={props.card.expiry.binding}>
+            {binding => (
+              <p
+                data-testid={`account-limits-binding-${testId()}`}
+                data-ordering-decided={binding().orderingDecided ? 'true' : 'false'}
+              >
+                <Show when={binding().orderingLabel}>
+                  {label => (
+                    <>
+                      <span
+                        class="font-medium text-primary"
+                        data-testid={`account-limits-binding-ordering-${testId()}`}
+                      >
+                        {label()}
+                      </span>
+                      {', '}
+                    </>
+                  )}
+                </Show>
+                <span data-testid={`account-limits-binding-reason-${testId()}`}>
+                  {binding().reasonLabel}
+                </span>
+              </p>
+            )}
+          </Show>
         </div>
         {/* AL48: the 5-hour limit's verdict and its evidence. */}
         <Show when={props.card.fiveHourLimitNote}>
@@ -1606,7 +1634,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
             <Show when={props.sort === 'provider' && props.model.placeholder === null}>
               <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
             </Show>
-            <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
+            <div class={`overflow-x-auto rounded-lg border ${SESSION_CARD_SURFACE}`}>
               <table
                 class="w-full border-collapse text-xs"
                 data-testid={`account-limits-table-${testIdOf(group().provider)}`}

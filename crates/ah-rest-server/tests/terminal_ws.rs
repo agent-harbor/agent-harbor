@@ -431,7 +431,7 @@ async fn test_webui_terminal_viewers_size_the_pty_to_the_smallest_active() {
             .into_iter()
             .filter_map(|frame| match frame {
                 InjectedFrame::Resize(cols, rows) => Some((cols, rows)),
-                InjectedFrame::Bytes(_) => None,
+                InjectedFrame::Bytes(_) | InjectedFrame::ManagerQuestionAnswer(_) => None,
             })
             .collect::<Vec<_>>()
     };

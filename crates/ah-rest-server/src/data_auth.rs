@@ -170,7 +170,7 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
 /// and AREQ routes that an agent session may call with its capability token
 /// (`specs/REST-Service/API.md` § Who may decide, and the session listener;
 /// agent-upgrades P3, 2026-11-18, SDS5 owner's sign-off pending): reading the
-/// AREQ ledger and the initiatives, and listing, reading, starting, posting
+/// AREQ ledger and the active branches, and listing, reading, starting, posting
 /// to, settling and reopening Manager conversations. Deciding on an AREQ
 /// (`approve`, `reject`, reword) is never among them: that is the operator's.
 /// The handlers derive who is calling from the token's session, never from
@@ -183,7 +183,7 @@ pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
     let get = *method == Method::GET;
     let post = *method == Method::POST;
     match segments.as_slice() {
-        ["areqs"] | ["areqs", _] | ["initiatives"] => get,
+        ["areqs"] | ["areqs", _] | ["active-branches"] | ["initiatives"] => get,
         ["manager", "conversations"] => get || post,
         ["manager", "conversations", id] => get && !id.is_empty(),
         ["manager", "conversations", id, "turns"] => (get || post) && !id.is_empty(),
@@ -2200,6 +2200,7 @@ mod tests {
         let admitted = [
             (Method::GET, "/api/v1/areqs"),
             (Method::GET, "/api/v1/areqs/agent-harbor:FM-AREQ39"),
+            (Method::GET, "/api/v1/active-branches"),
             (Method::GET, "/api/v1/initiatives"),
             (Method::GET, "/api/v1/manager/conversations"),
             (Method::POST, "/api/v1/manager/conversations"),

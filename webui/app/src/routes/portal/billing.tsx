@@ -48,8 +48,8 @@ function BillingContent() {
     <Show
       when={orgId()}
       fallback={
-        <div class="mx-auto max-w-5xl px-4 py-8">
-          <h1 class="text-xl font-semibold text-heading">Billing &amp; Invoices</h1>
+        <div class="max-w-2xl">
+          <h2 class="text-xl font-semibold text-heading">Billing &amp; Invoices</h2>
           <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
         </div>
       }

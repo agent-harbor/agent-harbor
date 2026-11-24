@@ -48,6 +48,10 @@ function dashboardShot(title: string, rows: number, alert: boolean): string {
  * postMessage. Styled by the feedback kit's stylesheet (the one the server
  * serves at /api/v1/feedback-kit.css; Storybook serves the same file), linked
  * by absolute URL since a `data:` page has no base to resolve a path against.
+ * It speaks the protocol itself (feedback-client.js finds its feedback id in
+ * the content path, which a `data:` page has not), so it also applies the
+ * theme's tokens and adds the host's face from `init` as the client does: without it the kit's `--ah-font` fell
+ * back to the platform sans (Arial) while the template forms had Manrope.
  */
 function rotationPolicyForm(feedbackId: string): string {
   const origin = typeof location === 'undefined' ? '' : location.origin;
@@ -62,17 +66,19 @@ function rotationPolicyForm(feedbackId: string): string {
 <tr><td>Strict</td><td>0 s</td><td>Revoke the family</td><td>More sign-ins</td></tr>
 <tr><td>Lenient</td><td>30 s</td><td>Revoke the family</td><td>Races tolerated</td></tr>
 <tr><td>Legacy</td><td>none</td><td>None</td><td>Stolen tokens live on</td></tr></table>
-<fieldset><legend>Policy</legend>
+<fieldset><legend>Policy</legend><div class="ah-row">
 <label><input type="radio" name="p" value="strict"> Strict</label>
 <label><input type="radio" name="p" value="lenient" checked> Lenient (30 s)</label>
-<label><input type="radio" name="p" value="legacy"> Legacy</label></fieldset>
+<label><input type="radio" name="p" value="legacy"> Legacy</label></div></fieldset>
 <label>Comment (optional) <input name="c"></label>
 <div class="ah-actions"><button type="submit" data-ah-submit>Send the policy</button></div></form>
 <script>
 var id=${JSON.stringify(feedbackId)};
 function send(type,payload){parent.postMessage({protocol:'ah.feedback.v1',version:'1.0.0',type:type,feedbackId:id,payload:payload},'*');}
 function resize(){var b=document.body;send('ah.feedback.resize',{height:Math.ceil(b.getBoundingClientRect().bottom+parseFloat(getComputedStyle(b).marginBottom||'0'))});}
-window.addEventListener('message',function(e){var m=e.data;if(m&&m.type==='ah.feedback.init'&&m.payload&&m.payload.theme){document.documentElement.setAttribute('data-theme',m.payload.theme);document.documentElement.setAttribute('data-ah-hosted','');}});
+window.addEventListener('message',function(e){var m=e.data;if(!m||m.type!=='ah.feedback.init'||!m.payload)return;var p=m.payload;if(p.theme){document.documentElement.setAttribute('data-theme',p.theme);document.documentElement.setAttribute('data-ah-hosted','');}
+if(p.tokens){for(var k in p.tokens){if(/^--ah-[a-z0-9-]+$/.test(k))document.documentElement.style.setProperty(k,String(p.tokens[k]));}}
+if(p.font&&p.font.family&&p.font.data&&typeof FontFace==='function'&&document.fonts){try{document.fonts.add(new FontFace(p.font.family,p.font.data,{weight:p.font.weight||'normal'}));}catch(err){}}});
 send('ah.feedback.ready');
 window.addEventListener('load',resize);
 if(typeof ResizeObserver==='function')new ResizeObserver(resize).observe(document.body);

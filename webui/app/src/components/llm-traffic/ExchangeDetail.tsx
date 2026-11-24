@@ -73,9 +73,6 @@ export interface ExchangeDetailProps {
   onStep: (by: -1 | 1) => void;
 }
 
-/** The changes sidebar's tabs (VIEW-26): an underline, 28 px. */
-const TAB_SELECTED = 'border-brand font-medium text-heading';
-const TAB_IDLE = 'border-transparent text-secondary hover:text-heading';
 /**
  * `◀ ▶` and maximize: a 24 px square in the toolbar toggles' bordered look
  * (VIEW-25, WUI-HF-8), so the header's actions read as buttons at rest.
@@ -314,7 +311,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                     role="tab"
                     aria-selected={props.tab === id}
                     aria-keyshortcuts={String(index() + 1)}
-                    class={`-mb-px flex h-7 shrink-0 items-center whitespace-nowrap border-b-2 px-2 text-xs transition-colors ${props.tab === id ? TAB_SELECTED : TAB_IDLE}`}
+                    class="tab -mb-px"
                     data-tab={id}
                     onClick={() => props.onTab(id)}
                   >

@@ -1401,8 +1401,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             role="tooltip"
             data-testid="terminal-link-tooltip"
             class={`
-              pointer-events-none absolute z-20 max-w-[32rem] truncate rounded border border-bdr
-              bg-surface-overlay px-2 py-1 text-xs text-heading shadow-lg
+              popup-surface pointer-events-none absolute z-20 max-w-[32rem] truncate px-2 py-1
+              text-xs text-heading
             `}
             style={{ left: `${tip().x}px`, top: `${tip().y}px` }}
           >

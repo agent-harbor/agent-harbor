@@ -16,10 +16,10 @@ with `ShortcutButton` (`status-bar-shortcuts.tsx`); `PageStatusBar`
 (`webui/shared/src/components/task-details/PageStatusBar.tsx`), which a page
 portals into the footer's slots; `StatusBarInbox`/`InboxNavigation`
 (`components/common/InboxNavigation.tsx`) and `InputRequiredIndicator`;
-`InboxItemStrip` and the inbox chips (`Components/Inbox/*`). Legacy, not
-mounted by any route: `FeedbackInbox` (the old header dropdown of feedback
-requests; questions are now rows at the top of the centre column,
-TDP-AREQ22).
+`InboxItemStrip` and the inbox chips (`Components/Inbox/*`). The old header
+dropdown of feedback requests, `FeedbackInbox`, was removed (2026-11-24):
+questions are rows at the top of the centre column (TDP-AREQ22) and the
+status bar's inbox lists them.
 
 Specs: [TDP-AREQ21](../../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)
 (the authoritative one), [WebUI-PRD.md → Keyboard Shortcuts Footer](../../WebUI-PRD.md#keyboard-shortcuts-footer),
@@ -273,7 +273,6 @@ buttons), `states-status-bar`, `themes`.
 | `shell`             | `pages-taskdetails--default`, `pages-home--conversation`, `pages-home--new-conversation`, `pages-dashboard--default`                                                                                                                                                                                    | 900, 1280, 1600, 1920 | dark, light |
 | `states-status-bar` | `shell-top-bar--status-bar-row`, `shell-top-bar--status-bar-no-input`, `shell-top-bar--status-bar-one-item`, `shell-top-bar--status-bar-twelve-items`, `components-layout-footer--default-footer`, `components-layout-footer--draft-textarea-focused`, `components-layout-footer--session-card-focused` | 900, 1280, 1600, 1920 | dark, light |
 | inbox strip & chips | `components-inbox-taskdetailsstrip--high-and-warm`, `components-inbox-taskdetailsstrip--normal-and-cold`, `components-inbox-chips--priorities`, `components-inbox-chips--warmth-on-the-item-page`, `components-inbox-chips--warmth-on-a-card`                                                           | 1280                  | dark, light |
-| legacy (popups)     | `common-feedbackinbox--with-requests`, `common-feedbackinbox--empty`, `common-feedbackinbox--with-media-attachments`, `common-feedbackinbox--single-confirmation`, `common-feedbackinbox--interactive`                                                                                                  | 1280                  | dark        |
 
 The `shell-top-bar--status-bar-row` story passes a stand-in chip
 ("warm · 4 min left") into the bar's `start`; it is shown only from `2xl`

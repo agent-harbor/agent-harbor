@@ -41,6 +41,7 @@ import {
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
@@ -97,16 +98,29 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
+/**
+ * The spec's raw `[status:…]` heading tags, which the stage chip already
+ * shows: dropped from headings (and a line holding only a tag), so the stage
+ * reads once. A tag quoted in prose or a table stays.
+ */
+const STATUS_TAG = String.raw`\x60?\[status:[^\]\n]+\]\x60?`;
+const HEADING_TAG = new RegExp(String.raw`^(#{1,6}\s.*?)[ \t]*${STATUS_TAG}[ \t]*$`, 'gm');
+const LONE_TAG = new RegExp(String.raw`^[ \t]*${STATUS_TAG}[ \t]*$\n?`, 'gm');
+const TRAILING_TAG = new RegExp(String.raw`\s*${STATUS_TAG}\s*$`);
+const withoutStatusTags = (markdown: string) =>
+  markdown.replace(HEADING_TAG, '$1').replace(LONE_TAG, '');
+
 const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
 const SORT_CLASS =
   'h-7 rounded-md border border-bdr-interactive bg-surface-input px-1.5 text-xs text-primary disabled:opacity-50';
 
+/** An item card: the one card surface (the session cards'), in both themes. */
 const CARD_CLASS = (selected: boolean) =>
   `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
     selected
       ? 'border-brand-primary bg-surface-hover'
-      : 'border-bdr-subtle bg-surface-card hover:border-bdr hover:bg-surface-hover/50'
+      : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
   }`;
 
 // -----------------------------------------------------------------------------
@@ -174,10 +188,7 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
         </span>
         <For each={props.areq.milestones}>
           {m => (
-            <span
-              class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-muted"
-              title={`${m.title} (${m.file})`}
-            >
+            <span class="chip chip-neutral" title={`${m.title} (${m.file})`}>
               {m.id} · {m.status}
             </span>
           )}
@@ -244,9 +255,6 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         <div class="flex flex-wrap items-center gap-2">
           <StatusPill status={props.areq.status} />
           <span class="font-mono text-xs font-semibold text-secondary">{props.areq.id}</span>
-          <Show when={props.areq.statusTag}>
-            <span class="font-mono text-[11px] text-muted">[status:{props.areq.statusTag}]</span>
-          </Show>
         </div>
         <h2 class="text-base font-semibold leading-snug text-heading">{props.areq.title}</h2>
         <dl class="flex flex-col gap-1">
@@ -257,7 +265,7 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
       </header>
 
       <Markdown
-        source={prepareProse(props.areq.text) || '_No text under the heading._'}
+        source={prepareProse(withoutStatusTags(props.areq.text)) || '_No text under the heading._'}
         class="text-sm"
       />
 
@@ -282,11 +290,14 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
 
       <details class="rounded border border-bdr-subtle" open>
         <summary class="cursor-pointer select-none px-3 py-2 text-xs text-secondary">
-          Spec section: {props.areq.section.heading}{' '}
+          Spec section: {props.areq.section.heading.replace(TRAILING_TAG, '')}{' '}
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
         <div class="border-t border-bdr-subtle px-3 py-2">
-          <Markdown source={prepareProse(props.areq.section.text)} class="text-sm" />
+          <Markdown
+            source={prepareProse(withoutStatusTags(props.areq.section.text))}
+            class="text-sm"
+          />
           <Show when={props.areq.section.truncated}>
             <p class="mt-2 text-xs text-muted">The section continues in the spec file.</p>
           </Show>
@@ -325,9 +336,9 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
       </Match>
       <Match when={vm.selected() && vm.detailLoading()}>
         <div class="flex flex-col gap-2 py-2" aria-busy="true">
-          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-hover" />
-          <span class="h-24 w-full animate-pulse rounded bg-surface-hover" />
+          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
+          <span class="h-24 w-full animate-pulse rounded bg-surface-skeleton" />
         </div>
       </Match>
     </Switch>
@@ -344,18 +355,42 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   let grid: HTMLUListElement | undefined;
   /** How many cards a row of the grid holds (measured; 1 in a narrow column). */
   const [columns, setColumns] = createSignal(1);
+  /** How a selection still to be brought into view lands; null once the reader scrolls. */
+  let reveal: ScrollLogicalPosition | null = null;
+  /** Whether a selection was revealed yet: the first one (a link's) is centred. */
+  let revealed = false;
+  const revealSelected = () => {
+    const key = vm.selected();
+    if (!reveal || !key || !grid) return;
+    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: reveal });
+  };
 
   onMount(() => {
     const measure = () => {
       if (!grid) return;
       const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
       setColumns(Math.max(1, tracks));
+      // Cards reflow as the columns, fonts and sidebars settle: keep a pending
+      // reveal on its card until the reader scrolls (WSI-28).
+      revealSelected();
     };
     measure();
     if (typeof ResizeObserver !== 'undefined' && grid) {
       const observer = new ResizeObserver(measure);
       observer.observe(grid);
       onCleanup(() => observer.disconnect());
+    }
+    const scroller = grid?.parentElement;
+    if (scroller) {
+      const settle = () => (reveal = null);
+      for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+        scroller.addEventListener(type, settle, { passive: true });
+      }
+      onCleanup(() => {
+        for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+          scroller.removeEventListener(type, settle);
+        }
+      });
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -376,14 +411,22 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   });
 
   // Keep the selected card in view as the keyboard moves it, and bring a
-  // linked item (`?item=`) into view once the listing has loaded (WSI-28):
-  // after the loading skeletons have left and the cards are laid out (the
-  // next frame), so the scroll lands on the whole card, not mid-list.
+  // linked item (`?item=`) into the middle of the view once the listing has
+  // loaded (WSI-28): after the loading skeletons have left and the cards are
+  // laid out (the next frame), and again while the grid reflows (see
+  // `measure`), so the scroll lands on the whole card, not mid-list.
   createEffect(() => {
+    if (!grid || vm.loading() || vm.keys().length === 0) return;
     const key = vm.selected();
-    if (!key || !grid || vm.loading() || vm.keys().length === 0) return;
-    const target = grid.querySelector(`#${cardId(key)}`);
-    const frame = requestAnimationFrame(() => target?.scrollIntoView?.({ block: 'nearest' }));
+    // Only a selection the list loaded with (a link's) is centred; a click
+    // or a key press later keeps the card where it is if it is in view.
+    if (!key) {
+      revealed = true;
+      return;
+    }
+    reveal = revealed ? 'nearest' : 'center';
+    revealed = true;
+    const frame = requestAnimationFrame(revealSelected);
     onCleanup(() => cancelAnimationFrame(frame));
   });
 
@@ -409,22 +452,15 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       */}
       <div class="flex flex-col gap-2 border-b border-bdr-subtle p-2">
         <div class="flex min-w-0 items-center gap-3">
-          <div
-            role="tablist"
-            aria-label="Index"
-            class="flex flex-none rounded-md border border-bdr-interactive p-0.5"
-          >
+          {/* The page-level switch: the app's one underline tab (`.tab`). */}
+          <div role="tablist" aria-label="Index" class="flex flex-none gap-1">
             <For each={['issues', 'areqs'] as const}>
               {tab => (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={vm.tab() === tab}
-                  class={`h-7 rounded px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-                    vm.tab() === tab
-                      ? 'bg-brand-primary/15 text-heading shadow-[inset_0_-2px_0_var(--brand-primary)]'
-                      : 'text-secondary hover:bg-surface-hover hover:text-heading'
-                  }`}
+                  class="tab"
                   onClick={() => vm.setTab(tab)}
                   data-testid={`workspace-index-tab-${tab}`}
                 >
@@ -490,7 +526,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         </fieldset>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-3">
+      {/* The scroll padding keeps the list's 12 px inset on a card brought into view. */}
+      <div class="min-h-0 flex-1 scroll-py-3 overflow-y-auto p-3">
         <Switch>
           <Match when={vm.unavailable()}>
             {kind => (
@@ -548,12 +585,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                 {i => (
                   <div class="flex flex-col gap-2 rounded-md border border-bdr-subtle bg-surface-card px-3 py-2.5 motion-safe:animate-pulse">
                     <div class="flex items-center justify-between">
-                      <span class="h-[1.125rem] w-14 rounded bg-surface-hover" />
-                      <span class="h-3 w-16 rounded bg-surface-hover" />
+                      <span class="h-[1.125rem] w-14 rounded bg-surface-skeleton" />
+                      <span class="h-3 w-16 rounded bg-surface-skeleton" />
                     </div>
-                    <span class="h-3.5 w-11/12 rounded bg-surface-hover" />
-                    <span class={`h-3.5 rounded bg-surface-hover ${i % 2 ? 'w-1/2' : 'w-2/3'}`} />
-                    <span class="h-3 w-3/4 rounded bg-surface-hover" />
+                    <span class="h-3.5 w-11/12 rounded bg-surface-skeleton" />
+                    <span
+                      class={`h-3.5 rounded bg-surface-skeleton ${i % 2 ? 'w-1/2' : 'w-2/3'}`}
+                    />
+                    <span class="h-3 w-3/4 rounded bg-surface-skeleton" />
                   </div>
                 )}
               </For>

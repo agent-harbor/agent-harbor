@@ -2,7 +2,7 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The server-rendered dashboard's data (moved here from `routes/(app)/index.ssr.tsx`
+ * The server-rendered dashboard's data (moved here from `routes/(app)/index.ssr.tsx`, now `dashboard.ssr.tsx`
  * so the route only wires, specs/WebUI-Testing-Architecture.md, WTA-AREQ9). The
  * route's preload and the page's services read through the same cached
  * functions.

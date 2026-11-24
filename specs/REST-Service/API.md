@@ -2840,16 +2840,25 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
-- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
-  needs one capability, which the server selects from the rule in its own
-  Extension store and the trusted option values (a `capability` in the request
-  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16; revised
+  2026-11-24 to APR-AREQ7 to APR-AREQ11 of Interactive-Login-Requests.md).** A
+  held call needs one capability, which the server selects from the rule in its
+  own Extension store and the trusted option values (a `capability` in the
+  request is ignored). The server resolves the call's effect for its capability
+  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  `unattended` within the entry's limits settles the proposal by the policy
+  (`decision.kind = policy`); `approval` holds it for a person or a covering
+  session grant. The route also accepts a read-tier tool whose effect is
+  `approval` (today `422`). The `Proposal` gains `capability`,
+  `capability_selection`, `tier`, `context`, `origin`, `operation`,
+  `decision.kind`, `decision.policy`, `runs_at`, `cancelled` and
   `routing.chain_key`, and keeps `approval_category` as the capability's
-  bundle. A person who holds the capability decides it. A session's capability
-  grant of a `draft` capability settles it, and the answer is then
-  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
-  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
-  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  bundle; `session_id` is absent on a trigger-origin proposal. A client that
+  lists the server capability `proposals.policy-settlement` gets
+  `proposal_executed` (with the tool's result, for a window of `0`),
+  `proposal_executing` or `proposal_scheduled` beside `proposal_queued`.
+  `GET /api/v1/proposals` gains `?capability=`, `?context=` and
+  `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session
@@ -3043,6 +3052,32 @@ Additional event types for agent activity:
   "tool_execution_id": "tool_exec_01H...",
   "status": "completed",
   "ts": "2025-01-01T12:00:08Z"
+}
+```
+
+A shell tool call's `tool_result` may also carry `exit_code`, `output_metrics` and
+`pipeline_stages`. `pipeline_stages` is one element per stage of the pipeline the command ran
+(`{ "command", "exit_code"?, "output_bytes", "skipped", "input_bytes"?, "signal"? }`, byte counts
+in bytes), filled by the command tracer and present only when every stage was measured; it is
+absent, never zeros, otherwise. It is served the same on the SSE stream and in both history
+endpoints. Producer, shape and absence rules:
+[Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts)
+(☐ proposed, 2026-11-24: no production code fills the field yet).
+
+```json
+{
+  "type": "tool_result",
+  "tool_name": "Bash",
+  "tool_output": "3\n",
+  "tool_execution_id": "toolu_01H...",
+  "status": "completed",
+  "exit_code": 0,
+  "pipeline_stages": [
+    { "command": "head", "exit_code": 0, "output_bytes": 10, "skipped": false },
+    { "command": "tr", "exit_code": 0, "output_bytes": 10, "skipped": false, "input_bytes": 10 },
+    { "command": "wc", "exit_code": 0, "output_bytes": 3, "skipped": false, "input_bytes": 10 }
+  ],
+  "ts": "2025-01-01T12:00:09Z"
 }
 ```
 
@@ -4168,6 +4203,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
     ]
   }
   ```
+
+<a id="answer-a-held-question"></a>
+
+##### Answer a held question
+
+☐ Planned (implementation pending, 2026-11-24): `ah-rest-server` does not register the route
+yet, although the WebUI's `answerQuestion` already calls it, so today every answer from the
+question card is a `404`. The first implementation answers `accepted: true` once the
+recorder's session socket took the `DeliverQuestionAnswer` frame, with the reasons
+`question_not_held` and `no_recorder`; waiting for the recorder's `SessionResumed` and the
+remaining reasons follow (AQA-AREQ1).
+Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
+
+- `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
+
+  Answer the question the session is held on, as the person calling. `{requestId}` is the
+  `request` of the session's `agent_question` event: a feedback id for an SDK/ACP question, the
+  recorder's `<session>:native-question:<n>` for a native TUI question. Request body:
+
+  ```json
+  { "response": { "optionIds": ["opt-2"] } }
+  ```
+
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
+  `{ "confirm": true | false }`, by the question's `kind`.
+  - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
+    answers it, on the session's task.
+  - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the
+    recorder drives it into the agent's question and resumes the session as `Human`, marking it
+    attended. The route answers when the recorder reports the resume or a refusal, within 15 s.
+
+  Response `200 OK`, accepted:
+
+  ```json
+  {
+    "accepted": true,
+    "request": "01HVZ6…:native-question:1",
+    "deliverer": "human",
+    "status": "answered"
+  }
+  ```
+
+  (`status` `pending` on the feedback path when the answer was durably queued, with the
+  task-scoped route's `delivery_operation_id` and `delivery_operation_state`.)
+
+  Response `200 OK`, refused — nothing was delivered:
+
+  ```json
+  {
+    "accepted": false,
+    "reason": "answer_not_recognized",
+    "message": "The option you chose is no longer shown in the agent's terminal.",
+    "request": "01HVZ6…:native-question:1"
+  }
+  ```
+
+  `reason` is one of `question_not_held`, `session_closed`, `no_recorder`,
+  `answer_not_recognized`, `answer_not_confirmed`, `recorder_timeout`,
+  `session_unreachable` (meanings: AQA-AREQ2). The task-scoped route's `409` maps to
+  `question_not_held`, its `400` for a rejected answer to `answer_not_recognized`, its transport
+  failures to `session_unreachable`. A client must treat `accepted: false` as a failure and show
+  `message`. An exact replay of an accepted answer is `accepted: true` and delivers nothing again.
+
+  Non-2xx only for requests that never reach a question: `400` for a malformed body, `401`/`403`,
+  `404` for an unknown session.
 
 #### Milestone Progress
 
@@ -5419,6 +5519,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "title": "AREQ ledger in the TUI",
   "origin": "operator" | "event" | "schedule" | "split",
   "originReason": null,                 // free text from the Manager for event/schedule
+  "originEvent": null,                  // ☐ planned: { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
   "createdAt": "...",
@@ -5470,6 +5571,41 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 `splitFrom`, or `splitFrom` unknown.
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
+
+###### `originEvent` (☐ planned, 2026-11-24)
+
+Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
+identified." The home page's event-started conversation opens with a row naming the event
+and linking to its source ([home.md](../Design-System/WebUI/home.md) HOME-22), which
+`originReason` (free text) cannot carry. `originEvent` is
+`{ "kind": string, "title": string, "url"?: string|null, "at"?: RFC3339|null }`: the
+event's kind as the Manager names it (`release-gate`, `ci`, `issue`, `schedule`), one line
+naming it ("Release gate failed on macOS · 0.6.17"), the page of its source, and when it
+happened. The Manager sends it on `POST /api/v1/manager/conversations` with
+`origin: "event"`; it is `null` for other origins and absent from older servers, where the
+WebUI shows `originReason` instead (built: `webui/app/src/pages/home/HomePageView.tsx`
+`OriginEventRow`). ☐ Planned on the server (implementation pending): the contract type
+`ConversationOriginEvent`, kept by the conversation store, `400` for another origin or without
+`kind` or `title`; then `ah agent conversation start` sends it.
+
+###### `GET /api/v1/manager/conversations/{id}/feedback?status=pending` (☐ planned, 2026-11-24)
+
+Operator requirement (2026-11-24), verbatim: "You should build the gaps that were
+identified." The open questions of a conversation, for the question strip at the top of the
+Manager conversation's centre column ([feedback.md](../Design-System/WebUI/feedback.md)
+FB-8, HOME-21). `200 FeedbackListResponse` (the task-scoped list's shape): the feedback
+requests whose `sessionId` is one of the conversation's forks (every turn's
+`forkSessionId` and `currentSessionId`), oldest first, filtered by `status` like the
+task-scoped list. Each item keeps its own `taskId`, and an answer goes to the task-scoped
+`POST /api/v1/tasks/{taskId}/feedback/{fid}/respond`, whose `200 { accepted: false, … }`
+the WebUI shows as a failure (AQA-AREQ2/3). `waiting.feedbackRequests` counts the same set.
+`404` for an unknown conversation. A server without the route answers `404`/`405`/`501` on
+it; the WebUI then shows, where the strip would be, that the conversation's questions
+cannot be listed here and to answer from the inbox (built:
+`webui/app/src/pages/home/rest-api.ts` `listConversationQuestions`,
+`home-gaps.test.tsx`). ☐ Planned on the server (implementation pending): the forks are the
+ones the turns' `forkSessionId` name; `GET /manager/conversations/{id}` fills
+`waiting.feedbackRequests` the same way; an unknown `status` is `400`.
 
 ###### `GET /api/v1/manager/conversations/{id}/turns?last=<N>&since=<RFC3339>&afterSeq=<n>`
 
@@ -5543,6 +5679,8 @@ planned campaign or a live session. `200`:
           "state": "running",
           "milestonesCompleted": 7,
           "milestonesTotal": 19,
+          "deliverablesCompleted": 61,          // proposed (2026-11-24), not sent yet: checked
+          "deliverablesTotal": 118,             //   and all deliverable checkboxes of the plan
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
           "sessionIds": []                      // sessions working on its milestones
@@ -5552,6 +5690,13 @@ planned campaign or a live session. `200`:
   ]
 }
 ```
+
+`deliverablesCompleted` and `deliverablesTotal` are ☐ proposed (operator,
+2026-11-24: "We can count the deliverables for the circles"): the sidebar's
+pies count deliverables
+([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
+The server does not send them yet; while a campaign lacks them the WebUI counts
+its milestones.
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
 ux-home planned; every live session goes under its branch (no "Other sessions" group).
@@ -6175,7 +6320,7 @@ workspace-preparation endpoints below instead.
 
 #### Tool Execution Pipelines
 
-> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is captured today by `ah agent record` and persisted to `events.ahr`, but is not yet exposed over REST. Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
+> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is not captured today either: the `REC_PIPELINE_*` records `ah-agent-record.md` describes do not exist in the code (checked 2026-11-24). The per-stage counts the activity feed draws come from the `tool_result` event's `pipeline_stages` ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts), proposed). Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
 
 `ah agent record` captures shell pipelines (`cmd1 | cmd2 | …`) with per-step metadata. These REST endpoints expose that metadata so clients can inspect individual steps, stream their output, or present richer UI (e.g., per-step menus).
 
@@ -8048,9 +8193,12 @@ Approved by the operator on 2026-11-21 (EWS10, two optional members, both additi
 `GET /api/v1/account-limits` and of `GET /api/v1/account-limits/{account_id}` may carry
 `latest_binding: {reason, reset_ordering_decided, at_ms}`, and the batch of
 `POST /api/v1/account-limits/observations:batch` may carry `bindings: [{account_id, reason,
-reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`) and at
-most one element per account, the newest `at_ms` winning. Both are omitted when empty, so older hubs and
-clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
+reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`; from
+any other sender the batch is refused `403` and stores nothing), at most one element per account (a batch
+naming one account twice is refused `400` and stores nothing) and at most 500 elements per batch
+(`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`; a larger batch is refused `400`), the newest `at_ms` winning against
+the stored row (an equal `at_ms` changes nothing); the acknowledgement's `accepted` names `bindings` once they
+are stored. Both are omitted when empty, so older hubs and clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
 
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
@@ -8289,6 +8437,13 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   A `scope=fleet` request against a server with no fleet returns the same shape
   with `scope: "local"`, not an error: asking a single-host server about its
   fleet is a reasonable question with a truthful one-machine answer.
+
+- ☐ Proposed 2026-11-24: `GET /api/v1/metrics/tokens/history?from=&to=&step=&scope=`
+  returns the activity frames' three numbers sampled every 15 s for the last
+  24 h, so the WebUI fleet pulse strip and the tray popup draw the hour before
+  they opened. Shape and rules:
+  [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
+  (G1). Not implemented: a client treats `404` as "no history".
 
 - Tracing: provision → run → delivery spans with session id.
 
@@ -8743,6 +8898,7 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
+| planned     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |

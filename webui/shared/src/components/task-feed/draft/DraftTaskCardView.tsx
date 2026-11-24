@@ -7,7 +7,7 @@
  * Design matches the NewTaskForm demo from agent-harbor.com:
  * - Floating label title (positioned on border like a fieldset legend)
  * - Cyan/brand colored border
- * - Monospace font with small text
+ * - The composer's prose face (the instructions card's prompt), not mono
  * - Badge-style selectors with icons
  * - Styled "Go" button
  */
@@ -16,7 +16,7 @@ import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
 import { SaveStatus } from './SaveStatus.js';
-import { ModelMultiSelect } from './ModelMultiSelect.js';
+import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
 import { Icon } from '../../common/Icon/index.js';
 import type { DraftRepository } from './draftCardUtils.js';
@@ -25,7 +25,7 @@ import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
 
 /**
- * A toolbar selector (repository, branch, models): a 28 px box in the look of
+ * A toolbar selector (repository, branch): a 28 px box in the look of
  * every single-line select (app.css: the input fill, the >= 3:1 interactive
  * edge, 6 px radius), an icon segment, then the control. The dashboard's
  * filter selects (`FilterSelect`) are that select look at the same height.
@@ -48,10 +48,10 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       aria-selected={props.isSelected}
       aria-label="New task"
       // The session cards' frame and surface (one card family, DASH-20/54):
-      // a >= 3:1 edge in both themes, a brand edge and ring when selected or
-      // being typed in, no glow.
+      // the structural hairline, a brand edge when selected or being typed in,
+      // no glow; its selects and buttons carry the strong edges.
       class={`
-        group relative rounded-lg border font-mono text-[11px] leading-relaxed
+        group relative rounded-lg border text-xs leading-relaxed
         transition-colors duration-200
         ${sessionCardSurface({ selected: Boolean(props.isSelected) })}
         ${props.isSelected ? '' : 'focus-within:border-brand'}
@@ -93,7 +93,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
-            text-[11px] text-primary font-mono
+            font-manrope text-(length:--content-prose-size) leading-(--content-prose-line) text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
@@ -126,7 +126,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Execution controls - badge-style layout */}
       {/* The controls are UI, not code: the UI face at 12 px, the filter row's
-          select size (the prompt above stays mono). */}
+          select size. */}
       <div class="flex flex-wrap items-center gap-1.5 overflow-visible border-t border-bdr-subtle px-3 py-1.5 font-[family-name:var(--font-manrope)] text-xs">
         {/* Arena mode toggle */}
         <button
@@ -152,7 +152,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         {/* Repository badge-style selector */}
         <div class="flex items-center">
           <div class={DRAFT_SELECT}>
-            <span class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1 text-secondary">
+            <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-secondary">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -177,7 +177,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         <Show when={props.selectedRepository?.mode !== 'none'}>
           <div class="flex items-center">
             <div class={DRAFT_SELECT}>
-              <span class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1 text-brand">
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-brand">
                 <Icon variant="book" size="xs" />
               </span>
               <TomSelectComponent
@@ -196,37 +196,30 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </div>
         </Show>
 
-        {/* Model badge-style selector */}
-        <div class="flex items-center">
-          <div class={DRAFT_SELECT}>
-            <span
-              class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1"
-              classList={{
-                'text-brand': arenaMode(),
-                'text-status-queued-text': !arenaMode(),
-              }}
-            >
-              <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
-                <span class="text-xs font-bold">1ST</span>
-              </Show>
-            </span>
-            <ModelMultiSelect
-              availableModels={props.availableModels}
-              selectedModels={props.agentSelections}
-              onSelectionChange={props.onAgentSelectionsChange}
-              placeholder="Models"
-              testId="model-selector"
-              class="min-w-[200px] border-0 bg-transparent text-xs"
-            />
-          </div>
-        </div>
+        {/* The agents: the instructions card's picker (one component, its
+            28 px toolbar size), the chips by display name with 24 px −, +, ×. */}
+        <ModelsDropdown
+          compact
+          testId="model-selector"
+          availableModels={props.availableModels}
+          selectedModels={props.agentSelections.map(selection => ({
+            model: selection.model,
+            count: selection.instances,
+          }))}
+          onSelectionChange={entries =>
+            props.onAgentSelectionsChange(
+              entries.map(entry => ({ model: entry.model, instances: entry.count })),
+            )
+          }
+          placeholder="Models"
+        />
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>
           <span class="self-center text-xs font-bold text-secondary">VS</span>
           <div class="flex items-center">
             <div class="flex h-7 items-center rounded-md border border-status-error/50 bg-surface-input">
-              <span class="flex items-center gap-1 border-r border-status-error/50 px-1.5 py-1 text-xs font-bold text-status-error-text">
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-xs font-bold text-status-error-text">
                 🆚
               </span>
               <span class="px-2 py-1 text-xs text-secondary">Select opponent...</span>
@@ -279,6 +272,12 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         extras={props.launchExtras}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
+        {...(props.launchScheduling !== undefined
+          ? {
+              schedulingVM: props.launchScheduling.vm,
+              onSchedule: props.launchScheduling.onSchedule,
+            }
+          : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

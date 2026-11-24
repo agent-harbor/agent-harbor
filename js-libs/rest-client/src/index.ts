@@ -57,6 +57,8 @@ export {
   readAccountSwitchFailure,
   readContextBreakdownRefusal,
   readSpendApprovalRefusal,
+  AnswerNotAcceptedError,
+  assertDeliveryAccepted,
 } from './errors.js';
 export type { SpendApprovalRefusal } from './errors.js';
 export type { ApiError } from './errors.js';
@@ -906,6 +908,7 @@ export type {
   AccountFiveHourLimit,
   AccountFiveHourEvidence,
   AccountPlan,
+  AccountLatestBinding,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
@@ -926,6 +929,7 @@ export type {
   AccountLimitObservationsBatch,
   AccountLimitObservationsAck,
   AccountCredentialFactsUpload,
+  AccountBindingUpload,
   AccountLimitsRoster,
   AccountLimitsRosterAccount,
   AccountLimitsDeviceStatus,

@@ -65,8 +65,9 @@ referenced by a relative path. Inline `<style>` and `<script>` are fine.
 
 ## Styles: `feedback-kit.css`
 
-Write plain semantic HTML; it looks like the WebUI in both themes (the theme
-follows the WebUI's). Styled without classes: headings, `p`, `small`, `a`,
+Write plain semantic HTML; it looks like the WebUI in every theme (the theme
+follows the WebUI's: the WebUI sends its resolved `--ah-*` tokens, so use
+those variables and the page follows Fjord, Daylight and the rest too). Styled without classes: headings, `p`, `small`, `a`,
 `code`, `pre`, `blockquote`, `table` (`td.num` right-aligns numbers),
 `fieldset`/`legend`, `label`, every `input`, `select`, `textarea`, `output`,
 `button`, `img`, `video`, `iframe`, `figure`/`figcaption`.
@@ -87,7 +88,7 @@ follows the WebUI's). Styled without classes: headings, `p`, `small`, `a`,
 
 Colours, if you need them in your own CSS: `var(--ah-text)`,
 `--ah-text-secondary`, `--ah-text-muted`, `--ah-page`, `--ah-card`,
-`--ah-border`, `--ah-brand`, `--ah-success`, `--ah-warning`, `--ah-error`,
+`--ah-border`, `--ah-brand`, `--ah-action` (the main button), `--ah-success`, `--ah-warning`, `--ah-error`,
 `--ah-chart-1` … `--ah-chart-6`. Never hard-code a colour: it breaks a theme.
 
 ## Fields: `feedback-client.js`
@@ -120,7 +121,7 @@ typed by the control:
 AhFeedback.values(); // what data-ah-submit would send
 AhFeedback.submit(response); // send any JSON yourself
 AhFeedback.cancel();
-AhFeedback.onInit(ctx => {}); // ctx.theme ('dark'|'light'), ctx.locale, ctx.taskId
+AhFeedback.onInit(ctx => {}); // ctx.theme ('dark'|'light'), ctx.themeId, ctx.tokens, ctx.locale, ctx.taskId
 AhFeedback.chart(el, spec); // returns {update(spec)}
 ```
 

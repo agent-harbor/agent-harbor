@@ -16,6 +16,7 @@ import type {
   ThinkingLevel,
 } from '@agent-harbor/rest-client';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   getArenaModeLabel,
   getCategoryLabel,
@@ -92,17 +93,15 @@ function AnswerPane(props: {
 }): JSX.Element {
   return (
     <section
-      class={`rounded-lg border bg-surface-card p-4 ${
-        props.winner
-          ? 'border-status-success outline outline-1 outline-status-success'
-          : 'border-bdr'
+      class={`rounded-lg border p-4 ${
+        props.winner ? 'border-status-success bg-surface-elevated' : SESSION_CARD_SURFACE
       }`}
       aria-label={props.label}
     >
       <div class="mb-3 flex items-center gap-2">
         <h2 class="text-sm font-semibold text-heading">{props.label}</h2>
         <Show when={props.revealed && props.revealedModel}>
-          <span class="rounded border border-bdr-interactive px-2 py-0.5 text-xs font-medium text-primary">
+          <span class="rounded bg-surface-hover px-2 py-0.5 text-xs font-medium text-primary">
             {props.revealedModel}
           </span>
           <Show when={props.eloChange !== undefined}>
@@ -119,9 +118,9 @@ function AnswerPane(props: {
         when={props.response}
         fallback={
           <div class="space-y-2" aria-hidden="true">
-            <div class="h-4 w-3/4 animate-pulse rounded bg-bdr" />
-            <div class="h-4 w-full animate-pulse rounded bg-bdr" />
-            <div class="h-4 w-2/3 animate-pulse rounded bg-bdr" />
+            <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
+            <div class="h-4 w-full animate-pulse rounded bg-surface-skeleton" />
+            <div class="h-4 w-2/3 animate-pulse rounded bg-surface-skeleton" />
           </div>
         }
       >
@@ -137,20 +136,16 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
-      <div class="border-b border-bdr px-6">
+      <div class="border-b border-bdr px-gutter-page">
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
           Arena
         </h2>
-        <nav class="flex gap-0" aria-label="Arena category tabs" role="tablist">
+        <nav class="flex gap-1" aria-label="Arena category tabs" role="tablist">
           <For each={ARENA_CATEGORIES}>
             {cat => (
               <button
                 onClick={() => props.onCategoryChange(cat)}
-                class={`border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-                  props.category === cat
-                    ? 'border-brand text-brand'
-                    : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
-                }`}
+                class="tab"
                 aria-selected={props.category === cat}
                 role="tab"
               >
@@ -162,8 +157,8 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
       </div>
 
       {/* Main content */}
-      <div class="flex-1 overflow-y-auto p-6">
-        <div class="mx-auto max-w-6xl space-y-4">
+      <div class="flex-1 overflow-y-auto p-gutter-page">
+        <div class="max-w-6xl space-y-4">
           <textarea
             value={props.prompt}
             onInput={e => props.onPromptInput(e.currentTarget.value)}
@@ -173,7 +168,9 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
             class="input w-full p-4 text-sm"
             rows={4}
-            disabled={props.battle.phase !== 'idle'}
+            // Read-only while a battle runs: the asked prompt stays the same
+            // input (fill, edge, text) as the page's other fields.
+            readOnly={props.battle.phase !== 'idle'}
           />
 
           {/* Controls row: one 32 px height */}
@@ -199,7 +196,6 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               <select
                 value={props.mode}
                 onChange={e => props.onModeChange(e.currentTarget.value as ArenaMode)}
-                class="h-8 cursor-pointer rounded-lg border border-bdr-interactive bg-surface-input px-2 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none"
               >
                 <For each={ARENA_MODES}>
                   {m => <option value={m}>{getArenaModeLabel(m)}</option>}
@@ -207,9 +203,20 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               </select>
             </label>
 
+            {/* The one primary of an idle arena: the brand fill once there is a
+                prompt. While a battle runs it is the neutral disabled primary,
+                and it says why; the round's own action (the votes, then New
+                battle) is the active one. */}
             <button
               onClick={() => props.onBattle()}
               disabled={!canSubmit()}
+              title={
+                props.battle.phase === 'idle'
+                  ? undefined
+                  : revealed()
+                    ? 'Start a new battle below'
+                    : 'Vote on this battle first'
+              }
               class="btn btn-primary ml-auto px-6"
             >
               Battle!
@@ -265,8 +272,8 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 <span class="text-sm font-medium text-primary">
                   Result: {props.battle.result ? getResultLabel(props.battle.result) : ''}
                 </span>
-                <button onClick={() => props.onNewBattle()} class="btn btn-secondary px-4">
-                  New Battle
+                <button onClick={() => props.onNewBattle()} class="btn btn-primary px-4">
+                  New battle
                 </button>
               </div>
             </Show>

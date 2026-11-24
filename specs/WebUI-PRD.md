@@ -120,7 +120,8 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 ### WHOME-AREQ1: The app opens on the new-conversation page; the dashboard is a page of its own
 
-Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**:
+Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
+at `/` (the GUI's window loads the WebUI's root):
 the left tree sidebar, an empty chat column with the input box focused, and the
 changes sidebar on the right. Sending the first message turns the page into
 that conversation's page (`/c/<id>`, its task-details page in the GUI view;
@@ -134,9 +135,10 @@ own at `/dashboard`, reached from the hamburger menu, and evolves separately
 from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
 likely it's going to diverge from being a simple session list viewer"). Its old
 links and bookmarks keep working, and a user's setting can make `/dashboard` the
-start page (decided 2026-11-19). The new-conversation page is served at
-`/home` until the operator switches `/` to it; until then `/` is the old route
-(☐ Open: when to switch).
+start page (decided 2026-11-19; ☐ not built yet). The new-conversation page
+was served at `/home` while it was built; it is `/` since 2026-11-24 (the
+operator: "Is the task details page now the default screen of the WebUI and
+the Electron app?"), and `/home` redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
 bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
@@ -298,6 +300,14 @@ settings that apply (the Manager's model, the web chat services, or the agents,
 repository and branch of a coding task). A choice made there applies to the
 next message and is shown as a chip above the input box until cleared.
 
+Built for **Coding task** (branch `ux-gaps`, 2026-11-24; the operator: "You should build
+the gaps that were identified."): the dialog offers the task's Agent (the agent catalog),
+Repository ("No repository" and `GET /repos`) and Branch, then the Account row of that agent
+(WPAR-AREQ4), Fleet and Scheduling (POP-29); the next message is sent as
+`POST /api/v1/tasks` and opens the task, or, with Scheduling on, as `POST
+/api/v1/scheduled-tasks` and opens the scheduled task. Web chat from this page is still not
+wired (the input says so and keeps the text).
+
 ### WHOME-AREQ5: Messages go through the router unless a mode is forced
 
 With **Send to: Auto**, every message sent from the new-conversation input
@@ -382,9 +392,16 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
   activity state the old status dots showed (green running, yellow waiting,
-  and the other states' existing tones); the progress (completed over total
-  milestones of the branch's campaigns) is an arc in a subtly different shade
-  of the same color. A running ring animates, slower than on 2026-11-18
+  and the other states' existing tones); the progress is an arc in a subtly
+  different shade of the same color. The arc counts **deliverables**: the
+  deliverable checkboxes checked over all the deliverables of the row's plans
+  (a branch: its campaigns'; a campaign: its plan's; a session: the plan it
+  works through), amended by the operator on 2026-11-24: "We can count the
+  deliverables for the circles. We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups." (This
+  replaces "completed over total milestones of the branch's campaigns": a
+  branch with 9 of 19 deliverables done and no milestone completed reads
+  47 %, not 0 %.) A running ring animates, slower than on 2026-11-18
   (operator, 2026-11-18: "Let's try slightly slower pie indicators
   everywhere"; default: twice the period; operator may revise). The ring is
   smaller than the 12 px default of 2026-11-18 (operator, 2026-11-19: "The pie
@@ -393,6 +410,23 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   of
   [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
   for that row.
+  - _Both ratios._ The pie's tooltip and accessible name, the top bar pie's
+    (TOP-12), the progress popup's overall progress (TDP-AREQ19), the
+    milestones viewer and a session card's progress row print the
+    deliverables first, then the milestones:
+    "9 of 19 deliverables · 0 of 3 milestones".
+  - _Edge cases._ A deliverable counts as done only when its checkbox is
+    checked; a milestone marked completed does not check its unchecked
+    boxes. When the deliverables are not known (a record that counts
+    milestones only, such as a campaign of `GET /api/v1/active-branches`
+    without `deliverablesTotal`, or a plan whose milestones list none) the
+    arc falls back to the milestones completed over total and the text
+    prints the milestones alone ("2 of 5 milestones"). A branch sums its
+    campaigns' deliverables only when every campaign knows them, otherwise
+    every campaign's milestones (the two units are never mixed in one arc).
+    A plan with neither deliverables nor milestones draws the state ring
+    with no arc. A rounded percentage reads 100 % only when everything is
+    done and 1 % once anything is.
 - _Observed by:_ a component test of a row (three items only, the count hidden
   at one session, a click on the count toggling every level of the sub-tree);
   Storybook stories of the pie in each state and progress.
@@ -556,7 +590,7 @@ a simple, task-focused design with two main areas:
     play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
-    Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
+    The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
     - **Specs and milestones**: Specification documents and milestone progress
     - **Task titles**: All task/session titles (current and historical)
     - **Session contents**: Full coding session content (when indexing is enabled)
@@ -1012,11 +1046,19 @@ Accessed via an Options button, the Advanced Options Modal provides:
 /api/v1/scheduled-tasks/validate-schedule`) ships in S.3 with
 coverage in
 `crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs`.
-The WebUI component + debounced wiring + Playwright spec
-(`webui_options_dialog_previews_next_fires`) are deferred to a
-follow-up milestone; the implementing sub-agent did not have a
-browser session. See `milestones/Scheduled-Tasks.milestones.org`
-§S.8 \*\*\* Deferred work for the integration plan.
+The WebUI section, its debounced preview and the Schedule path are
+built (branch `ux-gaps`, 2026-11-24; the operator: "You should build the
+gaps that were identified."): the dashboard's draft card and the home
+page's Send to: Coding task mount it, and Schedule posts
+`/api/v1/scheduled-tasks` with the task as `target: {kind: "task",
+task_payload_json}` and opens `/scheduled-tasks/{id}`
+(`webui/shared/src/viewmodel/scheduled-launch.ts`; tests
+`scheduled-launch.test.ts`, `home-gaps.test.tsx`). Not built of the list
+below: the RRULE/ISO-duration/natural-language inputs (the field is a
+cron expression), the searchable timezone picker (a text field with the
+browser's zone), the retention fields, the Name field (the name is the
+prompt's slug) and the Playwright spec
+(`webui_options_dialog_previews_next_fires`).
 
 When the operator expands the Scheduling sub-section of the Advanced
 Options Modal, the task entry card becomes a **Scheduled Task** editor:
@@ -1250,7 +1292,7 @@ in this section differs from them, they win.
       | `created_at`         | string   | ISO timestamp                                                                      |
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
-    - **New Conversation Button** (renamed from "New Task", operator 2026-11-18): At top of sidebar, clicking opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2)
+    - **Top row: fleet pulse strip and + New** (operator, 2026-11-24, [FBAL-AREQ11](Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)): at the top of the sidebar, the **fleet pulse strip** shows the working sessions and the sessions waiting for input as two lines with the operator response latency, the token burn rate against a target line, and "N/M executors" over the fleet CPU profile (one bar per executor, sorted, offline machines as empty slots); clicking it opens the fleet dialog (vital signs, balance, remedies, per-factor drill-downs). At its right, **+ New** (the New Conversation button, renamed from "New Task" on 2026-11-18) opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2). Contract: [Fleet-Balance/Fleet-Summary.md](Fleet-Balance/Fleet-Summary.md)
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), the shortcuts of the shared filter language (the sigils, `-` negation, `?` opening the menu of keys; [WHOME-AREQ9](#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)), a placeholder ending "Type ? for help", with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
@@ -1348,6 +1390,7 @@ in this section differs from them, they win.
           - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
+          - ☐ Superseded: the context pie in the card's indicator group (TDP-AREQ24, above) replaced this indicator; its component was removed (2026-11-24)
           - **Visual Indicator**: Circular progress indicator with percentage display
           - **Color Coding**: Green (0-60%), Yellow (60-80%), Red (80-100%)
           - **Detailed Tooltip**: Hover shows breakdown (input/output tokens, remaining capacity, cost estimates)
@@ -1409,8 +1452,10 @@ in this section differs from them, they win.
           - **Response Branching**: Create alternative responses from any point
         - **Search & Navigation**: Advanced chat exploration tools
           - **Message Search**: Full-text search across chat history
+            - ☐ Superseded: the feed's timeline search and the top bar's search completion (TDP-AREQ20); the standalone conversation search was removed (2026-11-24)
           - **Thread Navigation**: Jump between conversation threads
           - **Export Options**: Export conversations as markdown/PDF
+            - ☐ Superseded: the Share popup's Download section (Markdown, HTML, PDF); the separate export dialog was removed (2026-11-24)
         - **Accessibility & UX**: Comprehensive accessibility and user experience
           - **Keyboard Navigation**: Full keyboard control of chat interface
           - **Screen Reader Support**: Proper ARIA labels and announcements
@@ -2637,7 +2682,7 @@ scope always a host.
   (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
   without a handle). End to end against a real hub: open a session whose
   `GET /sessions/{id}` carries `handle` and read the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).

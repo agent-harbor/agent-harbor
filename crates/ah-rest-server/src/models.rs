@@ -554,7 +554,7 @@ const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 
 /// The key the persisted record stores the task's Manager settings under
 /// ([`InternalSession::manager_request`]).
-const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+pub(crate) const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.

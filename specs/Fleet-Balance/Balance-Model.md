@@ -230,6 +230,11 @@ turns into recommendations.
   `ah_fleet_quota_expired_session_hours_total{provider,plan}` (counter) and
   `ah_executor_idle_seconds_total{executor,ownership}` (counter).
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
+- **History fields** `[status:proposed]` (2026-11-24): the history sample's
+  `running`, `ready` and `waiting_on_operator`, its `detail=executors`
+  per-executor CPU samples and the response shape are specified in
+  [Fleet-Summary.md → Data sources and gaps](Fleet-Summary.md#data-sources-and-gaps)
+  (G3, G4), which the summary's drill-downs read.
 
 Snapshot shape. The JSON Schema is
 [`fleet-balance-snapshot.v1.schema.json`](../Schemas/fleet-balance-snapshot.v1.schema.json);

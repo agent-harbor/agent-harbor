@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
+<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
 
 # The activity feed (the central column's GUI view) — design brief
 
@@ -100,8 +100,9 @@ The feed has five author roles. Every row belongs to exactly one.
   §9 (deuteranopia, protanopia, tritanopia, achromatopsia).
 - **FEED-2** The five roles use five author colour tokens
   (`--author-self`, `--author-operator-<n>`, `--author-agent`,
-  `--author-subagent`, `--author-system`), defined for both themes in
-  `app.css`, never raw Tailwind hues (`orange-400`, `cyan-400`,
+  `--author-subagent`, `--author-system`), defined once for every theme
+  (the feed's `tokens.css`, derived from the theme's text tokens;
+  activity-feed-gui.md FST-2), never raw Tailwind hues (`orange-400`, `cyan-400`,
   `purple-400`) in components.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
@@ -211,7 +212,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
 | LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
-| Question inline (`AgentQuestionCard`), feedback request (`FeedbackRequestCard`)                                                       | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
+| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
 | Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | left accent `border-l-2 border-l-cyan-400`, elapsed and Stop on hover               |
@@ -396,9 +397,23 @@ Requirements per kind (all styles):
   `prefers-reduced-motion` (a static "running" glyph remains).
 - **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
-  of paused follow is **Jump to latest** at the bottom centre with the
-  unseen count, opaque on the popup surface, ≥ 32 px high, using tokens
-  (today hard-coded `cyan-400`).
+  of paused follow is **Jump to latest**: a 32 px round icon button (a
+  down arrow, no text label) in the feed's bottom-right corner, 12 px above
+  the feed's bottom edge (the composer and the bottom dock are below the
+  feed, never under the button) and 20 px from its right edge (clear of the
+  scrollbar), so it covers as little of the rows as possible. The operator
+  (2026-11-23): "The Jump to latest button is currently too long and
+  obscrures too much of the content. Making it smaller would be
+  apprecaited." It is opaque on the popup surface (`--surface-popup`,
+  `--border-popup`, `--shadow-popup`), the arrow in `--brand-primary`, the
+  border `--brand-primary` on hover, a 2 px `--brand-primary` focus ring;
+  it is a real button, reached with Tab and activated with Enter or Space.
+  When events arrived since the reader scrolled up, a badge on its top-right
+  corner counts them (`--brand-primary` fill, `--text-inverse` text, 11 px,
+  "99+" above 99). Its tooltip (`title`) and accessible name are "Jump to
+  latest (N new)", or "Jump to latest" when nothing arrived. A click scrolls
+  to the bottom and follows again; the button then goes (`.af-jump`,
+  `.af-jump-count`; `jump-to-latest-button`, `unseen-event-count`).
 - **FEED-52** Reconnecting and stream errors show a small connection badge
   ("Reconnecting…", "Disconnected — Retry") that does not cover rows'
   text and uses the status tokens.
@@ -407,7 +422,7 @@ Requirements per kind (all styles):
 
 - **FEED-53** At most these are sticky in the column: the question rows at
   the top (TDP-AREQ22, at most three rows ≤ 32 px each, plus the paging
-  header), Jump to latest at the bottom, and the instruction card below the
+  header), Jump to latest in the bottom-right corner, and the instruction card below the
   column. No row header, author label or date divider is sticky unless a
   style documents it and it is ≤ 24 px.
 - **FEED-54** Sticky elements never hide the first or last row
@@ -642,7 +657,6 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-cards-plancard--{in-progress,all-completed,plan-update,large-plan,long-items,with-high-priority,dimmed}`
 - `task-details-cards-taskcompletedcard--{one-liner,simple-summary,with-code-block,with-headers,long-content,dimmed-with-content}`
 - `task-details-cards-llmrequestcard--{session-tied-text-only,session-tied-with-tool-calls,auxiliary-inline,short-model-names,high-token-count,empty-summary}`
-- `task-details-cards-feedbackrequestcard--{pending-with-choices,pending-free-text,with-context,long-question,responded}`
 - `task-details-cards-harnessactivitycards--{sub-agent-spawned,sub-agent-running,sub-agent-completed,sub-agent-failed,sub-agent-with-drill-down,parallel-sub-agents,delegation-started,delegation-step,delegation-completed,orch-session-created,orch-prompt-sent,orch-branch-created,orch-review-requested,combined-timeline}`
 - `task-details-branchinsertionpoint--{default,timeline,mixed-states,disabled,always-visible}`
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
@@ -652,8 +666,8 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
-- Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
-  wait 3 s, capture; Jump to latest with a count).
+- Live behaviour: `pages-taskdetails--streaming-feed` (its play scrolls
+  up and waits for new events: Jump to latest with a count, FEED-51).
 
 ### `activity-feed-gui`
 
@@ -691,8 +705,6 @@ The three GUI stories at 1600, dark vs light side by side.
   fork point with the Fork Point separator (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
   LLM's GUI button (FEED-48).
-- `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
-  with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
   vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 

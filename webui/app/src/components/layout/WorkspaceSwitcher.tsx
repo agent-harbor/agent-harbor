@@ -17,11 +17,12 @@
  * closes the popup. The rows are a list of buttons beside those links, in a
  * dialog, since a listbox option may not contain links.
  *
- * The trigger itself (the breadcrumb's workspace item, TOP-60) shows the
- * current workspace's two counters between its name and its ▾, asked for when
- * it mounts and whenever the current workspace changes or the popup opens:
- * [avatar name] [issues] [AREQs] [▾]. The name and the ▾ open the popup; each
- * counter is a link to its browse page.
+ * The trigger itself (the breadcrumb's workspace item, TOP-60) leads with its
+ * ▾ (TOP-64: the chevron on the left of the label) and shows the current
+ * workspace's two counters after its name, asked for when it mounts and
+ * whenever the current workspace changes or the popup opens:
+ * [▾ avatar name] [issues] [AREQs]. The trigger (▾ and name) opens the popup;
+ * each counter is a link to its browse page.
  */
 
 import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
@@ -222,6 +223,13 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         aria-label={`Workspace: ${props.currentWorkspace.name}`}
         data-testid="workspace-switcher-trigger"
       >
+        {/* The ▾ leads the label (TOP-64, the operator 2026-11-24): only when
+            there is something to switch to or create. */}
+        <Show when={hasMultiple()}>
+          <span class="flex flex-none" data-testid="workspace-switcher-chevron">
+            <Chevron />
+          </span>
+        </Show>
         {/* Workspace initials avatar */}
         <span
           class={`flex h-5 w-5 flex-none items-center justify-center rounded bg-brand-primary/20 font-sans font-bold text-brand-primary ${
@@ -250,17 +258,10 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         >
           {props.currentWorkspace.name}
         </span>
-
-        {/* Dropdown chevron (only if multiple workspaces or create available);
-            with the inline counters it follows them instead. */}
-        <Show when={!countsShown() && hasMultiple()}>
-          <Chevron />
-        </Show>
       </button>
 
-      {/* The current workspace's counters in the crumb (TOP-60), then its ▾,
-          a second way to open the popup that the keyboard skips (the name is
-          the one tab stop that opens it). Hidden on a phone with the name. */}
+      {/* The current workspace's counters in the crumb (TOP-60), after the
+          name. Hidden on a phone with the name. */}
       <Show when={countsShown()}>
         <span
           class="hidden flex-none items-center gap-1 pl-0.5 sm:flex"
@@ -273,18 +274,6 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
             dense
           />
         </span>
-        <Show when={hasMultiple()}>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-hidden="true"
-            class={`flex h-7 w-5 flex-none items-center justify-center rounded-md ${barIconToneClass(isOpen())}`}
-            onClick={() => setIsOpen(!isOpen())}
-            data-testid="workspace-switcher-chevron"
-          >
-            <Chevron />
-          </button>
-        </Show>
       </Show>
 
       {/* Dropdown menu */}
@@ -346,28 +335,37 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
                         <div class="truncate font-medium">{workspace.name}</div>
-                        <div class="popup-item-meta flex items-center gap-1.5">
-                          {formatRepoCount(workspace.repoCount)}
-                          {/* Default badge, beside the repository count so the name keeps its width */}
+                        {/* One line: the count truncates before it wraps, the
+                            default badge beside it keeps its width. */}
+                        <div class="popup-item-meta flex min-w-0 items-center gap-1.5">
+                          <span class="min-w-0 truncate">
+                            {formatRepoCount(workspace.repoCount)}
+                          </span>
                           <Show when={workspace.isDefault}>
-                            <span class="chip chip-brand">default</span>
+                            <span class="chip chip-brand flex-none">default</span>
                           </Show>
                         </div>
                       </div>
 
-                      {/* Current indicator */}
-                      <Show when={isCurrent()}>
-                        <svg
-                          class="h-4 w-4 shrink-0 text-brand-primary"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          aria-hidden="true"
-                        >
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                        </svg>
-                      </Show>
+                      {/* Current indicator, in its own 16 px column on every row */}
+                      <span class="flex h-4 w-4 flex-none items-center justify-center">
+                        <Show when={isCurrent()}>
+                          <svg
+                            class="h-4 w-4 text-brand-primary"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            aria-hidden="true"
+                          >
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              d="M5 13l4 4L19 7"
+                            />
+                          </svg>
+                        </Show>
+                      </span>
                     </button>
                     <Show when={props.loadIndexSummary}>
                       <WorkspaceIndexCounters
