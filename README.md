@@ -97,11 +97,9 @@ A single stateless supervisor or a long-lived chat session that relies on lossy 
 curl -fsSL https://install.agent-harbor.com | sh
 ```
 
-**Windows (PowerShell)**
+**Windows**
 
-```powershell
-irm https://install.agent-harbor.com/windows | iex
-```
+A PowerShell installer for Windows is coming; it is not published yet.
 
 <details>
 <summary><strong>Alternative Installation Channels (Homebrew, NixOS, APT, DNF/YUM, Arch, Alpine, Docker)</strong></summary>
@@ -118,10 +116,6 @@ brew install --cask agent-harbor/tap/agent-harbor
 # the install script adds the repository (apt, yum, arch or apk.agent-harbor.com)
 # and installs the package. --dry-run prints the commands without running them.
 curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
-
-# Docker (supports amd64 and arm64)
-docker pull ghcr.io/agent-harbor/agent-harbor:latest
-docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
 ```
 
 To upgrade, run the install script again (it offers the upgrade when Agent Harbor is already installed), or use your package manager (`apt upgrade`, `dnf upgrade`, `pacman -Syu`, `apk upgrade`, `brew upgrade`). See [Installation](https://docs.agent-harbor.com/getting-started/installation) for the manual repository setup and the signing key.
@@ -185,14 +179,14 @@ If you prefer to run your own infrastructure, we also provide ready-to-use cloud
 - **Prepared Cloud Images** on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
 - **1-Click launchers** (the images and release artifacts behind the _(provisional)_ links are not published yet; the templates are in [`packaging/cloud-launchers/`](./packaging/cloud-launchers/)). Full guide and per-cloud Terraform quickstarts: [`docs/guides/self-hosted-cloud-launchers.md`](./docs/guides/self-hosted-cloud-launchers.md).
 
-  | Cloud           | Launch _(provisional)_                                                                                                                                                                                                                    | Template                                                                                 |
-  | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-  | AWS             | [Launch Stack](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?stackName=agent-harbor-hub&templateURL=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fcloudformation.yaml) | [`aws/cloudformation.yaml`](./packaging/cloud-launchers/aws/cloudformation.yaml)         |
-  | Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor&cloudshell_workspace=packaging%2Fcloud-launchers%2Fterraform%2Fgcp)                     | [`gcp/deployment.yaml`](./packaging/cloud-launchers/gcp/deployment.yaml)                 |
-  | Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                       | [`azure/azuredeploy.json`](./packaging/cloud-launchers/azure/azuredeploy.json)           |
-  | Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fstack.zip)                                                 | [`oci/main.tf`](./packaging/cloud-launchers/oci/main.tf)                                 |
-  | Hetzner Cloud   | `launch-hcloud.sh` or Terraform                                                                                                                                                                                                           | [`hetzner/launch-hcloud.sh`](./packaging/cloud-launchers/hetzner/launch-hcloud.sh)       |
-  | DigitalOcean    | Marketplace listing not submitted yet; Terraform                                                                                                                                                                                          | [`digitalocean/packer.pkr.hcl`](./packaging/cloud-launchers/digitalocean/packer.pkr.hcl) |
+  | Cloud           | Launch _(provisional)_                                                                                                                                                                                                                                   | Template                                                                                 |
+  | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+  | AWS             | [Launch Stack](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub) | [`aws/cloudformation.yaml`](./packaging/cloud-launchers/aws/cloudformation.yaml)         |
+  | Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp)                       | [`gcp/deployment.yaml`](./packaging/cloud-launchers/gcp/deployment.yaml)                 |
+  | Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                                      | [`azure/azuredeploy.json`](./packaging/cloud-launchers/azure/azuredeploy.json)           |
+  | Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip)                                                                                  | [`oci/main.tf`](./packaging/cloud-launchers/oci/main.tf)                                 |
+  | Hetzner Cloud   | `launch-hcloud.sh` or Terraform                                                                                                                                                                                                                          | [`hetzner/launch-hcloud.sh`](./packaging/cloud-launchers/hetzner/launch-hcloud.sh)       |
+  | DigitalOcean    | Marketplace listing not submitted yet; Terraform                                                                                                                                                                                                         | [`digitalocean/packer.pkr.hcl`](./packaging/cloud-launchers/digitalocean/packer.pkr.hcl) |
 
   Terraform quickstart (every cloud has a module under [`packaging/cloud-launchers/terraform/`](./packaging/cloud-launchers/terraform/); AWS shown):
 

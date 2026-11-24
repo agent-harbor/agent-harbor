@@ -412,9 +412,8 @@ async fn e2e_self_enroll_token_redeems_over_real_quic() -> Result<()> {
         .arg("never")
         .env("AH_HOME", &ah_home)
         // The server's fleet cert is minted by its own in-process CA, and the
-        // daemon pins the CA bundle it received at redemption — but the
+        // daemon pins the CA bundle it received at redemption; the
         // redemption itself is plain HTTP to loopback in this harness.
-        .env("AH_INSECURE_TLS", "1")
         .stdin(Stdio::null())
         .stdout(log.stdio()?)
         .stderr(log.stdio()?);

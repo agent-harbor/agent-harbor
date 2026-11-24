@@ -359,6 +359,25 @@ were weighed against the goal of stopping the prompt at a pin bump:
    builds already have it. A Nix build cannot, because no signing key is
    available to a sandboxed build
    ([Packaging.md § Same-build CLI](./Packaging.md#same-build-cli)).
+   Amended by the operator's decision of 2026-11-21
+   ([Packaging.md PKG-AREQ7](./Packaging.md#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)):
+   the fleet's pinned app is signed with the team's Developer ID and
+   notarized in CI after its Nix build, and fleet Macs install that signed
+   copy. The fleet's app, its bundled CLI and its daemon then carry the
+   team's identity, so this option applies to them: their Keychain approval
+   survives a pin bump, and they have the hardened runtime. ☐ Not
+   implemented yet; until it is, the fleet's app is ad-hoc signed and asks at
+   each update as below. The decision names the app only: the fleet's
+   standalone `ah` stays ad-hoc signed unless the same CI step signs it, and
+   keeps asking once per update.
+   Amended by the operator's decision of 2026-11-22
+   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+   the same CI step also signs and notarizes the fleet's standalone `ah` with
+   the team's Developer ID and the hardened runtime, under the fixed
+   identifier `com.agentharbor.ah`, and fleet Macs install that signed copy
+   next to the app. Option 5 therefore applies to the fleet's standalone
+   `ah` too, and it stops asking at each update. ☐ Not implemented; until
+   then it asks as above.
 6. _A local signing identity applied outside the Nix build._ An install or
    activation step (home-manager, nix-darwin, the app installer) creates a
    self-signed code-signing certificate once, keeps its private key in the
@@ -390,6 +409,13 @@ were weighed against the goal of stopping the prompt at a pin bump:
    (for example a hardware token that needs a touch or a PIN for each
    signature, so `codesign` cannot be pre-approved), and only once the
    same-build CLI record is produced by the same step.
+   For the fleet's app, option 5 replaces it (decision of 2026-11-21): the
+   signing happens in CI, whose signing key and notarization credentials are
+   CI secrets that no host holds ("Do not put them on any host"), so no
+   same-user process on a fleet Mac can use the key, and the same-build CLI
+   record is produced by the CI signing step. Since 2026-11-22 that step
+   also signs the fleet's standalone `ah`, and it writes the record from the
+   signed `ah`.
 
 So an ad-hoc-signed install asks once per update for each of its binaries
 that reads the key: the standalone `ah` and the app's daemon. That cost is

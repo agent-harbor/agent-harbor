@@ -636,6 +636,52 @@ missing_prerequisites() {
   printf '%s' "$missing"
 }
 
+# conflicting_variants PM: the installed packages that PACKAGE_VARIANT's
+# package declares a conflict with, space-separated, so that the plan replaces
+# them. agent-harbor and agent-harbor-cli conflict in every format; Arch's
+# agent-harbor also conflicts with agent-harbor-fs, because pacman has no file
+# takeover (packaging/nfpm/agent-harbor{,-cli}.yaml `overrides:`). APT needs
+# no removal (the .debs also declare Replaces:, so `apt-get install -y`
+# switches), but DNF, pacman --noconfirm and apk refuse the requested variant
+# while one of these is installed. A read-only query.
+conflicting_variants() {
+  local pm="$1" candidates="" name found=""
+  case "$PACKAGE_VARIANT" in
+  agent-harbor)
+    candidates="agent-harbor-cli"
+    [[ "$pm" == "pacman" ]] && candidates="$candidates agent-harbor-fs"
+    ;;
+  agent-harbor-cli) candidates="agent-harbor" ;;
+  esac
+  [[ "$pm" == "apt" ]] && candidates=""
+  for name in $candidates; do
+    package_installed "$pm" "$name" && found="${found:+$found }$name"
+  done
+  printf '%s' "$found"
+}
+
+# plan_replace_conflicting_variants PM: the plan step that removes the
+# installed variants the requested one conflicts with (conflicting_variants),
+# run after the repository is set up and before the install. Nothing when
+# there are none.
+#   DNF/YUM: `swap`, which removes one package and installs the other in one
+#     transaction (dnf(8), "Swap Command"; yum(8));
+#   pacman: `-R --noconfirm` first: pacman's own "Remove <pkg>? [y/N]" for a
+#     conflict defaults to no, which --noconfirm takes (pacman(8));
+#   apk: `del` first: apk refuses to add a package that conflicts with an
+#     installed one (apk-add(8)).
+plan_replace_conflicting_variants() {
+  local pm="$1" conflicting
+  conflicting="$(conflicting_variants "$pm")"
+  [[ -n "$conflicting" ]] || return 0
+  # shellcheck disable=SC2086 # the package names are separate words
+  case "$pm" in
+  dnf | yum) as_root "$pm" swap -y $conflicting "$PACKAGE_VARIANT" ;;
+  pacman) as_root pacman -R --noconfirm $conflicting ;;
+  apk) as_root apk del $conflicting ;;
+  esac
+}
+
 # ============================================================================
 # Verification and unsupported hosts
 # ============================================================================
@@ -684,8 +730,6 @@ print_unsupported_routes() {
 Nothing was installed. Agent Harbor is also available as:
   - the portable Linux tarball (x86_64, no root needed):
       https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz
-  - the Docker image:
-      docker pull ghcr.io/agent-harbor/agent-harbor
   - on NixOS, the services.agent-harbor module of ${NIXPKGS_FORK_URL}
 Documentation: https://docs.agent-harbor.com/getting-started/installation
 EOF

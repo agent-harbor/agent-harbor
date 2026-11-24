@@ -883,6 +883,7 @@ mod tests {
             proxy_auto_switch: false,
             selection: Default::default(),
             minting: Default::default(),
+            passkey: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         }
@@ -1063,6 +1064,7 @@ mod oauth_tests {
             proxy_auto_switch: false,
             selection: Default::default(),
             minting: Default::default(),
+            passkey: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         }

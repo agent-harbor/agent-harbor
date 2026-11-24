@@ -216,15 +216,6 @@ example a nix-darwin service), it accepts only itself, and the app's bundled
 CLI is refused credentials. The design and its alternatives are in
 [Packaging § Same-build CLI](../specs/Packaging.md#same-build-cli).
 
-## Docker
-
-Docker uses rolling replacement only. Start a new container from the new image,
-move traffic or clients to it, and stop the old container when its work is
-done.
-
-Agent Harbor does not provide an in-place daemon hot upgrade inside a running
-Docker container.
-
 ## Cleanup and Forced Uninstall
 
 Normal cleanup refuses live references. It may remove old managed versions only

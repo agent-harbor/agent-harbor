@@ -21,12 +21,9 @@ Each named key is held to the same rule, and so is the directory's mode.
 * Evidence
 Read from the sources; see Observed.
 
-* Related
-- Self-Healing-Pipeline HS-M4 unit U4 (=codetracer-pm=).
-
 * Owner
 Self-Hosted-Fleet M22 (=milestones/2026-10-13-Self-Hosted-Fleet.milestones.org=), with
 =test_named_api_key_files_must_be_private_and_owned=. Not fixed with =AH_API_KEY_FILE=
 because every harness that provisions the directory
 (=crates/ah-cli/tests/common/oss_hub_harness.rs= and others) writes its keys with the
-default mode and must change with it. Homeostate's stack uses =AH_API_KEY_FILE= only.
+default mode and must change with it. A deployment that sets only =AH_API_KEY_FILE= is unaffected.

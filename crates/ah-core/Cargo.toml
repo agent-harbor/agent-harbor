@@ -28,6 +28,9 @@ ah-domain-types = { workspace = true }
 ah-execution-profiles = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
+# M11: the TUI column of the portal page table decides which pages a
+# dashboard can be sent (`dashboard_wire::OpenTarget::validate`).
+ah-link-surface = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
 ah-proc-contain = { workspace = true, features = ["tokio"] }

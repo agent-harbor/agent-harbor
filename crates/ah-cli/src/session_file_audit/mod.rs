@@ -108,10 +108,7 @@ impl SessionFileAuditArgs {
                     honor_environment: false,
                 }
             }
-            None => StoreLocations {
-                home: dirs::home_dir().context("cannot determine the home directory")?,
-                honor_environment: true,
-            },
+            None => StoreLocations::of_invoking_user()?,
         };
         let agents = if self.agents.is_empty() {
             SessionFileAgent::value_variants().to_vec()

@@ -16,6 +16,11 @@
 //!   by the `ah-name` / `ah-arch` / `ah-channel` / `ah-version` tags and
 //!   EC2's own `architecture` attribute, newest version first
 //!   ([`crate::aws_images`], `Cloud-VM-Base-Images.md §4`).
+//! - For an account or region without that image (NSP10), finds the plain
+//!   base image the session image is built from (Canonical's Ubuntu 24.04)
+//!   and launches it with the small per-launch SSH access document of
+//!   [`crate::aws_plain_base`] instead of the BI1 payload
+//!   ([`AwsEc2Orchestrator::launch_plain_base`]).
 //! - Sets the `RunInstances` launch parameters (subnet, security groups, key
 //!   pair, IAM instance profile, root volume size and encryption, instance
 //!   type, IMDSv2, public IP) from [`AwsEc2Config::launch`] overlaid with
@@ -51,7 +56,7 @@
 //! runs the in-process tests against [`crate::mock_http::MockServer`].
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,7 +74,11 @@ pub use crate::aws_credentials::{
     AwsCredentialOrigin, AwsCredentialProvider, AwsCredentials, AwsEnvironment,
     DEFAULT_REFRESH_MARGIN,
 };
-use crate::aws_images::{BaseImageRequest, Ec2Image, select_base_image};
+use crate::aws_images::{
+    BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
+    plain_base_name_prefix, select_plain_base_image_at,
+};
+use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
 use crate::images::{ImageQuery, ImageRecord, resolve_image_ref};
@@ -135,6 +144,14 @@ pub struct AwsLaunchOptions {
     pub require_imdsv2: Option<bool>,
     /// `NetworkInterface.1.AssociatePublicIpAddress`.
     pub associate_public_ip: Option<bool>,
+    /// The static Linux `ah` a session launched on the plain base image is
+    /// given (`plain-base-ah-binary`): an absolute path on the launcher's
+    /// host. No `RunInstances` parameter: the launcher copies it to the
+    /// instance over the pinned SSH channel
+    /// (`specs/Cloud-VM-Adapters.md` § "Running a session on a plain base
+    /// instance"). A session on the plain base is refused before any EC2
+    /// request without it.
+    pub plain_base_ah_binary: Option<PathBuf>,
 }
 
 /// The `[cloud.aws]` keys, in the order `specs/Configuration.md` lists them.
@@ -149,6 +166,7 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     "architecture",
     "require-imdsv2",
     "associate-public-ip",
+    "plain-base-ah-binary",
 ];
 
 impl AwsLaunchOptions {
@@ -172,6 +190,7 @@ impl AwsLaunchOptions {
             architecture: pick(&self.architecture, &over.architecture),
             require_imdsv2: pick(&self.require_imdsv2, &over.require_imdsv2),
             associate_public_ip: pick(&self.associate_public_ip, &over.associate_public_ip),
+            plain_base_ah_binary: pick(&self.plain_base_ah_binary, &over.plain_base_ah_binary),
         }
     }
 
@@ -251,6 +270,17 @@ impl AwsLaunchOptions {
                 ));
             }
         }
+        // A relative path would resolve against whatever directory the
+        // daemon happens to run in, so only an absolute one is accepted.
+        let plain_base_ah_binary = match string("plain-base-ah-binary")? {
+            None => None,
+            Some(path) if Path::new(&path).is_absolute() => Some(PathBuf::from(path)),
+            Some(path) => {
+                return Err(format!(
+                    "cloud.aws.plain-base-ah-binary must be an absolute path, not \"{path}\""
+                ));
+            }
+        };
         Ok(Self {
             instance_type: string("instance-type")?,
             subnet_id: string("subnet-id")?,
@@ -262,6 +292,7 @@ impl AwsLaunchOptions {
             architecture,
             require_imdsv2: boolean("require-imdsv2")?,
             associate_public_ip: boolean("associate-public-ip")?,
+            plain_base_ah_binary,
         })
     }
 }
@@ -332,6 +363,14 @@ pub struct Ec2Instance {
 }
 
 impl AwsEc2Orchestrator {
+    /// The launch options a launch with `per_launch` uses: the configured
+    /// `[cloud.aws]` ones with `per_launch` overlaid, as `RunInstances`
+    /// applies them. A launcher reads its non-`RunInstances` inputs
+    /// (`plain_base_ah_binary`) from here, so they follow the same rule.
+    pub fn effective_launch_options(&self, per_launch: &AwsLaunchOptions) -> AwsLaunchOptions {
+        self.config.launch.overlay(per_launch)
+    }
+
     /// Construct an orchestrator from explicit credentials + config. The
     /// credentials are used as given and never re-resolved.
     pub fn new(creds: AwsCredentials, config: AwsEc2Config) -> Result<Self, VmError> {
@@ -405,25 +444,55 @@ impl AwsEc2Orchestrator {
 
     /// Resolve an AH base image reference (the CLI's `default` sentinel or an
     /// `agent-harbor-base-<arch>[-<version>][@<channel>]` name) to a concrete
-    /// AMI: `DescribeImages` for the account's own images carrying the
-    /// `ah-name` tag, then [`select_base_image`] by architecture, channel and
-    /// version (`crate::aws_images`). Real EC2 and strict mocks validate
-    /// `ImageId`, so the reference must be resolved before `RunInstances`.
-    /// Only the `ah-name` tag key and the architecture are filtered on the
-    /// server; channel and version are selected here, so a refusal lists
-    /// every AH image of that architecture with the reason it did not match.
+    /// AMI: [`Self::find_session_image`], refusing the launch when no image
+    /// matches. Real EC2 and strict mocks validate `ImageId`, so the
+    /// reference must be resolved before `RunInstances`.
     fn resolve_base_image(
         &self,
         image_ref: &str,
         architecture: Option<&str>,
     ) -> Result<Ec2Image, VmError> {
+        match self.lookup_base_image(image_ref, architecture)? {
+            SessionImageLookup::Found(image) => Ok(image),
+            SessionImageLookup::Absent { reason } => Err(VmError::OperationFailed(reason)),
+        }
+    }
+
+    /// Whether this account and region hold the session image `image_ref`
+    /// names, for a launch with `per_launch` options: an explicit `ami-…` id
+    /// is the caller's image and is found without a request; any other
+    /// reference is looked up (`DescribeImages`, then
+    /// [`crate::aws_images::lookup_base_image_at`]). A failed request is an
+    /// error, never [`SessionImageLookup::Absent`]: only an answer that holds
+    /// no matching image declares the target as offering none
+    /// (`specs/Cloud-VM-Adapters.md` § "Targets without a session image").
+    pub fn find_session_image(
+        &self,
+        image_ref: &str,
+        per_launch: &AwsLaunchOptions,
+    ) -> Result<SessionImageLookup, VmError> {
+        if image_ref.starts_with("ami-") {
+            return Ok(SessionImageLookup::Found(Ec2Image {
+                image_id: image_ref.to_string(),
+                ..Ec2Image::default()
+            }));
+        }
+        let launch = self.config.launch.overlay(per_launch);
+        self.lookup_base_image(image_ref, launch.architecture.as_deref())
+    }
+
+    /// `DescribeImages` for the account's own images (`Owner=self`) carrying
+    /// the `ah-name` tag key and of the requested architecture, then the
+    /// selection by architecture, channel and version (`crate::aws_images`).
+    /// Only the `ah-name` tag key and the architecture are filtered on the
+    /// server; channel and version are selected here, so a refusal lists
+    /// every AH image of that architecture with the reason it did not match.
+    fn lookup_base_image(
+        &self,
+        image_ref: &str,
+        architecture: Option<&str>,
+    ) -> Result<SessionImageLookup, VmError> {
         let request = BaseImageRequest::from_image_ref(image_ref, architecture)?;
-        // EC2 calls `aarch64` `arm64`.
-        let ec2_architecture = if request.arch == "aarch64" {
-            "arm64"
-        } else {
-            request.arch.as_str()
-        };
         let params = vec![
             ("Owner.1".to_string(), "self".to_string()),
             ("Filter.1.Name".to_string(), "tag-key".to_string()),
@@ -432,17 +501,72 @@ impl AwsEc2Orchestrator {
                 crate::aws_images::TAG_AH_NAME.to_string(),
             ),
             ("Filter.2.Name".to_string(), "architecture".to_string()),
-            ("Filter.2.Value.1".to_string(), ec2_architecture.to_string()),
+            (
+                "Filter.2.Value.1".to_string(),
+                ec2_architecture(&request.arch).to_string(),
+            ),
         ];
         let body = self.call_owned("DescribeImages", params)?;
-        let image = select_base_image(&request, parse_images(&body)?)?;
+        let lookup = lookup_base_image_at(&request, parse_images(&body)?, chrono::Utc::now());
+        match &lookup {
+            SessionImageLookup::Found(image) => tracing::info!(
+                image_ref,
+                image_id = %image.image_id,
+                arch = %request.arch,
+                channel = %request.channel,
+                version = ?image.tags.get(crate::aws_images::TAG_AH_VERSION),
+                "resolved the AH base image"
+            ),
+            SessionImageLookup::Absent { reason } => {
+                tracing::info!(image_ref, %reason, "no AH base image in this account and region")
+            }
+        }
+        Ok(lookup)
+    }
+
+    /// The plain base image of this region for a launch with `per_launch`
+    /// options: `DescribeImages` of Canonical's images
+    /// ([`PLAIN_BASE_OWNER`]) named like Ubuntu 24.04's server images for the
+    /// architecture (`[cloud.aws] architecture`, else `x86_64`), available,
+    /// EBS-backed and HVM, the filter the session base image template builds
+    /// from; then [`select_plain_base_image_at`] (the newest, refusing when
+    /// there is none). `IncludeDeprecated` is not sent, so EC2 leaves
+    /// another owner's deprecated images out, and the selection passes over
+    /// any that are listed anyway.
+    pub fn resolve_plain_base_image(
+        &self,
+        per_launch: &AwsLaunchOptions,
+    ) -> Result<Ec2Image, VmError> {
+        let launch = self.config.launch.overlay(per_launch);
+        let arch = launch
+            .architecture
+            .as_deref()
+            .map(crate::aws_images::ah_architecture)
+            .unwrap_or_else(|| crate::aws_images::DEFAULT_ARCHITECTURE.to_string());
+        if !crate::aws_images::BASE_IMAGE_ARCHITECTURES.contains(&arch.as_str()) {
+            return Err(VmError::OperationFailed(format!(
+                "no plain base image is declared for architecture `{arch}`"
+            )));
+        }
+        let filters = [
+            ("name", format!("{}*", plain_base_name_prefix(&arch))),
+            ("architecture", ec2_architecture(&arch).to_string()),
+            ("state", "available".to_string()),
+            ("root-device-type", "ebs".to_string()),
+            ("virtualization-type", "hvm".to_string()),
+        ];
+        let mut params = vec![("Owner.1".to_string(), PLAIN_BASE_OWNER.to_string())];
+        for (i, (name, value)) in filters.into_iter().enumerate() {
+            params.push((format!("Filter.{}.Name", i + 1), name.to_string()));
+            params.push((format!("Filter.{}.Value.1", i + 1), value));
+        }
+        let body = self.call_owned("DescribeImages", params)?;
+        let image = select_plain_base_image_at(&arch, parse_images(&body)?, chrono::Utc::now())?;
         tracing::info!(
-            image_ref,
             image_id = %image.image_id,
-            arch = %request.arch,
-            channel = %request.channel,
-            version = ?image.tags.get(crate::aws_images::TAG_AH_VERSION),
-            "resolved the AH base image"
+            name = ?image.name,
+            %arch,
+            "resolved the plain base image"
         );
         Ok(image)
     }
@@ -771,6 +895,10 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         "aws-ec2"
     }
 
+    fn as_aws_ec2(&self) -> Option<&AwsEc2Orchestrator> {
+        Some(self)
+    }
+
     fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
         let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) else {
             return self.delete_image(image);
@@ -836,6 +964,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
                 instance_type: launch.flavor.clone(),
                 terminate_on_guest_shutdown: launch.terminate_on_guest_shutdown,
                 tag_volumes: true,
+                image: None,
             },
             tags,
             Some(idempotency_token),
@@ -900,34 +1029,26 @@ impl AwsEc2Orchestrator {
         idempotency_token: Option<&str>,
         launch: &AwsLaunchOptions,
     ) -> Result<VmId, VmError> {
+        self.create_with_image(opts, None, bootstrap, tags, idempotency_token, launch)
+    }
+
+    /// The enrollment launch: `RunInstances` of `image` (resolved already)
+    /// or of `opts.image` (resolved here), with `bootstrap` as `UserData`.
+    fn create_with_image(
+        &self,
+        opts: &VmCreateOptions,
+        image: Option<Ec2Image>,
+        bootstrap: &BootstrapPayload,
+        tags: &BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+        launch: &AwsLaunchOptions,
+    ) -> Result<VmId, VmError> {
         // 1. Render the BI1 carrier for AWS (UserData, base64). This runs
         // before any EC2 request: AWS launches are in band only and a payload
         // over the 8 KiB in-band limit (`RenderError::InBandPayloadTooLarge`)
         // is refused here, before `DescribeImages` and `RunInstances`
         // (Cloud-VM-Bootstrap-Wire.md §3, AWS note).
-        let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
-            .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
-        let user_data_b64 = match &cp.carrier {
-            BootstrapCarrier::UserData { .. } => cp.carrier.user_data_base64().unwrap_or_default(),
-            // A second-stage descriptor is not a carrier AWS accepts: the AWS
-            // platform spec does not support second-stage pickup, so the
-            // renderer never emits one; refuse rather than ship it if it did.
-            // Only the variant is named: a descriptor's bytes hold a token.
-            other => {
-                let kind = match other {
-                    BootstrapCarrier::SecondStageDescriptor { .. } => "a second-stage descriptor",
-                    BootstrapCarrier::NoCloudIso { .. } => "a NoCloud ISO",
-                    BootstrapCarrier::VirtioFsShare { .. } => "a virtio-fs share",
-                    BootstrapCarrier::FwCfgBlob { .. } => "an fw_cfg blob",
-                    BootstrapCarrier::K8sSecretNoCloud { .. } => "a Kubernetes Secret",
-                    BootstrapCarrier::UserData { .. } => "UserData",
-                };
-                return Err(VmError::OperationFailed(format!(
-                    "AWS expects an in-band UserData carrier; the renderer produced {kind}"
-                )));
-            }
-        };
-
+        let user_data_b64 = session_user_data_b64(bootstrap)?;
         self.run_instances(
             opts,
             RunInstancesExtras {
@@ -936,7 +1057,30 @@ impl AwsEc2Orchestrator {
                 instance_type: None,
                 terminate_on_guest_shutdown: false,
                 tag_volumes: false,
+                image,
             },
+            tags,
+            idempotency_token,
+            launch,
+        )
+    }
+
+    /// [`Self::create_vm_with_launch_options`] of a session image the
+    /// launcher has already looked up ([`Self::find_session_image`]), so the
+    /// lookup is not repeated and the image launched is the one it found.
+    pub fn create_vm_with_resolved_image(
+        &self,
+        opts: &VmCreateOptions,
+        image: &Ec2Image,
+        bootstrap: &BootstrapPayload,
+        tags: &BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+        launch: &AwsLaunchOptions,
+    ) -> Result<VmId, VmError> {
+        self.create_with_image(
+            opts,
+            Some(image.clone()),
+            bootstrap,
             tags,
             idempotency_token,
             launch,
@@ -956,6 +1100,51 @@ impl AwsEc2Orchestrator {
         self.create_inner(opts, bootstrap, tags, idempotency_token, launch)
     }
 
+    /// Launch the plain base image ([`Self::resolve_plain_base_image`]) for a
+    /// target without the session image: `RunInstances` with `access`'s
+    /// cloud-config as `UserData` (the administrator's authorized key and the
+    /// launch's pre-generated host key, nothing else; no enrollment payload,
+    /// since a plain image runs no enrollment agent). The document is
+    /// rendered and measured before any EC2 request and refused over the
+    /// 8 KiB in-band limit (`Cloud-VM-Bootstrap-Wire.md` §3, AWS note).
+    /// `opts.image` is not used: the image is the declared plain base.
+    ///
+    /// `terminate_on_guest_shutdown` sets `InstanceInitiatedShutdownBehavior`
+    /// to `terminate`: a session that runs on the instance sets it
+    /// (`specs/Cloud-VM-Adapters.md` § "Running a session on a plain base
+    /// instance"), so the in-guest TTL backup's shutdown terminates the
+    /// instance; a delivery whose builds run over the SSH channel leaves
+    /// EC2's default (`stop`). (The session image's enrollment launch does
+    /// not set it yet, although the spec says it does:
+    /// `issues/2026-11-22-an-aws-session-image-launch-does-not-terminate-on-guest-shutdown.org`.)
+    pub fn launch_plain_base(
+        &self,
+        opts: &VmCreateOptions,
+        access: &PlainBaseAccess,
+        tags: &BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+        per_launch: &AwsLaunchOptions,
+        terminate_on_guest_shutdown: bool,
+    ) -> Result<PlainBaseLaunch, VmError> {
+        let user_data = plain_base_user_data(access)?;
+        let image = self.resolve_plain_base_image(per_launch)?;
+        let instance_id = self.run_instances(
+            opts,
+            RunInstancesExtras {
+                user_data_b64: ah_cloud_bootstrap::base64_encode(user_data.as_bytes()),
+                ah_vm_id: None,
+                instance_type: None,
+                terminate_on_guest_shutdown,
+                tag_volumes: true,
+                image: Some(image.clone()),
+            },
+            tags,
+            idempotency_token,
+            per_launch,
+        )?;
+        Ok(PlainBaseLaunch { instance_id, image })
+    }
+
     /// The `RunInstances` call shared by the enrollment-bootstrap and the
     /// plain user-data launches. `per_launch` is overlaid on the configured
     /// [`AwsEc2Config::launch`].
@@ -973,6 +1162,7 @@ impl AwsEc2Orchestrator {
             instance_type: requested_type,
             terminate_on_guest_shutdown,
             tag_volumes,
+            image: resolved,
         } = extras;
         let launch = self.config.launch.overlay(per_launch);
         // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
@@ -990,7 +1180,9 @@ impl AwsEc2Orchestrator {
         // makes the adapter correct against the real EC2 API and strict
         // mocks (Moto) that reject a non-`ami-` ImageId, instead of
         // round-tripping the name.
-        let image = if opts.image.starts_with("ami-") {
+        let image = if let Some(image) = resolved {
+            image
+        } else if opts.image.starts_with("ami-") {
             if needs_block_mapping {
                 // The root volume is addressed by the AMI's root device name.
                 self.describe_image(opts.image)?
@@ -1207,6 +1399,52 @@ struct RunInstancesExtras {
     instance_type: Option<String>,
     terminate_on_guest_shutdown: bool,
     tag_volumes: bool,
+    /// The image already resolved (the plain base image); `None` resolves
+    /// `VmCreateOptions::image`.
+    image: Option<Ec2Image>,
+}
+
+/// The `UserData` (base64) of an enrollment launch: `bootstrap` rendered as
+/// AWS's in-band carrier. Refused when the rendered document is over the 8 KiB
+/// in-band limit (`Cloud-VM-Bootstrap-Wire.md` §3, AWS note), so a launcher
+/// can check a payload before it sends any EC2 request.
+pub fn session_user_data_b64(bootstrap: &BootstrapPayload) -> Result<String, VmError> {
+    let cp = choose_carrier(Platform::Aws, bootstrap, &RenderContext::default())
+        .map_err(|e| VmError::OperationFailed(format!("render carrier: {e}")))?;
+    match &cp.carrier {
+        BootstrapCarrier::UserData { .. } => Ok(cp.carrier.user_data_base64().unwrap_or_default()),
+        // A second-stage descriptor is not a carrier AWS accepts: the AWS
+        // platform spec does not support second-stage pickup, so the
+        // renderer never emits one; refuse rather than ship it if it did.
+        // Only the variant is named: a descriptor's bytes hold a token.
+        other => {
+            let kind = match other {
+                BootstrapCarrier::SecondStageDescriptor { .. } => "a second-stage descriptor",
+                BootstrapCarrier::NoCloudIso { .. } => "a NoCloud ISO",
+                BootstrapCarrier::VirtioFsShare { .. } => "a virtio-fs share",
+                BootstrapCarrier::FwCfgBlob { .. } => "an fw_cfg blob",
+                BootstrapCarrier::K8sSecretNoCloud { .. } => "a Kubernetes Secret",
+                BootstrapCarrier::UserData { .. } => "UserData",
+            };
+            Err(VmError::OperationFailed(format!(
+                "AWS expects an in-band UserData carrier; the renderer produced {kind}"
+            )))
+        }
+    }
+}
+
+/// What [`AwsEc2Orchestrator::launch_plain_base`] launched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainBaseLaunch {
+    /// The instance.
+    pub instance_id: String,
+    /// The plain base image it boots.
+    pub image: Ec2Image,
+}
+
+/// EC2's word for an AH architecture (`aarch64` is `arm64`).
+fn ec2_architecture(arch: &str) -> &str {
+    if arch == "aarch64" { "arm64" } else { arch }
 }
 
 /// The text of `node`'s first child element named `name`.
@@ -1307,6 +1545,9 @@ fn parse_images(body: &str) -> Result<Vec<Ec2Image>, VmError> {
                     creation_date: child_text(item, "creationDate"),
                     deprecation_time: child_text(item, "deprecationTime"),
                     tags,
+                    name: child_text(item, "name"),
+                    owner_id: child_text(item, "imageOwnerId"),
+                    state: child_text(item, "imageState"),
                 });
             }
         }
@@ -1456,6 +1697,55 @@ mod tests {
             ..AwsEc2Config::default()
         };
         AwsEc2Orchestrator::new(test_creds("us-east-1"), cfg).unwrap()
+    }
+
+    /// `plain-base-ah-binary` is a known `[cloud.aws]` key holding an
+    /// absolute path; a relative path or a non-string is refused naming the
+    /// key, unset reads as `None`, and a launch's own value overrides the
+    /// configured one.
+    #[test]
+    fn the_plain_base_ah_binary_setting_is_an_absolute_path() {
+        let parsed = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "plain-base-ah-binary": "/opt/ah/linux-x86_64/ah",
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.plain_base_ah_binary.as_deref(),
+            Some(Path::new("/opt/ah/linux-x86_64/ah"))
+        );
+        let unset = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "plain-base-ah-binary": " ",
+        }))
+        .unwrap();
+        assert_eq!(unset.plain_base_ah_binary, None);
+        let relative = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "plain-base-ah-binary": "bin/ah",
+        }))
+        .unwrap_err();
+        assert!(
+            relative.contains("cloud.aws.plain-base-ah-binary must be an absolute path"),
+            "{relative}"
+        );
+        let typed = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "plain-base-ah-binary": 7,
+        }))
+        .unwrap_err();
+        assert!(
+            typed.contains("cloud.aws.plain-base-ah-binary must be a string"),
+            "{typed}"
+        );
+        let over = AwsLaunchOptions {
+            plain_base_ah_binary: Some(PathBuf::from("/srv/ah")),
+            ..AwsLaunchOptions::default()
+        };
+        assert_eq!(
+            parsed.overlay(&over).plain_base_ah_binary.as_deref(),
+            Some(Path::new("/srv/ah"))
+        );
+        assert_eq!(
+            parsed.overlay(&AwsLaunchOptions::default()).plain_base_ah_binary,
+            parsed.plain_base_ah_binary
+        );
     }
 
     #[test]

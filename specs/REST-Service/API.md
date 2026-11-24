@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization -->
+<!-- cspell:words unenroll underutilization readbacks -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -720,7 +720,7 @@ Request (current `CreateTaskRequest` contract):
     "mode": "static",
     "allow-network": true,
     "containers": true,
-    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "blacklist-paths": ["/home/user/.ssh", "/home/user/.gnupg"],
     "limits": {
       "pids-max": 2048,
       "memory-max": "4G"
@@ -941,9 +941,10 @@ Notes:
     - `false`: ptrace disabled.
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
-  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `blacklist-paths`: Array of paths hidden from the sandbox (e.g., `["/home/user/.ssh", "/home/user/.gnupg"]`): a directory is covered by an empty one, a file by an empty file. An `rw-paths` or `ro-paths` entry or the workspace below a hidden directory keeps its own class ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md), "Path classes nested in a hidden path"). Needs `mode: "static"`, the only posture that hides: a task with `blacklist-paths` in another posture is refused with `400`. Each entry must be an absolute path without a `.` or `..` component and not `/`; a `~` is not expanded (the agent's `HOME` is a managed directory, not the caller's), so `"~/.ssh"` is refused with `400`. Linux sandbox only; refused with `400` for an agent launched over ACP.
+  - `ro-paths`: Array of paths bound read-only onto themselves, sealed after the writable areas are opened, so nothing the agent runs can change them; below a `blacklist-paths` entry each stays readable while its siblings are hidden, which is how one session is shown its own directory of a root holding every session's data. Each entry must be an absolute path (the rules above). Linux sandbox only; refused with `400` for an agent launched over ACP.
   - `read-only-workspace`: `true` binds the session's workspace read-only onto itself, sealed after the writable areas are opened, so nothing the agent runs can change it; `rw-paths` outside it stay writable. For a session that reads a repository and only reports (an investigation): with `mode: "static"` the agent then writes only to its `rw-paths`, the private `/tmp` and its own managed home. Linux sandbox only (`ah agent start --read-only-workspace` refuses a launch without it); refused with `400` for an agent launched over ACP, whose launcher carries no sandbox posture.
-  - How the posture reaches the agent: `mode`, each `rw-paths` entry and `read-only-workspace` are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said.
+  - How the posture reaches the agent: `mode`, each `rw-paths` entry, `read-only-workspace`, each `blacklist-paths` entry and each `ro-paths` entry are passed to the session's launcher (`--sandbox-mode`, `--mount-rw`, `--read-only-workspace`, `--blacklist`, `--mount-ro`), for every agent except one launched over ACP (`ah acp client`). Before the per-task tool allow-list was added they were stored on the session and never passed, so every launcher session ran in the dynamic posture whatever the task said; `blacklist-paths` was accepted and never passed until 2026-11-18, so nothing it named was hidden.
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
   - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
   - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
@@ -2074,6 +2075,10 @@ part of the session event stream.
     "cacheWrite1hTokens": 0,
     "cacheWriteDefaultTokens": 0,
     "outputTokens": 287,
+    "cacheReadPercent": 99,
+    "cacheWritePercent": 0,
+    "uncachedInputPercent": 0,
+    "outputPercent": 1,
     "compactions": [
       {
         "requestId": "req_011CW...",
@@ -2091,6 +2096,12 @@ part of the session event stream.
   client shows no cost or context chip. `requests` is the number of counted
   requests, and `0` with `usageSource: true` is the `0% ctx` of a session
   before its first main request.
+- `context`'s shares (`cacheReadPercent`, `cacheWritePercent`,
+  `uncachedInputPercent`, `outputPercent`) are each part's whole percent of
+  `tokens`, computed as the TUI computes the `Cached`, `Written`, `Uncached` and
+  `Output` rows of its context breakdown (rounded half up, at most 100).
+  `cacheWritePercent` covers all three cache lifetimes. Each share rounds alone,
+  so the four need not sum to 100.
 - `partial`, `estimated` and `unpricedRequests` are the ledger's
   ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
   stream's estimated usage and requests the price table cannot price, which
@@ -2729,9 +2740,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`, and `credential`: which local-owner proof decided, `approver_token` or
-`gui_token`, absent for a signed-in principal and on decisions recorded before
-it existed), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token`,
+`gui_token` or `webui_session`, absent for a signed-in principal and on
+decisions recorded before it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2775,14 +2786,28 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   A multi-tenant server answers `404` whatever is presented. _(Approved
   2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
   approval pending.)_
-- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
-  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
-  can reach it, and the browser's cookie store is readable from a Linux sandbox
-  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
-  So a decision whose only UI credential is the cookie is `403`, with or
-  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
-  changes nothing; the problem's `detail` says the cookie is not accepted for
-  decisions. This stands until the operator rules on that finding.
+- **The WebUI's session cookie, from the WebUI's own page (operator decision
+  Q).** On a single-user server a decision whose only UI credential is the
+  signed-in WebUI's live `ah_ui_session` cookie is also accepted as the local
+  owner's, under the SDS5 CSRF rule for a state-changing cookie request: it
+  must carry `Sec-Fetch-Site: same-origin` (required, not tolerated when
+  absent) and `X-AH-Requested-With: webui`, the custom header that forces a
+  CORS preflight the daemon grants to no other origin. It records
+  `credential: webui_session`. The cookie without both headers (alone, with
+  one of them, on a `same-site` or `cross-site` fetch, with another
+  requested-with value), or an expired or forged cookie, is no credential:
+  without the approver credential the decision is `403`, its `detail` naming
+  the cookie and the rule, and nothing changes. With REST authentication
+  configured the accepted cookie is admitted as the deployment owner's, as
+  the GUI token is. The REST client sends `X-AH-Requested-With: webui` on
+  these two `POST`s. No sandbox can read the cookie from the person's
+  browser: the Linux sandbox hides the browsers' profile directories, which
+  hold their cookie stores
+  ([Local-Sandboxing-on-Linux.md § 5.2](../Sandboxing/Local-Sandboxing-on-Linux.md)).
+  A multi-tenant server answers `404` whatever is presented. _(Operator
+  decision Q approved 2026-11-15 and the cookie-store masking 2026-11-19, by
+  operator, relayed by fm-mgr; this wording agent-proposed, approval
+  pending.)_
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
@@ -5138,17 +5163,28 @@ updates. Interventions record consent-aware proposed actions; consented
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
+- `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
 - `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
 - `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.
 - `POST /api/v1/voice/always-on/{streamId}/chunks` — push WAV chunks as raw bytes or JSON base64; returns accepted sequence, VAD segments, and any transcriptions.
 - `DELETE /api/v1/voice/always-on/{streamId}` — finalize and remove an always-on stream.
-- `POST /api/v1/voice/calls` — start a persistent manager voice call with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
+- `POST /api/v1/voice/calls` — start a persistent manager voice call, for the call request or urgent call it answers, with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
+- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
+- `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call.
+- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later".
+- `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
+- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
+- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`.
+- `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
+- `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
@@ -7125,8 +7161,28 @@ by an admin removal), surfaced here from the merged configuration.
   It is absent when no `ah-mcp-connector` server takes a `--mode` argument
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
-  any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is the
+  any scope. `credentials` and `executorCredentials` (connectors only, each
+  omitted when empty) are the manifest's `[[credentials]]` and
+  `[[executor_credentials]]` as written, in manifest order, for the WebUI's
+  **Configure Credentials** wizard: `name`, `service`, `kind`, `scopes`, and
+  `addCommand`, the `ah credentials add` command that seals the credential,
+  the same text the `ah workspace init --with` setup hint prints (M6,
+  operator decision H; this wording agent-proposed, pending human approval):
+
+  ```json
+  "executorCredentials": [
+    {
+      "name": "qbo-write-oauth",
+      "service": "quickbooks",
+      "kind": "oauth_subscription",
+      "scopes": ["com.intuit.quickbooks.accounting"],
+      "addCommand": "ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>"
+    }
+  ]
+  ```
+
+  They are declarations, never a credential's state, and hold no secret:
+  whether a connector's credentials are sealed, expired or missing is the
   credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
@@ -7171,7 +7227,9 @@ by an admin removal), surfaced here from the merged configuration.
     reason.
   - **Which vault entry.** A declared credential is matched as a launch
     matches it. When the manifest declares its `service` (operator decision
-    H, approved 2026-11-19; every `saas-connector` credential declares one),
+    H, approved 2026-11-19; every `saas-connector` credential declares one;
+    this bullet, Department SaaS Connectors M7c text, approved 2026-11-21 by
+    operator, relayed by fm-mgr),
     the match is the vault service credential whose sealed `name` and
     `service` both equal the declared ones; an entry of that name under
     another service is not a match. When it declares none, the match is
@@ -7886,6 +7944,14 @@ REST credential, or a session capability token whose grant lists
 organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
+
+Approved by the operator on 2026-11-21 (EWS10, two optional members, both additive): the account entry of
+`GET /api/v1/account-limits` and of `GET /api/v1/account-limits/{account_id}` may carry
+`latest_binding: {reason, reset_ordering_decided, at_ms}`, and the batch of
+`POST /api/v1/account-limits/observations:batch` may carry `bindings: [{account_id, reason,
+reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`) and at
+most one element per account, the newest `at_ms` winning. Both are omitted when empty, so older hubs and
+clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
 
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):

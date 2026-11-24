@@ -200,10 +200,11 @@ pub struct ContributionResizeRecord {
     /// The new box height, in cells.
     pub box_h: u16,
     /// The tenant the box belongs to, stamped by the route like an event's
-    /// (an authenticated or explicitly requested tenant). The supervisor tags
-    /// the forwarded line with it so the host routes the box to that tenant's
-    /// worker; absent, the host routes to any live consumer for the plugin
-    /// (the single-tenant default).
+    /// (an authenticated or explicitly requested tenant, else the default
+    /// tenant). The supervisor tags the forwarded line with it so the host
+    /// routes the box to that tenant's worker. The route always stamps one;
+    /// a record built without (the hub's own tests) is kept under the default
+    /// tenant and forwarded untagged.
     #[serde(default)]
     pub tenant: Option<String>,
 }
@@ -786,8 +787,15 @@ pub async fn post_plugin_event(
 /// authorized exactly like `POST /api/v1/plugin/events`: a foreign tenant from
 /// an authenticated viewer is rejected `403`, and the authoritative tenant is
 /// stamped onto the record, so the box reaches that tenant's worker and is
-/// kept as that tenant's last box; on the unauthenticated path with no
-/// explicit tenant the record is untouched.
+/// kept as that tenant's last box. On the unauthenticated path with no
+/// explicit tenant, a body-supplied `tenant` is kept (as an event's is), and a
+/// box naming none is the default tenant's ([`DEFAULT_TENANT`]): the route
+/// resolution `specs/Plugin-Framework.md` § Shared and Tenant Tiers states
+/// ("defaulting to `t1` when none is present"), the channel such a viewer's
+/// TUI frame stream reads, and the key the box is kept under. Stamping it
+/// means the host is never handed an untagged box, which it would deliver to
+/// every tenant's worker of the plugin, laying out other tenants' frames for a
+/// box no viewer of theirs reported.
 pub async fn post_plugin_resize(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
@@ -799,7 +807,11 @@ pub async fn post_plugin_resize(
     }
     match authorize_tenant_opt(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
         Ok(Some(tenant)) => resize.tenant = Some(tenant),
-        Ok(None) => {}
+        Ok(None) => {
+            if resize.tenant.as_deref().is_none_or(str::is_empty) {
+                resize.tenant = Some(DEFAULT_TENANT.to_string());
+            }
+        }
         Err(ForeignTenant) => return foreign_tenant_forbidden(),
     }
     // A box no plugin can lay out for (a zero side) or an unbounded

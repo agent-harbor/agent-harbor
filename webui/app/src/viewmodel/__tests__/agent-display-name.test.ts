@@ -5,7 +5,9 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentDisplayName, modelDisplayName } from '../agent-display-name';
+import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
+
+import { agentDisplayName } from '../agent-display-name';
 
 describe('the agent rows sender name', () => {
   it('says a model the way people say it', () => {

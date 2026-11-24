@@ -69,6 +69,8 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -158,6 +160,80 @@ def check_portable(
     ]
 
 
+LOCK_PACKAGE = re.compile(
+    r"\[\[package\]\]\n(?:(?!\[\[)(?:[^\n]*\n))*", re.MULTILINE
+)
+
+
+def extraneous_packages(manifest: Path, cargo: str = "cargo") -> list[str]:
+    """Packages the lock pins that the resolve does not use at all.
+
+    `cargo metadata --locked` answers the question "does this lock SATISFY the
+    graph", and that is only half of lockfile validity. It never prunes, so a
+    lock still carrying a package no manifest requires resolves at rc=0 and
+    then breaks every command that resolves for a build. That is not a
+    hypothetical: an extraneous `ah-proc-contain` subtree in
+    `platform/Cargo.lock` left this hook green while `cargo clippy --locked`
+    refused with rc=101 (agent-harbor-pm,
+    2026-11-22-the-platform-cargo-lock-fails-locked-after-the-ah-proc-contain-addition.md).
+
+    No build is needed to see the difference, which is why this is checked here
+    rather than left to a command that compiles. It costs one more
+    `cargo metadata`: 4 s for the root workspace and 1 s for `platform/`,
+    measured 2026-11-22.
+
+    `--all-features` is required and is NOT redundant with the calls above.
+    `Cargo.lock` pins every package reachable through ANY feature, while
+    `cargo metadata` resolves default features only, so comparing against the
+    default resolve reports each optional dependency as extraneous. Measured on
+    this repo: the default resolve made 20 of them look extraneous on a clean
+    tree -- `dbus-secret-service`, `tss-esapi`, `sherpa-onnx`, `whisper-rs`,
+    `picky-asn1` and friends -- which would have turned every commit red. With
+    `--all-features` both workspaces come out exact: 1819 of 1819 and 709 of
+    709.
+    """
+
+    lock = manifest.parent / "Cargo.lock"
+    if not lock.exists():
+        return []
+    command = [
+        cargo,
+        "metadata",
+        "--locked",
+        "--all-features",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(manifest),
+    ]
+    completed = _run(command, cwd=manifest.parent)
+    if completed.returncode != 0:
+        # The --locked checks above already report an unsatisfiable lock. Do
+        # not turn one diagnostic into two that disagree about the cause.
+        return []
+    try:
+        resolved = {
+            (package["name"], package["version"])
+            for package in json.loads(completed.stdout or "")["packages"]
+        }
+    except (ValueError, KeyError, TypeError):
+        # Unparseable metadata is reported by the --locked check itself; do not
+        # turn a diagnostic that already fired into a second, confusing one.
+        return []
+    locked: set[tuple[str, str]] = set()
+    for block in LOCK_PACKAGE.findall(lock.read_text(encoding="utf-8")):
+        name = re.search(r'^name = "(.+)"$', block, re.MULTILINE)
+        version = re.search(r'^version = "(.+)"$', block, re.MULTILINE)
+        if name and version:
+            locked.add((name.group(1), version.group(1)))
+    if not locked:
+        # The lock parsed to nothing, so the comparison would report every
+        # resolved package as missing rather than any package as extraneous.
+        # Say nothing instead of saying something false.
+        return []
+    return [f"{name} {version}" for name, version in sorted(locked - resolved)]
+
+
 def explain(manifest: Path, cargo: str = "cargo") -> str:
     """Return the lock diff cargo would have written, as a diagnostic.
 
@@ -244,6 +320,22 @@ def main(argv: list[str] | None = None) -> int:
                 file=stream,
             )
         if not failures:
+            extra = extraneous_packages(manifest, cargo=args.cargo)
+            if extra:
+                failed = True
+                print(
+                    f"FAIL: {manifest.parent / 'Cargo.lock'} pins "
+                    f"{len(extra)} package(s) the resolve does not use",
+                    file=sys.stderr,
+                )
+                for entry in extra:
+                    print(f"        {entry}", file=sys.stderr)
+                print(
+                    "    `cargo metadata --locked` accepts these because it never\n"
+                    "    prunes, but any command that resolves for a build refuses\n"
+                    f"    them. Remove them: cd {manifest.parent} && cargo update -w",
+                    file=sys.stderr,
+                )
             continue
 
         failed = True

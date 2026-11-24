@@ -117,7 +117,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "769d8f41bde4c90a3d4cb89204b75080f5158f78830168d27ac4468e2d011b2a";
+  expectedDependencyManifestFingerprint = "fb8a9ad158c621ac3a3e467c599b8a6a80ad8c8c0b0db9fa7f6035fedcd4b64c";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -183,6 +183,18 @@ let
     # present means `build-csr.sh` stays identical inside and outside Nix.
     mkdir -p "$out/scripts"
     cp ${../scripts/webui-build-lock.sh} "$out/scripts/webui-build-lock.sh"
+    # Repo-root data files the shared WebUI library imports as `?raw` text
+    # (`../../../../assets/<name>.json` from webui/shared/src/lib). They live
+    # outside every workspace member, so `copyMemberSources` does not bring
+    # them in, and without them the SSR router build fails with `Could not
+    # resolve "../../../../assets/model-names.json?raw"` (release dry run
+    # 44838349318, Electron Linux x64). Copied file by file, like the mutex
+    # above, so unrelated edits under assets/ do not invalidate this
+    # derivation. tests/webui-csr-assets-contract keeps this list in step with
+    # the imports.
+    mkdir -p "$out/assets"
+    cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
+    cp ${../assets/model-names.json} "$out/assets/model-names.json"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"
@@ -219,7 +231,7 @@ let
     # it with the fingerprint whenever yarn.lock or any workspace dependency set
     # changes: `just repin-webui-deps` does both (it builds this with
     # lib.fakeHash and pins the reported value).
-    outputHash = "sha256-QhUZSO5VNZSXdiKrEVyIBHt6+HQD/pUanvDWDhsIH84=";
+    outputHash = "sha256-KvJ3D0ca/kFYcnHgRAnG9YWmBsGxfisfkhkRn1CRvdU=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

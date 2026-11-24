@@ -46,8 +46,12 @@ takes, besides `ah_session_id` and `agent`:
 
 The `201` answer names the bound `account` (always set now) and its
 `selection_reason`: `named`, `session_affinity`, `native_session_affinity`,
-`associated_account`, `only_account`, `policy` or `load_fallback`. The body
-limit is 64 KiB.
+`associated_account`, `only_account`, `policy`, `load_fallback`, or one of the
+reasoned overrides of an interactive opening, `five_hour_override` and
+`weekly_override` (the gate of that window refused every candidate) and
+`cap_override` (every candidate was at its concurrency bound,
+[§ Which account a session gets](#which-account-a-session-gets) step 5). The
+body limit is 64 KiB.
 
 A request may also carry `manager_feed`, the Manager proxy-fed baseline's
 feed spec for the session
@@ -120,6 +124,22 @@ In order; the first that applies wins:
    ([§ Affinity](#affinity), decision Q119), under the same conditions
    (`native_session_affinity`).
 3. **The device's `associated_account` hint**, under the same conditions.
+
+   A hint of steps 2 and 3 starts a **new** session on its account, except
+   the affinity record of an AH session that still has a capture session live
+   on that account (open and used within the last 30 minutes: a relay that
+   reopens it, crash restore, `switch-os`), which continues that session
+   rather than starting one (the new capture session still counts as live
+   load while it is used). A hint that starts a new session is honoured only when its
+   account is below its concurrency bound (the bound of
+   [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
+   "Every binding path": the configured `max-concurrent-per-account` while the
+   account's gate decides, the smaller of it and 2 while the gate is
+   `Unavailable`) and the admission stage of step 4 did not refuse it (5-hour
+   or weekly; `MAS-INV2`, `MAS-INV32`); otherwise the opening spills to the
+   scored selection. The continuing affinity is honoured at any load and
+   whatever the gate says (`MAS-INV5`).
+
 4. **Scored selection** over the proxy host's accounts of the agent:
    - candidates are the `active`, unencrypted accounts, filtered by the
      policy (`filter_candidates_by_repo_policy`) and without the accounts
@@ -161,8 +181,10 @@ In order; the first that applies wins:
      added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
      that advertises them, and only a device that sends a non-interactive `launch_class` can
      receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
-     load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
-     load, and step 5 keeps its reason.
+     load. A named binding (step 1) and the continuing affinity of step 2 skip admission and
+     the concurrency bound but count as load; the other hints of steps 2 and 3 skip the
+     ranking but are honoured only below their account's bound and when admission did not
+     refuse it, and step 5 binds only below the bound and keeps its reason.
    - ✓ Implemented, inactive until a claim owner is configured (VAR-AREQ3, decisions Q120 and Q121
      of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)):
      the pool's admission hook (`ah_credentials::pool_admission`, `held_after_pool`) acts on the
@@ -170,10 +192,33 @@ In order; the first that applies wins:
      credential's own fault (account health, Q95) stays a candidate while its pool has an unused,
      usable member; an account held for its usage limit stays held, since every member shares it
      (Q86). It changes nothing else: no step is added and the order is unchanged.
-5. **Load fallback.** When every permitted candidate is at the cap, backed
-   off or limited, the least-loaded permitted active account is bound
-   (ties: preference tier, then earliest weekly reset, then name; the decision reason says when the reset decided, not on the wire), reason `load_fallback`. Load never
-   refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
+5. **Load fallback.** When no permitted candidate passed step 4 because each
+   is at its concurrency bound, backed off or limited, the least-loaded
+   permitted active account **below its concurrency bound** that the
+   admission stage did not refuse is bound (limited accounts last, and only
+   while no account that is not limited is merely at its bound: an account
+   that cannot serve the session is no way around the cap; ties:
+   preference tier, then earliest weekly reset, then name; the decision reason
+   says when the reset decided, not on the wire), reason `load_fallback`. The
+   fallback never binds an account at its bound or one the gate refused (the
+   manager's direction of 2026-11-17: the fail-safe cap holds at every binding
+   path). When every remaining account is at its bound, the opening takes the
+   outcome of `OD-25`
+   ([Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
+   "When no account passes"): an interactive opening is bound above the bound
+   of the account this step's order puts first, reason `cap_override`, with
+   the warning logged at WARN; any other opening is answered `409
+remote_proxy_admission_deferred` with cause `concurrency_cap` and
+   `retry_after_ms` of one minute. The fallbacks of the local launcher's scored
+   strategy (`PolicyFallbackMostRecentlyUsed`, the every-account-at-its-limit
+   choice and its single-account shortcut) keep the same bound and end in the
+   same outcome, through the same library (`ah_credentials::new_binding_bound`,
+   `ah_credentials::bound_exhausted_outcome`); the launcher's other
+   strategies and its account resolution do not apply the bound yet
+   ([Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
+   "Every binding path", _Status_). A runtime switch
+   (`alternates_only`) moves a live session and is not a new binding: it may
+   still move to an alternate at its bound, and never fails for load.
 
 🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
 depleted account is supply for the planner and a candidate only after a claim completed

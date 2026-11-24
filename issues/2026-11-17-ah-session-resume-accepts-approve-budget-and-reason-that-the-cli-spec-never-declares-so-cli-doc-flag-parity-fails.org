@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-17
+  :resolved: 2026-11-18
   :observed_in: agent-harbor @ e97969e1d3 (agents @ 352b74077f merged)
   :area: specs/CLI/session.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/tests/cli_doc_flag_parity.rs
   :END:
@@ -54,3 +55,11 @@
   - =issues/2026-11-12-the-session-attach-spec-declares-the-hidden-viewer-upgrade-flags-so-cli-doc-flag-parity-fails.org=
     (the other half of the same test failure, still open).
   - =specs/Spend-Circuit-Breakers.md= (M5 round B, budget approval).
+
+* Resolution
+
+  Spend-Circuit-Breakers M5 round D adds =--approve-budget <DELTA>=,
+  =--top-up <LEVEL=DELTA>= (the round D flag) and =--reason <NOTE>= to the
+  OPTIONS block of =ah session resume= in =specs/CLI/session.md=, with a
+  DESCRIPTION paragraph on approving a budget pause. The =ah session attach=
+  half of the same test failure is the related issue's, which stays open.

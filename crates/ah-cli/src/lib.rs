@@ -63,6 +63,7 @@ pub mod connect_retry;
 pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
+pub mod dashboard_lease;
 pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
@@ -1194,6 +1195,9 @@ pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
 }
 
 pub use clap::Parser;
+
+#[cfg(test)]
+mod ca_trust_tests;
 
 #[cfg(test)]
 mod daemon_entry_point_tests {

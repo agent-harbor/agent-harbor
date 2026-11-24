@@ -4000,9 +4000,11 @@ fn convert_api_session_event(
 ) -> Option<SessionEvent> {
     use ah_rest_api_contract::types::SessionEvent as ApiSessionEvent;
 
-    // Convert u64 timestamp to DateTime<Utc)
-    let datetime_ts = chrono::DateTime::from_timestamp(api_event.timestamp() as i64, 0)
-        .unwrap_or_else(chrono::Utc::now);
+    // Session events carry milliseconds; recordings of older builds carry
+    // seconds for some of them. The REST task manager's reader tells the two
+    // apart, so both projections date an event alike.
+    let datetime_ts =
+        crate::rest_task_manager::session_event_timestamp_to_datetime(api_event.timestamp());
 
     // Account-bearing lifecycle events (`RAR-AREQ6`): the one lifecycle family
     // the local task manager projects, so its consumers see the bound account,
@@ -8932,5 +8934,33 @@ esac
             .task_status_watcher(&session_id)
             .expect("status watcher must exist after register_external_session");
         assert_eq!(*watcher.borrow(), TaskState::Running);
+    }
+
+    /// The local projection dates a session event by its unit
+    /// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`",
+    /// round E): a millisecond `SpendWarning` at its millisecond, and one an
+    /// older build recorded in seconds at its second. It read every event as
+    /// seconds, which put a millisecond event tens of thousands of years out.
+    #[test]
+    fn the_local_projection_dates_spend_warnings_in_either_unit() {
+        let warning = |timestamp: u64| {
+            ah_rest_api_contract::SessionEvent::SpendWarning(
+                ah_rest_api_contract::SessionSpendWarningEvent {
+                    scope: b"campaign".to_vec(),
+                    window: b"per_campaign".to_vec(),
+                    unit: b"usd".to_vec(),
+                    limit: 10_000_000,
+                    spent: 8_000_000,
+                    soft_warn_percent: 80,
+                    timestamp,
+                },
+            )
+        };
+        let ts_of = |event| match super::convert_api_session_event(event) {
+            Some(SessionEvent::Log { ts, .. }) => ts.timestamp_millis(),
+            other => panic!("expected a log line, got {other:?}"),
+        };
+        assert_eq!(ts_of(warning(1_800_000_000_999)), 1_800_000_000_999);
+        assert_eq!(ts_of(warning(1_800_000_000)), 1_800_000_000_000);
     }
 }

@@ -1,0 +1,75 @@
+#+TITLE: The REST server's ACP bridge publishes failed for an agent that crashes after its turn ended, which ends the turn end's wait
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-21
+  :resolved: 2026-11-21
+  :observed_in: agent-harbor sup-core @ 7b616a5397 plus the uncommitted M3 P2 work of Agent Session Supervision
+  :area: crates/ah-rest-server/src/acp_bridge.rs (classify_acp_execution_end)
+  :END:
+
+* Observed
+
+  Since M3 P2 (Agent Session Supervision SS-11), the REST server's ACP bridge
+  parks a session whose prompt turn ended with the awaiting-input pair and
+  keeps the agent running. When the agent then exits by itself with a
+  non-zero code (no stop was requested), =classify_acp_execution_end=
+  publishes =failed=. The inbox's =WaitFold= ends a wait on =failed=, so the
+  operator's item for that session disappears.
+  =crates/ah-server/tests/session_supervision_completion_requires_proof.rs=
+  checks this as the current rule: its =crash= mode (turn end, then exit 3)
+  expects =[Running, Failed]=.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= SS-11 says the wait of a turn end
+  "lasts and ends as" =specs/Session-Activity-States.md= § A stop or a lost
+  execution does not end a session and § How an execution ends specify.
+  Decision 2 of the latter reads a non-zero exit that no stop explains, and a
+  death by a signal the launcher did not send, as =interrupted= (dormant, so
+  the wait outlives it), "in the recorder (both backends), in a launch that
+  runs its agent without a recorder, and for a remote agent", and keeps
+  =failed= for a failure that was observed (such as an ACP agent's model
+  error) and for an exit whose code was never seen. Its rationale is exactly
+  this case: =failed= "ends a turn end's wait, so the operator's inbox item
+  for a session that crashed mid-conversation would vanish".
+
+  The decision's list of writers does not name the REST server's ACP bridge
+  by name. The plan manager confirmed on 2026-11-21, under the operator's
+  decision of that day (SS-11), that it is bound by decision 2: the bridge
+  publishes =interrupted= for a reaped non-zero exit or signal death without a
+  requested stop, and keeps =failed= for an end with no observed status
+  (=exit_code= -1).
+
+* Evidence
+
+  Code reading of =classify_acp_execution_end= (=stop_requested= ->
+  =stopped=, exit 0 -> =completed=, anything else -> =failed=) and of
+  =crates/ah-rest-server/src/inbox.rs= (only =stopped= and =interrupted=
+  keep a wait), and the =crash= case of
+  =test_session_supervision_completion_requires_proof=. The =failed= rule
+  predates M3 P2; before it a turn end published =completed=, which ended the
+  wait in every case.
+
+  Searched before filing: =issues/= for =acp_bridge= together with
+  =interrupted= or =failed=; no record covers it.
+
+* Resolution (2026-11-21, Agent Session Supervision M3 P2)
+
+  Resolved by M3 P2 of Agent Session Supervision, in the same change that
+  made an ACP turn end a wait. =classify_acp_execution_end= now publishes
+  =stopped= for a requested stop, =completed= for exit 0, =interrupted= for a
+  reaped non-zero exit or a death by a signal the bridge did not send, with or
+  without a turn end before it (decision 2 makes no exception for a session
+  that had not ended a turn), and =failed= only for an end with no observed
+  status. =specs/Agent-Session-Supervision.md= SS-11 states the turn-end case
+  (operator decision 2026-11-21).
+
+  Regression tests: the bridge unit test
+  =a_turn_end_plays_no_part_in_the_published_status= (exit 3 and =SIGSEGV=
+  are =interrupted=, with and without a turn end; a requested stop still
+  wins) and the =crash= case of =test_session_supervision_completion_requires_proof=,
+  which expects =[Running, Interrupted]= and that the inbox's =WaitFold=
+  still holds the ended-turn wait under =interrupted=. With the fix reverted
+  (=failed= again) both fail.

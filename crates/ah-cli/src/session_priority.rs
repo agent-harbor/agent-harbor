@@ -271,8 +271,9 @@ pub struct AdoptedSessionRow {
 impl AdoptedSessionRow {
     /// The row of `session_id` that `sessions` registered, with no stop-signal
     /// handling: what a test that settles a real row through
-    /// [`Self::settle`] needs.
-    #[cfg(test)]
+    /// [`Self::settle`] needs. Its one caller, `agent::launch_wait`'s tests,
+    /// is Unix-only.
+    #[cfg(all(test, unix))]
     pub(crate) fn for_tests(sessions: crate::run_sessions::RunSessions, session_id: &str) -> Self {
         Self {
             sessions,

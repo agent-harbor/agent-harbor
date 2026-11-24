@@ -60,6 +60,11 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
         minting: ah_credentials::vault_account::MintingConfig {
             on_demand_accounts: vec!["claude:work".to_string()],
         },
+        passkey: ah_credentials::config::PasskeySettings {
+            passkey_import: ah_credentials::config::PasskeyImportSettings { enabled: true },
+            passkey_unattended: [("chatgpt".to_string(), true)].into_iter().collect(),
+            floor_notices: Vec::new(),
+        },
         base_config_dir: None,
         ah_home_override: None,
     };
@@ -335,6 +340,7 @@ async fn test_ah_home_environment_override() {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -381,6 +387,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -427,6 +434,7 @@ async fn test_credentials_config_serialization() {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     };
@@ -594,6 +602,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: credentials_config.base_config_dir,
         ah_home_override: None,
     };
@@ -801,4 +810,95 @@ fn an_untrusted_value_with_no_trusted_one_falls_back_to_the_default() {
         config.crypto.parallelism,
         ah_credentials::crypto::DEFAULT_PARALLELISM
     );
+}
+
+/// PCI-M1 (`specs/Passkey-Credential-Importer.md` § Policy, "Enabling"): a
+/// repository configuration that enables the passkey importer and unattended
+/// sign-in enables neither for a user whose own configuration does not; each
+/// ignored key is reported naming the key and the layer. The user's own
+/// layer enables exactly the provider it names.
+#[test]
+fn pci_passkey_keys_honoured_only_from_trusted_layers() {
+    let temp_dir = TempDir::new().unwrap();
+    let repo_config_path = temp_dir.path().join("repo.toml");
+    fs::write(
+        &repo_config_path,
+        r#"
+        [credentials.passkey-import]
+        enabled = true
+
+        [credentials.passkey-unattended]
+        chatgpt = true
+        claude = true
+        "#,
+    )
+    .unwrap();
+    let user_config_path = temp_dir.path().join("user.toml");
+    let paths = |user: PathBuf| Paths {
+        system: temp_dir.path().join("system.toml"),
+        user,
+        repo: Some(repo_config_path.clone()),
+        repo_user: None,
+        cli_config: None,
+    };
+    let read = |paths: &Paths| {
+        let resolved = load_layers(paths);
+        CredentialsConfig::from_resolved_config(
+            &resolved.json,
+            &resolved.provenance,
+            temp_dir.path().to_path_buf(),
+        )
+        .unwrap()
+    };
+
+    // The user's file does not exist: only the repository asks.
+    let config = read(&paths(user_config_path.clone()));
+    let policy = config.passkey_policy();
+    assert!(!policy.import_enabled, "a repository enabled the importer");
+    assert!(!policy.unattended_enabled("chatgpt"));
+    assert!(!policy.unattended_enabled("claude"));
+    let notices = &config.passkey.floor_notices;
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    for key in [
+        "credentials.passkey-import.enabled",
+        "credentials.passkey-unattended.chatgpt",
+        "credentials.passkey-unattended.claude",
+    ] {
+        assert!(
+            notices.iter().any(|n| n.contains(key) && n.contains("repo")),
+            "no notice names {key} and the repo layer: {notices:?}"
+        );
+    }
+
+    // The user's own layer enables the importer and chatgpt only; the
+    // repository's `claude = true` is still ignored.
+    fs::write(
+        &user_config_path,
+        r#"
+        [credentials.passkey-import]
+        enabled = true
+
+        [credentials.passkey-unattended]
+        chatgpt = true
+        "#,
+    )
+    .unwrap();
+    let config = read(&paths(user_config_path.clone()));
+    let policy = config.passkey_policy();
+    assert!(policy.import_enabled);
+    assert!(policy.unattended_enabled("chatgpt"));
+    assert!(!policy.unattended_enabled("claude"));
+
+    // A repository cannot turn off what the user turned on either: the keys
+    // are the operator's alone (trusted scopes only).
+    fs::write(
+        &repo_config_path,
+        r#"
+        [credentials.passkey-import]
+        enabled = false
+        "#,
+    )
+    .unwrap();
+    let config = read(&paths(user_config_path));
+    assert!(config.passkey_policy().import_enabled);
 }

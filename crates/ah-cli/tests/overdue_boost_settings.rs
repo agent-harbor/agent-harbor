@@ -46,14 +46,19 @@ fn now() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(NOW_SECS, 0).expect("timestamp")
 }
 
-/// The limit book of the fixture: `zed` has used 95 % of its week and resets in
-/// 40 h, `amy` has used 10 % and resets in 100 h. The other score terms prefer
+/// The limit book of the fixture: `zed` has used 80 % of its week and resets in
+/// 40 h, `amy` has used 10 % and resets in 100 h. Both report no window of 24 h
+/// or less, so the weekly gate of the launcher's admission stage decides them
+/// (`#mas-weekly-admission`, EWS9): `zed`'s 20 points cover the tapering reserve
+/// (about 8 points at 40 h) and a session, so it stays a candidate the boost can
+/// order (with 5 points left, as this fixture once had, the gate refuses it and
+/// the launcher never ranks it). The other score terms prefer
 /// `amy` (far more quota per hour left); with the shipped settings the overdue
 /// boost lifts `zed`, the earlier reset that still holds unspent quota, over it
 /// (the `spent` fixture of the expiry test, SEL-T-520).
 fn book() -> LimitBook {
     let book = LimitBook::default();
-    for (name, reset_in_hours, used_percent) in [("zed", 40, 95), ("amy", 100, 10)] {
+    for (name, reset_in_hours, used_percent) in [("zed", 40, 80), ("amy", 100, 10)] {
         let reset = (NOW_SECS + reset_in_hours * HOUR).to_string();
         let utilization = format!("{:.2}", f64::from(used_percent) / 100.0);
         let recorded = book.observe_headers(
@@ -107,6 +112,7 @@ fn proxy_first(selection: &str) -> String {
         policy: None,
         default_account: None,
         session_affinity: None,
+        session_affinity_live: false,
         native_session_affinity: None,
         associated_account: None,
         exclude: &[],
@@ -267,7 +273,7 @@ async fn test_operator_overdue_settings_change_the_ranking_at_both_sites() {
     // takes its time from it): the same documents, the same outcomes.
     let launcher_book = LimitBook::default();
     let wall = Utc::now().timestamp();
-    for (name, reset_in_hours, used_percent) in [("zed", 40, 95), ("amy", 100, 10)] {
+    for (name, reset_in_hours, used_percent) in [("zed", 40, 80), ("amy", 100, 10)] {
         let reset = (wall + reset_in_hours * HOUR).to_string();
         let utilization = format!("{:.2}", f64::from(used_percent) / 100.0);
         launcher_book.observe_headers(

@@ -18,12 +18,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { LlmTrafficAvailability, LlmTrafficList } from '@agent-harbor/rest-client';
 import { LlmTrafficButton } from '~/components/llm-traffic/LlmTrafficButton';
 import { LlmTrafficView } from '~/components/llm-traffic/LlmTrafficView';
-import {
-  EMPTY_FILTER,
-  trafficButtonState,
-  trafficEmptyState,
-  tunnelPanel,
-} from '~/viewmodel/llm-traffic-vm';
+import { trafficButtonState, trafficEmptyState, tunnelPanel } from '~/viewmodel/llm-traffic-vm';
 
 function availability(
   state: LlmTrafficAvailability['state'],
@@ -149,19 +144,33 @@ describe('llm traffic page never says no traffic unless availability is none', (
     render(() => (
       <LlmTrafficView
         sessionId="s-1"
-        data={{ list, qMatches: null }}
-        filter={EMPTY_FILTER}
+        list={list}
+        loadError={undefined}
+        onRetryLoad={() => {}}
+        qMatches={null}
+        query=""
+        onQuery={() => {}}
         selectedId={undefined}
+        onSelect={() => {}}
         detail={undefined}
+        detailLoading={false}
         detailError={undefined}
+        onRetryDetail={() => {}}
+        previous={undefined}
+        compare={undefined}
+        compareLoading={false}
+        comparePicked={false}
+        onCompare={() => {}}
         live={false}
+        follow={false}
+        onFollow={() => {}}
+        newCount={0}
         harUrl="#"
         jsonlUrl="#"
-        onFilter={() => {}}
-        onSelect={() => {}}
+        onCopy={() => {}}
       />
     ));
-    const list_ = screen.getByLabelText('Exchanges');
+    const list_ = screen.getByTestId('llm-traffic-empty');
     expect(list_.textContent).not.toMatch(/no llm traffic/i);
     expect(list_.textContent).toContain('connection refused');
     expect(list_.textContent).toContain('unreachable');

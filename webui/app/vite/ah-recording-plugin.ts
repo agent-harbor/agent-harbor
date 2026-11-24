@@ -15,11 +15,14 @@
  * recording (the wire and feed events, the PTY frames, the LLM traffic list and
  * exchanges, and the meta). On a cache miss it runs the recorder pipeline once
  * (`just record-webui-fixtures <name>`, i.e. scripts/record-webui-fixtures.sh,
- * 10–30 s) under a lock, so parallel workers do not race, and keeps the result
+ * about a minute; the first run also compiles the interactive driver) under a lock, so parallel workers do not race, and keeps the result
  * in `target/webui-recordings/<key>/` (gitignored). The key hashes the
  * scenario file, the exporter (scripts/ahr-to-webui-fixtures.py), the recorder
- * script and the versions of `ah` and of the agent CLI, so editing any of them
- * records again. A missing tool fails the import with a message naming the
+ * script, the interactive driver (the native-TUI runner's `webui_recording`
+ * test, and the runner's `native_tui_harness.rs` it drives the PTY with), the
+ * terminal keyframes' builder (crates/ah-recorder/src/keyframes.rs) and the versions of `ah` and of the agent CLI, so editing any of them
+ * records again; a recording made before the interactive driver is never
+ * reused. A missing tool fails the import with a message naming the
  * recipe and the tool; nothing ever falls back to stale or hand-written data.
  *
  * `ah-recording:index` lists every recordable scenario (the recorder's own
@@ -52,6 +55,15 @@ const INDEX = 'index';
 const RECIPE = 'just record-webui-fixtures';
 const RECORDER = 'scripts/record-webui-fixtures.sh';
 const EXPORTER = 'scripts/ahr-to-webui-fixtures.py';
+/** The interactive session's driver, on the repository's native-TUI runner. */
+const DRIVER = 'tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs';
+/** The native-TUI runner the driver is built on (its PTY, input and quit handling). */
+const HARNESS = 'tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs';
+/** The terminal keyframes' builder the recorder runs (TDP-AREQ7), and its tool. */
+const KEYFRAMES = [
+  'crates/ah-recorder/src/keyframes.rs',
+  'crates/ah-recorder/src/bin/ahr_keyframes.rs',
+];
 
 /** The files of a recording, by the bundle field each fills. */
 export const RECORDING_FILES = {
@@ -61,6 +73,7 @@ export const RECORDING_FILES = {
   ptyFrames: 'pty-sse.json',
   trafficList: 'llm-traffic.list.json',
   trafficExchanges: 'llm-traffic.exchanges.json',
+  keyframes: 'keyframes.json',
 } as const;
 
 /** Written last into a finished recording's directory. */
@@ -72,7 +85,7 @@ const AGENT_TOOL: Record<string, { tool: string; env: string }> = {
   claude: { tool: 'claude', env: 'CLAUDE' },
 };
 /** What the recorder needs besides `ah` and the agent CLI. */
-const RECORDER_TOOLS = ['curl', 'git', 'python3'];
+const RECORDER_TOOLS = ['cargo', 'curl', 'git', 'python3'];
 
 export interface RecordableScenario {
   name: string;
@@ -123,6 +136,19 @@ export interface RecordingCache {
 
 /** A tool the recorder needs is not installed. */
 export class MissingToolError extends Error {}
+
+/**
+ * The recordings that failed in this process, by key, with their error: kept in
+ * the environment, which Vitest's global setup and the plugin share.
+ */
+const FAILED_ENV = 'AH_RECORDING_FAILED';
+function failures(env: NodeJS.ProcessEnv): Record<string, string> {
+  try {
+    return JSON.parse(env[FAILED_ENV] ?? '{}') as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
 
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 
@@ -228,6 +254,9 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     join(repoRoot, scenario(name).scenario),
     join(repoRoot, EXPORTER),
     join(repoRoot, RECORDER),
+    join(repoRoot, DRIVER),
+    join(repoRoot, HARNESS),
+    ...KEYFRAMES.map(file => join(repoRoot, file)),
   ];
 
   const key = (name: string): string => {
@@ -317,6 +346,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
         const id = key(name);
         const dir = join(cacheRoot, id);
         if (complete(dir)) return dir;
+        // A recording that already failed in this process (Vitest's global
+        // setup) is not run again by each import: they fail with its error.
+        const failed = failures(env)[id];
+        if (failed) throw new Error(failed);
         mkdirSync(cacheRoot, { recursive: true });
         const release = await lock(join(cacheRoot, `${id}.lock`), () => complete(dir));
         if (!release) return dir;
@@ -326,7 +359,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
           rmSync(tmp, { recursive: true, force: true });
           mkdirSync(tmp, { recursive: true });
           try {
-            await record(name, tmp, join(cacheRoot, `${id}.log`));
+            await record(name, tmp, join(cacheRoot, `${id}.log`)).catch((error: Error) => {
+              env[FAILED_ENV] = JSON.stringify({ ...failures(env), [id]: error.message });
+              throw error;
+            });
             for (const file of Object.values(RECORDING_FILES)) {
               if (!existsSync(join(tmp, file))) {
                 throw new Error(
@@ -368,6 +404,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
       ptyFrames: read(RECORDING_FILES.ptyFrames),
       trafficList: read(RECORDING_FILES.trafficList),
       trafficExchanges: read(RECORDING_FILES.trafficExchanges),
+      keyframes: read(RECORDING_FILES.keyframes),
     };
   };
 

@@ -1185,6 +1185,14 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[repository-fetcher]`: the repository state fetcher's settings
+    /// (`specs/Repository-State-Fetcher.md` § "Configuration";
+    /// [`crate::repository_fetcher::start_repository_fetcher`]). RSF-M1
+    /// stage 2 runs it with the approved defaults
+    /// ([`ah_repository_fetcher::FetcherConfig::daemon`]: on, 5 minutes
+    /// active, hourly dormant); stage 4 reads the section into it.
+    pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1634,6 +1642,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            repository_fetcher: ah_repository_fetcher::FetcherConfig::daemon(),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -3643,19 +3652,29 @@ mod toml_tests {
     /// zero cadence fails the load naming the key.
     #[test]
     fn test_load_toml_named_starting_points() {
+        // Absolute state directories on this platform: `/zfs/nsp` names no
+        // drive, so Windows takes it as relative.
+        #[cfg(unix)]
+        let (nsp, other) = ("/zfs/nsp", "/a");
+        #[cfg(not(unix))]
+        let (nsp, other) = ("C:/zfs/nsp", "C:/a");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.named_starting_points, None, "off by default");
 
-        std::fs::write(&path, "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\n").unwrap();
+        std::fs::write(
+            &path,
+            format!("[named-starting-points]\nstate-dir = \"{nsp}\"\n"),
+        )
+        .unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert_eq!(
             loaded.named_starting_points,
-            Some(Box::new(NamedStartingPointsConfig::new("/zfs/nsp")))
+            Some(Box::new(NamedStartingPointsConfig::new(nsp)))
         );
-        let defaults = NamedStartingPointsConfig::new("/zfs/nsp");
+        let defaults = NamedStartingPointsConfig::new(nsp);
         assert_eq!(
             defaults.environment,
             DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT
@@ -3667,8 +3686,10 @@ mod toml_tests {
 
         std::fs::write(
             &path,
-            "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\nenvironment = \"linux-local\"\n\
-             refresh-cadence-secs = 30\n",
+            format!(
+                "[named-starting-points]\nstate-dir = \"{nsp}\"\nenvironment = \"linux-local\"\n\
+                 refresh-cadence-secs = 30\n"
+            ),
         )
         .unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
@@ -3678,23 +3699,27 @@ mod toml_tests {
 
         for (text, key) in [
             (
-                "[named-starting-points]\nenvironment = \"x\"\n",
+                "[named-starting-points]\nenvironment = \"x\"\n".to_string(),
                 "state-dir",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"rel\"\n",
+                "[named-starting-points]\nstate-dir = \"rel\"\n".to_string(),
                 "state-dir",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"/a\"\nenvironment = \"a b\"\n",
+                format!(
+                    "[named-starting-points]\nstate-dir = \"{other}\"\nenvironment = \"a b\"\n"
+                ),
                 "environment",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"/a\"\nrefresh-cadence-secs = 0\n",
+                format!(
+                    "[named-starting-points]\nstate-dir = \"{other}\"\nrefresh-cadence-secs = 0\n"
+                ),
                 "refresh-cadence-secs",
             ),
         ] {
-            std::fs::write(&path, text).unwrap();
+            std::fs::write(&path, &text).unwrap();
             let error = ServerConfig::default()
                 .load_toml_file(path.to_str().unwrap())
                 .expect_err("an invalid section fails the load");

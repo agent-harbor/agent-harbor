@@ -22,16 +22,16 @@ pub mod builder;
 pub mod bundle;
 pub mod store;
 
-pub use builder::{BuildOutcome, BuildRequest, Builder, RecipeBuilder, SyntheticBuilder};
+pub use builder::{BuildOutcome, BuildRequest, Builder, EntryRef, RecipeBuilder, SyntheticBuilder};
 pub use store::{ArtifactManifest, EntryManifest, Store};
 
 use crate::backend::CacheBackend;
 use crate::digest::{canonical_hex, safe_relative_path};
 use crate::protocol::{
-    Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, Compatibility,
-    CompatibleParams, ContractOutcome, ContractParams, ContractPaths, Difference, ErrorCode,
-    ExportParams, ExportResult, ImportParams, ImportResult, Member, PROTOCOL_VERSION,
-    ProduceParams, ProtocolError, SCHEMA_VERSION,
+    Artifact, ArtifactPart, BackendDescription, BundleBackend, BundleManifest, CacheMode,
+    CombineParams, Compatibility, CompatibleParams, ContractOutcome, ContractParams, ContractPaths,
+    Difference, ErrorCode, ExportParams, ExportResult, ImportParams, ImportResult, InspectParams,
+    Member, PROTOCOL_VERSION, ProduceParams, ProtocolError, SCHEMA_VERSION,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -46,23 +46,36 @@ pub enum Fault {
     /// The identity of a combined artifact is taken over its entries in the
     /// order they were given instead of as a set.
     OrderDependentCombine,
-    /// `contract` returns the artifact unchanged, keeping the excluded
-    /// repositories' entries.
+    /// `contract` (without `paths`) returns the artifact unchanged, keeping
+    /// the excluded repositories' entries.
     ContractKeepsExcluded,
     /// Entry identities are computed as if the configuration were empty.
     IdentityOmitsConfiguration,
     /// `export` writes every artifact of the store into the bundle, not only
     /// the requested ones.
     ExportIncludesUnrequested,
+    /// `contract` with `paths` (schema revision 2) mints the cut entry's own
+    /// identity but copies the whole entry, every directory of the repository
+    /// with it.
+    PathsCutKeepsEverything,
+    /// `inspect` (schema revision 3) reads a bundle without comparing it
+    /// with the digest it is given.
+    InspectSkipsDigest,
+    /// `export` with `delivery` (schema revision 3) writes a plain bundle of
+    /// the artifacts instead of refusing with `delivery-unsupported`.
+    DeliveryAnswersPlainBundle,
 }
 
 impl Fault {
     /// Every fault.
-    pub const ALL: [Fault; 4] = [
+    pub const ALL: [Fault; 7] = [
         Fault::OrderDependentCombine,
         Fault::ContractKeepsExcluded,
         Fault::IdentityOmitsConfiguration,
         Fault::ExportIncludesUnrequested,
+        Fault::PathsCutKeepsEverything,
+        Fault::InspectSkipsDigest,
+        Fault::DeliveryAnswersPlainBundle,
     ];
 
     /// The command-line spelling.
@@ -72,6 +85,9 @@ impl Fault {
             Fault::ContractKeepsExcluded => "contract-keeps-excluded",
             Fault::IdentityOmitsConfiguration => "identity-omits-configuration",
             Fault::ExportIncludesUnrequested => "export-includes-unrequested",
+            Fault::PathsCutKeepsEverything => "paths-cut-keeps-everything",
+            Fault::InspectSkipsDigest => "inspect-skips-digest",
+            Fault::DeliveryAnswersPlainBundle => "delivery-answers-plain-bundle",
         }
     }
 
@@ -106,6 +122,8 @@ pub struct StoreBackend {
     store: Store,
     builder: Box<dyn Builder>,
     fault: Option<Fault>,
+    /// The name `describe` reports and every entry key carries.
+    name: String,
 }
 
 /// The name a whole-workspace store backend reports.
@@ -132,6 +150,7 @@ impl StoreBackend {
             store: Store::open(store)?,
             builder,
             fault: None,
+            name: WHOLE_WORKSPACE_NAME.to_string(),
         })
     }
 
@@ -151,12 +170,23 @@ impl StoreBackend {
             store: Store::open(store)?,
             builder,
             fault: None,
+            name: COMPOSABLE_NAME.to_string(),
         })
     }
 
     /// The same backend with `fault` (see [`Fault`]).
     pub fn with_fault(mut self, fault: Option<Fault>) -> Self {
         self.fault = fault;
+        self
+    }
+
+    /// The same backend under another name: a backend of another project
+    /// (the Reprobuild backend) reuses the store, the identities and the
+    /// laws and brings its own [`Builder`], and reports and keys itself by
+    /// its own name. A bundle written under one name is refused by a backend
+    /// of another (`bundle-invalid`).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
         self
     }
 
@@ -170,11 +200,8 @@ impl StoreBackend {
         self.mode
     }
 
-    fn name(&self) -> &'static str {
-        match self.mode {
-            CacheMode::WholeWorkspace => WHOLE_WORKSPACE_NAME,
-            CacheMode::Composable => COMPOSABLE_NAME,
-        }
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn has(&self, fault: Fault) -> bool {
@@ -426,6 +453,24 @@ impl StoreBackend {
         self.publish_artifact(entries)
     }
 
+    /// The builder's own account of why two entries differ. A builder that
+    /// cannot give one (its tools are gone, its evidence is missing) adds
+    /// nothing: the backend's own differences stand, and this is only ever
+    /// additional detail, never the decision.
+    fn builder_explanation(&self, left: &EntryManifest, right: &EntryManifest) -> Vec<Difference> {
+        let refs = (
+            EntryRef {
+                manifest: left,
+                outputs: self.store.entry_outputs(&left.identity),
+            },
+            EntryRef {
+                manifest: right,
+                outputs: self.store.entry_outputs(&right.identity),
+            },
+        );
+        self.builder.explain(&refs.0, &refs.1).unwrap_or_default()
+    }
+
     /// The entry of `entry` cut to the directories `keep` of its one
     /// repository (and, by Git's cone rule, the files directly in the
     /// repository's root and in each directory leading to a kept one): a new
@@ -457,8 +502,12 @@ impl StoreBackend {
         if !self.store.has_entry(&manifest.identity) {
             let scratch = self.store.scratch()?;
             let outputs = scratch.path().join("outputs");
-            copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
-                .map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
+            let cut = if self.has(Fault::PathsCutKeepsEverything) {
+                crate::digest::copy_tree(&self.store.entry_outputs(&source), &outputs, &[])
+            } else {
+                copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
+            };
+            cut.map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
             self.store.put_entry(manifest.clone(), &outputs)?;
         }
         Ok(manifest.identity)
@@ -552,7 +601,7 @@ impl StoreBackend {
     /// Why the entries of `left` and `right` cannot be one composable
     /// artifact: a repository built two ways, or inputs every entry of one
     /// artifact must share (tenant, builder, toolchain).
-    fn conflicts(entries: &[EntryManifest]) -> Vec<Difference> {
+    fn conflicts(&self, entries: &[EntryManifest]) -> Vec<Difference> {
         let mut out: Vec<Difference> = Vec::new();
         let Some(first) = entries.first() else {
             return out;
@@ -583,6 +632,10 @@ impl StoreBackend {
                             difference.repository.get_or_insert_with(|| id.clone());
                             add(difference);
                         }
+                        for mut difference in self.builder_explanation(other, entry) {
+                            difference.repository.get_or_insert_with(|| id.clone());
+                            add(difference);
+                        }
                     }
                     Some(_) => {}
                     None => {
@@ -595,166 +648,11 @@ impl StoreBackend {
     }
 }
 
-impl CacheBackend for StoreBackend {
-    fn describe(&self) -> Result<BackendDescription, ProtocolError> {
-        Ok(BackendDescription {
-            name: self.name().to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            protocol_versions: vec![PROTOCOL_VERSION],
-            schema_version: SCHEMA_VERSION,
-            mode: self.mode,
-        })
-    }
-
-    fn produce(&self, params: ProduceParams) -> Result<Artifact, ProtocolError> {
-        match self.mode {
-            CacheMode::WholeWorkspace => self.produce_whole(params),
-            CacheMode::Composable => self.produce_composable(params),
-        }
-    }
-
-    fn combine(&self, params: CombineParams) -> Result<Artifact, ProtocolError> {
-        if self.mode == CacheMode::WholeWorkspace {
-            return Err(ProtocolError::new(
-                ErrorCode::NotComposable,
-                "a whole-workspace backend has no combine: produce over the exact selection",
-            ));
-        }
-        if params.artifacts.is_empty() {
-            return Err(invalid("combine needs at least one artifact"));
-        }
-        let mut entries = Vec::new();
-        let mut manifests = Vec::new();
-        for identity in &params.artifacts {
-            let artifact = self.store.artifact(identity)?;
-            for entry in &artifact.entries {
-                manifests.push(self.store.entry(entry)?);
-                entries.push(entry.clone());
-            }
-        }
-        let conflicts = Self::conflicts(&manifests);
-        if !conflicts.is_empty() {
-            return Err(ProtocolError::incompatible(conflicts));
-        }
-        self.publish_artifact(entries)
-    }
-
-    fn compatible(&self, params: CompatibleParams) -> Result<Compatibility, ProtocolError> {
-        let left = self.store.artifact(&params.left)?;
-        let right = self.store.artifact(&params.right)?;
-        let explanation = match self.mode {
-            CacheMode::Composable => {
-                let mut manifests = self.entries_of(&left)?;
-                manifests.extend(self.entries_of(&right)?);
-                Self::conflicts(&manifests)
-            }
-            CacheMode::WholeWorkspace if left.identity == right.identity => Vec::new(),
-            CacheMode::WholeWorkspace => {
-                let (l, r) = (self.entries_of(&left)?, self.entries_of(&right)?);
-                let mut explanation = match (l.as_slice(), r.as_slice()) {
-                    ([l], [r]) => Self::differences(l, r),
-                    _ => Vec::new(),
-                };
-                if explanation.is_empty() {
-                    explanation.push(Difference {
-                        input: "identity".to_string(),
-                        repository: None,
-                        left: left.identity.clone().into(),
-                        right: right.identity.clone().into(),
-                    });
-                }
-                explanation
-            }
-        };
-        Ok(Compatibility {
-            compatible: explanation.is_empty(),
-            explanation,
-        })
-    }
-
-    fn contract(&self, params: ContractParams) -> Result<ContractOutcome, ProtocolError> {
-        let artifact = self.store.artifact(&params.artifact)?;
-        let wire = self.wire_artifact(&artifact)?;
-        if let Some(unknown) = params.excluded.iter().find(|id| !wire.members.contains_key(*id)) {
-            return Err(ProtocolError::new(
-                ErrorCode::UnknownRepository,
-                format!("{} does not cover {unknown}", params.artifact),
-            ));
-        }
-        if let Some(paths) = &params.paths {
-            check_contract_paths(&params, paths, &wire)?;
-        }
-        if self.mode == CacheMode::WholeWorkspace {
-            return Ok(ContractOutcome::Rebuild {
-                reason: "a whole-workspace backend cannot remove repositories from an artifact; \
-                         produce over the remaining selection"
-                    .to_string(),
-            });
-        }
-        if (params.excluded.is_empty() && params.paths.is_none())
-            || self.has(Fault::ContractKeepsExcluded)
-        {
-            return Ok(ContractOutcome::Contracted { artifact: wire });
-        }
-        let excluded: BTreeSet<&String> = params.excluded.iter().collect();
-        let mut remaining = Vec::new();
-        for identity in &artifact.entries {
-            let entry = self.store.entry(identity)?;
-            if entry.members.keys().any(|id| excluded.contains(id)) {
-                continue;
-            }
-            match &params.paths {
-                Some(paths) if entry.members.contains_key(&paths.repository) => {
-                    remaining.push(self.contract_entry_to_paths(&entry, &paths.keep)?);
-                }
-                _ => remaining.push(identity.clone()),
-            }
-        }
-        if remaining.is_empty() {
-            return Err(invalid(
-                "contracting away every repository leaves nothing; produce over a selection instead",
-            ));
-        }
-        Ok(ContractOutcome::Contracted {
-            artifact: self.publish_artifact(remaining)?,
-        })
-    }
-
-    fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError> {
-        let destination = PathBuf::from(&params.destination);
-        if !destination.is_absolute() {
-            return Err(invalid(format!(
-                "the destination {} is not absolute",
-                params.destination
-            )));
-        }
-        let mut identities: Vec<String> = Vec::new();
-        for identity in &params.artifacts {
-            if !identities.contains(identity) {
-                identities.push(identity.clone());
-            }
-        }
-        if self.has(Fault::ExportIncludesUnrequested) {
-            for identity in self.store.artifact_identities()? {
-                if !identities.contains(&identity) {
-                    identities.push(identity);
-                }
-            }
-        }
-        let manifests = identities
-            .iter()
-            .map(|identity| self.store.artifact(identity))
-            .collect::<Result<Vec<_>, _>>()?;
-        let digest = bundle::write_bundle(&self.store, self.name(), manifests, &destination)?;
-        Ok(ExportResult {
-            bundle: params.destination,
-            digest,
-            artifacts: identities,
-        })
-    }
-
-    fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
-        let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+impl StoreBackend {
+    /// The backend's own validity check of a bundle whose digest was
+    /// verified, before anything is unpacked: written by this backend, and
+    /// every identity recomputed from the inputs it claims.
+    fn check_bundle(&self, verified: &bundle::VerifiedBundle) -> Result<(), ProtocolError> {
         let bundle_invalid =
             |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
         if verified.index.backend != self.name() {
@@ -796,6 +694,195 @@ impl CacheBackend for StoreBackend {
                 )));
             }
         }
+        Ok(())
+    }
+}
+
+impl CacheBackend for StoreBackend {
+    fn describe(&self) -> Result<BackendDescription, ProtocolError> {
+        Ok(BackendDescription {
+            name: self.name().to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_versions: vec![PROTOCOL_VERSION],
+            schema_version: SCHEMA_VERSION,
+            mode: self.mode,
+        })
+    }
+
+    fn produce(&self, params: ProduceParams) -> Result<Artifact, ProtocolError> {
+        match self.mode {
+            CacheMode::WholeWorkspace => self.produce_whole(params),
+            CacheMode::Composable => self.produce_composable(params),
+        }
+    }
+
+    fn combine(&self, params: CombineParams) -> Result<Artifact, ProtocolError> {
+        if self.mode == CacheMode::WholeWorkspace {
+            return Err(ProtocolError::new(
+                ErrorCode::NotComposable,
+                "a whole-workspace backend has no combine: produce over the exact selection",
+            ));
+        }
+        if params.artifacts.is_empty() {
+            return Err(invalid("combine needs at least one artifact"));
+        }
+        let mut entries = Vec::new();
+        let mut manifests = Vec::new();
+        for identity in &params.artifacts {
+            let artifact = self.store.artifact(identity)?;
+            for entry in &artifact.entries {
+                manifests.push(self.store.entry(entry)?);
+                entries.push(entry.clone());
+            }
+        }
+        let conflicts = self.conflicts(&manifests);
+        if !conflicts.is_empty() {
+            return Err(ProtocolError::incompatible(conflicts));
+        }
+        self.publish_artifact(entries)
+    }
+
+    fn compatible(&self, params: CompatibleParams) -> Result<Compatibility, ProtocolError> {
+        let left = self.store.artifact(&params.left)?;
+        let right = self.store.artifact(&params.right)?;
+        let explanation = match self.mode {
+            CacheMode::Composable => {
+                let mut manifests = self.entries_of(&left)?;
+                manifests.extend(self.entries_of(&right)?);
+                self.conflicts(&manifests)
+            }
+            CacheMode::WholeWorkspace if left.identity == right.identity => Vec::new(),
+            CacheMode::WholeWorkspace => {
+                let (l, r) = (self.entries_of(&left)?, self.entries_of(&right)?);
+                let mut explanation = match (l.as_slice(), r.as_slice()) {
+                    ([l], [r]) => {
+                        let mut differences = Self::differences(l, r);
+                        differences.extend(self.builder_explanation(l, r));
+                        differences
+                    }
+                    _ => Vec::new(),
+                };
+                if explanation.is_empty() {
+                    explanation.push(Difference {
+                        input: "identity".to_string(),
+                        repository: None,
+                        left: left.identity.clone().into(),
+                        right: right.identity.clone().into(),
+                    });
+                }
+                explanation
+            }
+        };
+        Ok(Compatibility {
+            compatible: explanation.is_empty(),
+            explanation,
+        })
+    }
+
+    fn contract(&self, params: ContractParams) -> Result<ContractOutcome, ProtocolError> {
+        let artifact = self.store.artifact(&params.artifact)?;
+        let wire = self.wire_artifact(&artifact)?;
+        if let Some(unknown) = params.excluded.iter().find(|id| !wire.members.contains_key(*id)) {
+            return Err(ProtocolError::new(
+                ErrorCode::UnknownRepository,
+                format!("{} does not cover {unknown}", params.artifact),
+            ));
+        }
+        if let Some(paths) = &params.paths {
+            check_contract_paths(&params, paths, &wire)?;
+        }
+        if self.mode == CacheMode::WholeWorkspace {
+            return Ok(ContractOutcome::Rebuild {
+                reason: "a whole-workspace backend cannot remove repositories from an artifact; \
+                         produce over the remaining selection"
+                    .to_string(),
+            });
+        }
+        if (params.excluded.is_empty() && params.paths.is_none())
+            || (self.has(Fault::ContractKeepsExcluded) && params.paths.is_none())
+        {
+            return Ok(ContractOutcome::Contracted { artifact: wire });
+        }
+        let excluded: BTreeSet<&String> = params.excluded.iter().collect();
+        let mut remaining = Vec::new();
+        for identity in &artifact.entries {
+            let entry = self.store.entry(identity)?;
+            if entry.members.keys().any(|id| excluded.contains(id)) {
+                continue;
+            }
+            match &params.paths {
+                Some(paths) if entry.members.contains_key(&paths.repository) => {
+                    remaining.push(self.contract_entry_to_paths(&entry, &paths.keep)?);
+                }
+                _ => remaining.push(identity.clone()),
+            }
+        }
+        if remaining.is_empty() {
+            return Err(invalid(
+                "contracting away every repository leaves nothing; produce over a selection instead",
+            ));
+        }
+        Ok(ContractOutcome::Contracted {
+            artifact: self.publish_artifact(remaining)?,
+        })
+    }
+
+    fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError> {
+        if params.delivery.is_some() && !self.has(Fault::DeliveryAnswersPlainBundle) {
+            // The shipped backends' bundles are imported by a backend; they
+            // carry no checkouts, no software and no restore entry, so a
+            // target without images cannot use one
+            // (`specs/Named-Starting-Points.md` § "Transport without images").
+            return Err(ProtocolError::new(
+                ErrorCode::DeliveryUnsupported,
+                format!(
+                    "the {} backend cannot write a delivery bundle for a target without images",
+                    self.name()
+                ),
+            ));
+        }
+        let destination = PathBuf::from(&params.destination);
+        if !destination.is_absolute() {
+            return Err(invalid(format!(
+                "the destination {} is not absolute",
+                params.destination
+            )));
+        }
+        let mut identities: Vec<String> = Vec::new();
+        for identity in &params.artifacts {
+            if !identities.contains(identity) {
+                identities.push(identity.clone());
+            }
+        }
+        if self.has(Fault::ExportIncludesUnrequested) {
+            for identity in self.store.artifact_identities()? {
+                if !identities.contains(&identity) {
+                    identities.push(identity);
+                }
+            }
+        }
+        let manifests = identities
+            .iter()
+            .map(|identity| self.store.artifact(identity))
+            .collect::<Result<Vec<_>, _>>()?;
+        let writer = bundle::Writer {
+            name: self.name(),
+            version: env!("CARGO_PKG_VERSION"),
+            mode: self.mode,
+        };
+        let digest = bundle::write_bundle(&self.store, &writer, manifests, &destination)?;
+        Ok(ExportResult {
+            bundle: params.destination,
+            digest,
+            artifacts: identities,
+        })
+    }
+
+    fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
+        let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+        self.check_bundle(&verified)?;
+        let bundle_invalid =
+            |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
         let staging = self.store.scratch()?;
         let dirs = verified.unpack(staging.path())?;
         for (entry, dir) in verified.index.entries.iter().zip(dirs) {
@@ -816,6 +903,56 @@ impl CacheBackend for StoreBackend {
         }
         artifacts.sort_by(|a, b| a.identity.cmp(&b.identity));
         Ok(ImportResult { artifacts })
+    }
+
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        let digest = if self.has(Fault::InspectSkipsDigest) {
+            // The bundle's own digest, whatever the caller was given.
+            crate::digest::file_address(Path::new(&params.bundle))
+                .map_err(|error| internal(format!("{}: {error}", params.bundle)))?
+        } else {
+            params.digest.clone()
+        };
+        let verified = bundle::read_bundle(Path::new(&params.bundle), &digest)?;
+        self.check_bundle(&verified)?;
+        let index = &verified.index;
+        let (Some(version), Some(mode)) = (&index.backend_version, index.backend_mode) else {
+            return Err(ProtocolError::new(
+                ErrorCode::BundleInvalid,
+                "the bundle records no backend version or mode (written before cache backend schema revision 3)",
+            ));
+        };
+        let tenants: BTreeSet<&str> =
+            index.entries.iter().map(|entry| entry.manifest.tenant.as_str()).collect();
+        let tenant = match tenants.into_iter().collect::<Vec<_>>().as_slice() {
+            [one] => one.to_string(),
+            other => {
+                return Err(ProtocolError::new(
+                    ErrorCode::BundleInvalid,
+                    format!(
+                        "the bundle's entries are of {} tenants, not one",
+                        other.len()
+                    ),
+                ));
+            }
+        };
+        let mut artifacts: Vec<String> =
+            index.artifacts.iter().map(|artifact| artifact.identity.clone()).collect();
+        artifacts.sort();
+        Ok(BundleManifest {
+            backend: BundleBackend {
+                name: index.backend.clone(),
+                version: version.clone(),
+                mode,
+            },
+            tenant,
+            artifacts,
+            repositories: Vec::new(),
+            software: false,
+            roots: Vec::new(),
+            restore: None,
+            activate: None,
+        })
     }
 }
 

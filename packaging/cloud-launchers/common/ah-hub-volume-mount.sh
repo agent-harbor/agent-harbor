@@ -93,11 +93,26 @@ fi
 
 device=$(wait_for_device)
 
+# Whoever else mounts the volume does so as soon as its label appears (the
+# NixOS image's own mount of the ah-data label, systemd's .mount unit), which can
+# be while this script waited for the device: never mount it a second time.
+if findmnt --noheadings --mountpoint "$MOUNTPOINT" >/dev/null; then
+  echo "ah-hub-volume-mount: $MOUNTPOINT is already mounted"
+  exit 0
+fi
+
 if has_signature "$device"; then
   echo "ah-hub-volume-mount: $device already holds a file system; keeping it"
 else
   echo "ah-hub-volume-mount: $device is blank; creating an ext4 file system labelled $LABEL"
   mkfs.ext4 -q -L "$LABEL" "$device"
+  # The new label makes udev (and so anything that mounts by label) act; let
+  # that finish, then look again before mounting.
+  udevadm settle || true
+  if findmnt --noheadings --mountpoint "$MOUNTPOINT" >/dev/null; then
+    echo "ah-hub-volume-mount: $MOUNTPOINT was mounted once the file system existed"
+    exit 0
+  fi
 fi
 
 mkdir -p "$MOUNTPOINT"
@@ -116,5 +131,15 @@ if [ -f "$MOUNTPOINT/bootstrap.json" ]; then
   rm -f "$MOUNTPOINT/bootstrap.json"
 fi
 
-mount -o nosuid,nodev "$device" "$MOUNTPOINT"
+# Where systemd has a mount unit for the mount point (the NixOS image mounts the
+# ah-data label itself), ask it to mount instead of mounting beside it: it starts
+# that unit on its own as soon as the label appears, and a second mounter
+# stacked the volume twice. Starting a unit is idempotent and serialised with the
+# automatic start. Where there is none (Ubuntu), mount directly.
+unit=$(systemd-escape --path --suffix=mount "$MOUNTPOINT" 2>/dev/null || true)
+if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1 && systemctl cat "$unit" >/dev/null 2>&1; then
+  systemctl start "$unit"
+else
+  mount -o nosuid,nodev "$device" "$MOUNTPOINT"
+fi
 echo "ah-hub-volume-mount: mounted $device at $MOUNTPOINT"

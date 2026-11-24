@@ -309,11 +309,15 @@ main() {
 }
 
 # print_completion_message FAMILY: what to do next. On Linux, the agent-harbor
-# and agent-harbor-cli packages install the snapshot daemon as a
-# socket-activated systemd pair whose socket admits the agent-harbor group,
-# which the package creates empty; the steps are the ones the package's
-# postinstall prints (packaging/nfpm/scripts/postinstall.sh). Alpine runs no
-# systemd, so the step is left out there.
+# and agent-harbor-cli packages install the snapshot daemon as a service whose
+# socket admits the agent-harbor group, which the package creates empty; the
+# steps are the ones the package's postinstall prints
+# (packaging/nfpm/scripts/postinstall.sh). The step follows the init system
+# the family's package ships the service for: the .deb, .rpm and Arch packages
+# carry a socket-activated systemd pair, and the .apk an OpenRC service
+# (packaging/openrc/ah-fs-snapshots-daemon), since Alpine runs OpenRC. Alpine
+# has no gpasswd unless shadow is installed, so it joins the group with
+# busybox addgroup.
 print_completion_message() {
   local family="$1" n=1
   info ""
@@ -331,15 +335,23 @@ print_completion_message() {
     "╰─────────────────────────────────────────╯" \
     "" \
     "Next steps:"
-  if [[ "$family" != "alpine" ]]; then
+  if [[ "$family" == "alpine" ]]; then
+    # shellcheck disable=SC2016 # $USER is for the user's shell to expand
+    printf '%s\n' \
+      "  ${n}. Let yourself use the snapshot daemon, and start it now and at boot:" \
+      '     sudo addgroup "$USER" agent-harbor' \
+      "     sudo rc-update add ah-fs-snapshots-daemon default" \
+      "     sudo rc-service ah-fs-snapshots-daemon start" \
+      ""
+  else
     # shellcheck disable=SC2016 # $USER is for the user's shell to expand
     printf '%s\n' \
       "  ${n}. Let yourself use the snapshot daemon, and enable its socket:" \
       '     sudo gpasswd -a "$USER" agent-harbor' \
       "     sudo systemctl enable --now ah-fs-snapshots-daemon.socket" \
       ""
-    n=$((n + 1))
   fi
+  n=$((n + 1))
   printf '%s\n' \
     "  ${n}. Run onboarding wizard:" \
     "     ah onboard" \

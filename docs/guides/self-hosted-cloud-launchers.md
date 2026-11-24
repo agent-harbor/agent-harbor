@@ -30,20 +30,33 @@ ah login --server https://<address> --bootstrap-token <token>
 
 ## Launch buttons
 
-| Cloud           | Launch (provisional)                                                                                                                                                                                                                      | Template in this repository                                                                                                                                     |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AWS             | [Launch Stack](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?stackName=agent-harbor-hub&templateURL=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fcloudformation.yaml) | [`aws/cloudformation.yaml`](../../packaging/cloud-launchers/aws/cloudformation.yaml)                                                                            |
-| Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor&cloudshell_workspace=packaging%2Fcloud-launchers%2Fterraform%2Fgcp)                     | [`gcp/deployment.yaml`](../../packaging/cloud-launchers/gcp/deployment.yaml)                                                                                    |
-| Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                       | [`azure/azuredeploy.json`](../../packaging/cloud-launchers/azure/azuredeploy.json)                                                                              |
-| Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fstack.zip)                                                 | [`oci/main.tf`](../../packaging/cloud-launchers/oci/main.tf) and [`oci/schema.yaml`](../../packaging/cloud-launchers/oci/schema.yaml) (packed into `stack.zip`) |
-| Hetzner Cloud   | no browser button; use the script or Terraform below                                                                                                                                                                                      | [`hetzner/launch-hcloud.sh`](../../packaging/cloud-launchers/hetzner/launch-hcloud.sh)                                                                          |
-| DigitalOcean    | 1-Click Droplet listing (not yet submitted to the Marketplace)                                                                                                                                                                            | [`digitalocean/packer.pkr.hcl`](../../packaging/cloud-launchers/digitalocean/packer.pkr.hcl)                                                                    |
+| Cloud           | Launch (provisional)                                                                                                                                                                                                                                     | Template in this repository                                                                                                                                     |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AWS             | [Launch Stack](https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub) | [`aws/cloudformation.yaml`](../../packaging/cloud-launchers/aws/cloudformation.yaml)                                                                            |
+| Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp)                       | [`gcp/deployment.yaml`](../../packaging/cloud-launchers/gcp/deployment.yaml)                                                                                    |
+| Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                                      | [`azure/azuredeploy.json`](../../packaging/cloud-launchers/azure/azuredeploy.json)                                                                              |
+| Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip)                                                                                  | [`oci/main.tf`](../../packaging/cloud-launchers/oci/main.tf) and [`oci/schema.yaml`](../../packaging/cloud-launchers/oci/schema.yaml) (packed into `stack.zip`) |
+| Hetzner Cloud   | no browser button; use the script or Terraform below                                                                                                                                                                                                     | [`hetzner/launch-hcloud.sh`](../../packaging/cloud-launchers/hetzner/launch-hcloud.sh)                                                                          |
+| DigitalOcean    | 1-Click Droplet listing (not yet submitted to the Marketplace)                                                                                                                                                                                           | [`digitalocean/packer.pkr.hcl`](../../packaging/cloud-launchers/digitalocean/packer.pkr.hcl)                                                                    |
 
-Notes on the links: CloudFormation's Launch Stack accepts a template only from
-an S3 URL, so the release pipeline must mirror `cloudformation.yaml` to a public
-bucket before that button works. The Google Cloud link opens Cloud Shell on this
-repository at the Terraform module; the Deployment Manager configuration is for
-`gcloud deployment-manager`.
+Notes on the links:
+
+- CloudFormation's quick-create link accepts a template only from an S3 URL
+  ([documented format](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html)),
+  so the release pipeline must mirror `cloudformation.yaml` to a public bucket
+  before that button works; the bucket name `agent-harbor-releases` and the
+  region are provisional.
+- The Google Cloud link opens Cloud Shell on this repository at the Terraform
+  module. Cloud Shell opens a repository that Google does not own in a temporary
+  environment without your credentials, so run `gcloud auth login` first. The
+  Deployment Manager configuration is for `gcloud deployment-manager`, whose
+  [support was discontinued on 1 April 2026](https://docs.cloud.google.com/deployment-manager/docs/deprecations)
+  (the service is turned down after 30 June 2027): use the Terraform module.
+- The Azure button deploys the ARM JSON template only; Azure's button does not
+  deploy Bicep files.
+- Hetzner's "Deploy to Hetzner Cloud" button only preselects one of Hetzner's
+  own Apps, so there is no button for this hub; DigitalOcean has no link for a
+  listing that is not published.
 
 ## Terraform quickstart
 

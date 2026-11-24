@@ -60,14 +60,50 @@ const ENV_DAEMON_TIMEOUT_MS: &str = "AGENTHARBORFS_INTERPOSE_DAEMON_TIMEOUT_MS";
 /// sessions); see `branch_view_path`.
 const ENV_INTERPOSE_BRANCH_VIEW: &str = "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW";
 
-/// Whether a path operation the daemon applied is applied to the host
-/// filesystem too. A session with a path-mirrored upper keeps that upper in
-/// step this way; a store-backed session does not: the core holds the
-/// branch, and the branch view the sandbox binds over the workspace serves
-/// it, so the operation is applied once, by the core
-/// (`AgentHarborFS-Persistence.md` § The interpose transport).
+/// Whether a namespace operation (rename, unlink, mkdir, rmdir, link,
+/// symlink) the daemon applied is repeated on the caller's path.
+///
+/// It is repeated only where the caller's path *is* the session's
+/// path-mirrored upper: a scratch session whose sandbox bound that upper
+/// (`AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT`) over the workspace, so the
+/// workspace root and the upper are one directory. Everywhere else the
+/// caller's path is the baseline, which an interposed process never changes
+/// (`AgentHarborFS.md` § Interpose Mode: Critical Requirements, items 2 and
+/// 3; `AgentHarborFS-Persistence.md` § The interpose transport, item 2):
+///
+/// - a store-backed session (a branch view): the core holds the branch and
+///   the operation is applied once, by the core;
+/// - a session with no branch view and no bind (an unprivileged container,
+///   a launcher without the sandbox, macOS): the core applies it in the
+///   branch, and repeating it would delete, move or create entries in the
+///   host workspace.
+///
+/// Fail-safe: when either root is not declared, or cannot be examined on the
+/// host, the bind is not proven and nothing is repeated.
 fn mirror_to_host() -> bool {
-    std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_none()
+    if std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_some() {
+        return false;
+    }
+    let (Some(workspace), Some(upper)) = (
+        std::env::var_os("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT"),
+        std::env::var_os("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT"),
+    ) else {
+        return false;
+    };
+    workspace_is_bound_upper(
+        interpose::native_dir_identity(Path::new(&workspace)),
+        interpose::native_dir_identity(Path::new(&upper)),
+    )
+}
+
+/// A directory's identity on the host: its device and inode.
+type DirIdentity = (u64, u64);
+
+/// Whether the workspace root and the path-mirrored upper are one directory
+/// on the host (the upper bound over the workspace). Unknown identities
+/// prove nothing, so they never count as a bind ([`mirror_to_host`]).
+fn workspace_is_bound_upper(workspace: Option<DirIdentity>, upper: Option<DirIdentity>) -> bool {
+    matches!((workspace, upper), (Some(w), Some(u)) if w == u)
 }
 const DEFAULT_DAEMON_WRITE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DAEMON_RESPONSE_TIMEOUT_MS: u64 = 10_000;
@@ -2279,7 +2315,14 @@ fn try_reconnect_to_daemon_inner() -> Result<(), String> {
 
     // Try to connect using environment variables
     let socket_path_env = std::env::var_os("AGENTHARBORFS_INTERPOSE_SOCKET");
-    let exe_env = std::env::var_os("AGENTHARBORFS_INTERPOSE_EXE");
+    // The executable the handshake names: the launcher's declaration, else
+    // this process's own image, as the constructor's handshake uses. A
+    // forked child (a shell's `$(...)`, a subshell) runs the same image and
+    // reconnects as it; without the fallback it could not reconnect at all
+    // where the launcher declared no executable, and every file operation
+    // after the fork failed.
+    let exe_env = std::env::var_os("AGENTHARBORFS_INTERPOSE_EXE")
+        .or_else(|| std::env::current_exe().ok().map(PathBuf::into_os_string));
 
     match (socket_path_env, exe_env) {
         (Some(socket_path_str), Some(exe_str)) => {
@@ -2870,6 +2913,356 @@ mod tests {
         // the CoreFoundation APIs, but we can verify the hook functions are defined
         // by checking that the module compiles successfully with the hooks present.
         // Placeholder removed (clippy::assertions_on_constants). The compile-time presence of hooks is validated by successful compilation of this test.
+    }
+
+    /// Set the interpose roots for one `mirror_to_host` case; `None` unsets.
+    fn set_interpose_roots(workspace: Option<&Path>, upper: Option<&Path>, view: Option<&Path>) {
+        for (key, value) in [
+            ("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", workspace),
+            ("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", upper),
+            (ENV_INTERPOSE_BRANCH_VIEW, view),
+        ] {
+            match value {
+                Some(path) => set_env_var(key, &path.to_string_lossy()),
+                None => remove_env_var(key),
+            }
+        }
+    }
+
+    /// With no branch view, a namespace operation the daemon applied is
+    /// repeated on the caller's path only when that path is the bound
+    /// upper: never when the workspace is the baseline, and never when the
+    /// bind cannot be proven (`AgentHarborFS-Persistence.md` § The
+    /// interpose transport, item 2).
+    #[test]
+    fn namespace_operations_are_not_mirrored_onto_the_baseline() {
+        let _lock = ENV_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("workspace");
+        let upper = tmp.path().join("upper");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&upper).expect("create upper");
+        let bound = tmp.path().join("bound");
+        std::os::unix::fs::symlink(&upper, &bound).expect("name the upper twice");
+
+        // No sandbox bind: the workspace is the baseline.
+        set_interpose_roots(Some(&workspace), Some(&upper), None);
+        assert!(!mirror_to_host(), "mirrored onto a baseline workspace");
+        // Nothing declares an upper, or the upper is missing.
+        set_interpose_roots(Some(&workspace), None, None);
+        assert!(!mirror_to_host(), "mirrored with no upper declared");
+        set_interpose_roots(Some(&workspace), Some(&tmp.path().join("missing")), None);
+        assert!(
+            !mirror_to_host(),
+            "mirrored onto an upper that is not there"
+        );
+        set_interpose_roots(None, None, None);
+        assert!(!mirror_to_host(), "mirrored with no workspace declared");
+        // A store-backed session: the core applies it once.
+        set_interpose_roots(Some(&upper), Some(&upper), Some(&upper));
+        assert!(!mirror_to_host(), "mirrored through a branch view");
+        // The workspace path is the upper (the sandbox bound it there).
+        set_interpose_roots(Some(&bound), Some(&upper), None);
+        assert!(
+            mirror_to_host(),
+            "the bound upper is no longer kept in step"
+        );
+
+        set_interpose_roots(None, None, None);
+    }
+
+    #[test]
+    fn unknown_directory_identities_never_prove_a_bind() {
+        assert!(workspace_is_bound_upper(Some((1, 2)), Some((1, 2))));
+        assert!(!workspace_is_bound_upper(Some((1, 2)), Some((1, 3))));
+        assert!(!workspace_is_bound_upper(Some((1, 2)), Some((2, 2))));
+        assert!(!workspace_is_bound_upper(None, Some((1, 2))));
+        assert!(!workspace_is_bound_upper(Some((1, 2)), None));
+        assert!(!workspace_is_bound_upper(None, None));
+    }
+
+    /// Env var marking the re-executed copy of this test binary that runs
+    /// `namespace_hooks_without_a_branch_view_never_change_the_baseline`
+    /// alone.
+    #[cfg(target_os = "linux")]
+    const NAMESPACE_CHILD_ENV: &str = "AGENTHARBORFS_SHIM_NAMESPACE_TEST_CHILD";
+
+    /// The success response the daemon gives for a namespace request, and
+    /// the request's name; any other request is answered with an error.
+    #[cfg(target_os = "linux")]
+    fn namespace_success(request: &Request) -> (&'static str, Response) {
+        match request {
+            Request::Rename(_) => ("rename", Response::rename()),
+            Request::Renameat(_) => ("renameat", Response::renameat()),
+            Request::Link(_) => ("link", Response::link()),
+            Request::Linkat(_) => ("linkat", Response::linkat()),
+            Request::Symlink(_) => ("symlink", Response::symlink()),
+            Request::Symlinkat(_) => ("symlinkat", Response::symlinkat()),
+            Request::Unlink(_) => ("unlink", Response::unlink()),
+            Request::Unlinkat(_) => ("unlinkat", Response::unlinkat()),
+            Request::Remove(_) => ("remove", Response::remove()),
+            Request::Mkdir(_) => ("mkdir", Response::mkdir()),
+            Request::Mkdirat(_) => ("mkdirat", Response::mkdirat()),
+            Request::Rmdir(_) => ("rmdir", Response::rmdir()),
+            _ => (
+                "other",
+                Response::error(
+                    "not a namespace request".to_string(),
+                    Some(libc::EIO as u32),
+                ),
+            ),
+        }
+    }
+
+    /// Every namespace hook, with no branch view and the workspace the
+    /// baseline (no sandbox bind), sends the operation to the daemon and
+    /// does not repeat it on the caller's path: the baseline keeps every
+    /// entry it had, and gains none (`AgentHarborFS.md` § Interpose Mode:
+    /// Critical Requirements, items 2 and 3).
+    ///
+    /// The daemon end here is a stub that answers each namespace request
+    /// with the daemon's success response and applies nothing. That is the
+    /// point of the test: the shim's own behaviour after a daemon success
+    /// (whether it also calls the real syscall) is what is under test, and
+    /// any change on the host can only have come from the shim. The real
+    /// daemon serving the same operations from a real shell is covered by
+    /// `agentharborfs-e2e-tests`
+    /// (`interpose_without_a_branch_view_leaves_the_baseline_unchanged`).
+    ///
+    /// The hooks of this crate are live in its own test binary, so the body
+    /// runs alone in a re-executed copy of it, where no other test's file
+    /// operations reach the stub.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_hooks_without_a_branch_view_never_change_the_baseline() {
+        use ah_process_output::ReliableOutput;
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixStream;
+
+        if std::env::var_os(NAMESPACE_CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let _env = ENV_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let output = std::process::Command::new(exe)
+                .args([
+                    "unix::tests::namespace_hooks_without_a_branch_view_never_change_the_baseline",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(NAMESPACE_CHILD_ENV, "1")
+                .env_remove("AGENTHARBORFS_INTERPOSE_SOCKET")
+                .env_remove(ENV_INTERPOSE_BRANCH_VIEW)
+                .reliable_output()
+                .expect("re-run the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the namespace hooks changed the baseline: {}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // The baseline, made while the shim is not connected (native).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = std::fs::canonicalize(tmp.path()).unwrap().join("workspace");
+        let upper = std::fs::canonicalize(tmp.path()).unwrap().join("upper");
+        std::fs::create_dir_all(&upper).unwrap();
+        for dir in ["sub", "empty", "empty2"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        for file in [
+            "base.txt",
+            "del.txt",
+            "del2.txt",
+            "gone.txt",
+            "sub/keep.txt",
+            "sub/keep2.txt",
+            "sub/keep3.txt",
+            "sub/keep4.txt",
+        ] {
+            std::fs::write(ws.join(file), file).unwrap();
+        }
+        let p =
+            |rel: &str| CString::new(ws.join(rel).into_os_string().into_encoded_bytes()).unwrap();
+        let dir = std::fs::File::open(&ws).unwrap();
+        let dirfd = dir.as_raw_fd();
+
+        let (shim_end, mut daemon_end) = UnixStream::pair().expect("socket pair");
+        let daemon = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            loop {
+                let mut len = [0u8; 4];
+                match daemon_end.read_exact(&mut len) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => return seen,
+                    Err(e) => panic!("stub daemon read: {e}"),
+                }
+                let mut msg = vec![0u8; u32::from_le_bytes(len) as usize];
+                daemon_end.read_exact(&mut msg).expect("stub daemon read");
+                let request = decode_ssz::<Request>(&msg).expect("decode request");
+                let (name, response) = namespace_success(&request);
+                seen.push(name);
+                let bytes = encode_ssz(&response);
+                daemon_end.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+                daemon_end.write_all(&bytes).unwrap();
+            }
+        });
+
+        set_interpose_roots(Some(&ws), Some(&upper), None);
+        set_env_var("AGENTHARBORFS_INTERPOSE_SOCKET", "/nonexistent/stub.sock");
+        *STREAM.lock().unwrap() = Some(Arc::new(Mutex::new(shim_end)));
+
+        // SAFETY: libc calls on NUL-terminated paths; each enters this
+        // crate's hook for it.
+        let results = unsafe {
+            [
+                (
+                    "rename",
+                    libc::rename(p("sub/keep.txt").as_ptr(), p("sub/moved.txt").as_ptr()),
+                ),
+                (
+                    "renameat",
+                    libc::renameat(
+                        dirfd,
+                        c"sub/keep2.txt".as_ptr(),
+                        dirfd,
+                        c"moved2.txt".as_ptr(),
+                    ),
+                ),
+                (
+                    "renameat2",
+                    libc::renameat2(
+                        dirfd,
+                        c"sub/keep3.txt".as_ptr(),
+                        dirfd,
+                        c"moved3.txt".as_ptr(),
+                        0,
+                    ),
+                ),
+                ("unlink", libc::unlink(p("del.txt").as_ptr())),
+                ("unlinkat", libc::unlinkat(dirfd, c"del2.txt".as_ptr(), 0)),
+                (
+                    "unlinkat-dir",
+                    libc::unlinkat(dirfd, c"empty2".as_ptr(), libc::AT_REMOVEDIR),
+                ),
+                ("remove", libc::remove(p("gone.txt").as_ptr())),
+                ("mkdir", libc::mkdir(p("newdir").as_ptr(), 0o755)),
+                ("mkdirat", libc::mkdirat(dirfd, c"newdir2".as_ptr(), 0o755)),
+                ("rmdir", libc::rmdir(p("empty").as_ptr())),
+                (
+                    "link",
+                    libc::link(p("base.txt").as_ptr(), p("hard.txt").as_ptr()),
+                ),
+                (
+                    "linkat",
+                    libc::linkat(dirfd, c"base.txt".as_ptr(), dirfd, c"hard2.txt".as_ptr(), 0),
+                ),
+                (
+                    "symlink",
+                    libc::symlink(c"base.txt".as_ptr(), p("soft.txt").as_ptr()),
+                ),
+                (
+                    "symlinkat",
+                    libc::symlinkat(c"base.txt".as_ptr(), dirfd, c"soft2.txt".as_ptr()),
+                ),
+            ]
+        };
+
+        // A rename flag the daemon cannot carry is refused, not applied.
+        // SAFETY: as above.
+        let (flagged_rc, flagged_errno) = unsafe {
+            let rc = libc::renameat2(
+                dirfd,
+                c"sub/keep4.txt".as_ptr(),
+                dirfd,
+                c"moved4.txt".as_ptr(),
+                libc::RENAME_NOREPLACE,
+            );
+            (rc, get_errno())
+        };
+
+        // Back to native before looking at the host.
+        *STREAM.lock().unwrap() = None;
+        remove_env_var("AGENTHARBORFS_INTERPOSE_SOCKET");
+        let seen = daemon.join().expect("stub daemon");
+
+        for (name, rc) in results {
+            assert_eq!(rc, 0, "{name} failed under the shim");
+        }
+        assert_eq!(
+            (flagged_rc, flagged_errno),
+            (-1, libc::EINVAL),
+            "a flagged renameat2 was not refused with EINVAL"
+        );
+        for name in [
+            "rename",
+            "renameat",
+            "unlink",
+            "unlinkat",
+            "remove",
+            "mkdir",
+            "mkdirat",
+            "rmdir",
+            "link",
+            "linkat",
+            "symlink",
+            "symlinkat",
+        ] {
+            assert!(
+                seen.contains(&name),
+                "{name} was not sent to the daemon: {seen:?}"
+            );
+        }
+        for kept in [
+            "base.txt",
+            "del.txt",
+            "del2.txt",
+            "gone.txt",
+            "sub/keep.txt",
+            "sub/keep2.txt",
+            "sub/keep3.txt",
+            "sub/keep4.txt",
+            "empty",
+            "empty2",
+        ] {
+            assert!(
+                ws.join(kept).exists(),
+                "{kept} was removed from the baseline"
+            );
+        }
+        for absent in [
+            "sub/moved.txt",
+            "moved2.txt",
+            "moved3.txt",
+            "moved4.txt",
+            "newdir",
+            "newdir2",
+            "hard.txt",
+            "hard2.txt",
+            "soft.txt",
+            "soft2.txt",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(ws.join(absent)).is_err(),
+                "{absent} was created in the baseline"
+            );
+        }
+        for name in [
+            "sub",
+            "moved2.txt",
+            "moved3.txt",
+            "newdir",
+            "hard.txt",
+            "soft.txt",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(upper.join(name)).is_err(),
+                "{name}: the shim wrote the upper"
+            );
+        }
+        set_interpose_roots(None, None, None);
     }
 }
 
@@ -3503,6 +3896,67 @@ mod interpose {
         Some(view.join(rel))
     }
 
+    /// Whether the branch has a directory at `path`, by the daemon's `stat`.
+    fn branch_has_directory(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // Straight to the daemon: inside a hook, libc calls do not re-enter
+        // the shim.
+        send_stat_request_typed(&cpath)
+            .map(|st| (st.st_mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32)
+            .unwrap_or(false)
+    }
+
+    /// Where [`open_placeholder_directory`] keeps the placeholder.
+    fn placeholder_directory_path() -> PathBuf {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!(".agentharborfs-empty-{uid}"))
+    }
+
+    /// An empty, read-only directory owned by this user, opened for a
+    /// directory the daemon serves itself (see `send_fd_open_request`). It
+    /// is `<tmp>/.agentharborfs-empty-<uid>`, made mode 0500 on first use
+    /// and refused unless it is a directory this user owns that no one can
+    /// write, so an unhooked call through the descriptor lists nothing and
+    /// creates nothing.
+    fn open_placeholder_directory(flags: c_int) -> Result<RawFd, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let uid = unsafe { libc::geteuid() };
+        let dir = placeholder_directory_path();
+        let cdir = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|e| format!("invalid placeholder directory path: {e}"))?;
+        let _ = stackable_hooks::call_real!(mkdir, cdir.as_ptr(), 0o500);
+        let cloexec = flags & libc::O_CLOEXEC;
+        let fd = stackable_hooks::call_real!(
+            open,
+            cdir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | cloexec,
+            0
+        );
+        if fd < 0 {
+            return Err(format!(
+                "cannot open the placeholder directory {}: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let ok = stackable_hooks::call_real!(fstat, fd, &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && st.st_uid == uid
+            && (st.st_mode & 0o222) == 0;
+        if !ok {
+            let _ = stackable_hooks::call_real!(close, fd);
+            return Err(format!(
+                "the placeholder directory {} is not an unwritable directory of uid {uid}",
+                dir.display()
+            ));
+        }
+        Ok(fd)
+    }
+
     /// Open `path` for the process, through the daemon. When the daemon
     /// declines to forward the open (a directory of a store-backed session,
     /// which has no content of its own), the object is opened on the
@@ -3515,7 +3969,26 @@ mod interpose {
             Err(err) if err.contains("ForwardingUnavailable") => {
                 let absolute = absolutize_path_for_daemon(path);
                 let Some(view_path) = branch_view_path(Path::new(&absolute)) else {
-                    return Err(err);
+                    // No branch view: a directory of a store-backed session
+                    // is served by the daemon (`DirOpen` / `DirRead`) through
+                    // the shim's `fdopendir`, `*at` and `fchdir` hooks, which
+                    // resolve the descriptor by its logical path. The
+                    // descriptor itself is an empty, read-only placeholder
+                    // directory, so nothing unhooked reaches the baseline
+                    // through it (`AgentHarborFS-Persistence.md` § The
+                    // interpose transport, item 2).
+                    if (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0 {
+                        return Err(err);
+                    }
+                    let fd = open_placeholder_directory(flags)?;
+                    with_dirfd_mapping(|mapping| {
+                        mapping.set_path(fd, normalize_lexical_path(Path::new(&absolute)));
+                    });
+                    log_message(&format!(
+                        "fd_open declined with no branch view; {} is served by the daemon through placeholder fd {}",
+                        absolute, fd
+                    ));
+                    return Ok(fd);
                 };
                 let view_cpath = CString::new(view_path.as_os_str().as_bytes())
                     .map_err(|e| format!("invalid branch view path: {e}"))?;
@@ -3579,6 +4052,14 @@ mod interpose {
         };
 
         let path_str = absolutize_path_for_daemon(path);
+        // A created file gets `mode & ~umask`, as `open(2)` gives it
+        // (<https://man7.org/linux/man-pages/man2/open.2.html>); the daemon
+        // creates it with the mode it is sent, like `mkdir` and `mkfifo`.
+        let mode = if (flags & libc::O_CREAT) != 0 {
+            mode & !get_umask()
+        } else {
+            mode
+        };
         let request = Request::fd_open(path_str, flags as u32, mode as u32);
 
         let ssz_bytes = encode_ssz(&request);
@@ -4295,6 +4776,17 @@ mod interpose {
         is_sandbox_tmp_passthrough_path(path)
     }
 
+    /// The host's identity (device, inode) of the directory at `path`, from
+    /// the real `stat` (never the daemon's view, whose inodes are the
+    /// core's); `None` when it cannot be examined. See `mirror_to_host`.
+    pub(super) fn native_dir_identity(path: &Path) -> Option<DirIdentity> {
+        let cpath = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = stackable_hooks::call_real!(stat, cpath.as_ptr(), &mut st);
+        (rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+            .then_some((st.st_dev as u64, st.st_ino as u64))
+    }
+
     pub(super) fn should_passthrough_native_rename_paths(old_path: &Path, new_path: &Path) -> bool {
         is_sandbox_tmp_passthrough_path(old_path) && is_sandbox_tmp_passthrough_path(new_path)
     }
@@ -4644,14 +5136,19 @@ mod interpose {
         }
     }
 
+    /// The path the kernel executes for a workspace file: the file on the
+    /// branch view where the session has one, else a private copy of the
+    /// branch's file (see [`stage_branch_exec`]). `None` outside the
+    /// workspace or when no copy can be made: the caller then executes the
+    /// path as given, which only reads.
     fn backstore_exec_path(path: &CStr) -> Option<CString> {
         let raw = path.to_string_lossy();
         let requested = Path::new(raw.as_ref());
-        let absolute = if requested.is_absolute() {
+        let absolute = normalize_lexical_path(&if requested.is_absolute() {
             PathBuf::from(requested)
         } else {
             with_dirfd_mapping(|mapping| mapping.cwd.clone()).join(requested)
-        };
+        });
 
         // A store-backed session executes through its branch view, where
         // the core serves the file; no copy is staged
@@ -4660,62 +5157,98 @@ mod interpose {
             use std::os::unix::ffi::OsStrExt;
             return CString::new(view_path.as_os_str().as_bytes()).ok();
         }
-        let workspace_root =
-            PathBuf::from(std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").ok()?);
-        let backstore_root =
-            PathBuf::from(std::env::var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT").ok()?);
-        let rel = absolute.strip_prefix(&workspace_root).ok()?;
-        let candidate = backstore_root.join(rel);
-        CString::new(candidate.to_string_lossy().as_bytes()).ok()
-    }
-
-    /// The path `execve` runs: the branch view's file as it is, or, for a
-    /// session with a path-mirrored upper, a staged copy of it.
-    fn exec_target(candidate: CString) -> CString {
-        if std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_some() {
-            return candidate;
-        }
-        stage_backstore_exec(&candidate).unwrap_or(candidate)
-    }
-
-    fn stage_backstore_exec(candidate: &CStr) -> Option<CString> {
-        let candidate_path = Path::new(candidate.to_str().ok()?);
-        let file_name = candidate_path.file_name()?.to_string_lossy();
-        let staged_path = candidate_path.with_file_name(format!(
-            ".ah-exec-{}-{}",
-            unsafe { libc::getpid() },
-            file_name
-        ));
-        let staged = CString::new(staged_path.to_string_lossy().as_bytes()).ok()?;
-
-        let src_fd = stackable_hooks::call_real!(open, candidate.as_ptr(), libc::O_RDONLY, 0);
-        if src_fd < 0 {
+        let workspace_root = normalize_lexical_path(Path::new(&std::env::var_os(
+            "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT",
+        )?));
+        absolute.strip_prefix(&workspace_root).ok()?;
+        if !is_socket_configured() {
             return None;
         }
+        stage_branch_exec(&absolute)
+    }
 
-        let dst_fd = stackable_hooks::call_real!(
-            open,
-            staged.as_ptr(),
-            libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY,
-            0o700
-        );
+    /// Close a descriptor the daemon forwarded, dropping the shim's own
+    /// bookkeeping for it, as the `close` hook does (inside a hook, libc
+    /// calls do not re-enter the shim).
+    fn close_daemon_fd(fd: c_int) {
+        // SAFETY: `fd` is a descriptor this shim opened and owns.
+        if let Some(rc) = unsafe { cleanup_before_close(fd) } {
+            let _ = rc;
+            return;
+        }
+        let _ = stackable_hooks::call_real!(close, fd);
+    }
+
+    /// The path `execve` runs (see [`backstore_exec_path`]).
+    fn exec_target(candidate: CString) -> CString {
+        candidate
+    }
+
+    /// Copy the branch's file at `absolute` (a workspace path) for the
+    /// kernel to execute, until exec through the core's descriptor lands
+    /// (`execveat`, D5 item 2). The file is opened through the daemon, so
+    /// the copy is the branch's content in every backstore mode (HostFs,
+    /// InMemory, a store), and it is written to a private directory of this
+    /// user, `<tmp>/.agentharborfs-exec-<uid>`, never into the branch (where
+    /// it would show) or the workspace (the baseline).
+    ///
+    /// The copy gets the branch file's permission bits without set-user-ID,
+    /// set-group-ID and sticky (`mode & 0o777`, by the daemon's `stat`), so
+    /// the kernel refuses to execute it exactly when it would refuse the
+    /// branch's file, and a copy never runs with elevated privileges. A
+    /// stale copy from an earlier exec by the same PID is removed first, so
+    /// the new one is created with those bits rather than reusing the old
+    /// file's.
+    fn stage_branch_exec(absolute: &Path) -> Option<CString> {
+        use std::os::unix::ffi::OsStrExt;
+        let file_name = absolute.file_name()?.to_string_lossy().into_owned();
+        let source = CString::new(absolute.as_os_str().as_bytes()).ok()?;
+        let branch_mode = (send_stat_request_typed(&source).ok()?.st_mode & 0o777) as libc::mode_t;
+        let src_fd = send_fd_open_request(&source, libc::O_RDONLY | libc::O_CLOEXEC, 0).ok()?;
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::temp_dir().join(format!(".agentharborfs-exec-{uid}"));
+        let cdir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let _ = stackable_hooks::call_real!(mkdir, cdir.as_ptr(), 0o700);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let private = stackable_hooks::call_real!(lstat, cdir.as_ptr(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && st.st_uid == uid
+            && (st.st_mode & 0o077) == 0;
+        let staged_path = dir.join(format!("{}-{}", unsafe { libc::getpid() }, file_name));
+        let staged = CString::new(staged_path.as_os_str().as_bytes()).ok();
+        let dst_fd = match (&staged, private) {
+            (Some(staged), true) => {
+                let _ = stackable_hooks::call_real!(unlink, staged.as_ptr());
+                stackable_hooks::call_real!(
+                    open,
+                    staged.as_ptr(),
+                    libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_WRONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600
+                )
+            }
+            _ => -1,
+        };
         if dst_fd < 0 {
-            let _ = stackable_hooks::call_real!(close, src_fd);
+            close_daemon_fd(src_fd);
             return None;
         }
 
         let mut buf = [0u8; 64 * 1024];
-        loop {
+        let mut copied = true;
+        'copy: loop {
             let n = stackable_hooks::call_real!(read, src_fd, buf.as_mut_ptr().cast(), buf.len());
             if n < 0 {
-                let _ = stackable_hooks::call_real!(close, src_fd);
-                let _ = stackable_hooks::call_real!(close, dst_fd);
-                return None;
+                copied = false;
+                break;
             }
             if n == 0 {
                 break;
             }
-
             let mut written = 0isize;
             while written < n {
                 let rc = stackable_hooks::call_real!(
@@ -4725,20 +5258,20 @@ mod interpose {
                     (n - written) as usize
                 );
                 if rc <= 0 {
-                    let _ = stackable_hooks::call_real!(close, src_fd);
-                    let _ = stackable_hooks::call_real!(close, dst_fd);
-                    return None;
+                    copied = false;
+                    break 'copy;
                 }
                 written += rc;
             }
         }
-
-        let _ = stackable_hooks::call_real!(close, src_fd);
-        if stackable_hooks::call_real!(close, dst_fd) != 0 {
+        close_daemon_fd(src_fd);
+        // The branch's bits, set on the descriptor so the umask does not
+        // narrow them.
+        let moded = copied && stackable_hooks::call_real!(fchmod, dst_fd, branch_mode) == 0;
+        if stackable_hooks::call_real!(close, dst_fd) != 0 || !moded {
             return None;
         }
-
-        Some(staged)
+        staged
     }
 
     stackable_hooks::hook! {
@@ -9474,6 +10007,70 @@ mod interpose {
         }
     }
 
+    /// Interposed renameat2 (Linux; glibc 2.28+,
+    /// <https://man7.org/linux/man-pages/man2/rename.2.html>). GNU coreutils
+    /// `mv` renames through it (gnulib `renameatu`, with
+    /// `RENAME_NOREPLACE`), so an unhooked `renameat2` renames in the
+    /// baseline (`AgentHarborFS.md` § Interpose Mode: Critical Requirements,
+    /// item 3).
+    ///
+    /// With no flags it is `renameat`. The daemon protocol carries no rename
+    /// flags (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`), so a
+    /// flagged rename of a mediated path is refused with `EINVAL`, the errno
+    /// the kernel gives on a file system that does not support the flag;
+    /// gnulib's `renameatu` then emulates `RENAME_NOREPLACE` with `fstatat`
+    /// and `renameat`, both hooked. It never reaches the real syscall.
+    #[cfg(target_os = "linux")]
+    stackable_hooks::hook! {
+        unsafe fn renameat2(old_dirfd: c_int, old_path: *const c_char, new_dirfd: c_int, new_path: *const c_char, flags: libc::c_uint) -> c_int => my_renameat2 {
+            if old_path.is_null() || new_path.is_null() {
+                unsafe { set_errno(libc::EFAULT) };
+                return -1;
+            }
+
+            let c_old_path = unsafe { CStr::from_ptr(old_path) };
+            let c_new_path = unsafe { CStr::from_ptr(new_path) };
+            log_message(&format!("interposing renameat2({}, {}, {}, {}, {:#x})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy(), flags));
+            if raw_path_leaf_is_dot_component(c_old_path)
+                || raw_path_leaf_is_dot_component(c_new_path)
+            {
+                log_message("renameat2: raw dot leaf component rejected before daemon forwarding");
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+            let resolved_old = resolve_at_path(old_dirfd, c_old_path);
+            let resolved_new = resolve_at_path(new_dirfd, c_new_path);
+            if should_passthrough_native_rename_paths(&resolved_old, &resolved_new)
+                || !is_socket_configured()
+            {
+                log_message("renameat2: native path or no daemon; routed to native syscall");
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+            }
+            if flags != 0 {
+                log_message("renameat2: rename flags cannot be forwarded to the daemon; refused with EINVAL");
+                unsafe { set_errno(libc::EINVAL) };
+                return -1;
+            }
+
+            match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
+                Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    if mirror_to_host() {
+                        stackable_hooks::call_real!(renameat, old_dirfd, old_path, new_dirfd, new_path);
+                    }
+                    unsafe { set_errno(saved_errno) };
+                    log_message("renameat2 succeeded");
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("renameat2 failed: {} - propagating error (no fallback)", err));
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+            }
+        }
+    }
+
     /// Interposed renameatx_np function (macOS-specific)
     stackable_hooks::hook! {
         unsafe fn renameatx_np(old_dirfd: c_int, old_path: *const c_char, new_dirfd: c_int, new_path: *const c_char, flags: libc::c_uint) -> c_int => my_renameatx_np {
@@ -10834,6 +11431,26 @@ mod interpose {
                     }
                 }
             }
+            // A directory the branch has and the host does not (made in the
+            // branch, or the only copy is in a store): the kernel's cwd is
+            // the empty, read-only placeholder and the logical cwd is the
+            // branch's directory, which every relative path the shim
+            // forwards is resolved against. Nothing unhooked reaches the
+            // baseline through it.
+            if result != 0 && is_socket_configured() {
+                if let Some(ref logical) = logical_cwd {
+                    if branch_has_directory(logical) {
+                        if let Ok(fd) = open_placeholder_directory(libc::O_CLOEXEC) {
+                            result = stackable_hooks::call_real!(fchdir, fd);
+                            let _ = stackable_hooks::call_real!(close, fd);
+                            log_message(&format!(
+                                "chdir({}) has no host directory; kernel cwd is the placeholder",
+                                logical.display()
+                            ));
+                        }
+                    }
+                }
+            }
 
             if result == 0 {
                 if let Some(new_cwd) = logical_cwd {
@@ -10858,8 +11475,24 @@ mod interpose {
     stackable_hooks::hook! {
         unsafe fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char => my_getcwd {
             let native = stackable_hooks::call_next!(buf, size);
-            if !native.is_null() || !is_socket_configured() {
+            if !is_socket_configured() {
                 return native;
+            }
+            // The kernel's cwd is the placeholder for a directory only the
+            // branch has (see the `chdir` hook): the cwd is the logical one.
+            if !native.is_null() {
+                let at_placeholder = {
+                    use std::os::unix::ffi::OsStrExt;
+                    let kernel = unsafe { CStr::from_ptr(native) };
+                    Path::new(OsStr::from_bytes(kernel.to_bytes()))
+                        == placeholder_directory_path().as_path()
+                };
+                if !at_placeholder {
+                    return native;
+                }
+                if buf.is_null() {
+                    unsafe { libc::free(native.cast()) };
+                }
             }
 
             let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());

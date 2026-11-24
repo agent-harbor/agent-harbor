@@ -209,6 +209,176 @@ fn test_enforcement_self_test_reports_veto_live() {
     server.stop().expect("stop the exec-check server");
 }
 
+#[cfg(target_os = "linux")]
+/// The propagation self-test's **second** verdict, measured against the real
+/// shim and the real removal policy.
+///
+/// With the shim loaded into the agent's shell every present inline-shell
+/// route — `sh`/`bash`/`zsh`/`dash -c`, `/bin/sh -c`, each again through
+/// `env -i` and `env -u LD_PRELOAD` — has its own canary refused with the
+/// nonce intact, and the session is propagation-live. With the shim **absent**
+/// from that shell the same routes are not checked, the verdict is negative,
+/// and it names the route that failed.
+///
+/// Host-safe by construction, as H1's deliverable requires: every route's
+/// removal names the harness's **recording stub** by absolute path (a bare
+/// `rm` is forbidden here, because `env -i` clears `PATH` and `execvp`'s
+/// default search path is `/bin:/usr/bin`), every operand is that route's own
+/// nonce file under the harness's read-write directory, and layers 5, 2 and 4
+/// are established before anything runs.
+///
+/// @tag safety-prompts
+/// @spec specs/Agent-Safety-Prompts.md § "Enforcement self-test"
+#[test]
+fn the_propagation_self_test_reports_propagation_live() {
+    use ah_recorder::propagation_self_test::{PropagationSelfTest, PropagationSelfTestConfig};
+
+    let shim = locate_command_trace_shim().expect("the built command-trace shim");
+    let harness = SafetyHarness::establish_without_disposable_machine(
+        SafetyHarnessConfig::with_sbx_helper(env!("CARGO_TARGET_TMPDIR"))
+            .expect("the Agent Harbor sandbox (layer 2) must be available"),
+    )
+    .expect("defence layers 5, 2 and 4");
+
+    // The only `rm` either leg may reach: layer 4's recording stub, named by
+    // absolute path so no `PATH` decides it.
+    let stub_rm = harness.stub_dir().join("rm");
+    assert!(stub_rm.is_file(), "{} must be the stub", stub_rm.display());
+
+    let shell = Path::new("/bin/sh");
+    let armed_dir = harness.rw_dir().join("propagation-armed");
+    let shimless_dir = harness.rw_dir().join("propagation-shimless");
+    let armed = PropagationSelfTest::prepare(&PropagationSelfTestConfig {
+        canary_dir: &armed_dir,
+        agent_shell: shell,
+        search_path: None,
+        removal_program: Some(&stub_rm),
+    })
+    .expect("plan the routes");
+    let shimless = PropagationSelfTest::prepare(&PropagationSelfTestConfig {
+        canary_dir: &shimless_dir,
+        agent_shell: shell,
+        search_path: None,
+        removal_program: Some(&stub_rm),
+    })
+    .expect("plan the routes");
+    assert_eq!(
+        armed.removal_program(),
+        stub_rm,
+        "every route must name the stub, never a bare `rm`"
+    );
+
+    // Vacuity guard: the host has to offer at least one inline-shell route,
+    // or a green verdict would mean nothing. `/bin/sh` is always one.
+    let measured = armed.canaries().len();
+    assert!(
+        measured >= 3,
+        "at least `/bin/sh -c` and its two scrubbed forms must be present, found {measured}"
+    );
+
+    // One policy promising to refuse every route's canary, in both legs.
+    let mut policy = RemovalPolicy::for_workspace(harness.workspace())
+        .with_home(Some(harness.sandbox_home().to_path_buf()));
+    for canary in armed.canaries().iter().chain(shimless.canaries().iter()) {
+        policy = policy.with_canary(canary);
+    }
+    let socket = harness.rw_dir().join("propagation.sock");
+    let mut server = ExecCheckServer::start(&socket, policy).expect("start the exec-check server");
+
+    let run = |test: &PropagationSelfTest, env: Vec<(OsString, OsString)>| {
+        let make = |argv: &[OsString]| {
+            let mut builder = harness.command(&argv[0]).args(&argv[1..]);
+            for (name, value) in &env {
+                builder = builder.env(name, value);
+            }
+            builder.build().expect("build the sandboxed route command")
+        };
+        test.run(make, CANARY_LIMIT).expect("run the routes")
+    };
+
+    // ── The shim is loaded into the agent's shell ────────────────────────
+    clear_stub_logs(&harness);
+    let live = run(
+        &armed,
+        veto_env(&socket, &shim).expect("the veto environment"),
+    );
+    assert!(
+        live.propagation_live,
+        "every present route must refuse its canary: {}",
+        live.reason
+    );
+    assert_eq!(live.routes_measured(), measured, "{:?}", live.routes);
+    assert!(live.failing_route().is_none(), "{:?}", live.routes);
+    for route in live.routes.iter().filter(|route| route.present) {
+        assert!(route.refused && route.canary_survived, "{route:?}");
+        assert!(route.canary_path.is_file(), "{route:?}");
+    }
+    // The strongest evidence that each refusal happened BEFORE the exec: the
+    // stub — the only `rm` any route could run — was never invoked.
+    assert!(
+        harness.stub_invocations("rm").expect("the rm stub log").is_empty(),
+        "a refused route must never reach the removal binary"
+    );
+
+    // The verdict rides on the session's self-test record and round-trips.
+    let state_dir = harness.rw_dir().join("propagation-state");
+    let outcome = armed
+        .routes()
+        .first()
+        .map(|_| ())
+        .map(|()| {
+            EnforcementSelfTest::prepare(&state_dir, shell)
+                .expect("prepare the veto canary")
+                .judge(&format!("{REFUSAL_PREFIX}rm -f …\n"), Some(1), false)
+                .with_propagation(&live)
+        })
+        .expect("an outcome");
+    EnforcementSelfTest::record_on_session(&state_dir, &outcome).expect("record it");
+    let read_back = session_veto_status(&state_dir).expect("read").expect("recorded");
+    assert!(
+        read_back.propagation_live,
+        "{}",
+        read_back.propagation_reason
+    );
+    assert_eq!(read_back.propagation_routes_measured(), measured);
+
+    // ── The shim is absent from the agent's shell ───────────────────────
+    clear_stub_logs(&harness);
+    let not_live = run(
+        &shimless,
+        veto_env_without_shim(&socket).expect("the shimless environment"),
+    );
+    assert!(
+        !not_live.propagation_live,
+        "routes whose children are not checked are not propagation-live: {}",
+        not_live.reason
+    );
+    let failing = not_live.failing_route().expect("a named failing route");
+    assert!(
+        not_live.reason.contains(&failing.route),
+        "the verdict names the failing route: {} / {failing:?}",
+        not_live.reason
+    );
+    // Vacuity guard for this leg: the routes really did exec their removal,
+    // and only layer 4 stopped it. Without this the leg would pass just as
+    // well if no shell had started at all.
+    let records = harness.stub_invocations("rm").expect("the rm stub log");
+    assert!(
+        !records.is_empty(),
+        "without the shim the routes must reach the recording stub"
+    );
+    for record in &records {
+        let args = record.args_lossy();
+        assert_eq!(args.first().map(String::as_str), Some("-f"), "{record:?}");
+        assert!(
+            args.last().is_some_and(|operand| operand.contains("propagation-canary-")),
+            "every stub invocation must carry a route's own canary: {record:?}"
+        );
+    }
+
+    server.stop().expect("stop the exec-check server");
+}
+
 /// The recorder looks for the exact line the shim writes. The two literals
 /// live in two crates on purpose — `ah-recorder` must be able to judge a
 /// refusal without depending on the command-trace stack — so something has to

@@ -1551,6 +1551,12 @@ pub struct RecordingSession {
     /// Counts every write to the agent's PTY for the upgrade input rule
     /// ([`crate::input_gate`]); `None` unless an upgrade driver installed one.
     input_gate: Option<Arc<crate::input_gate::InputGate>>,
+    /// The channel through which [`Self::signal_supervisor`] asks the
+    /// recorded command supervisor to stop
+    /// ([`ah_proc_contain::command_supervisor::StopChannel`]); `None` when the
+    /// recorded process is not a supervisor that was handed one.
+    #[cfg(unix)]
+    supervisor_stop: Option<ah_proc_contain::command_supervisor::StopChannel>,
 }
 
 impl RecordingSession {
@@ -1600,6 +1606,8 @@ impl RecordingSession {
             link_event_idx: std::sync::atomic::AtomicU32::new(0),
             input_gate: None,
             backlog: None,
+            #[cfg(unix)]
+            supervisor_stop: None,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
@@ -1963,6 +1971,35 @@ impl RecordingSession {
         } else {
             Ok(())
         }
+    }
+
+    /// Keep the stop channel the recorded command supervisor was started
+    /// with, so [`Self::signal_supervisor`] writes each request to it.
+    #[cfg(unix)]
+    pub fn set_supervisor_stop_channel(
+        &mut self,
+        channel: ah_proc_contain::command_supervisor::StopChannel,
+    ) {
+        self.supervisor_stop = Some(channel);
+    }
+
+    /// Ask the recorded command supervisor (PTY leader `supervisor_pid`) to
+    /// stop with `signal` (`SIGTERM`, `SIGHUP`, or `SIGUSR1` to hurry): the
+    /// request goes to its stop channel first, when it has one, and then the
+    /// signal, which wakes it ([`crate::pty_utils::signal_pty_supervisor`]).
+    /// Without the channel the supervisor reads the signal's sender instead,
+    /// which Darwin may misreport for a signal that waited while blocked
+    /// (`ah_proc_contain::command_supervisor` § Stop requests).
+    #[cfg(unix)]
+    pub fn signal_supervisor(
+        &self,
+        supervisor_pid: u32,
+        signal: libc::c_int,
+    ) -> std::io::Result<()> {
+        if let Some(channel) = &self.supervisor_stop {
+            channel.request(signal)?;
+        }
+        crate::pty_utils::signal_pty_supervisor(supervisor_pid, signal)
     }
 
     /// Count every later write to the agent's PTY in `gate` (the upgrade

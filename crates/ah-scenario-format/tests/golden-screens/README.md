@@ -110,3 +110,14 @@ review-reported transcript rows before/after it; these are not new PTY captures.
 Codex `request_user_input_options.snap` (bottom_pane/request_user_input/snapshots).
 `codex_scrolled_options` models a clipped consecutive window starting at 3,
 as required by the question model's scrolling robustness contract.
+
+## Claude Code's composer (negative goldens)
+
+`claude_negative_composer_typed_prompt.screen` and
+`claude_negative_composer_slash_menu.screen` are the two screens of Claude Code
+2.1.322 that the older-layout question path took for an `AskUserQuestion`,
+rebuilt at 80 columns from the WebUI fixture recordings
+(`target/webui-recordings/*/terminal.cast`): a prompt typed into the composer
+(a `❯` row between two rules, its wrapped lines indented), and `/exit` typed
+to quit, with the slash-command menu right under the composer's lower rule.
+Neither is a question: both are the user's own keystrokes.

@@ -1,0 +1,56 @@
+#+TITLE: An ah --fs-snapshots git sandbox runs in a cached worktree that git worktree list does not show, failing the delegated-scope cleanup test's precondition
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs (a_stopped_delegated_scope_removes_the_inner_launchs_git_worktree); the git snapshot provider's worktree creation
+  :END:
+
+* Observed
+
+  =ah-cli::stop_signal_git_worktree_cleanup a_stopped_delegated_scope_removes_the_inner_launchs_git_worktree=
+  fails at =stop_signal_git_worktree_cleanup.rs:135=, on the tree at
+  =748910747c6= with nothing uncommitted and with the uncommitted
+  Spend-Circuit-Breakers M5 round D change alike, before it sends any
+  signal. The test runs =ah --fs-snapshots git sandbox -- sh -c 'touch
+  started; sleep 60'= in a scratch repository, waits until the command's
+  marker appears in a worktree under the scratch cache, then checks that the
+  repository registers two worktrees. It registers one:
+
+  #+begin_example
+  started with cached=[".../ah-stop-wt-*/cache/ah/git-worktrees/ah_3321435_..._0_main"] registered=1
+  FAILED: expected the worktree registered, got 1 worktree(s)
+  #+end_example
+
+  So the command ran in a directory under the git-worktrees cache that the
+  repository does not list as a worktree. Whether the provider now creates
+  something other than a linked worktree there (a clone or a copy), or the
+  registration lands in another repository, is *not determined*.
+
+* Expected
+
+  =specs/FS-Snapshots/Git-Based-Snapshots.md= describes the git provider's
+  workspace as a worktree of the repository, cleaned up at the end of the
+  launch (§ "Cleanup"); the test's precondition encodes that. If the
+  provider's workspace is no longer a registered worktree, the spec, this
+  test and the cleanup path it guards all need to agree on what it is.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18;
+  =target/test-logs/stop_signal_git_worktree_cleanup/a_stopped_delegated_scope_removes_the_inner_launchs_git_worktree-3320487.log=
+  (quoted above). The test's other case (path 1) did not fail.
+
+* Suggested direction
+
+  Inspect the cached directory during the hold (=git rev-parse --git-dir=
+  inside it) to see what it is, then fix the side that departs from the
+  spec.
+
+* Related
+
+  - =2026-10-31-a-stop-signal-before-the-agent-spawns-or-in-a-delegated-scope-leaves-the-launchs-git-worktree= (the issue this test was written for, cited in its header; no longer in =issues/=)
+  - =issues/2026-11-13-a-stopped-or-interrupted-session-loses-its-git-worktree-at-session-end-and-at-daemon-restart.org=

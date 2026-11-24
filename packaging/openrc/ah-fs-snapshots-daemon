@@ -1,0 +1,87 @@
+#!/sbin/openrc-run
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# OpenRC service for ah-fs-snapshots-daemon.
+#
+# Alpine runs OpenRC, not systemd, so the .apk installs this script as
+# /etc/init.d/ah-fs-snapshots-daemon in place of the socket-activated systemd
+# pair the .deb, .rpm and Arch packages carry
+# (packaging/systemd/ah-fs-snapshots-daemon.service and .socket). It gives the
+# daemon the same rendezvous: the machine-wide socket every `ah` client on
+# Linux looks for, /run/agentharborfsd/ah-fs-snapshots-daemon, in a directory
+# of mode 0750 owned by root and the agent-harbor group.
+#
+# OpenRC has no socket activation, so the daemon binds the socket itself.
+# It creates it with mode 0660 and hands it to the owner of its directory
+# (crates/ah-fs-snapshots-daemon/src/server.rs, DaemonServer::new), which
+# start_pre below makes root:agent-harbor: the socket unit's SocketUser=root,
+# SocketGroup=agent-harbor, SocketMode=0660 and DirectoryMode=0750.
+#
+# Connecting grants root-level snapshot, clone and mount operations on the
+# daemon's allowlisted datasets. Add trusted users to the group, and start the
+# service now and at boot:
+#
+#   sudo addgroup <user> agent-harbor
+#   sudo rc-update add ah-fs-snapshots-daemon default
+#   sudo rc-service ah-fs-snapshots-daemon start
+#
+# The daemon refuses every ZFS dataset and Btrfs path it is not explicitly
+# allowed. Grant them in /etc/conf.d/ah-fs-snapshots-daemon, which OpenRC
+# reads before this script, e.g.:
+#
+#   AH_FS_SNAPSHOTS_DAEMON_OPTS="--allowed-zfs-dataset tank/home"
+#
+# Differences from the systemd unit, each forced by OpenRC:
+# - No --idle-exit-after. The daemon honours it only under socket activation,
+#   where the service manager keeps the socket and starts the new binary on
+#   the next connection; here nothing would. After a package upgrade the
+#   running daemon keeps the old binary until
+#   `rc-service ah-fs-snapshots-daemon restart`.
+# - No sd_notify readiness: supervise-daemon starts the process and
+#   supervises it; the daemon's notify calls are no-ops outside systemd.
+# - The systemd sandboxing options (LockPersonality=, RestrictRealtime=,
+#   RestrictSUIDSGID=, SystemCallArchitectures=, RestrictAddressFamilies=)
+#   have no OpenRC counterpart. The unit deliberately applies no mount
+#   namespacing, and neither does this script: the daemon's mounts must reach
+#   the calling user's processes.
+#
+# See: https://github.com/OpenRC/openrc/blob/master/service-script-guide.md
+#      https://github.com/OpenRC/openrc/blob/master/supervise-daemon-guide.md
+
+# openrc-run reads these variables after sourcing the script.
+# shellcheck disable=SC2034
+name="Agent Harbor Filesystem Snapshots Daemon"
+description="Creates, clones and mounts ZFS/Btrfs snapshots for Agent Harbor"
+
+socket_dir="/run/agentharborfsd"
+command="/usr/bin/ah-fs-snapshots-daemon"
+# OpenRC word-splits command_args, so the options set in conf.d become
+# separate arguments.
+command_args="--socket-path ${socket_dir}/ah-fs-snapshots-daemon ${AH_FS_SNAPSHOTS_DAEMON_OPTS:-}"
+supervisor="supervise-daemon"
+# Restart=on-failure, RestartSec=5 in the unit.
+respawn_delay=5
+# TimeoutStopSec=30 in the unit: the daemon unmounts on SIGTERM.
+retry="TERM/30/KILL/5"
+# StandardOutput=journal, SyslogIdentifier=ah-fs-snapshots-daemon in the unit.
+output_logger="logger -t ah-fs-snapshots-daemon -p daemon.info"
+error_logger="logger -t ah-fs-snapshots-daemon -p daemon.err"
+
+depend() {
+  need localmount
+  # Wants=zfs.target in the unit: order after ZFS when it is in use.
+  use logger zfs-import zfs-mount
+  after bootmisc
+}
+
+start_pre() {
+  # Fails, and so refuses to start, when the agent-harbor group is missing:
+  # a root-group socket would admit no one the operator chose.
+  checkpath --directory --mode 0750 --owner root:agent-harbor "${socket_dir}"
+}
+
+stop_post() {
+  # RemoveOnStop=true in the socket unit.
+  rm -f "${socket_dir:?}/ah-fs-snapshots-daemon"
+}

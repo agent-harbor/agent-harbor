@@ -10553,10 +10553,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          generates includeNixDB gcroots, because nixpkgs aliases can otherwise \
          produce duplicate root paths"
     );
+    // Family A installs the shared entrypoint (WA3f), whose enrollment-agent
+    // dispatch is checked with the Family B copies below.
     assert!(
-        sc28.contains("dispatch_command=( ah server enrollment-agent --idle-shutdown never )"),
-        "NixOS devcontainer entrypoint must disable enrollment-daemon idle shutdown so \
-         long-running remote reviews do not lose their ExecuteAgent control stream"
+        sc28.contains("../packaging/devcontainers/shared/ah-container-entrypoint.sh"),
+        "NixOS devcontainer image must install the shared devcontainer entrypoint"
     );
     assert!(
         sc28.contains(
@@ -10751,9 +10752,19 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         let text = fs::read_to_string(repo.join(entrypoint))
             .unwrap_or_else(|error| panic!("read {entrypoint}: {error}"));
         assert!(
-            text.contains("exec ah server enrollment-agent --idle-shutdown never"),
+            text.contains("dispatch_command=(ah server enrollment-agent --idle-shutdown never)"),
             "{entrypoint} must disable enrollment-daemon idle shutdown for long-running \
              devcontainer sessions"
+        );
+        // One entrypoint for every family (WA3f): the Family B and hybrid
+        // copies are the shared script, byte for byte.
+        let shared = fs::read_to_string(
+            repo.join("packaging/devcontainers/shared/ah-container-entrypoint.sh"),
+        )
+        .expect("read the shared devcontainer entrypoint");
+        assert_eq!(
+            text, shared,
+            "{entrypoint} must be a copy of the shared entrypoint"
         );
     }
     assert!(

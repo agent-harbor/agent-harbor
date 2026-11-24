@@ -62,8 +62,7 @@
 
 * Found by
 
-  codetracer-ci =scripts/homeostate/t_autopsy_mcp_allow_list_is_enforced_live.py=
-  (Self-Healing-Pipeline HS-M4 unit U3). Its relaunch arm parks nothing: it
+  an external end-to-end test of a server-launched session. Its relaunch arm parks nothing: it
   stops the server under a live session and wakes the session with a new
   turn.
 
@@ -108,7 +107,7 @@
       (=a_parked_session_whose_workspace_is_gone_is_refused_with_the_reason=)
       is refused, and the session is not reported live.
   - =btrfs::branch_reference_tests= covers the provider's refusal.
-  - codetracer-ci =t_autopsy_mcp_allow_list_is_enforced_live= wakes a real
+  - The external end-to-end test wakes a real
     =ah server= session after a server restart. The resume branches a new
     worktree from the session's own and relaunches it with the Extension's
     =--mcp-config=, the allow-list and the sandbox.
@@ -183,6 +182,6 @@
     inherited =CLAUDE_CONFIG_DIR= from the agent, so its configuration is the
     managed home's on every path. Test:
     =resumed_session::tests::a_resumed_claude_session_goes_to_the_config_dir_the_agent_reads=.
-  - Measured live by codetracer-ci =t_autopsy_mcp_allow_list_is_enforced_live=:
+  - Measured live by the external end-to-end test:
     the woken session is relaunched with its key from the vault, and no file
     of the server's or the agent's home holds the key.

@@ -194,9 +194,30 @@ impl DevcontainerSessionLauncher {
             argv.push(format!("seccomp={seccomp}"));
         }
 
+        // Devcontainer-Design.md § Requirements on a devcontainer definition,
+        // item 7: the branch provider every container runs needs no added
+        // capability or device. Only a launch that names
+        // `agentharborfs-fuse` gets the FUSE device, `SYS_ADMIN` and the
+        // AppArmor relaxation the FUSE host needs.
+        let requested = requested_snapshot_provider(spec.fs_snapshots.as_deref());
+        if requested == Some("agentharborfs-fuse") {
+            argv.extend([
+                "--device".to_string(),
+                "/dev/fuse".to_string(),
+                "--cap-add".to_string(),
+                "SYS_ADMIN".to_string(),
+                "--security-opt".to_string(),
+                "apparmor=unconfined".to_string(),
+            ]);
+        }
+
         argv.extend([
             "--user".to_string(),
             "root".to_string(),
+            // Item 2: the execution-environment marker, restated by the
+            // launcher whatever the image sets.
+            "--env".to_string(),
+            "AH_EXECUTION_ENVIRONMENT=devcontainer".to_string(),
             "--env".to_string(),
             format!("AH_BOOTSTRAP_PAYLOAD_BASE64={env_b64}"),
             "--env".to_string(),
@@ -208,6 +229,12 @@ impl DevcontainerSessionLauncher {
             "--env".to_string(),
             "XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache".to_string(),
         ]);
+        // Item 3: a named provider requests fs-snapshots for every session
+        // the container serves; `auto` and `disable` request nothing.
+        if let Some(provider) = requested {
+            argv.push("--env".to_string());
+            argv.push(format!("AH_FS_SNAPSHOTS={provider}"));
+        }
         for (key, value) in &spec.runtime_env {
             argv.push("--env".to_string());
             argv.push(format!("{key}={value}"));
@@ -310,6 +337,15 @@ impl DevcontainerSessionLauncher {
     }
 }
 
+/// The provider a launch names, if it names one: `None` for no value, an
+/// empty one, `auto` or `disable`, which request nothing
+/// (`specs/CLI-FS-Snapshot-Provider-Selection.md` § Inside a devcontainer).
+fn requested_snapshot_provider(fs_snapshots: Option<&str>) -> Option<&str> {
+    fs_snapshots
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !matches!(*value, "auto" | "disable"))
+}
+
 fn enrollment_agent_command() -> Vec<String> {
     vec![
         "/bin/sh".to_string(),
@@ -328,6 +364,8 @@ fn enrollment_agent_command() -> Vec<String> {
              AH_NIX_DEVSHELL=\"${{AH_NIX_DEVSHELL:-}}\" \
              AH_AGENT_NIX_DEVELOP=\"${{AH_AGENT_NIX_DEVELOP:-}}\" \
              AGENTHARBORFS_INTERPOSE_SOCKET=\"${{AGENTHARBORFS_INTERPOSE_SOCKET:-}}\" \
+             AH_EXECUTION_ENVIRONMENT=\"${{AH_EXECUTION_ENVIRONMENT:-}}\" \
+             AH_FS_SNAPSHOTS=\"${{AH_FS_SNAPSHOTS:-}}\" \
              AH_EXTRAS_BUNDLE_BASE64=\"${{AH_EXTRAS_BUNDLE_BASE64:-}}\" \
              ah server enrollment-agent --state-dir {ENROLLMENT_STATE_DIR}"
         ),
@@ -615,6 +653,7 @@ mod tests {
             runtime_env: std::collections::BTreeMap::new(),
             session_id: None,
             session_deadline_unix: None,
+            fs_snapshots: None,
         }
     }
 
@@ -675,6 +714,86 @@ mod tests {
             !argv.iter().any(|arg| arg == "attacker-controlled-override:latest"),
             "deployment override must not falsify provenance; log={}; argv={argv:?}",
             log_path.display()
+        );
+    }
+
+    /// Whether `argv` holds `flag` immediately followed by `value`.
+    fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
+        argv.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    /// WA3f (Devcontainer-Design.md § Requirements on a devcontainer
+    /// definition, items 2, 3 and 7): with nothing requested the container
+    /// carries the devcontainer marker and nothing else — no
+    /// `AH_FS_SNAPSHOTS`, no `/dev/fuse`, no `SYS_ADMIN`, no AppArmor
+    /// relaxation; `auto` and `disable` are not requests.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_devcontainer_launcher_run_argv_by_requested_provider() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::remove_var("AH_DEVCONTAINER_EXTRA_ENV");
+        let launcher = DevcontainerSessionLauncher::with_runtime("docker");
+        for requested in [None, Some("auto"), Some("disable"), Some("")] {
+            let mut spec = sample_spec();
+            spec.fs_snapshots = requested.map(str::to_string);
+            let argv = launcher.build_run_argv(&spec, "B64");
+            assert!(
+                has_pair(&argv, "--env", "AH_EXECUTION_ENVIRONMENT=devcontainer"),
+                "{requested:?}: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg.starts_with("AH_FS_SNAPSHOTS=")),
+                "{requested:?}: {argv:?}"
+            );
+            assert!(
+                !has_pair(&argv, "--device", "/dev/fuse"),
+                "{requested:?}: {argv:?}"
+            );
+            assert!(
+                !has_pair(&argv, "--cap-add", "SYS_ADMIN"),
+                "{requested:?}: {argv:?}"
+            );
+            assert!(
+                !has_pair(&argv, "--security-opt", "apparmor=unconfined"),
+                "{requested:?}: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == "--privileged"),
+                "{requested:?}: {argv:?}"
+            );
+        }
+
+        // A named interpose provider is passed on, with no privilege.
+        let mut spec = sample_spec();
+        spec.fs_snapshots = Some("agentharborfs-interpose".to_string());
+        let argv = launcher.build_run_argv(&spec, "B64");
+        assert!(
+            has_pair(&argv, "--env", "AH_FS_SNAPSHOTS=agentharborfs-interpose"),
+            "{argv:?}"
+        );
+        assert!(!has_pair(&argv, "--device", "/dev/fuse"), "{argv:?}");
+        assert!(!has_pair(&argv, "--cap-add", "SYS_ADMIN"), "{argv:?}");
+        assert!(
+            !has_pair(&argv, "--security-opt", "apparmor=unconfined"),
+            "{argv:?}"
+        );
+
+        // Only a named agentharborfs-fuse gets the device, the capability
+        // and the AppArmor option, and they precede the image.
+        let mut spec = sample_spec();
+        spec.fs_snapshots = Some("agentharborfs-fuse".to_string());
+        let argv = launcher.build_run_argv(&spec, "B64");
+        assert!(
+            has_pair(&argv, "--env", "AH_FS_SNAPSHOTS=agentharborfs-fuse"),
+            "{argv:?}"
+        );
+        let image_at = argv.iter().position(|arg| arg == &spec.vm_name).expect("image");
+        let head = &argv[..image_at];
+        assert!(has_pair(head, "--device", "/dev/fuse"), "{argv:?}");
+        assert!(has_pair(head, "--cap-add", "SYS_ADMIN"), "{argv:?}");
+        assert!(
+            has_pair(head, "--security-opt", "apparmor=unconfined"),
+            "{argv:?}"
         );
     }
 

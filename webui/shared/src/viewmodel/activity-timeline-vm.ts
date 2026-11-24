@@ -106,6 +106,11 @@ export interface ActivityCard {
   timestamp: Date;
   /** Type-specific content (structure depends on type) */
   content: unknown;
+  /**
+   * The model that produced the event, when the event names one (its
+   * `model`): the row's sender instead of the session's model.
+   */
+  model?: string;
 }
 
 /**

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs an operator decision: Q3 of the install-script draft; no plan deliverable yet)
+  :status: open (fix landed on agents; close once an Alpine install of the released .apk starts the service; spec text D1 to D3 awaits approval)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
   :area: =packaging/nfpm/agent-harbor.yaml= (=contents:=, =apk:=), =packaging/nfpm/scripts/postinstall.sh=
@@ -32,13 +32,62 @@
   - ship an OpenRC service in the =.apk=; or
   - document Alpine as CLI-only, with the snapshot daemon started by hand.
 
+* Decision
+
+  Operator answer of 2026-11-20, item 7 (Q3/Q11), by Zahary Karadjov: ship an
+  OpenRC service for the snapshot daemon in the =.apk=, and make the
+  completion step match the init system.
+
 * Plan
 
-  No deliverable in =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=.
-  The draft (§6, Q3) leaves it out of the plan's scope unless the operator
-  says otherwise. Recorded here so the decision has a home.
+  =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M6.
+
+* Fix (landed on agents, 2026-11-20, IS-M6)
+
+  - =packaging/openrc/ah-fs-snapshots-daemon=: an openrc-run script run by
+    supervise-daemon, giving the daemon the systemd socket unit's rendezvous
+    (=/run/agentharborfsd/ah-fs-snapshots-daemon=, directory 0750
+    root:agent-harbor, socket 0660).
+  - =packaging/nfpm/agent-harbor.yaml= and =agent-harbor-cli.yaml= install it
+    as =/etc/init.d/ah-fs-snapshots-daemon=, mode 0755, with =packager: apk=,
+    so only the =.apk= carries it; =agent-harbor-fs= has no daemon and no
+    script.
+  - =postinstall.sh= prints the OpenRC steps (addgroup, =rc-update add=,
+    =rc-service start=) without running them, as the systemd branch does not
+    enable the socket; =preremove.sh= stops the service and removes it from
+    every runlevel on final removal.
+  - =install/install.sh= prints the same OpenRC step on Alpine.
+  - Tests: =tests/nfpm_openrc_service_test.py= (=just test-nfpm-openrc-service=,
+    real nfpm packages; with =AH_OPENRC_CONTAINER_TEST=1= the script is started
+    by OpenRC in an alpine container) and the completion cases in
+    =tests/install-script-native-routes-test=, each seen failing first. CI's
+    lint job runs =just test-nfpm-openrc-service= and =just test-nfpm-oq-conflict=,
+    and =tests/install-script-ci-contract-test= requires both steps.
+  - Not yet run: the real =.apk= with the real daemon on an Alpine host.
+  - Remaining difference from the systemd hosts: no socket activation, so an
+    upgrade does not replace the running daemon until
+    =rc-service ah-fs-snapshots-daemon restart= (draft D3 asks the operator to
+    accept or schedule it).
+
+* 2026-11-22: release dry run 44977765846 does not test it
+
+  The close condition is not met. "Verify Linux packages in containers"
+  (job 137223116242) of dry run 44977765846 (=agents= @ =d5682cdb09ca=,
+  which contains =16098066f38=) runs only =scripts/verify-deb-install.sh= on
+  =agent-harbor-fs= (Ubuntu) and =scripts/verify-rpm-install.sh= on its .rpm
+  (Fedora). Nothing in the run installs an .apk on Alpine or starts an
+  OpenRC service: the only Alpine step is =just verify-musl-alpine= in "Build
+  Linux packages", which runs the musl =ah --version= in =alpine:latest=.
+  The Alpine repository install of IS-M9 (=scripts/verify-alpine-repo.sh=)
+  is in =build-and-upload-repos=, which a dry run skips, and it checks =ah=
+  and =oq=, not the service.
+
+  The built =agent-harbor= and =agent-harbor-cli= .apk passed
+  =just check-nfpm-packages= in the same run, which allows the OpenRC script
+  as the one apk-only entry (=packager: apk=), but no check there requires
+  it to be present.
 
 * Related
 
-  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org= (resolved, in git history)
     (the same =apk:= section).

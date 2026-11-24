@@ -3249,7 +3249,10 @@ fn session_event_from_spend_signal(
                 limit: data.limit,
                 spent: data.spent,
                 soft_warn_percent: data.soft_warn_percent,
-                timestamp: data.recorded_at_ms / 1_000,
+                // Milliseconds, like every other session-lifecycle event, so
+                // the history keeps the warning in its place
+                // (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`", round E).
+                timestamp: data.recorded_at_ms,
             },
         )),
         1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
@@ -4319,9 +4322,10 @@ type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
 ///
-/// On Unix the PTY leader is the command supervisor, which accepts the signal
-/// from its parent and sends it to every member of the tree itself; it alone
-/// is signalled, as for the forced stop, so the agent receives it once.
+/// On Unix the PTY leader is the command supervisor, which accepts the request
+/// from its parent (through its stop channel, then the signal) and sends the
+/// signal to every member of the tree itself; it alone is signalled, as for
+/// the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
@@ -4332,7 +4336,7 @@ fn arm_recorded_child_termination(
     let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
         let signal =
             libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
-        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+        session.signal_supervisor(pid, signal).map_err(Into::into)
     });
     #[cfg(not(unix))]
     let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
@@ -4365,8 +4369,7 @@ fn force_recorded_child_termination(
     #[cfg(unix)]
     let delivered = if supervised {
         agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
-            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
-                .map_err(Into::into)
+            session.signal_supervisor(pid, signal as libc::c_int).map_err(Into::into)
         })
     } else {
         deliver_recorded_child_signal(session, agent_pid, signal)
@@ -5529,6 +5532,21 @@ fn daemon_spawn_args_for_recording() -> (
     Vec<std::ffi::OsString>,
     Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) {
+    daemon_spawn_args_for(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`daemon_spawn_args_for_recording`] for the daemon at `pid_file` and
+/// `control_sock`.
+fn daemon_spawn_args_for(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> (
+    Vec<std::ffi::OsString>,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
     let exe = std::env::var_os("AH_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
@@ -5538,8 +5556,6 @@ fn daemon_spawn_args_for_recording() -> (
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let pid_file = daemon_pid_file_path_for_recording();
-    let control_sock = daemon_control_socket_path_for_recording();
     let task_manager_sock = ah_core::task_manager_wire::task_manager_socket_path();
 
     (
@@ -5587,10 +5603,31 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
 /// and the other joins it.
 #[must_use]
 pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
-    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    recording_daemon_ensure_options_at(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`recording_daemon_ensure_options`] for a daemon whose coordinates the
+/// caller was handed rather than reads from its own `AH_DAEMON_*`: the Harbor
+/// ACP wrapper of a recorded launch, which runs after `ah agent start` scrubbed
+/// them (`ah_core::task_manager_wire::AcpClientDaemon`).
+///
+/// A daemon that is not running there is started over the spawn route the
+/// session's recorder advertised for the same PID file
+/// (`ah_server::daemon_spawn_route`), so the recorder starts it with its own
+/// environment; `spawn_env` (this process's) is used only where there is no
+/// such route.
+#[must_use]
+pub fn recording_daemon_ensure_options_at(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for(pid_file.clone(), control_sock.clone());
     ah_server::client::EnsureDaemonOptions {
-        pid_file_path: daemon_pid_file_path_for_recording(),
-        control_sock_path: daemon_control_socket_path_for_recording(),
+        pid_file_path: pid_file,
+        control_sock_path: control_sock,
         spawn_args,
         spawn_env,
         expected_version: None,
@@ -9670,6 +9707,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
+    let mut hook_attribution = NativeAttributionRecorder::new(
+        watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
@@ -9726,11 +9767,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             tokio::select! {
                 _ = tick.tick() => {
                     if hook_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let events = hook_attribution.take_events();
+                        forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         break;
                     }
-                    let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
+                    let mut events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
                         feed.tick(now_ms).into_iter().collect()
                     });
+                    events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                 },
                 command = hook_rx.recv() => match command {
@@ -9866,6 +9910,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
             );
             let structured_agent_type = agent_type.clone();
+            let watcher_attribution = NativeAttributionRecorder::new(Some(&watcher_plan), false);
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
                 watcher_plan.with_agent_pid(recorder.child_pid()),
@@ -9878,6 +9923,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_usage_tx = transcript_usage_tx.clone();
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
+                let mut watcher_attribution = watcher_attribution;
                 let launch_reported_native_id = launch_reported_native_id.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     // The native session ids the agent's session-file headers
@@ -10072,6 +10118,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // Rule 3's decisions taken in the watcher's last passes,
+                    // after the agent exited and the hook task stopped
+                    // draining them; they go with the transcript's last events.
+                    forward_state_feed_events(
+                        &feed_tx,
+                        structured_event_tx.as_ref(),
+                        watcher_attribution.take_events(),
+                    )
+                    .await;
                 }));
             }
         }
@@ -12289,6 +12344,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .collect::<Vec<_>>(),
     );
 
+    // The channel through which this recorder asks the supervisor to stop
+    // (`ah_proc_contain::command_supervisor::StopChannel`): Darwin can report
+    // a stop signal that waited as sent by another process, so the signal's
+    // sender alone could drop the stop. Without one (no private FIFO could be
+    // made) the supervisor still reads the sender.
+    #[cfg(unix)]
+    let supervisor_stop = match ah_proc_contain::command_supervisor::StopChannel::new() {
+        Ok(channel) => {
+            let (key, path) = channel.env();
+            match path.to_str() {
+                Some(path) => {
+                    pty_config.env_vars.push((key.to_owned(), path.to_owned()));
+                    Some(channel)
+                }
+                None => {
+                    warn!(path = %path.display(), "Supervisor stop channel path is not UTF-8; not using it");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Could not make the supervisor stop channel; the supervisor reads signal senders");
+            None
+        }
+    };
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context(if cfg!(unix) {
@@ -12719,6 +12800,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     session.attach_backlog(pty_backlog);
+    #[cfg(unix)]
+    if let Some(channel) = supervisor_stop {
+        session.set_supervisor_stop_channel(channel);
+    }
     debug!("RecordingSession created");
     // The clickable-identifier annotation stage reads this recording's grid
     // and annotates every event it records (`specs/Clickable-Identifiers.md`
@@ -12886,6 +12971,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .as_ref()
         .map(ah_agents::AgentBackgroundLaunches::for_agent)
         .unwrap_or_default();
+    let mut native_attribution = NativeAttributionRecorder::new(
+        session_watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -13111,7 +13200,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let (relay, terminal_output) =
-            crate::live_relay::LiveRelay::start(pty_input_status.clone());
+            crate::live_relay::LiveRelay::start(pty_input_status.clone(), args.session_id.clone());
         live_relay = Some(relay);
         let backend = ratatui::backend::CrosstermBackend::new(terminal_output);
         debug!("Creating terminal");
@@ -13403,6 +13492,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
+    // Rule 3's attribution decisions, to the recording only; a recording
+    // without native ingestion writes its one decision now.
+    let initial_attribution = native_attribution.take_events();
+    emit_state_feed_events(
+        &session,
+        &mut agent_event_idx,
+        &mut daemon_client,
+        initial_attribution,
+    );
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
@@ -14779,6 +14877,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                        let attribution = native_attribution.take_events();
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, attribution);
                         if let Some(feed) = state_feed.as_mut() {
                             let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
                             let emitted = feed.step(&mut activity, |feed, now_ms| {
@@ -16032,6 +16132,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 warn!("Timed out draining native session watcher before AHR finalization");
             }
         }
+        // Rule 3's decisions taken in the watcher's last passes.
+        let attribution = native_attribution.take_events();
+        emit_state_feed_events(
+            &session,
+            &mut agent_event_idx,
+            &mut daemon_client,
+            attribution,
+        );
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
@@ -19568,734 +19676,7 @@ mod paste_payload_tests {
 }
 
 #[cfg(test)]
-mod headless_pane_filter_tests {
-    use super::HeadlessPaneFilter;
-    use std::io::Write;
-    use std::time::SystemTime;
-
-    struct TestLog {
-        file: std::fs::File,
-        path: std::path::PathBuf,
-    }
-
-    impl TestLog {
-        fn new(test_name: &str) -> Self {
-            let mut dir = std::env::temp_dir();
-            dir.push("ah_tui_logs");
-            std::fs::create_dir_all(&dir).expect("create log directory");
-
-            let timestamp =
-                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
-            let file_name = format!(
-                "{}_{}_{}.log",
-                test_name,
-                std::process::id(),
-                timestamp.as_nanos()
-            );
-            dir.push(file_name);
-            let file = std::fs::File::create(&dir).expect("create log file");
-            Self { file, path: dir }
-        }
-    }
-
-    impl Drop for TestLog {
-        fn drop(&mut self) {
-            let _ = self.file.flush();
-            if std::thread::panicking() {
-                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "test log: {} ({} bytes)",
-                    self.path.display(),
-                    size
-                );
-            }
-        }
-    }
-
-    /// Helper: filter a single chunk and return the output bytes.
-    fn filter_one(data: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new(24, 80);
-        let mut out = Vec::new();
-        f.filter_chunk(data, &mut out);
-        f.flush_pending(&mut out);
-        out
-    }
-
-    /// Helper: filter across two chunks and return the combined output.
-    fn filter_two(chunk1: &[u8], chunk2: &[u8]) -> Vec<u8> {
-        let mut f = HeadlessPaneFilter::new(24, 80);
-        let mut out = Vec::new();
-        f.filter_chunk(chunk1, &mut out);
-        f.filter_chunk(chunk2, &mut out);
-        f.flush_pending(&mut out);
-        out
-    }
-
-    #[test]
-    fn headless_filter_single_enable() {
-        let mut log = TestLog::new("headless_filter_single_enable");
-        let result = filter_one(b"\x1b[?1000h");
-        let _ = writeln!(log.file, "input=ESC[?1000h, output={:?}", result);
-        assert!(result.is_empty(), "X11 mouse enable should be stripped");
-    }
-
-    #[test]
-    fn headless_filter_single_disable() {
-        let mut log = TestLog::new("headless_filter_single_disable");
-        let result = filter_one(b"\x1b[?1000l");
-        let _ = writeln!(log.file, "input=ESC[?1000l, output={:?}", result);
-        assert!(result.is_empty(), "X11 mouse disable should be stripped");
-    }
-
-    #[test]
-    fn headless_filter_all_mouse_modes() {
-        let mut log = TestLog::new("headless_filter_all_mouse_modes");
-        // Test each individual mouse mode (enable and disable).
-        let modes = [
-            (b"\x1b[?9h" as &[u8], "X10 compat enable"),
-            (b"\x1b[?9l", "X10 compat disable"),
-            (b"\x1b[?1000h", "X11 Normal enable"),
-            (b"\x1b[?1000l", "X11 Normal disable"),
-            (b"\x1b[?1002h", "Button Event enable"),
-            (b"\x1b[?1002l", "Button Event disable"),
-            (b"\x1b[?1003h", "Any Event enable"),
-            (b"\x1b[?1003l", "Any Event disable"),
-            (b"\x1b[?1005h", "UTF-8 Mouse enable"),
-            (b"\x1b[?1005l", "UTF-8 Mouse disable"),
-            (b"\x1b[?1006h", "SGR Extended enable"),
-            (b"\x1b[?1006l", "SGR Extended disable"),
-            (b"\x1b[?1015h", "URXVT Extended enable"),
-            (b"\x1b[?1015l", "URXVT Extended disable"),
-            (b"\x1b[?1016h", "SGR Pixel enable"),
-            (b"\x1b[?1016l", "SGR Pixel disable"),
-        ];
-        for (seq, label) in modes {
-            let result = filter_one(seq);
-            let _ = writeln!(log.file, "{label}: output={:?}", result);
-            assert!(
-                result.is_empty(),
-                "{label} should be stripped, got {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn headless_filter_all_alt_screen_modes() {
-        let mut log = TestLog::new("headless_filter_all_alt_screen_modes");
-        // All alternate screen mode variants should be stripped.
-        let modes = [
-            (b"\x1b[?47h" as &[u8], "alt screen old enable"),
-            (b"\x1b[?47l", "alt screen old disable"),
-            (b"\x1b[?1047h", "alt screen clear enable"),
-            (b"\x1b[?1047l", "alt screen clear disable"),
-            (b"\x1b[?1049h", "alt screen+cursor enable"),
-            (b"\x1b[?1049l", "alt screen+cursor disable"),
-        ];
-        for (seq, label) in modes {
-            let result = filter_one(seq);
-            let _ = writeln!(log.file, "{label}: output={:?}", result);
-            assert!(
-                result.is_empty(),
-                "{label} should be stripped, got {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn headless_filter_multiple_in_one_chunk() {
-        let mut log = TestLog::new("headless_filter_multiple_in_one_chunk");
-        // Multiple stripped sequences concatenated in a single chunk.
-        let mut input = Vec::new();
-        input.extend_from_slice(b"\x1b[?1000h");
-        input.extend_from_slice(b"\x1b[?1006h");
-        input.extend_from_slice(b"\x1b[?1003h");
-        let result = filter_one(&input);
-        let _ = writeln!(log.file, "output={:?}", result);
-        assert!(
-            result.is_empty(),
-            "multiple stripped sequences should all be removed"
-        );
-    }
-
-    #[test]
-    fn headless_filter_combined_form_all_stripped() {
-        let mut log = TestLog::new("headless_filter_combined_form_all_stripped");
-        // Combined form: \x1b[?1000;1006h — both are stripped modes.
-        let result = filter_one(b"\x1b[?1000;1006h");
-        let _ = writeln!(log.file, "input=ESC[?1000;1006h, output={:?}", result);
-        assert!(
-            result.is_empty(),
-            "combined all-stripped form should be discarded entirely"
-        );
-    }
-
-    #[test]
-    fn headless_filter_combined_form_mixed() {
-        let mut log = TestLog::new("headless_filter_combined_form_mixed");
-        // Combined form: \x1b[?1000;25h — 1000 is stripped, 25 is cursor show.
-        let result = filter_one(b"\x1b[?1000;25h");
-        let _ = writeln!(log.file, "input=ESC[?1000;25h, output={:?}", result);
-        assert_eq!(
-            result, b"\x1b[?25h",
-            "mixed form should keep non-stripped modes"
-        );
-    }
-
-    #[test]
-    fn headless_filter_combined_form_mixed_multiple() {
-        let mut log = TestLog::new("headless_filter_combined_form_mixed_multiple");
-        // \x1b[?25;1000;7;1006l — stripped modes 1000/1006 removed, 25/7 kept.
-        let result = filter_one(b"\x1b[?25;1000;7;1006l");
-        let _ = writeln!(log.file, "input=ESC[?25;1000;7;1006l, output={:?}", result);
-        assert_eq!(
-            result, b"\x1b[?25;7l",
-            "mixed form should keep all non-stripped modes in order"
-        );
-    }
-
-    #[test]
-    fn headless_filter_combined_alt_screen_and_mouse_stripped() {
-        let mut log = TestLog::new("headless_filter_combined_alt_screen_and_mouse_stripped");
-        // Combined form mixing alt screen (1049) and mouse (1000) — both stripped.
-        let result = filter_one(b"\x1b[?1049;1000h");
-        let _ = writeln!(log.file, "input=ESC[?1049;1000h, output={:?}", result);
-        assert!(
-            result.is_empty(),
-            "combined alt-screen + mouse should be stripped entirely"
-        );
-    }
-
-    #[test]
-    fn headless_filter_combined_alt_screen_mixed() {
-        let mut log = TestLog::new("headless_filter_combined_alt_screen_mixed");
-        // Combined form: \x1b[?1049;25h — 1049 is stripped, 25 is cursor show.
-        let result = filter_one(b"\x1b[?1049;25h");
-        let _ = writeln!(log.file, "input=ESC[?1049;25h, output={:?}", result);
-        assert_eq!(
-            result, b"\x1b[?25h",
-            "mixed alt-screen form should keep non-stripped modes"
-        );
-    }
-
-    #[test]
-    fn headless_filter_normal_escapes_pass_through() {
-        let mut log = TestLog::new("headless_filter_normal_escapes_pass_through");
-        // CSI sequences that are NOT DEC private mode (no '?') should pass through.
-        let input = b"\x1b[2J"; // Clear screen
-        let result = filter_one(input);
-        let _ = writeln!(log.file, "input=ESC[2J, output={:?}", result);
-        assert_eq!(
-            result,
-            input.as_slice(),
-            "non-DEC-private CSI should pass through"
-        );
-    }
-
-    #[test]
-    fn headless_filter_dec_private_non_stripped_passes_through() {
-        let mut log = TestLog::new("headless_filter_dec_private_non_stripped_passes_through");
-        // DEC private modes that are NOT in HEADLESS_STRIPPED_MODES should pass through.
-        let input = b"\x1b[?25h"; // Show cursor
-        let result = filter_one(input);
-        let _ = writeln!(log.file, "input=ESC[?25h, output={:?}", result);
-        assert_eq!(
-            result,
-            input.as_slice(),
-            "DEC show cursor should pass through"
-        );
-    }
-
-    #[test]
-    fn headless_filter_non_escape_data_passes_through() {
-        let mut log = TestLog::new("headless_filter_non_escape_data_passes_through");
-        let input = b"Hello, world!\n";
-        let result = filter_one(input);
-        let _ = writeln!(log.file, "output_len={}", result.len());
-        assert_eq!(
-            result,
-            input.as_slice(),
-            "plain text should pass through unchanged"
-        );
-    }
-
-    #[test]
-    fn headless_filter_interleaved_data() {
-        let mut log = TestLog::new("headless_filter_interleaved_data");
-        // Normal text, then stripped sequence, then more text.
-        let mut input = Vec::new();
-        input.extend_from_slice(b"before");
-        input.extend_from_slice(b"\x1b[?1003h");
-        input.extend_from_slice(b"after");
-        let result = filter_one(&input);
-        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
-        assert_eq!(
-            result, b"beforeafter",
-            "only stripped sequence should be removed"
-        );
-    }
-
-    #[test]
-    fn headless_filter_split_across_chunks() {
-        let mut log = TestLog::new("headless_filter_split_across_chunks");
-        // Split \x1b[?1000h at various boundary points.
-        let full = b"\x1b[?1000h";
-
-        for split_at in 1..full.len() {
-            let chunk1 = &full[..split_at];
-            let chunk2 = &full[split_at..];
-            let result = filter_two(chunk1, chunk2);
-            let _ = writeln!(
-                log.file,
-                "split_at={split_at}: chunk1={chunk1:?}, chunk2={chunk2:?}, output={result:?}"
-            );
-            assert!(
-                result.is_empty(),
-                "split at {split_at} should still strip: got {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn headless_filter_split_with_surrounding_data() {
-        let mut log = TestLog::new("headless_filter_split_with_surrounding_data");
-        // "hello\x1b[?10" in chunk 1, "03hworld" in chunk 2.
-        let result = filter_two(b"hello\x1b[?10", b"03hworld");
-        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
-        assert_eq!(
-            result, b"helloworld",
-            "stripped seq split across chunks with surrounding data"
-        );
-    }
-
-    #[test]
-    fn headless_filter_non_csi_escape_passes_through() {
-        let mut log = TestLog::new("headless_filter_non_csi_escape_passes_through");
-        // ESC followed by something other than '[' — e.g. ESC 'c' (RIS).
-        let input = b"\x1bc";
-        let result = filter_one(input);
-        let _ = writeln!(log.file, "input=ESC c, output={:?}", result);
-        assert_eq!(
-            result,
-            input.as_slice(),
-            "non-CSI escape should pass through"
-        );
-    }
-
-    #[test]
-    fn headless_filter_empty_input() {
-        let mut log = TestLog::new("headless_filter_empty_input");
-        let result = filter_one(b"");
-        let _ = writeln!(log.file, "output_len={}", result.len());
-        assert!(result.is_empty(), "empty input should produce empty output");
-    }
-
-    #[test]
-    fn headless_filter_alternate_screen_stripped() {
-        let mut log = TestLog::new("headless_filter_alternate_screen_stripped");
-        // DEC alternate screen sequences (1049) are now stripped to keep the pane
-        // in primary screen for dead-pane scroll and copy-mode scrollback.
-        let enable = b"\x1b[?1049h";
-        let disable = b"\x1b[?1049l";
-        let result_enable = filter_one(enable);
-        let result_disable = filter_one(disable);
-        let _ = writeln!(
-            log.file,
-            "enable={:?}, disable={:?}",
-            result_enable, result_disable
-        );
-        assert!(
-            result_enable.is_empty(),
-            "alt screen enable should be stripped"
-        );
-        assert!(
-            result_disable.is_empty(),
-            "alt screen disable should be stripped"
-        );
-    }
-
-    #[test]
-    fn headless_filter_bracketed_paste_passes_through() {
-        let mut log = TestLog::new("headless_filter_bracketed_paste_passes_through");
-        // Bracketed paste mode (2004) is NOT a stripped mode.
-        let enable = b"\x1b[?2004h";
-        let disable = b"\x1b[?2004l";
-        let result_enable = filter_one(enable);
-        let result_disable = filter_one(disable);
-        let _ = writeln!(
-            log.file,
-            "enable={:?}, disable={:?}",
-            result_enable, result_disable
-        );
-        assert_eq!(
-            result_enable,
-            enable.as_slice(),
-            "bracketed paste enable should pass through"
-        );
-        assert_eq!(
-            result_disable,
-            disable.as_slice(),
-            "bracketed paste disable should pass through"
-        );
-    }
-
-    #[test]
-    fn headless_filter_realistic_agent_startup() {
-        let mut log = TestLog::new("headless_filter_realistic_agent_startup");
-        // Simulate a realistic sequence: agent enters alt screen, enables mouse modes,
-        // shows cursor, then sends some output. Alt screen and mouse are stripped.
-        let mut input = Vec::new();
-        input.extend_from_slice(b"\x1b[?1049h"); // Enter alt screen (stripped)
-        input.extend_from_slice(b"\x1b[?25l"); // Hide cursor (kept)
-        input.extend_from_slice(b"\x1b[?1000h"); // X11 mouse (stripped)
-        input.extend_from_slice(b"\x1b[?1002h"); // Button event mouse (stripped)
-        input.extend_from_slice(b"\x1b[?1003h"); // Any event mouse (stripped)
-        input.extend_from_slice(b"\x1b[?1006h"); // SGR extended mouse (stripped)
-        input.extend_from_slice(b"Agent output here\r\n");
-        input.extend_from_slice(b"\x1b[?25h"); // Show cursor (kept)
-
-        let result = filter_one(&input);
-        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
-
-        // Expected: hide cursor, output, show cursor — no alt screen or mouse seqs.
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"\x1b[?25l");
-        expected.extend_from_slice(b"Agent output here\r\n");
-        expected.extend_from_slice(b"\x1b[?25h");
-        assert_eq!(
-            result, expected,
-            "realistic startup should strip alt screen and mouse sequences"
-        );
-    }
-
-    /// agy's sign-in interstitial (HL19, `specs/ah-agent-record.md` § 7.2):
-    /// a line on the main screen, a switch to the alternate screen, which is
-    /// cleared and gets the banner, the leave, and the session drawn from the
-    /// cursor the leave restores, clearing only from there down.
-    const MAIN_LINE: &[u8] = b"main screen line\r\n";
-    const BANNER: &str = "You are currently not signed in.";
-    fn agy_like_stream() -> Vec<u8> {
-        let mut stream = Vec::new();
-        stream.extend_from_slice(MAIN_LINE);
-        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
-        stream.extend_from_slice(b"Welcome to the Antigravity CLI. ");
-        stream.extend_from_slice(BANNER.as_bytes());
-        stream.extend_from_slice(b"\r\nSigning in...\r\n\r\nSelect login method:\r\n");
-        stream.extend_from_slice(b"\x1b[?1049l");
-        stream.extend_from_slice(b"session prompt >\x1b[J");
-        stream
-    }
-
-    /// The pane's visible text after `output` is written to a 24x80 terminal.
-    fn pane_after(output: &[u8]) -> String {
-        let mut pane = vt100::Parser::new(24, 80, 0);
-        pane.process(output);
-        pane.screen().contents()
-    }
-
-    /// The leave redraws the main screen saved at the switch, in its place in
-    /// the stream: the banner is gone from the pane, the main screen's line
-    /// is back, and the session lands under it, where the agent drew it. The
-    /// switches themselves never reach the pane. Fails with the leave
-    /// ignored, as before HL19 (the banner stays above the session).
-    #[test]
-    fn headless_filter_leave_redraws_the_main_screen() {
-        let mut log = TestLog::new("headless_filter_leave_redraws_the_main_screen");
-        let output = filter_one(&agy_like_stream());
-        let pane = pane_after(&output);
-        let _ = writeln!(
-            log.file,
-            "output={:?}\npane:\n{pane}",
-            String::from_utf8_lossy(&output)
-        );
-        assert!(
-            !pane.contains(BANNER),
-            "the banner is not on the pane:\n{pane}"
-        );
-        assert!(
-            !pane.contains("Select login method"),
-            "nor the menu:\n{pane}"
-        );
-        assert_eq!(
-            pane.lines().take(2).collect::<Vec<_>>(),
-            ["main screen line", "session prompt >"],
-            "the main screen is back, the session under it:\n{pane}"
-        );
-        assert!(
-            !output.windows(5).any(|w| w == b"\x1b[?10" || w == b"\x1b[?47"),
-            "no alternate-screen switch reaches the pane: {:?}",
-            String::from_utf8_lossy(&output)
-        );
-    }
-
-    /// The same stream, split at every byte: the switches are recognised
-    /// across chunk boundaries and the pane model is fed in order.
-    #[test]
-    fn headless_filter_leave_redraws_across_chunk_boundaries() {
-        let mut log = TestLog::new("headless_filter_leave_redraws_across_chunks");
-        let stream = agy_like_stream();
-        let mut f = HeadlessPaneFilter::new(24, 80);
-        let mut output = Vec::new();
-        for byte in &stream {
-            f.filter_chunk(std::slice::from_ref(byte), &mut output);
-        }
-        f.flush_pending(&mut output);
-        let pane = pane_after(&output);
-        let _ = writeln!(log.file, "pane:\n{pane}");
-        assert_eq!(
-            pane,
-            pane_after(&filter_one(&stream)),
-            "chunking changes nothing"
-        );
-        assert!(
-            !pane.contains(BANNER),
-            "the banner is not on the pane:\n{pane}"
-        );
-    }
-
-    /// A switch combined with mouse modes (`CSI ? 1049 ; 1006 h`) and with a
-    /// mode that is kept (`CSI ? 1049 ; 2004 l`) is emulated too; a second
-    /// switch before the leave keeps the first saved screen, and a leave
-    /// without a switch writes nothing.
-    #[test]
-    fn headless_filter_emulates_combined_and_repeated_switches() {
-        let mut log = TestLog::new("headless_filter_emulates_combined_switches");
-        let mut stream = Vec::new();
-        stream.extend_from_slice(MAIN_LINE);
-        stream.extend_from_slice(b"\x1b[?1049;1006h\x1b[H\x1b[2J");
-        stream.extend_from_slice(BANNER.as_bytes());
-        stream.extend_from_slice(b"\x1b[?47h");
-        stream.extend_from_slice(b"\x1b[?1049;2004l");
-        let output = filter_one(&stream);
-        let pane = pane_after(&output);
-        let _ = writeln!(
-            log.file,
-            "output={:?}\npane:\n{pane}",
-            String::from_utf8_lossy(&output)
-        );
-        assert!(
-            !pane.contains(BANNER),
-            "the banner is not on the pane:\n{pane}"
-        );
-        assert!(
-            pane.starts_with("main screen line"),
-            "the first saved screen:\n{pane}"
-        );
-        assert!(
-            output.windows(8).any(|w| w == b"\x1b[?2004l"),
-            "the kept mode still reaches the pane: {:?}",
-            String::from_utf8_lossy(&output)
-        );
-        assert!(
-            filter_one(b"\x1b[?1049l").is_empty(),
-            "a leave without a switch"
-        );
-    }
-
-    /// The pane model follows a resize: a main screen of the new size is
-    /// redrawn whole (a line below the old last row survives the leave).
-    #[test]
-    fn headless_filter_redraw_follows_a_resize() {
-        let mut log = TestLog::new("headless_filter_redraw_follows_a_resize");
-        let mut f = HeadlessPaneFilter::new(5, 40);
-        f.resize(10, 40);
-        let mut stream = Vec::new();
-        stream.extend_from_slice(b"\x1b[9;1Hrow nine");
-        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
-        stream.extend_from_slice(BANNER.as_bytes());
-        stream.extend_from_slice(b"\x1b[?1049l");
-        let mut output = Vec::new();
-        f.filter_chunk(&stream, &mut output);
-        let mut pane = vt100::Parser::new(10, 40, 0);
-        pane.process(&output);
-        let text = pane.screen().contents();
-        let _ = writeln!(log.file, "pane:\n{text}");
-        assert!(
-            text.contains("row nine"),
-            "the resized main screen is redrawn:\n{text}"
-        );
-        assert!(
-            !text.contains(BANNER),
-            "the banner is not on the pane:\n{text}"
-        );
-    }
-
-    /// One 20x6 main screen of the cases where the vt100 fork follows tmux
-    /// and upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where
-    /// the parser follows xterm"): a cursor up after a last-column character,
-    /// a character with VS16, an emoji ZWJ sequence and an IND.
-    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
-        \x1b[3;1H\u{26a0}\u{fe0f}Y\
-        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
-        \x1b[5;1Hp\x1bDq";
-
-    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
-    /// contents, two columns wide), measured in a detached 20x6 session
-    /// written with `stty -opost`; its cursor ends at row 5, column 2.
-    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
-        let mut cells = vec![(0, 19, "X".to_string(), false)];
-        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
-        cells.extend([
-            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
-            (2, 2, "Y".to_string(), false),
-            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
-            (3, 2, "W".to_string(), false),
-            (4, 0, "p".to_string(), false),
-            (5, 1, "q".to_string(), false),
-        ]);
-        cells
-    }
-
-    /// The headless mirror redraws the main screen it saved at a switch to
-    /// the alternate screen, from its own model of the pane, as tmux showed
-    /// it before the switch: the model is the fork's parser, with no filter
-    /// of its own. The pane is stood in for by a 20x6 vt100 screen fed the
-    /// mirror's whole output; the redraw positions every row and the cursor
-    /// absolutely, so what it shows after the leave is the redraw (fed to
-    /// tmux, the redraw gives the same layout). Fails with the fork at
-    /// 2a2fc6a: X wraps onto row 1, the VS16 character and the heart are
-    /// narrow cells, and `q` is printed on `p`'s row.
-    #[test]
-    fn headless_filter_redraws_the_main_screen_as_tmux_laid_it_out() {
-        let mut log = TestLog::new("headless_filter_redraws_the_main_screen_as_tmux_laid_it_out");
-        let mut f = HeadlessPaneFilter::new(6, 20);
-        let mut stream = FORK_CASES.as_bytes().to_vec();
-        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
-        stream.extend_from_slice(BANNER.as_bytes());
-        stream.extend_from_slice(b"\x1b[?1049l");
-        let mut output = Vec::new();
-        f.filter_chunk(&stream, &mut output);
-        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&output));
-        let mut pane = vt100::Parser::new(6, 20, 0);
-        pane.process(&output);
-        let screen = pane.screen();
-        let mut cells = Vec::new();
-        for row in 0..6 {
-            for col in 0..20 {
-                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
-                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
-                }
-            }
-        }
-        assert_eq!(
-            cells,
-            tmux_layout_of_fork_cases(),
-            "the pane's cells after the leave, as (row, column, contents, wide)"
-        );
-        assert_eq!(screen.cursor_position(), (5, 2), "the pane's cursor");
-    }
-
-    /// The restore the headless teardown writes on a pane.
-    const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
-
-    /// An agent's output that draws two full-screen frames, and the recorded
-    /// terminal state it leaves, which has frame scrollback to dump. Frame lines
-    /// count toward the scrollback cap, so the cap must leave room for them.
-    fn framed_agent() -> (&'static [u8], ah_recorder::TerminalState) {
-        let output: &[u8] = b"\x1b[?1049h\x1b[HFRAME-ONE\r\n\x1b[HFRAME-TWO\x1b[?1049lANSWER\r\n";
-        let mut state = ah_recorder::TerminalState::new_with_scrollback(5, 40, 100);
-        state.process_data(output);
-        assert!(
-            state.frame_scrollback_line_count() > 0,
-            "the stand-in output draws frames"
-        );
-        (output, state)
-    }
-
-    /// The overlay key toggles the headless overlay only when stdout is a
-    /// terminal; on a pipe or a file it is the agent's key like any other
-    /// (`specs/ah-agent-record.md` § 7.2). Other keys are never the toggle.
-    #[test]
-    fn headless_overlay_key_toggles_only_on_a_terminal_stdout() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let mut log = TestLog::new("headless_overlay_key_toggles_only_on_a_terminal_stdout");
-        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
-        let f3 = KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE);
-        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-        // (key, overlay key, stdout is a terminal, toggles)
-        let rows = [
-            (f2, 2, true, true),
-            (f2, 2, false, false),
-            (f3, 3, true, true),
-            (f3, 2, true, false),
-            (x, 2, true, false),
-            (x, 2, false, false),
-        ];
-        for (key, overlay_key, stdout_is_terminal, toggles) in rows {
-            let got = super::is_headless_overlay_toggle(&key, overlay_key, stdout_is_terminal);
-            let _ = writeln!(
-                log.file,
-                "key={:?} overlay_key={overlay_key} stdout_is_terminal={stdout_is_terminal} \
-                 toggles={got}",
-                key.code
-            );
-            assert_eq!(
-                got, toggles,
-                "{:?} with --overlay-key {overlay_key}, stdout a terminal: {stdout_is_terminal}",
-                key.code
-            );
-        }
-    }
-
-    /// A stdout that is not a terminal (a pipe or a file, a one-shot launch's
-    /// result) gets the agent's bytes unchanged, and nothing at the end: no
-    /// restore of a pane's modes, no frame dump
-    /// (`specs/CLI/direct-launchers.md` § "One-shot launches end after the
-    /// answer"). Fails with the mirror filtering, or the teardown writing,
-    /// regardless of what stdout is.
-    #[test]
-    fn headless_mirror_off_a_terminal_writes_only_the_agents_bytes() {
-        let mut log = TestLog::new("headless_mirror_off_a_terminal_writes_only_the_agents_bytes");
-        let (agent_output, state) = framed_agent();
-        let mut mirror = super::HeadlessMirror::new(false, 5, 40);
-        let mut out = Vec::new();
-        for chunk in agent_output.chunks(7) {
-            mirror.mirror_chunk(chunk, &mut out);
-        }
-        mirror.write_teardown(&mut out, &state);
-        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&out));
-        assert_eq!(
-            out,
-            agent_output,
-            "stdout holds exactly the agent's bytes; got {:?}",
-            String::from_utf8_lossy(&out)
-        );
-    }
-
-    /// On a terminal (a tmux pane) the mirror still filters for the pane and
-    /// the teardown still restores the pane's modes and dumps the frames.
-    #[test]
-    fn headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames() {
-        let mut log =
-            TestLog::new("headless_mirror_on_a_terminal_restores_the_pane_and_dumps_frames");
-        let (agent_output, state) = framed_agent();
-        let mut mirror = super::HeadlessMirror::new(true, 5, 40);
-        let mut mirrored = Vec::new();
-        mirror.mirror_chunk(agent_output, &mut mirrored);
-        let mut teardown = Vec::new();
-        mirror.write_teardown(&mut teardown, &state);
-        let _ = writeln!(
-            log.file,
-            "mirrored={:?}\nteardown={:?}",
-            String::from_utf8_lossy(&mirrored),
-            String::from_utf8_lossy(&teardown)
-        );
-        assert!(
-            !mirrored.windows(8).any(|w| w == b"\x1b[?1049h"),
-            "the pane's mirror strips the alternate-screen switch"
-        );
-        assert!(
-            teardown.starts_with(PANE_RESTORE),
-            "the teardown restores the pane's modes first"
-        );
-        let dump = String::from_utf8_lossy(&teardown[PANE_RESTORE.len()..]).into_owned();
-        assert!(
-            dump.contains("FRAME-ONE"),
-            "the teardown dumps the captured frames: {dump:?}"
-        );
-    }
-}
+mod headless_pane_filter_tests;
 
 #[cfg(test)]
 mod passthrough_session_event_forwarder_tests {
@@ -21355,6 +20736,7 @@ mod foreground_resource_sampler_tests {
             account_limits: None,
             inbox: None,
             account_picker: None,
+            open_targets: None,
         }
     }
 
@@ -21608,7 +20990,58 @@ impl IncompleteRebuild {
 fn is_recording_only(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::SessionActivityObservation(observed)
         if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
-            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
+            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes()
+            || observed.name == ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes())
+}
+
+/// The attribution decisions a recording writes to its AHR
+/// (`specs/AHR-Event-Fusion.md` § Native Session Ownership Invariant, rule
+/// 3, "Each attribution decision is recorded in the AHR"; operator decision,
+/// 2026-11-13): those its watcher's discovery takes, or the one decision of a
+/// recording that runs without native ingestion because its agent declares
+/// no session map and another recording holds its tuple. Every agent's
+/// recording writes them, not only Claude Code's.
+struct NativeAttributionRecorder {
+    /// The watcher plan's log, for a recording that watches.
+    log: Option<ah_agents::AttributionLog>,
+    /// Decisions taken before the watcher runs, written first.
+    pending: Vec<ah_agents::AttributionRecord>,
+}
+
+impl NativeAttributionRecorder {
+    /// For a recording whose watcher runs `plan`; `contended` when its watcher
+    /// was to run and it has no plan, because another recording holds the
+    /// tuple of an agent without a session map
+    /// ([`prepare_native_session_lease`]).
+    fn new(plan: Option<&ah_agents::NativeSessionWatchPlan>, contended: bool) -> Self {
+        Self {
+            log: plan.map(ah_agents::NativeSessionWatchPlan::attribution_log),
+            pending: if contended && plan.is_none() {
+                vec![ah_agents::AttributionRecord::without_native_ingestion()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The `session.native.attribution` observations of the decisions taken
+    /// since the last call, oldest first. They go to the recording only
+    /// ([`is_recording_only`]).
+    fn take_events(&mut self) -> Vec<SessionEvent> {
+        let mut records = std::mem::take(&mut self.pending);
+        records.extend(self.log.as_ref().map(ah_agents::AttributionLog::drain).unwrap_or_default());
+        let now_ms = session_state_clock_ms();
+        records
+            .iter()
+            .map(|record| {
+                SessionEvent::session_activity_observation(
+                    ah_agents::NATIVE_ATTRIBUTION_EVENT,
+                    record.payload(),
+                    now_ms,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -22220,6 +21653,61 @@ mod activity_wiring_tests {
         );
     }
 
+    /// Decision 3 (`specs/AHR-Event-Fusion.md` rule 3, "Each attribution
+    /// decision is recorded in the AHR"): a recording that runs without
+    /// native ingestion because another holds its tuple (Gemini, no session
+    /// map) writes one decision, with no session, not followed, `unknown`,
+    /// to the recording only, and once; one that watches writes none until
+    /// its watcher decides.
+    #[test]
+    fn test_ni_m8_a_recording_without_native_ingestion_records_unknown() {
+        let temp = tempfile::TempDir::new().expect("create lease fixture");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let env = vec![("HOME".to_owned(), temp.path().display().to_string())];
+        let first = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the first recording takes the lease");
+        let second = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the second degrades");
+        assert!(first.is_some() && second.is_none());
+
+        let mut watching = NativeAttributionRecorder::new(first.as_ref(), true);
+        assert!(watching.take_events().is_empty(), "nothing decided yet");
+        let mut without = NativeAttributionRecorder::new(second.as_ref(), true);
+        let events = without.take_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(is_recording_only(&events[0]), "to the recording only");
+        let SessionEvent::SessionActivityObservation(observed) = &events[0] else {
+            panic!("an observation: {events:?}");
+        };
+        assert_eq!(
+            observed.name,
+            ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes()
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&observed.payload).expect("JSON payload");
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "native_session_id": null, "transcript": null,
+                "followed": false, "reason": "unknown"
+            })
+        );
+        assert!(without.take_events().is_empty(), "written once");
+    }
+
     /// A runner whose rebuild could not be read (Session-Activity-States.md
     /// T10, the manager's answer of 2026-11-14), driven as the recorders
     /// drive it: transcript lines and turn boundaries, then the watcher
@@ -22657,7 +22145,10 @@ mod spend_signal_tests {
                 assert_eq!(event.limit, 300_000);
                 assert_eq!(event.spent, 240_000);
                 assert_eq!(event.soft_warn_percent, 80);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a warning's timestamp is its millisecond signal time"
+                );
             }
             other => panic!("expected SpendWarning, got {other:?}"),
         }
@@ -22679,7 +22170,10 @@ mod spend_signal_tests {
                 // A quarter of the cap above what was spent.
                 assert_eq!(pause.suggested_top_up, 400 + 75_000);
                 assert_eq!(event.hard_limit_percent, 100);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a trip's timestamp is its millisecond trip time"
+                );
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }

@@ -136,8 +136,7 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
     // (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle"), so
     // removing them here would end every session's export. The agent itself
     // exports nothing and needs none; cutting them from its environment, where a
-    // nested `ah` it starts may still need them, is HS-M4 unit U7's, delivered as
-    // OpenTelemetry export M8 (issue
+    // nested `ah` it starts may still need them, is OpenTelemetry export M8 (issue
     // 2026-11-12-an-agent-inherits-the-operators-telemetry-vendor-keys.org).
     ("DD_API_KEY", "read by the launch's own telemetry exporters"),
     (

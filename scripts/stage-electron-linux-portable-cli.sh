@@ -20,16 +20,11 @@ esac
   exit 2
 }
 
-case "${AH_BUILD_CHANNEL-dev}" in
-dev) suffix= ;;
-release) suffix=-release ;;
-*)
-  echo "Unsupported AH_BUILD_CHANNEL: ${AH_BUILD_CHANNEL}" >&2
-  exit 2
-  ;;
-esac
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=lib/build-channel.sh
+source "$root/scripts/lib/build-channel.sh"
+suffix="$(ah_build_channel_suffix)" || exit 2
+
 cd "$root"
 destination="$root/target/x86_64-unknown-linux-gnu/release"
 # oq, the bundled Org query/schema CLI (`ah` names it in AH_OQ_BIN), links no

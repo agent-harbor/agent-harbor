@@ -92,7 +92,10 @@ impl InvalidationStream {
                 .delay_max(RECONNECT_DELAY_MAX)
                 .build(),
         );
-        let client = builder.build();
+        // Connect through the shared connector so a hub whose catalog entry
+        // names a `ca_cert_file` (an internal CA) is trusted.
+        let client =
+            builder.build_with_conn(ah_rest_client::sse::session_event_connector(url.as_str()));
 
         let (tx, rx) = mpsc::channel(32);
         let handle = tokio::spawn(async move {

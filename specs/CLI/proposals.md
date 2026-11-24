@@ -65,6 +65,13 @@ DESCRIPTION
   sent to the connector if the proposal is approved. `--json` prints the REST
   `Proposal` object.
 
+  The receipt of an executed call carries the connector's whole answer
+  (`execution.receipt.response` in `--json`), so this is how a session reads
+  the result of a call that ran only on approval, such as a QuickBooks read
+  (Department-SaaS-Connectors.md § Approval Proposals, "What the session
+  receives"; M4, operator option 4, approved 2026-11-21 by operator, relayed
+  by fm-mgr; this paragraph pending approval).
+
 OPTIONS
   --json                     Print the REST `Proposal` object instead of text
   --server <NAME|URL>        The server to talk to (default: this machine's daemon)
@@ -234,7 +241,8 @@ OPTIONS
 
 ## ah extensions connector-call (internal)
 
-_(Department SaaS Connectors M7e; agent-proposed, pending approval.)_
+_(Department SaaS Connectors M7e; approved 2026-11-21 by operator, relayed by
+fm-mgr.)_
 
 ```text
 ah extensions connector-call --plan <FILE>

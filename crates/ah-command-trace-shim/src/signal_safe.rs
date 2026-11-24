@@ -22,7 +22,7 @@
 //! - [`PendingEnds`] holds a `CommandEnd` that could not be sent where it was
 //!   produced, until a context that may send it drains it.
 //!
-//! @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+//! @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 
 use ah_command_trace_proto::{COMMAND_END_FRAME_LEN, CommandEnd};
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};

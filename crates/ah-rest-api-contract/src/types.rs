@@ -6636,7 +6636,9 @@ pub struct SessionSpendWarningEvent {
     pub spent: u64,
     /// The soft threshold that was crossed, 0-100.
     pub soft_warn_percent: u8,
-    /// Unix timestamp.
+    /// When the threshold was crossed: Unix timestamp in milliseconds, like
+    /// the other session-lifecycle events. A warning recorded by an older
+    /// build carries whole seconds.
     pub timestamp: u64,
 }
 
@@ -6728,7 +6730,10 @@ pub struct SessionBudgetCircuitBreakerTrippedEvent {
     pub suggested_top_up: u64,
     /// When the cap tripped (ms since the Unix epoch).
     pub tripped_at_ms: u64,
-    /// Unix timestamp (seconds).
+    /// When the cap tripped: Unix timestamp in milliseconds, equal to
+    /// `tripped_at_ms`, like the other session-lifecycle events. A trip
+    /// recorded by an older build carries whole seconds
+    /// (`tripped_at_ms / 1000`).
     pub timestamp: u64,
 }
 
@@ -6755,7 +6760,7 @@ impl SessionBudgetCircuitBreakerTrippedEvent {
             hard_limit_percent,
             suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
             tripped_at_ms,
-            timestamp: tripped_at_ms / 1_000,
+            timestamp: tripped_at_ms,
         }
     }
 
@@ -6826,7 +6831,9 @@ pub struct SessionBudgetOverrideApprovedEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub reason: Vec<u8>,
-    /// Unix timestamp (seconds).
+    /// When the approval was decided: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events. An approval recorded by an older build
+    /// carries whole seconds.
     pub timestamp: u64,
 }
 
