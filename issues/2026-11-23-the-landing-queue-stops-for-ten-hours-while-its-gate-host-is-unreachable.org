@@ -1,0 +1,45 @@
+#+TITLE: The landing queue stops for ten hours while its gate host is unreachable, and pushed candidates wait silently
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: landing queue on its single gate host, 2026-11-22T22:17Z to 2026-11-23T08:06Z; candidate =pf-agents@c10b07fdbdee=
+  :area: =scripts/land_queue.py= (lease, health reporting), the queue's deployment on one gate host
+  :END:
+
+* Observed
+
+  - The gate host became unreachable at about 2026-11-22T22:17Z and stayed
+    unreachable until about 2026-11-23T08:06Z. The queue runs only there,
+    so nothing landed through it for those ten hours.
+  - The queue came back with the host: =just land-status= reports the
+    service =running since 2026-11-23T08:06:43Z=, so it started with the
+    host rather than being restarted by hand.
+  - The branch =pf-agents= pushed =c10b07fdbdee= at about
+    2026-11-23T05:28Z, during the outage. The push itself succeeded and
+    nothing on the pushing side said the queue was down. The candidate
+    was landed as =99343749fc27= at 2026-11-23T08:33:46Z, about 27 minutes
+    after the queue came back and about three hours after the push.
+  - No candidate was lost: the queue picked up the pushed tip on its own
+    after it started, and no branch had to push again.
+
+* Expected
+
+  - A push of a registered branch tells the pusher when the queue's lease
+    is stale, so the pusher knows the push only enqueues and will wait
+    until the queue returns. =land-status= already marks a stale heartbeat
+    as =STALE=. The push path does not check it.
+  - The pilot's policy says what to do when the gate host is down for
+    longer than the target median (about 45 minutes): wait, or fall back
+    to direct pushes to =agents=. The queue cannot gate anywhere else,
+    because it runs on one host.
+
+* Notes
+
+  - Not investigated on the gate host: the outage was the host itself,
+    and the service must not be restarted or signalled from here.
+  - The outage's start time comes from the coordinator's report, not from
+    a record of the queue's own lease. =land-status= keeps only the current
+    lease, so the time the old heartbeat went stale is not recoverable
+    from this checkout.

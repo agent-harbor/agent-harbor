@@ -23,6 +23,7 @@
  * goes (the inbox context in the app) is the caller's.
  */
 
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { Present } from '../../lib/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
@@ -50,9 +51,9 @@ export interface PriorityLightProps {
  * "The priority button still looks too different from the others").
  */
 const ACCENT_CLASS: Record<PriorityLightTone, string> = {
-  urgent: 'fill-red-400',
-  high: 'fill-amber-300',
-  normal: 'fill-cyan-400',
+  urgent: 'fill-status-error',
+  high: 'fill-status-waiting',
+  normal: 'fill-brand',
   low: 'fill-transparent',
 };
 
@@ -198,7 +199,8 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class={`inline-flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50`}
+        // The bar's trigger look: its pressed fill while the menu is open (POP-13).
+        class={`${barIconButtonClass({ size: props.compact ? 'sm' : 'md', on: open() })} disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"
@@ -225,7 +227,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           id={menuId}
           role="menu"
           aria-label="Priority"
-          class="popup-surface absolute left-0 top-full z-50 mt-1 w-40 py-1"
+          class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-40"
           data-testid="priority-light-menu"
           onKeyDown={onMenuKeyDown}
         >
@@ -235,21 +237,23 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
                 role="menuitemradio"
                 aria-checked={entry.level === light().level}
                 tabindex="-1"
-                class="flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading focus:bg-surface-hover focus:text-heading focus:outline-none"
+                class="popup-item cursor-pointer justify-between focus:outline-none"
                 data-testid={`priority-light-option-${entry.level}`}
                 onClick={() => void choose(entry.level)}
               >
-                <span>
-                  <span aria-hidden="true">{entry.level === light().level ? '✓ ' : '  '}</span>
+                <span class="flex items-center gap-1.5">
+                  <span class="w-3 text-brand" aria-hidden="true">
+                    {entry.level === light().level ? '✓' : ''}
+                  </span>
                   {entry.name}
                 </span>
-                <kbd class="font-mono text-[10px] text-muted">{entry.key}</kbd>
+                <kbd class="kbd">{entry.key}</kbd>
               </div>
             )}
           </For>
           <Present when={error()}>
             {message => (
-              <p class="px-3 py-1 text-[11px] text-red-300" role="alert">
+              <p class="popup-item-meta px-2.5 py-1 text-status-error" role="alert">
                 Could not change the priority: {message()}
               </p>
             )}

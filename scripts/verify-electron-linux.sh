@@ -2,46 +2,41 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Verify that Electron Linux packages (.deb, .rpm, AppImage) install and run correctly.
+# Verify that the Linux packages that carry the Electron app install and run.
 #
-# This script launches disposable Docker containers to verify that:
-# 1. The package installs correctly with all dependencies
-# 2. The .desktop file is properly installed
-# 3. The application can launch (using Xvfb for headless testing)
-#
-# M14: Linux Desktop Application (Electron)
-# -----------------------------------------
-# This script is part of M14 deliverables. It verifies:
-#   - verify_electron_deb_installs: .deb installs on Ubuntu with dependencies
-#   - verify_electron_rpm_installs: .rpm installs on Fedora with dependencies
-#   - verify_desktop_integration: App appears in desktop launcher
-#   - verify_electron_launches_webui: Electron app can start (headless)
+# This script launches disposable Docker containers to verify:
+#   --deb, --rpm  the nFPM agent-harbor .deb (Ubuntu 24.04) or .rpm (Fedora 40),
+#                 installed with agent-harbor-fs and agent-harbor-ai-tools from
+#                 the same directory: the desktop entry and its icons, the
+#                 agent-harbor:// scheme handler, the chrome-sandbox mode the
+#                 container's user namespaces call for, and the app started
+#                 under a headless sway from the activated payload by an
+#                 ordinary user (BPP-M2p; specs/Packaging.md § Package
+#                 Hierarchy). electron-builder builds no Linux .deb or .rpm.
+#   --appimage    the electron-builder AppImage starts (Xvfb, extract-and-run).
 #
 # Usage:
-#   ./scripts/verify-electron-linux.sh [options] [path-to-package]
+#   ./scripts/verify-electron-linux.sh [options] [path-to-package-or-directory]
 #
 # Options:
-#   --deb         Test .deb package only
-#   --rpm         Test .rpm package only
-#   --appimage    Test AppImage only
+#   --deb         Test the nFPM agent-harbor .deb only
+#   --rpm         Test the nFPM agent-harbor .rpm only
+#   --appimage    Test the AppImage only
 #   --all         Test all formats (default if no format specified)
-#   --skip-launch Skip the headless launch test (faster)
+#   --skip-launch Skip starting the app (faster)
 #
-# If no path is given, the script looks in electron-app/release/ for packages.
+# A .deb or .rpm path may be the agent-harbor package or its directory; the
+# agent-harbor-fs and agent-harbor-ai-tools packages of the same format must
+# be beside it (nFPM file names). If no path is given, the script looks in
+# electron-app/release/ for the AppImage.
 #
 # Prerequisites:
-#   - Docker (or a compatible container runtime) must be available.
-#   - Packages must have been produced by `just build-electron-linux*`.
+#   - Docker (or a compatible container runtime) must be available, and the
+#     containers need network access for the distributions' dependencies.
 #
 # Exit codes:
 #   0 - All tests passed
 #   1 - Test failure or setup error
-#
-# Verification tests covered:
-#   - verify_electron_deb_installs: Install .deb, verify binary and desktop file
-#   - verify_electron_rpm_installs: Install .rpm, verify binary and desktop file
-#   - verify_electron_appimage_runs: Run AppImage, verify it starts
-#   - verify_desktop_integration: Check .desktop file exists and is valid
 
 set -euo pipefail
 
@@ -107,10 +102,10 @@ find_package() {
 
   case "$type" in
   deb)
-    find "$search_dir" -maxdepth 2 -name "*.deb" 2>/dev/null | head -1
+    find "$search_dir" -maxdepth 1 -name "agent-harbor_[0-9]*_amd64.deb" 2>/dev/null | head -1
     ;;
   rpm)
-    find "$search_dir" -maxdepth 2 -name "*.rpm" 2>/dev/null | head -1
+    find "$search_dir" -maxdepth 1 -name "agent-harbor-[0-9]*.x86_64.rpm" 2>/dev/null | head -1
     ;;
   appimage)
     find "$search_dir" -maxdepth 2 -name "*.AppImage" 2>/dev/null | head -1
@@ -131,264 +126,182 @@ check_docker() {
   fi
 }
 
-# Test .deb package in Ubuntu container
-test_deb() {
-  local deb_path="$1"
+# The guest half of the nFPM agent-harbor check, run as root in the container
+# with the package directory at /pkg: install agent-harbor with its two
+# components (BPP-M2p: the one package that carries the app), then check the
+# desktop integration packaging/nfpm/scripts/postinstall.sh installs and start
+# the app under a headless sway. Recommends are off, and the desktop pieces the
+# check needs (sway, xdg-utils, desktop-file-utils) are installed explicitly,
+# so the check does not depend on Ubuntu's snap-only chromium
+# (issues/2026-11-23-the-agent-harbor-package-hard-depends-on-chromium-which-on-ubuntu-24-04-is-the-snap-transitional-package.org).
+# Every check fails the run; none is a warning.
+# shellcheck disable=SC2016 # the guest script is literal text
+NFPM_GUEST_SCRIPT='
+set -euo pipefail
+format="$1"
+fail() { echo "      FAILED: $*" >&2; exit 1; }
 
-  if [[ ! -f "$deb_path" ]]; then
-    echo "Error: .deb file not found: $deb_path" >&2
-    return 1
-  fi
+echo "[1/5] Installing agent-harbor, agent-harbor-fs and agent-harbor-ai-tools..."
+case "$format" in
+deb)
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends sway xdg-utils desktop-file-utils ca-certificates >/dev/null
+  apt-get install -y -qq --no-install-recommends /pkg/*.deb
+  owner="$(dpkg-query -S /usr/bin/agent-harbor-gui | cut -d: -f1)"
+  ;;
+rpm)
+  dnf install -y -q --setopt=install_weak_deps=False sway xdg-utils desktop-file-utils util-linux >/dev/null
+  dnf install -y -q --setopt=install_weak_deps=False /pkg/*.rpm
+  owner="$(rpm -qf --qf "%{NAME}" /usr/bin/agent-harbor-gui)"
+  ;;
+esac
+[ "$owner" = agent-harbor ] || fail "/usr/bin/agent-harbor-gui belongs to ${owner}, not agent-harbor"
+ah --version
 
-  # Resolve to absolute path
-  local deb_abs
-  deb_abs="$(cd "$(dirname "$deb_path")" && pwd)/$(basename "$deb_path")"
+echo "[2/5] The desktop entry and its icons..."
+entry=/usr/share/applications/agent-harbor.desktop
+desktop-file-validate "$entry" || fail "$entry is not a valid desktop entry"
+grep -qx "Exec=/usr/bin/agent-harbor-gui %U" "$entry" || fail "$entry does not start /usr/bin/agent-harbor-gui"
+grep -qx "Icon=agent-harbor" "$entry" || fail "$entry names another icon"
+for size in 16x16 32x32 48x48 128x128 256x256 512x512; do
+  [ -s "/usr/share/icons/hicolor/${size}/apps/agent-harbor.png" ] || fail "no ${size} icon"
+done
 
-  echo "=== Verifying Electron .deb in Ubuntu 24.04 container ==="
-  echo "Package: $deb_abs"
-  echo ""
+if [ "$format" = deb ]; then
+  # Ubuntu 24.04'"'"'s own parser accepts the AppArmor profile postinstall.sh
+  # installs where AppArmor is enabled (a container has no AppArmor to load
+  # it into, so only the parse is checked).
+  apt-get install -y -qq --no-install-recommends apparmor >/dev/null
+  for profile in /usr/lib/agent-harbor/pkg/*/share/agent-harbor/apparmor/agent-harbor; do
+    apparmor_parser --skip-kernel-load --debug "$profile" >/dev/null || fail "apparmor_parser refuses ${profile}"
+  done
+fi
 
-  docker run --rm \
-    -v "${deb_abs}:/pkg/agent-harbor-gui.deb:ro" \
-    -e SKIP_LAUNCH="${SKIP_LAUNCH}" \
-    ubuntu:24.04 \
-    bash -c '
-      set -euo pipefail
+echo "[3/5] The agent-harbor:// scheme handler..."
+grep -q "^x-scheme-handler/agent-harbor=.*agent-harbor.desktop" /usr/share/applications/mimeinfo.cache ||
+  fail "the desktop database does not register agent-harbor.desktop for x-scheme-handler/agent-harbor"
 
-      echo "[1/4] Installing .deb package and dependencies..."
-      apt-get update -qq
-      # Install Xvfb for headless display testing
-      apt-get install -y -qq xvfb desktop-file-utils >/dev/null 2>&1
-      # Install the .deb and resolve dependencies
-      dpkg -i /pkg/agent-harbor-gui.deb 2>/dev/null || apt-get install -f -y
-      echo "      Package installed successfully."
-      echo ""
+echo "[4/5] chrome-sandbox has the mode this host calls for..."
+# The activated version, as the stable launcher finds it: current.json'"'"'s
+# root, else the current link.
+root="$(sed -n "s/.*\"root\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" /var/lib/agent-harbor/current.json 2>/dev/null | head -n 1)"
+[ -n "$root" ] || root="$(readlink -f /var/lib/agent-harbor/current)"
+app="${root}/opt/agent-harbor/electron"
+[ -x "${app}/agent-harbor-gui" ] || fail "the activated payload has no ${app}/agent-harbor-gui"
+if [ -L /proc/self/ns/user ] && unshare --user true >/dev/null 2>&1; then want=755; else want=4755; fi
+got="$(stat -c "%a %U" "${app}/chrome-sandbox")"
+[ "$got" = "${want} root" ] || fail "${app}/chrome-sandbox is ${got}, not ${want} root"
+echo "      ${app}/chrome-sandbox: ${got}"
 
-      echo "[2/4] Verifying binary exists..."
-      # electron-builder installs to /opt/<package-name>/ or /usr/lib/<package-name>/
-      BINARY_PATHS=(
-        "/opt/Agent Harbor/agent-harbor-gui"
-        "/opt/agent-harbor-gui/agent-harbor-gui"
-        "/usr/lib/agent-harbor-gui/agent-harbor-gui"
-        "/opt/Agent\ Harbor/agent-harbor"
-      )
+echo "[5/5] Starting the app under a headless sway..."
+if [ "${SKIP_LAUNCH}" = true ]; then
+  echo "      SKIPPED: --skip-launch"
+  exit 0
+fi
+# Chromium refuses to start as root without --no-sandbox, which would leave
+# the sandbox untested: an ordinary user starts it, with the sandbox.
+useradd -m gui-check
+runtime=/tmp/gui-check-runtime
+mkdir -p "$runtime" && chown gui-check "$runtime" && chmod 700 "$runtime"
+as_user() {
+  runuser -u gui-check -- env XDG_RUNTIME_DIR="$runtime" WLR_BACKENDS=headless WLR_RENDERER=pixman \
+    WLR_LIBINPUT_NO_DEVICES=1 "$@"
+}
+# --unsupported-gpu: sway refuses to start on a host whose kernel has the
+# proprietary NVIDIA module loaded, even with the headless backend.
+as_user sway --unsupported-gpu -c /dev/null >/tmp/sway.log 2>&1 &
+for _ in $(seq 1 50); do [ -S "${runtime}/wayland-1" ] && break; sleep 0.2; done
+[ -S "${runtime}/wayland-1" ] || { cat /tmp/sway.log; fail "sway did not start"; }
+as_user env WAYLAND_DISPLAY=wayland-1 /usr/bin/agent-harbor-gui --ozone-platform=wayland --disable-gpu \
+  >/tmp/gui.log 2>&1 &
+gui=$!
+sleep 10
+if ! kill -0 "$gui" 2>/dev/null; then
+  status=0
+  wait "$gui" || status=$?
+  tail -n 60 /tmp/gui.log
+  fail "the app exited with status ${status} within 10 seconds"
+fi
+# /proc, not pgrep: Fedora'"'"'s base image has no procps. The command line,
+# not the exe link: the container'"'"'s root has no CAP_SYS_PTRACE, which reading
+# another user'"'"'s /proc/<pid>/exe needs.
+argv0() { tr "\0" "\n" <"$1/cmdline" 2>/dev/null | head -n 1; }
+running=
+for proc in /proc/[0-9]*; do
+  [ "$(argv0 "$proc")" = "${app}/agent-harbor-gui.bin" ] && running=1 && break
+done
+[ -n "$running" ] || {
+  for proc in /proc/[0-9]*; do
+    printf "%s %s\n" "${proc#/proc/}" "$(argv0 "$proc")"
+  done
+  tail -n 60 /tmp/gui.log
+  fail "no Electron process runs from the activated payload ${app}"
+}
+echo "      The app runs from ${app}."
+'
 
-      FOUND_BINARY=""
-      for path in "${BINARY_PATHS[@]}"; do
-        if [[ -f "$path" ]] || [[ -f "${path// /\\ }" ]]; then
-          FOUND_BINARY="$path"
-          break
-        fi
-      done
-
-      # Also check via dpkg
-      if [[ -z "$FOUND_BINARY" ]]; then
-        FOUND_BINARY=$(dpkg -L agent-harbor-gui 2>/dev/null | grep -E "(agent-harbor|electron)" | head -1 || echo "")
-      fi
-
-      if [[ -n "$FOUND_BINARY" ]]; then
-        echo "      Found binary at: $FOUND_BINARY"
-        echo "      PASSED: Binary exists."
-      else
-        echo "      WARNING: Could not locate exact binary path, but package installed."
-        echo "      Checking installed files..."
-        dpkg -L agent-harbor-gui 2>/dev/null | head -20 || true
-      fi
-      echo ""
-
-      echo "[3/4] Verifying .desktop file exists..."
-      DESKTOP_FILE="/usr/share/applications/agent-harbor-gui.desktop"
-
-      # electron-builder may use different naming
-      if [[ ! -f "$DESKTOP_FILE" ]]; then
-        DESKTOP_FILE=$(find /usr/share/applications -name "*agent*harbor*" -o -name "*Agent*Harbor*" 2>/dev/null | head -1 || echo "")
-      fi
-
-      if [[ -f "$DESKTOP_FILE" ]]; then
-        echo "      Found: $DESKTOP_FILE"
-
-        # Validate desktop file
-        if command -v desktop-file-validate &>/dev/null; then
-          if desktop-file-validate "$DESKTOP_FILE" 2>/dev/null; then
-            echo "      PASSED: Desktop file is valid."
-          else
-            echo "      WARNING: Desktop file validation had warnings (non-fatal)."
-          fi
-        else
-          echo "      PASSED: Desktop file exists (validation tool not available)."
-        fi
-      else
-        echo "      WARNING: Desktop file not found in standard locations."
-        echo "      Checking /usr/share/applications/..."
-        ls -la /usr/share/applications/ 2>/dev/null | head -10 || true
-      fi
-      echo ""
-
-      echo "[4/4] Testing headless launch (if enabled)..."
-      if [[ "${SKIP_LAUNCH}" == "true" ]]; then
-        echo "      SKIPPED: --skip-launch flag set."
-      else
-        # Start Xvfb
-        Xvfb :99 -screen 0 1024x768x24 &
-        XVFB_PID=$!
-        export DISPLAY=:99
-        sleep 1
-
-        # Try to launch the app briefly
-        # We just verify it starts without crashing, not full functionality
-        echo "      Starting app with Xvfb display..."
-
-        # Find the actual command/binary
-        LAUNCH_CMD=""
-        if [[ -x "/opt/Agent Harbor/agent-harbor-gui" ]]; then
-          LAUNCH_CMD="/opt/Agent Harbor/agent-harbor-gui"
-        elif [[ -x "/opt/agent-harbor-gui/agent-harbor-gui" ]]; then
-          LAUNCH_CMD="/opt/agent-harbor-gui/agent-harbor-gui"
-        else
-          # Try to find any executable
-          LAUNCH_CMD=$(find /opt -name "*agent*harbor*" -type f -executable 2>/dev/null | head -1 || echo "")
-        fi
-
-        if [[ -n "$LAUNCH_CMD" ]]; then
-          # Launch with timeout - Electron apps may hang waiting for GPU
-          timeout 10 "$LAUNCH_CMD" --no-sandbox &>/dev/null &
-          APP_PID=$!
-          sleep 3
-
-          # Check if process is running
-          if kill -0 $APP_PID 2>/dev/null; then
-            echo "      PASSED: App started successfully."
-            kill $APP_PID 2>/dev/null || true
-          else
-            # Process exited, check exit code
-            wait $APP_PID || EXIT_CODE=$?
-            if [[ "${EXIT_CODE:-0}" -eq 0 ]] || [[ "${EXIT_CODE:-0}" -eq 143 ]]; then
-              echo "      PASSED: App started and exited cleanly."
-            else
-              echo "      WARNING: App exited with code ${EXIT_CODE:-unknown} (may be expected in container)."
-            fi
-          fi
-        else
-          echo "      SKIPPED: Could not find executable to launch."
-        fi
-
-        # Cleanup Xvfb
-        kill $XVFB_PID 2>/dev/null || true
-      fi
-      echo ""
-
-      echo "=== .deb verification completed ==="
-    '
-
-  echo ""
-  echo "SUCCESS: Electron .deb package verification complete."
+# Copy agent-harbor, agent-harbor-fs and agent-harbor-ai-tools of one format
+# from a directory into a new one (the container sees only these three).
+# $1: deb or rpm, $2: the package directory, or the agent-harbor package file
+# with its components beside it; prints the new directory.
+stage_nfpm_packages() {
+  local format="$1" source="$2" dir name match
+  local -a found
+  [[ -f "$source" ]] && source="$(dirname "$source")"
+  dir="$(mktemp -d)"
+  for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools; do
+    found=()
+    if [[ "$format" == deb ]]; then
+      for match in "${source}/${name}_"[0-9]*_amd64.deb; do found+=("$match"); done
+    else
+      for match in "${source}/${name}-"[0-9]*.x86_64.rpm; do found+=("$match"); done
+    fi
+    if [[ ${#found[@]} -ne 1 ]] || [[ ! -f "${found[0]}" ]]; then
+      echo "Error: expected one ${name} .${format} (nFPM name) in ${source}" >&2
+      rm -rf "${dir:?}"
+      return 1
+    fi
+    cp -- "${found[0]}" "${dir}/"
+  done
+  printf '%s\n' "$dir"
 }
 
-# Test .rpm package in Fedora container
-test_rpm() {
-  local rpm_path="$1"
-
-  if [[ ! -f "$rpm_path" ]]; then
-    echo "Error: .rpm file not found: $rpm_path" >&2
+# The nFPM agent-harbor .deb in Ubuntu 24.04, or the .rpm in Fedora 40.
+test_nfpm_package() {
+  local format="$1" source="$2" image dir status=0
+  case "$format" in
+  deb) image=ubuntu:24.04 ;;
+  rpm) image=fedora:40 ;;
+  esac
+  dir="$(stage_nfpm_packages "$format" "$source")" || return 1
+  echo "=== Verifying the nFPM agent-harbor .${format} in ${image} ==="
+  ls -la "$dir"
+  # seccomp=unconfined: Docker's default seccomp profile refuses unshare(2)
+  # of a user namespace, and its root has no CAP_SYS_ADMIN, so neither of
+  # Chromium's sandboxes can start (the setuid helper fails with "Failed to
+  # move to new namespace"). Unconfined, the container is a host where user
+  # namespaces work: postinstall.sh must leave chrome-sandbox 0755 and the app
+  # must start with the namespace sandbox, which is what desktop hosts use.
+  # tests/nfpm_desktop_integration_test.py checks the 4755 case.
+  # SYS_NICE: Fedora's sway carries the file capability cap_sys_nice, and the
+  # kernel refuses to execute a file whose capabilities exceed the container's
+  # bounding set, which lacks it by default.
+  docker run --rm \
+    --security-opt seccomp=unconfined --cap-add SYS_NICE \
+    -v "${dir}:/pkg:ro" \
+    -e SKIP_LAUNCH="${SKIP_LAUNCH}" \
+    "$image" bash -c "$NFPM_GUEST_SCRIPT" guest "$format" || status=$?
+  rm -rf "${dir:?}"
+  if [[ $status -ne 0 ]]; then
+    echo "FAILED: the nFPM agent-harbor .${format} verification" >&2
     return 1
   fi
-
-  # Resolve to absolute path
-  local rpm_abs
-  rpm_abs="$(cd "$(dirname "$rpm_path")" && pwd)/$(basename "$rpm_path")"
-
-  echo "=== Verifying Electron .rpm in Fedora 40 container ==="
-  echo "Package: $rpm_abs"
-  echo ""
-
-  docker run --rm \
-    -v "${rpm_abs}:/pkg/agent-harbor-gui.rpm:ro" \
-    -e SKIP_LAUNCH="${SKIP_LAUNCH}" \
-    fedora:40 \
-    bash -c '
-      set -euo pipefail
-
-      echo "[1/4] Installing .rpm package and dependencies..."
-      # Install Xvfb for headless display testing
-      dnf install -y -q xorg-x11-server-Xvfb desktop-file-utils >/dev/null 2>&1
-      # Install the .rpm with dependencies
-      dnf install -y /pkg/agent-harbor-gui.rpm
-      echo "      Package installed successfully."
-      echo ""
-
-      echo "[2/4] Verifying binary exists..."
-      # rpm installs to /opt/ or /usr/lib/
-      FOUND_BINARY=$(rpm -ql agent-harbor-gui 2>/dev/null | grep -E "(agent-harbor|electron)" | head -1 || echo "")
-
-      if [[ -n "$FOUND_BINARY" ]]; then
-        echo "      Found binary at: $FOUND_BINARY"
-        echo "      PASSED: Binary exists."
-      else
-        echo "      WARNING: Could not locate exact binary path."
-        echo "      Checking installed files..."
-        rpm -ql agent-harbor-gui 2>/dev/null | head -20 || true
-      fi
-      echo ""
-
-      echo "[3/4] Verifying .desktop file exists..."
-      DESKTOP_FILE=$(rpm -ql agent-harbor-gui 2>/dev/null | grep "\.desktop$" | head -1 || echo "")
-
-      if [[ -f "$DESKTOP_FILE" ]]; then
-        echo "      Found: $DESKTOP_FILE"
-
-        # Validate desktop file
-        if desktop-file-validate "$DESKTOP_FILE" 2>/dev/null; then
-          echo "      PASSED: Desktop file is valid."
-        else
-          echo "      WARNING: Desktop file validation had warnings (non-fatal)."
-        fi
-      else
-        echo "      WARNING: Desktop file not found."
-        ls -la /usr/share/applications/ 2>/dev/null | head -10 || true
-      fi
-      echo ""
-
-      echo "[4/4] Testing headless launch (if enabled)..."
-      if [[ "${SKIP_LAUNCH}" == "true" ]]; then
-        echo "      SKIPPED: --skip-launch flag set."
-      else
-        # Start Xvfb
-        Xvfb :99 -screen 0 1024x768x24 &
-        XVFB_PID=$!
-        export DISPLAY=:99
-        sleep 1
-
-        # Find executable
-        LAUNCH_CMD=$(rpm -ql agent-harbor-gui 2>/dev/null | xargs -I{} test -x {} \; -print 2>/dev/null | head -1 || echo "")
-        if [[ -z "$LAUNCH_CMD" ]]; then
-          LAUNCH_CMD=$(find /opt -name "*agent*harbor*" -type f -executable 2>/dev/null | head -1 || echo "")
-        fi
-
-        if [[ -n "$LAUNCH_CMD" ]]; then
-          timeout 10 "$LAUNCH_CMD" --no-sandbox &>/dev/null &
-          APP_PID=$!
-          sleep 3
-
-          if kill -0 $APP_PID 2>/dev/null; then
-            echo "      PASSED: App started successfully."
-            kill $APP_PID 2>/dev/null || true
-          else
-            echo "      WARNING: App exited (may be expected in container)."
-          fi
-        else
-          echo "      SKIPPED: Could not find executable to launch."
-        fi
-
-        kill $XVFB_PID 2>/dev/null || true
-      fi
-      echo ""
-
-      echo "=== .rpm verification completed ==="
-    '
-
-  echo ""
-  echo "SUCCESS: Electron .rpm package verification complete."
+  echo "SUCCESS: the nFPM agent-harbor .${format} verification"
 }
+
+test_deb() { test_nfpm_package deb "$1"; }
+test_rpm() { test_nfpm_package rpm "$1"; }
 
 # Test AppImage
 test_appimage() {

@@ -54,7 +54,8 @@ LAUNCHER = ROOT / "packaging/nfpm/launchers/agent-harbor-launcher"
 # The /usr/bin set each package installs (the parity draft's § 2 table).
 USR_BIN = {
     # AgentHarborFS's two links are agent-harbor-fs's alone (BPP-M2p).
-    "agent-harbor": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq"},
+    # agent-harbor-gui launches the Electron app (BPP-M2p).
+    "agent-harbor": {"ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "agent-harbor-gui"},
     "agent-harbor-fs": {"agentharborfs-fuse", "agentharborfs-daemon"},
     "agent-harbor-ai-tools": {"codex", "codex-acp", "claude-code-acp"},
 }
@@ -92,8 +93,9 @@ class FormatParityTest(unittest.TestCase):
                         self.assertEqual(listing[f"usr/bin/{link}"], "-rwxr-xr-x", f"{name} {packager} {link}")
                         self.assertEqual(member(packager, packages[packager], f"usr/bin/{link}"),
                                          LAUNCHER.read_bytes(), f"{name} {packager}: usr/bin/{link} is not the launcher")
-                        self.assertIn(f"usr/lib/agent-harbor/pkg/{VERSION}/bin/{link}", listing,
-                                      f"{name} {packager}: usr/bin/{link} has no payload")
+                        payload = (f"usr/lib/agent-harbor/pkg/{VERSION}/opt/agent-harbor/electron/agent-harbor-gui"
+                                   if link == "agent-harbor-gui" else f"usr/lib/agent-harbor/pkg/{VERSION}/bin/{link}")
+                        self.assertIn(payload, listing, f"{name} {packager}: usr/bin/{link} has no payload")
 
     def test_a_format_specific_contents_override_is_caught(self) -> None:
         # Negative control: the apk alone loses /usr/bin/oq.

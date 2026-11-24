@@ -9,6 +9,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
 
 import { manyFeedbackRequests, richQuestionExamples } from '../fixtures/feedback';
@@ -47,7 +48,7 @@ function inboxItemsFor(questions: readonly FeedbackResponseItem[]): InboxItem[] 
     priority: 'normal',
     effectivePriority: 'normal',
     position: index + 1,
-    explanation: 'Feedback requested',
+    explanation: 'Normal priority · agent still working',
     enteredAt: question.createdAt,
     question: question.question,
   }));
@@ -79,6 +80,16 @@ function manyQuestionsFixture(): TaskDetailsFixture {
  * jump to. The status bar's Next (Alt+]) walks them, paging the strip.
  */
 export const TwelveQuestions: Story = { render: () => page(manyQuestionsFixture()) };
+
+/** The twelve questions with the `All 12` list open (its button at the pager's end). */
+export const AllQuestionsOpen: Story = {
+  render: () => page(manyQuestionsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('feedback-requests-all'));
+    await expect(await canvas.findByTestId('feedback-requests-list')).toBeVisible();
+  },
+};
 
 /** The 7th of twelve open: the strip shows its page (7–9) and the form takes the rest of the column. */
 export const TwelveQuestionsSeventhOpen: Story = {

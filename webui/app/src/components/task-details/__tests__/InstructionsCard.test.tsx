@@ -74,6 +74,38 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(input.hasAttribute('disabled')).toBe(true);
     });
 
+    it('says why it is disabled, under the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} disabled disabledReason="The session has ended." />
+      ));
+      const reason = screen.getByTestId('instructions-disabled-reason');
+      expect(reason.textContent).toBe('The session has ended.');
+      expect(screen.getByTestId('instructions-input').getAttribute('aria-describedby')).toBe(
+        reason.id,
+      );
+    });
+
+    it('attaches validation errors to the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} validationErrors={['Select at least one model']} />
+      ));
+      const errors = screen.getByTestId('validation-errors');
+      expect(errors.textContent).toContain('Select at least one model');
+      const input = screen.getByTestId('instructions-input');
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(input.getAttribute('aria-describedby')).toBe(errors.id);
+    });
+
+    it('shows the remove-draft button in the bottom row', () => {
+      let removed = 0;
+      render(() => <InstructionsCard onSubmit={() => {}} onRemove={() => removed++} />);
+      const row = screen.getByTestId('instructions-bottom-row');
+      const remove = screen.getByRole('button', { name: 'Remove draft' });
+      expect(row.contains(remove)).toBe(true);
+      fireEvent.click(remove);
+      expect(removed).toBe(1);
+    });
+
     it('disables input when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
@@ -117,25 +149,44 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.textContent).toContain('Go');
     });
 
-    it('shows STOP label when processing', () => {
+    it('shows Stop label in the danger style when processing', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('STOP');
+      expect(submitButton.textContent).toContain('Stop');
+      expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
-    it('shows ... label when submitting', () => {
+    it('is the primary button, disabled without text', async () => {
+      render(() => <InstructionsCard onSubmit={() => {}} />);
+
+      const submitButton = screen.getByTestId('submit-button') as HTMLButtonElement;
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+      expect(submitButton.disabled).toBe(true);
+      await fireEvent.input(screen.getByTestId('instructions-input'), {
+        target: { value: 'Some text' },
+      });
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+    });
+
+    it('keeps the Go label with a spinner when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
-    it('shows ... label when unconfirmed', () => {
+    it('keeps the Go label with a spinner when unconfirmed', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('disables submit button when text is empty', () => {
@@ -171,7 +222,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('My instructions');
     });
 
-    it('calls onStop when STOP is clicked during processing', async () => {
+    it('calls onStop when Stop is clicked during processing', async () => {
       const onStop = vi.fn();
 
       render(() => <InstructionsCard onSubmit={() => {}} onStop={onStop} isProcessing={true} />);
@@ -214,22 +265,6 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
       const card = screen.getByTestId('instructions-card');
       expect(card.getAttribute('data-submission-state')).toBe('submitting');
-    });
-
-    it('shows pulsing dots when submitting', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
-    });
-
-    it('shows pulsing dots when unconfirmed', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
     });
 
     it('shows unconfirmed indicator when in unconfirmed state', () => {
@@ -276,7 +311,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-yellow-500/50')).toBe(true);
+      expect(card.classList.contains('border-status-waiting/50')).toBe(true);
     });
   });
 

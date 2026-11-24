@@ -306,7 +306,15 @@ impl EnrollmentAgentArgs {
         // identity material is missing still surface a clear error in
         // `ah login status`; the daemon stays up so siblings continue
         // to heartbeat.
-        let mut pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
+        // `network.quic-handshake-timeout` (FOBS-AREQ12): the connector bounds
+        // each handshake by it, and the whole dial is given room to outlast it.
+        let connector = ProductionConnector::from_host_configuration();
+        let connect_timeout =
+            crate::server::enrollment_pool::production_connector::connect_timeout_covering(
+                connector.handshake_timeout(),
+            );
+        let mut pool_config = PoolConfig::new(Arc::new(connector));
+        pool_config.connect_timeout = connect_timeout;
         // Account Limits AL17: a fleet executor reports the limit
         // observations of the sessions it runs to each enrollment's server.
         // Only this operator-installed multiplexer does: a workstation's own

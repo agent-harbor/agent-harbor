@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's stand-in scenarios: a recorded run's traffic (served by
+ * The LLM view's stand-in scenarios: a recorded run's traffic (served by
  * `createStandInLlmTraffic`) with the states a mock-LLM recording does not
  * produce (specs/LLM-Traffic-Visualizer.md, "Observed by"): an overloaded
  * call and its retry, a call whose response lost a chunk, a 500 KB request
@@ -182,4 +182,108 @@ export function liveTrafficServices(
       return () => timers.forEach(timer => clearTimeout(timer));
     },
   };
+}
+
+/** Published list prices (USD per million tokens) the cache stories use. */
+const CACHE_RATES = {
+  anthropic: { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
+  openai: { input: 1.25, cacheRead: 0.125, cacheWrite: 1.25, output: 10 },
+} as const;
+
+/** Marks the last block of the system prompt and of the last two messages with `cache_control`. */
+function withCacheControl(body: string): string {
+  try {
+    const request = JSON.parse(body) as {
+      system?: unknown;
+      messages?: { content?: unknown }[];
+    };
+    const mark = (content: unknown): unknown => {
+      if (typeof content === 'string')
+        return [{ type: 'text', text: content, cache_control: { type: 'ephemeral' } }];
+      if (Array.isArray(content) && content.length > 0) {
+        const last = content[content.length - 1] as Record<string, unknown>;
+        return [...content.slice(0, -1), { ...last, cache_control: { type: 'ephemeral' } }];
+      }
+      return content;
+    };
+    if (request.system !== undefined) request.system = mark(request.system);
+    const messages = request.messages ?? [];
+    for (const message of messages.slice(-2)) message.content = mark(message.content);
+    return JSON.stringify(request);
+  } catch {
+    return body;
+  }
+}
+
+/**
+ * The provider's prompt cache at work (LTV-AREQ10): a mock-LLM recording
+ * reports no cached tokens, so this gives each inference exchange the usage
+ * a real provider reports for a growing conversation, and its cost at
+ * published list prices. Anthropic writes each turn's new tail to the cache
+ * and reads the rest (`cache_control` breakpoints on the system prompt and
+ * the last two messages); OpenAI reads the previous prompt's leading tokens,
+ * in 128-token steps. The middle main-thread exchange rewrote its system
+ * prompt: only the tools were reused, the rest billed again.
+ */
+export function withProviderCache(traffic: TrafficScenario): TrafficScenario {
+  const main = mainExchanges(traffic);
+  const rewritten = main[Math.floor(main.length / 2)]?.id;
+  const list = clone(traffic.list);
+  const exchanges = clone(traffic.exchanges);
+  const byThread = new Map<string, number>();
+  const ordered = [...list.exchanges].sort((a, b) => (a.startedAtMs ?? 0) - (b.startedAtMs ?? 0));
+  for (const summary of ordered) {
+    if (!summary.inference || summary.state === 'error') continue;
+    const turn = byThread.get(summary.threadId) ?? 0;
+    byThread.set(summary.threadId, turn + 1);
+    const sub = summary.threadId !== list.threads.find(t => t.kind === 'main')?.id;
+    const base = sub ? 9_400 : 18_200;
+    const prompt = base + turn * 1_650 + ((summary.seq * 37) % 300);
+    const previous = turn === 0 ? 0 : base + (turn - 1) * 1_650;
+    const output = 180 + ((summary.seq * 53) % 420);
+    const anthropic = summary.api === 'anthropic-messages';
+    const rates = anthropic ? CACHE_RATES.anthropic : CACHE_RATES.openai;
+    let read: number;
+    let write: number;
+    if (summary.id === rewritten) {
+      read = anthropic ? 4_100 : Math.floor(4_100 / 128) * 128;
+      write = anthropic ? prompt - read - 24 : 0;
+    } else if (anthropic) {
+      read = previous;
+      write = prompt - previous - 24;
+    } else {
+      read = Math.floor(previous / 128) * 128;
+      write = 0;
+    }
+    const uncached = prompt - read - write;
+    summary.usage = anthropic
+      ? {
+          inputTokens: uncached,
+          cacheReadTokens: read,
+          cacheWriteTokens: write,
+          outputTokens: output,
+        }
+      : { inputTokens: prompt, cacheReadTokens: read, outputTokens: output };
+    const line = (tokens: number, rate: number) => ({
+      tokens,
+      usdPerMtok: rate,
+      usd: (tokens * rate) / 1e6,
+    });
+    const cost = {
+      uncachedInput: line(uncached, rates.input),
+      cacheRead: line(read, rates.cacheRead),
+      cacheWrite: line(write, rates.cacheWrite),
+      output: line(output, rates.output),
+      withoutCacheUsd: (prompt * rates.input + output * rates.output) / 1e6,
+    };
+    summary.costBreakdown = cost;
+    summary.costUsd =
+      cost.uncachedInput.usd + cost.cacheRead.usd + cost.cacheWrite.usd + cost.output.usd;
+    if (summary.id === rewritten && summary.promptDelta)
+      summary.promptDelta = { ...summary.promptDelta, changedPrefix: true, changed: ['system'] };
+    const detail = exchanges[summary.id];
+    if (anthropic && detail?.request?.body)
+      detail.request = { ...detail.request, body: withCacheControl(detail.request.body) };
+  }
+  return withSummary({ list, exchanges }, list);
 }

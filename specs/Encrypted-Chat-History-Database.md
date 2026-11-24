@@ -371,7 +371,7 @@ were weighed against the goal of stopping the prompt at a pin bump:
    standalone `ah` stays ad-hoc signed unless the same CI step signs it, and
    keeps asking once per update.
    Amended by the operator's decision of 2026-11-22
-   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+   ([Packaging.md PKG-AREQ9](./Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
    the same CI step also signs and notarizes the fleet's standalone `ah` with
    the team's Developer ID and the hardened runtime, under the fixed
    identifier `com.agentharbor.ah`, and fleet Macs install that signed copy
@@ -1484,8 +1484,11 @@ encryption that hides its structure. That means encrypting the database pages.
   `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
   fails at connect time.
 - Migration: existing chat rows are decrypted with the current key hierarchy
-  and copied into `history.sqlite`. The old tables are then dropped and
-  `VACUUM`ed.
+  and copied into `history.sqlite`. **Proposed (for operator approval; changes
+  this requirement, which said the old tables are then dropped and
+  `VACUUM`ed):** the old tables are left in `daemon.sqlite` and the completed
+  copy is recorded in a marker. Dropping them and reclaiming the space is an
+  explicit offline step (see "The migration never blocks the server" below).
 - **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
   only through `ah_local_db::history::HistoryStore` (the conversation model of
   [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
@@ -1712,11 +1715,43 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     `daemon.sqlite` still holds a chat-session record, an adapter
     conversation or a sync cursor, the opener takes
     `<history.sqlite>.migrate.lock`, backs `daemon.sqlite` up
-    (`*.pre-sds3.bak`, once), copies (idempotent, paged), and drops the
-    legacy history tables and vacuums only after a completed copy. A failed
-    drop is logged and retried at the next open. Rows a process still
-    writes to the legacy tables (an older binary) are copied at the next
-    open; an update of a session already copied is not (skip by id).
+    (`*.pre-sds3.bak`, once: the main file read through SQLite's file
+    layer and the `-wal` copied, the `-shm` left for the backup's first
+    opener to rebuild, so the copy drops none of the daemon's own locks;
+    see SDS3, "An opener without the key fails clearly"), and copies
+    (idempotent, one record per transaction). **Proposed (for operator approval; replaces "drops the
+    legacy history tables and vacuums only after a completed copy"):** it
+    does not drop the legacy tables or `VACUUM`; it records the completed
+    copy in `<history.sqlite>.sds3-migrated`, and an open that finds the
+    marker (and `history.sqlite`) does not copy again. Rows a process
+    writes to the legacy tables (an older binary) after the marker are not
+    copied; an update of a session already copied is not either (skip by
+    id).
+  - **The migration never blocks the server** (**Proposed**, for operator
+    approval; the production hub hung on 2026-11-22 because it did). On a
+    44 GB `daemon.sqlite` the copy ran at about three records a minute and
+    the closing `DROP TABLE`s held the daemon's write lock for over an hour,
+    during which every write failed after the busy timeout; `VACUUM` builds
+    its temporary copy in memory under the bundled SQLCipher
+    (`SQLITE_TEMP_STORE=2`).
+    1. The server opens the session-index store once, in a background task
+       started with the server, never under a lock a request takes. A
+       request that needs the store while it opens is answered at once with
+       `503 service-unavailable` ("the session index is still opening"), the chat-history routes included; a
+       finalize or an append is accepted and not indexed, and the next
+       catch-up indexes any session whose entry is missing or stale.
+    2. `history.sqlite` is in WAL mode (as the first bullet of this section
+       requires: every page is encrypted "including … the WAL"), so a write
+       transaction does not block readers.
+    3. The copy pauses after each record for at least 250 ms and for a quarter of the time
+       as the record took (at most 5 s), so a writer that waits for the
+       lock (a reimport holds the events lock and a daemon transaction
+       while it waits for it) gets it.
+    4. The server never runs `DROP TABLE` or `VACUUM` on `daemon.sqlite`.
+       `ah server maintenance drop-legacy-history --db-path <daemon.sqlite> --server-is-stopped`
+       and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
+       a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
+       (point `SQLITE_TMPDIR` at a disk with room for the database).
   - **The CLI becomes a history-key holder.** `ah chat-history` installs
     the foreign-database helper and declares isolation before it opens the
     store, as the daemon does, so its cookie checks run in `ah foreign-helper`.
@@ -1728,9 +1763,9 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     open attaches the request's own (its scope included) without running
     the open-time merge, seeding and repair again, which ran when the
     process first opened it (a crash between two commits ends the process,
-    so the next process repairs). The legacy check runs on every open, so
-    rows an older binary writes, or a drop that failed, are migrated at the
-    next open whether or not the store is cached.
+    so the next process repairs). The legacy check runs on every open until
+    the marker is written, so rows an older binary writes before then are
+    migrated at the next open whether or not the store is cached.
   - **What `status` reports of the first open.** The SDS8 store's open
     still merges and seeds what `daemon.sqlite` holds before the migration
     takes it over; the report `ah chat-history status` prints adds those
@@ -2343,7 +2378,14 @@ production).**
   the daemon opens it, and they do this before anything touches the file:
   nothing is created, migrated or changed. A raw `sqlx` or `rusqlite` opener
   without the key gets SQLite's "file is not a database". A non-empty file
-  that is not a database at all is refused the same way.
+  that is not a database at all is refused the same way. The header is read
+  through SQLite's own file layer (its default VFS), never through a plain
+  file handle: the daemon opens `daemon.sqlite` many times in one process,
+  and on Unix closing any descriptor of a file drops every POSIX lock the
+  process holds on it, including the shared lock each of its open WAL
+  connections keeps. Another process could then delete `-wal` and `-shm`
+  under those connections (stale reads, short reads, a
+  corrupted file; `ah-local-db` `tests/in_process_open_keeps_sqlite_locks.rs`).
 - **Tests.** In `ah-local-db`, `tests/sds3_daemon_db_keying.rs`:
   - a file held by another process (this test binary started again) is left
     plaintext and served, then converted at the next open;
@@ -3135,9 +3177,13 @@ is written. The response carries no titles or content.
 
 #### Search box
 
+- Its placeholder names what it filters and ends with "Type ? for help"
+  ("Filter branches… Type ? for help"; amendment below).
 - Typing a known key prefix at the start of a term opens a completion popup
   listing the matching keys with a one-line description. Accepting one inserts
-  `key:`.
+  `key:`. Typing `?` at the start of a term opens the menu of all the box's
+  keys, and the sigils `#`, `@` and `!` and `-` negation are shortcuts for
+  keys and their exclusion (the 2026-11-19 amendment below).
 - After `key:`, the popup lists that key's values: the enumerations for
   `kind`, `origin` and `has`, and facet values for the others, ordered by count
   and narrowed by what has been typed. Accounts and profiles show their
@@ -3166,6 +3212,8 @@ the query, which is the quickest way to browse one account.
 
 The query is reflected in the URL (`?q=` on the history route), so a filtered
 view survives a reload and can be bookmarked.
+
+<a id="filter-language-shortcuts"></a>
 
 #### ☐ Amended (operator, 2026-11-19): shortcuts, the `?` key menu, negation, and the changes filter
 
@@ -3201,6 +3249,12 @@ completion (`webui/shared/src/lib/filter-language.ts`; `history-query.ts` and
   reload is stable.
 - **The advanced panels** edit the same terms (the changes panel's Status and
   Branch controls write `status:` and `branch:`).
+- **Help in the placeholder** (operator, 2026-11-19: "The filter input boxes
+  need placeholder text. It should end with "Type ? for help"."). Every box
+  that speaks the language has a placeholder naming what it filters and ending
+  with "Type ? for help" ("Filter branches… Type ? for help", "Filter
+  requirements… Type ? for help"). The boxes' look is the WebUI's
+  ([WebUI-PRD.md → WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
 
 The keys each box maps:
 

@@ -60,7 +60,7 @@ export default {
   component: OrgChartView,
   decorators: [
     (Story: () => any) => (
-      <div class="h-[900px] bg-surface-page">
+      <div class="h-screen bg-surface-page">
         <Story />
       </div>
     ),
@@ -70,22 +70,27 @@ export default {
 
 type Story = StoryObj<typeof OrgChartView>;
 
+// Each story builds its VM once, before the JSX: `vm={makeVM(...)}` inline is
+// a getter that builds a new VM on every read, so the view subscribed to one
+// VM and refreshed another and every state showed the initial empty page.
+
 /** Scheduler, persistent sessions and the spend ledger were all read. */
 export const DepartmentOwnerLive: Story = {
-  render: () => (
-    <OrgChartView
-      vm={makeVM(departmentOwnerChart(), undefined, [
-        { id: 't1', name: 'daily-cross-department-briefing' },
-        { id: 't2', name: 'weekly-marketing-ops-cycle' },
-      ])}
-      now={() => new Date('2026-11-05T08:00:00Z')}
-    />
-  ),
+  render: () => {
+    const vm = makeVM(departmentOwnerChart(), undefined, [
+      { id: 't1', name: 'daily-cross-department-briefing' },
+      { id: 't2', name: 'weekly-marketing-ops-cycle' },
+    ]);
+    return <OrgChartView vm={vm} now={() => new Date('2026-11-05T08:00:00Z')} />;
+  },
 };
 
 /** A freshly initialized workspace: nothing live was read, and the view says so. */
 export const ZeroHumanUnobserved: Story = {
-  render: () => <OrgChartView vm={makeVM(zeroHumanOfflineChart())} />,
+  render: () => {
+    const vm = makeVM(zeroHumanOfflineChart());
+    return <OrgChartView vm={vm} />;
+  },
 };
 
 /** A spend ceiling is reached: autonomous spend is blocked until a human acts. */
@@ -104,7 +109,8 @@ export const TrippedBreaker: Story = {
         exhausted: true,
       },
     };
-    return <OrgChartView vm={makeVM(chart)} />;
+    const vm = makeVM(chart);
+    return <OrgChartView vm={vm} />;
   },
 };
 
@@ -122,12 +128,16 @@ export const EscalationHighlighted: Story = {
 
 /** The team has no workspace yet. */
 export const NoWorkspaces: Story = {
-  render: () => <OrgChartView vm={makeVM(undefined, [])} />,
+  render: () => {
+    const vm = makeVM(undefined, []);
+    return <OrgChartView vm={vm} />;
+  },
 };
 
 /** The projection was refused (a configuration the organization resolver rejects). */
 export const LoadError: Story = {
-  render: () => (
-    <OrgChartView vm={makeVM(new Error('422: role "ghost" is not declared in [org.roles]'))} />
-  ),
+  render: () => {
+    const vm = makeVM(new Error('422: role "ghost" is not declared in [org.roles]'));
+    return <OrgChartView vm={vm} />;
+  },
 };

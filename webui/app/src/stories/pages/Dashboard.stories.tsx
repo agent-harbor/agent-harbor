@@ -11,9 +11,9 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
 import {
   createMockDashboardServices,
@@ -34,14 +34,21 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
-      <AppFrame>
+      {/* The dashboard routes render the app's Navbar above the page (DASH-1). */}
+      <AppPageFrame title="Dashboard">
         <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
-      </AppFrame>
+      </AppPageFrame>
     </StorybookProviders>
   );
 }
 
-/** The dashboard as the operator reviews it: a draft, and sessions in several states. */
+/**
+ * The dashboard as the operator reviews it: a draft, and sessions in several
+ * states. Its bottom row is the home and task pages' one-line status bar
+ * (TDP-AREQ21; operator, 2026-11-21): the inbox's bell and Next, New
+ * conversation and All shortcuts at the left, the focused element's hints at
+ * the right.
+ */
 export const Default: Story = { render: () => page(defaultDashboardFixture()) };
 
 /** Nothing yet: no draft and no session. */

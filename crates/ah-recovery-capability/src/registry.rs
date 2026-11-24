@@ -1143,6 +1143,7 @@ fn build_entries() -> Vec<RecoveryCapability> {
         amp_native(),
         muse_native(),
         muse_native_1_4_14(),
+        zcode_native(),
         antigravity_cli_native(),
         antigravity_cli_native_1_2_3(),
         gui_entry(
@@ -2100,6 +2101,43 @@ fn muse_native_1_4_14() -> RecoveryCapability {
          Nix profile (issues/2026-11-16-muse-code-is-not-in-the-dev-shell-so-the-resume-matrix-\
          runs-whatever-muse-the-host-has.org)",
     ));
+    entry
+}
+
+/// ZCode (`zcode`): a native-id resume through the TUI, `zcode --cwd <dir>
+/// --resume <sess_…>`, which takes the prompt from the terminal (the TUI has
+/// no initial-prompt input). No version is tested yet: the recipe is stated
+/// by the CLI's `--help` and the adapter, not proven by a matrix cell
+/// (ZCode campaign M14). ZCode has no model or sandbox flag — the model
+/// lives in `provider_config.json` — so neither is preserved by argv.
+fn zcode_native() -> RecoveryCapability {
+    let software = AgentSoftware::Zcode;
+    let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    let store = "~/.zcode/cli/db/db.sqlite";
+    entry.identity.discovery = DiscoveryMethod::NativeStore { location: s(store) };
+    entry.materialization = Materialization::NativeStore { location: s(store) };
+    entry.operations.resume = Operation::Launch {
+        recipe: LaunchRecipe {
+            program: s("zcode"),
+            argv: vec![ArgPart::Approval, id_option("--resume")],
+            env: Vec::new(),
+            cwd: CwdPolicy::ExactRecordedDirectory,
+            model: OptionPreservation::undeclared(
+                "zcode has no model flag; the model is provider_config.json's \
+                 defaultModelSelection",
+            ),
+            sandbox: OptionPreservation::undeclared("zcode has no sandbox flag"),
+            approval: OptionPreservation::value_flag("--mode"),
+            parser: ParserConventions::UNKNOWN,
+        },
+    };
+    entry.prompt_transport = PromptTransport::TerminalInput;
+    entry.probe = version_probe("zcode");
+    entry.sources = vec![
+        s("ah-agents zcode.rs ZcodeLaunchMode::Tui { resume } (`zcode --resume <id>`)"),
+        s("zcode 0.18.0 --help: `--resume <sessionId>  Resume a persisted session by sessionId`"),
+        s("specs/3rd-Party-Agents/Zai-ZCode.md § Session continuation (same data dir and cwd)"),
+    ];
     entry
 }
 

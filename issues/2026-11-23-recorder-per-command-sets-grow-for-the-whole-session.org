@@ -1,0 +1,37 @@
+#+TITLE: The recorder keeps an entry for every command the agent ever ran, for the whole session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 579f219d4a4 (=agents=)
+  :area: crates/ah-tui/src/record.rs (=AgentCommandTracker::seen_starts=, =ShimSnapshotGate::snapshotted_executions=)
+  :END:
+
+* Observed
+
+  =AgentCommandTracker::seen_starts= is a =HashSet<(String, u32)>= that keeps
+  every =(execution_id, pid)= the command-trace shim reported a start for,
+  and deliberately never removes one (its comment: duplicate starts can
+  arrive after the matching end). =ShimSnapshotGate::snapshotted_executions=
+  keeps every execution id it snapshotted. Neither is ever pruned, so both
+  grow by one entry (a heap =String= of ~20-40 bytes plus set overhead) per
+  process the agent's commands start, for as long as the recording runs.
+
+  A session that builds and tests for a day starts on the order of 10^6
+  processes (cargo, rustc, test binaries): tens to a couple of hundred MB held
+  for nothing.
+
+* Expected
+
+  [[file:../specs/Process-Memory-Bounds.md][Process-Memory-Bounds.md]] PMB-AREQ1:
+  no structure in a wrapper grows with the volume of input it has processed.
+  A retired start only has to be remembered for as long as a late duplicate
+  start can still arrive; an execution id only while its command can still be
+  snapshotted.
+
+* Notes
+
+  Found while hunting the AH-MEM-CAP growth (specs/Process-Memory-Bounds.md
+  § Problem). It is not that incident's cause (the rate is far too low), and
+  the memory guard bounds the process meanwhile.

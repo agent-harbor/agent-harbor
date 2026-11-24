@@ -43,9 +43,9 @@ export interface RecordedFixture {
   feedEvents: SessionEvent[];
   /** The terminal recording's frames (TUI). */
   ptyFrames: RecordedPtyFrame[];
-  /** `GET …/llm-traffic` (RAW LLM). */
+  /** `GET …/llm-traffic` (LLM). */
   trafficList: LlmTrafficList;
-  /** `GET …/llm-traffic/exchanges/{id}`, by exchange id (RAW LLM). */
+  /** `GET …/llm-traffic/exchanges/{id}`, by exchange id (LLM). */
   trafficExchanges: Record<string, LlmTrafficExchangeDetail>;
   /** The terminal's keyframes over `ptyFrames` (TDP-AREQ7), built when it was recorded. */
   keyframes: RecordedKeyframes;

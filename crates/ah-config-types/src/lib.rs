@@ -45,6 +45,7 @@ pub mod project_materializers;
 pub mod rendezvous;
 pub mod repo;
 pub mod repositories;
+pub mod repository_fetcher;
 pub mod research;
 pub mod sandbox;
 pub mod sandbox_defaults;

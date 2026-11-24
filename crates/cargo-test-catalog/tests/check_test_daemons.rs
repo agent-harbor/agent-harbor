@@ -210,7 +210,25 @@ fn run_guard_with_home(
     mode: Mode,
     home: Option<&Path>,
 ) -> std::process::Output {
+    run_guard_with_homes(root, run_id, mode, home, None)
+}
+
+/// [`run_guard_with_home`], and with `real_home` as the real user's home
+/// (`_AH_TEST_HOME`, the test hook `ah_core::resolve_real_user_home` and the
+/// guard honour). Without it the guard's `_AH_TEST_HOME` is removed, so the
+/// real user is the account's own passwd entry, never a case directory.
+fn run_guard_with_homes(
+    root: &Path,
+    run_id: &str,
+    mode: Mode,
+    home: Option<&Path>,
+    real_home: Option<&Path>,
+) -> std::process::Output {
     let mut command = Command::new(root.join("scripts/check-test-daemons.sh"));
+    match real_home {
+        Some(real_home) => command.env("_AH_TEST_HOME", real_home),
+        None => command.env_remove("_AH_TEST_HOME"),
+    };
     command
         .env("AH_TEST_SUITE_RUN_ID", run_id)
         .env("AH_TEST_DAEMON_GRACE_SECONDS", "1")
@@ -530,4 +548,152 @@ fn primary_case(mode: Mode) {
         "the guard must stop the survivors; {}",
         hint(&log)
     );
+}
+
+#[test]
+fn a_daemon_of_this_run_in_a_namespace_of_the_real_users_home_fails_the_run() {
+    real_home_case(Mode::Procfs);
+}
+
+#[test]
+fn a_daemon_of_this_run_in_a_namespace_of_the_real_users_home_fails_the_run_without_procfs() {
+    real_home_case(Mode::Ps);
+}
+
+/// Under the harness the real user's own locations are refused whole, a
+/// dev-mode worktree namespace in them included, as the daemon's own refusal
+/// does (`ah_server::primary_state_guard`,
+/// `issues/2026-11-20-a-test-daemon-in-a-dev-namespace-of-the-users-home-uses-the-users-config-and-sync-servers.org`):
+/// a test daemon there reads the user's configuration and connects to the
+/// servers it names. The case's `home` is the real user (`_AH_TEST_HOME`)
+/// and the guard's `HOME`:
+///
+/// - `AH_HOME` is a namespace of the user's state root: named;
+/// - no `AH_HOME`, dev mode, the user's `HOME`: its default namespace is in
+///   the user's state root: named;
+/// - an isolated `AH_HOME`, but its log in a namespace of the user's log
+///   directory: named;
+/// - no `AH_HOME`, dev mode, the user's `HOME`, but the run's own `XDG_*`
+///   directories for state, data and configuration: not named;
+/// - an isolated `AH_HOME` and log: not named.
+fn real_home_case(mode: Mode) {
+    let root = workspace_root();
+    let log = unique_log_path(&root, &format!("real-home-{mode:?}"));
+    let dir = tempfile::Builder::new().prefix("ah-ctd-").tempdir().expect("stand-in dir");
+    let run_id = format!("ctd-{}-{}", std::process::id(), nonce());
+    let home = dir.path().join("home");
+    let primary_state = home.join(".local/state/agent-harbor");
+    let namespace = primary_state.join("repo-0123abcd");
+    let namespaced_log = home.join(".local/share/agent-harbor/repo-0123abcd/agent-harbor.log");
+
+    let stand_ins = StandIns(vec![
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &namespace,
+            Some(&dir.path().join("ah-home/namespace.log")),
+        ),
+        spawn_stand_in_env(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            Some(&dir.path().join("ah-home/dev-default.log")),
+            &[("HOME", &home), ("AH_DEV_MODE", Path::new("1"))],
+        ),
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &dir.path().join("ah-home"),
+            Some(&namespaced_log),
+        ),
+        spawn_stand_in_env(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            Some(&dir.path().join("ah-home/dev-redirected.log")),
+            &[
+                ("HOME", &home),
+                ("AH_DEV_MODE", Path::new("1")),
+                ("XDG_STATE_HOME", &dir.path().join("xdg-state")),
+                ("XDG_DATA_HOME", &dir.path().join("xdg-data")),
+                ("XDG_CONFIG_HOME", &dir.path().join("xdg-config")),
+            ],
+        ),
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &dir.path().join("ah-home"),
+            Some(&dir.path().join("ah-home/daemon.log")),
+        ),
+    ]);
+    for child in &stand_ins.0 {
+        wait_exec(child, dir.path());
+    }
+    let [
+        in_namespace,
+        dev_default,
+        log_in_namespace,
+        redirected,
+        isolated,
+    ] = [0, 1, 2, 3, 4].map(|index| stand_ins.0[index].id());
+
+    let output = run_guard_with_homes(&root, &run_id, mode, Some(&home), Some(&home));
+    record(
+        &log,
+        "guard with daemons in the real user's namespaces",
+        &output,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}", hint(&log));
+    let (primary_section, _) = stderr
+        .split_once("outlived the tests")
+        .unwrap_or_else(|| panic!("the survivors are reported too; {}", hint(&log)));
+    for (pid, why) in [
+        (
+            in_namespace,
+            format!(
+                "its AH_HOME {} is under the real user's own {}",
+                namespace.display(),
+                primary_state.display()
+            ),
+        ),
+        (
+            dev_default,
+            format!(
+                "it has no AH_HOME, so its state (a dev-mode namespace in it or not) {} is the \
+                 real user's own",
+                primary_state.display()
+            ),
+        ),
+        (
+            log_in_namespace,
+            format!(
+                "its log file {} is under the real user's own {}",
+                namespaced_log.display(),
+                home.join(".local/share/agent-harbor").display()
+            ),
+        ),
+    ] {
+        assert!(
+            primary_section.contains(&format!("pid:     {pid}\n  why:     {why}\n")),
+            "the guard must name {pid} ({why}); {}",
+            hint(&log)
+        );
+    }
+    for (pid, what) in [
+        (
+            redirected,
+            "a dev-mode daemon on the run's own XDG directories",
+        ),
+        (isolated, "a daemon on an isolated home and log"),
+    ] {
+        assert!(
+            !primary_section.contains(&format!("pid:     {pid}\n")),
+            "{what} is not on the real user's own locations; {}",
+            hint(&log)
+        );
+    }
 }

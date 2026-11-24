@@ -94,6 +94,7 @@ mod task_names {
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -330,6 +331,18 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Open the session index store, and with it migrate the legacy chat
+        // history into `history.sqlite` (SDS3), in the background and once:
+        // no request waits for it, and none has to start it.
+        crate::session_index::start_background_open(&state);
+        // RSF-M1 stage 4: a multi-tenant server refuses to start with
+        // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
+        // the configuration reached it (its TOML file refuses it on load).
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
@@ -339,6 +352,19 @@ impl Server {
         // regenerate the host-file projection FROM configuration (survives restart),
         // rather than only mutating the ephemeral in-memory enablement registry.
         crate::plugin_tenancy::register_plugin_db(&state.db);
+        // Protocol 1.3 `sessions.read` (PMON-M3): the supervised plugin host's
+        // `sessions/query` lines are answered from this server's session store,
+        // per tenant, with the wait state the session list shows. Registered
+        // weakly (see `StoreSessionsSource`); only a plugin granted the
+        // capability is ever answered, and only behind `experimental.plugins`
+        // (no host runs otherwise).
+        crate::plugin_sessions::register_plugin_sessions_source(std::sync::Arc::new(
+            crate::plugin_sessions::StoreSessionsSource::new(
+                &state.session_store,
+                crate::wait_state::rows_kept(&state).then_some(&state.db),
+                crate::handlers::sessions::allow_unscoped_sessions(&state),
+            ),
+        ));
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
@@ -554,10 +580,21 @@ impl Server {
         // this server knows into mirrors of its own, never the user's
         // checkouts, and session finalization nudges it
         // (`crate::repository_fetcher`). Its rounds are not daemon activity.
-        if let Some((fetcher, _service)) =
+        if let Some((fetcher, service)) =
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Badge milestone M6: the periodic merge detector, a consumer of
+            // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
+            // "Periodic detection"; `crate::badge_periodic_merge`).
+            if let Some(detector) =
+                crate::badge_periodic_merge::start_periodic_merge_detector(&state, &service)
+            {
+                dependency_tasks.push(
+                    task_names::BADGE_PERIODIC_MERGE_DETECTOR,
+                    detector.abort_handle(),
+                );
+            }
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -1084,6 +1121,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Authenticated deployment facts (not a probe: no auth exemption).
+            .route("/server/status", get(handlers::health::server_status))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(
@@ -4972,6 +5011,10 @@ fn telemetry_badge_routes() -> Router<AppState> {
             get(handlers::badges::get_org_badge_settings)
                 .put(handlers::badges::put_org_badge_settings),
         )
+        .route(
+            "/user/badge-observations",
+            post(handlers::badges::post_badge_observations),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -5777,11 +5820,13 @@ mod tests {
     /// the server has a project materializer directory (both callers give it
     /// one of their own, so the sweep never reads this user's), and the
     /// repository state fetcher, which starts on a single-tenant server with
-    /// a state directory (that same directory, for an in-memory database).
+    /// a state directory (that same directory, for an in-memory database),
+    /// with the badge periodic merge detector as its consumer.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected
     }

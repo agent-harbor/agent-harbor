@@ -132,15 +132,15 @@ export interface VoicePanelProps {
 function statusColorClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'text-emerald-400';
+      return 'text-status-success';
     case 'warning':
-      return 'text-amber-400';
+      return 'text-status-waiting-text';
     case 'info':
-      return 'text-blue-400';
+      return 'text-status-active-text';
     case 'muted':
       return 'text-muted';
     case 'error':
-      return 'text-rose-400';
+      return 'text-status-error';
     default:
       return 'text-secondary';
   }
@@ -149,15 +149,15 @@ function statusColorClass(semanticColor: string): string {
 function statusBgClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400/10';
+      return 'bg-status-success/10';
     case 'warning':
-      return 'bg-amber-400/10';
+      return 'bg-status-waiting/10';
     case 'info':
-      return 'bg-blue-400/10';
+      return 'bg-status-active/10';
     case 'muted':
       return 'bg-surface-hover';
     case 'error':
-      return 'bg-rose-400/10';
+      return 'bg-status-error/10';
     default:
       return 'bg-surface-hover';
   }
@@ -166,9 +166,9 @@ function statusBgClass(semanticColor: string): string {
 function speakerBgClass(speaker: VoiceSpeaker): string {
   switch (speaker) {
     case 'user':
-      return 'bg-cyan-400/5 border-cyan-400/20';
+      return 'bg-[var(--lane-1)]/5 border-[var(--lane-1)]/20';
     case 'agent':
-      return 'bg-purple-400/5 border-purple-400/20';
+      return 'bg-[var(--lane-7)]/5 border-[var(--lane-7)]/20';
     default:
       return 'bg-surface-hover border-bdr';
   }
@@ -177,9 +177,9 @@ function speakerBgClass(speaker: VoiceSpeaker): string {
 function speakerTextClass(speaker: VoiceSpeaker): string {
   switch (speaker) {
     case 'user':
-      return 'text-cyan-400';
+      return 'text-[var(--lane-1)]';
     case 'agent':
-      return 'text-purple-400';
+      return 'text-[var(--lane-7)]';
     default:
       return 'text-secondary';
   }
@@ -188,13 +188,13 @@ function speakerTextClass(speaker: VoiceSpeaker): string {
 function callToneClass(tone: ReturnType<typeof buildVoiceCallStateVM>['tone']): string {
   switch (tone) {
     case 'success':
-      return 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300';
+      return 'border-status-success/30 bg-status-success/10 text-status-success-text';
     case 'warning':
-      return 'border-amber-500/30 bg-amber-950/30 text-amber-300';
+      return 'border-status-waiting/30 bg-status-waiting/10 text-status-waiting-text';
     case 'info':
-      return 'border-sky-500/30 bg-sky-950/30 text-sky-300';
+      return 'border-status-active/30 bg-status-active/10 text-status-active-text';
     case 'error':
-      return 'border-rose-500/30 bg-rose-950/30 text-rose-300';
+      return 'border-status-error/30 bg-status-error/10 text-status-error-text';
     case 'muted':
     default:
       return 'border-bdr bg-surface-hover text-secondary';
@@ -204,11 +204,11 @@ function callToneClass(tone: ReturnType<typeof buildVoiceCallStateVM>['tone']): 
 function findingToneClass(status: AssistantFinding['status']): string {
   switch (status) {
     case 'reported':
-      return 'border-emerald-500/20 bg-emerald-950/20 text-emerald-300';
+      return 'border-status-success/20 bg-status-success/5 text-status-success-text';
     case 'running':
-      return 'border-sky-500/20 bg-sky-950/20 text-sky-300';
+      return 'border-status-active/20 bg-status-active/5 text-status-active-text';
     case 'blocked':
-      return 'border-rose-500/20 bg-rose-950/20 text-rose-300';
+      return 'border-status-error/20 bg-status-error/5 text-status-error-text';
     case 'queued':
     default:
       return 'border-bdr bg-surface-hover text-secondary';
@@ -286,7 +286,7 @@ function MicrophoneIcon(props: { status: VoiceCallConnectionState }): JSX.Elemen
         </Show>
       </div>
       <Show when={isListening()}>
-        <div class="absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/30" />
+        <div class="absolute inset-0 animate-ping rounded-full border-2 border-status-success/30" />
       </Show>
     </div>
   );
@@ -326,6 +326,11 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
       props.selectedTtsEngineId ?? null,
       props.selectedTtsVoiceId ?? null,
     );
+  // The engine's full name and status, for a window narrow enough to cut it.
+  const selectedEngineTitle = () => {
+    const engine = ttsSelection().engineOptions.find(option => option.selected);
+    return engine ? `${engine.label} (${engine.statusLabel})` : undefined;
+  };
   const permissionPrompts = () =>
     buildVoicePermissionPrompts(microphonePermission(), screenContextPermission());
   const leaderPhrase = () => {
@@ -388,14 +393,14 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                   class={`min-h-10 rounded-md border px-2 py-2 text-left text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
                     audioMode() === mode
                       ? 'border-brand-primary bg-brand-primary/10 text-primary'
-                      : 'border-bdr bg-surface-hover text-secondary hover:border-brand-primary/50 hover:text-primary'
+                      : 'border-bdr-interactive bg-surface-input text-primary hover:border-brand-primary/50'
                   }`}
                   aria-pressed={audioMode() === mode}
                   data-testid={`audio-mode-${mode}`}
                   onClick={() => props.onAudioModeChange?.(mode)}
                 >
                   <span class="block font-semibold">{getVoiceAudioModeLabel(mode)}</span>
-                  <span class="block truncate text-[10px] opacity-75">
+                  <span class="block truncate text-xs text-secondary">
                     {getVoiceAudioModeDescription(mode)}
                   </span>
                 </button>
@@ -408,7 +413,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               <label class="text-xs text-secondary">
                 Leader
                 <input
-                  class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                  class="input mt-1 w-full px-2 text-xs"
                   data-testid="leader-phrase-input"
                   value={leaderPhrase().leaderPhrase}
                   aria-invalid={!leaderPhrase().valid}
@@ -418,7 +423,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               <label class="text-xs text-secondary">
                 Wake
                 <input
-                  class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                  class="input mt-1 w-full px-2 text-xs"
                   data-testid="wake-phrase-input"
                   value={leaderPhrase().wakePhrase}
                   aria-invalid={!leaderPhrase().valid}
@@ -426,7 +431,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 />
               </label>
               <Show when={!leaderPhrase().valid}>
-                <div class="text-[10px] font-semibold text-rose-300 sm:col-span-2">
+                <div class="text-xs font-medium text-status-error-text sm:col-span-2">
                   {leaderPhrase().validationMessage}
                 </div>
               </Show>
@@ -436,7 +441,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           <div class="mt-3 flex flex-wrap gap-2">
             <button
               type="button"
-              class="rounded-md border border-brand-primary/50 bg-brand-primary/10 px-3 py-1.5 text-xs font-semibold text-primary hover:border-brand-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn btn-primary"
               disabled={captureActive() || callState().canHangUp}
               data-testid="start-audio-button"
               onClick={() => props.onStartAudio?.()}
@@ -445,7 +450,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             </button>
             <button
               type="button"
-              class="rounded-md border border-bdr bg-surface-hover px-3 py-1.5 text-xs font-semibold text-primary hover:border-rose-400/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn btn-secondary"
               disabled={!captureActive() && !callState().canHangUp}
               data-testid="stop-audio-button"
               onClick={() => props.onStopAudio?.()}
@@ -455,7 +460,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             <Show when={callState().canInterrupt || connectionStatus() === 'assistant-speaking'}>
               <button
                 type="button"
-                class="rounded-md border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:border-sky-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                class="btn btn-secondary"
                 data-testid="interrupt-playback-button"
                 onClick={() => props.onInterruptPlayback?.()}
               >
@@ -466,23 +471,39 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
 
         <div class="rounded-lg border border-bdr bg-surface-card p-3" data-testid="tts-selection">
-          <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-secondary">TTS output</span>
-            <Show when={ttsSelection().degraded}>
-              <span
-                class="truncate text-[10px] font-semibold text-amber-300"
-                data-testid="tts-degraded"
+          <div class="mb-2 text-xs font-medium text-secondary">TTS output</div>
+          {/* The warning on its own row, wrapping: its whole text is the remedy. */}
+          <Show when={ttsSelection().degraded}>
+            <p
+              class="mb-2 flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/10 px-2.5 py-1.5 text-xs text-status-warning-text"
+              role="status"
+              data-testid="tts-degraded"
+            >
+              <svg
+                class="mt-px h-3.5 w-3.5 flex-none"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
               >
-                {ttsSelection().degradedReason}
-              </span>
-            </Show>
-          </div>
-          <div class="grid gap-2 sm:grid-cols-2">
+                <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+                <path d="M12 9v4" />
+                <path d="M12 17h.01" />
+              </svg>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{ttsSelection().degradedReason}</span>
+            </p>
+          </Show>
+          {/* Engine and Voice stacked: an engine's name and status fit in full. */}
+          <div class="grid gap-2">
             <label class="text-xs text-secondary">
               Engine
               <select
-                class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                class="mt-1 w-full"
                 data-testid="tts-engine-select"
+                title={selectedEngineTitle()}
                 value={ttsSelection().selectedEngineId ?? ''}
                 onChange={event => props.onTtsEngineChange?.(event.currentTarget.value)}
               >
@@ -498,7 +519,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             <label class="text-xs text-secondary">
               Voice
               <select
-                class="mt-1 w-full rounded-md border border-bdr bg-surface-hover px-2 py-2 text-xs text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+                class="mt-1 w-full"
                 data-testid="tts-voice-select"
                 value={ttsSelection().selectedVoiceId ?? ''}
                 onChange={event => props.onTtsVoiceChange?.(event.currentTarget.value)}
@@ -516,7 +537,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           <div class="mt-3 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              class="rounded-md border border-bdr bg-surface-hover px-3 py-1.5 text-xs font-semibold text-primary hover:border-brand-primary/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn btn-secondary"
               disabled={
                 props.ttsPreviewLoading ||
                 !ttsSelection().selectedEngineId ||
@@ -529,7 +550,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             </button>
             <Show when={props.ttsPreviewError}>
               <span
-                class="min-w-0 truncate text-[10px] font-semibold text-rose-300"
+                class="min-w-0 text-xs font-medium text-status-error-text [overflow-wrap:anywhere]"
                 data-testid="tts-preview-error"
               >
                 {props.ttsPreviewError}
@@ -548,13 +569,13 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           <div class="space-y-2">
             <For each={permissionPrompts()}>
               {prompt => (
-                <div class="flex items-center justify-between gap-3 rounded-md bg-surface-hover px-3 py-2">
+                <div class="flex items-center justify-between gap-3 rounded-md border border-bdr px-3 py-1.5">
                   <span
                     class={`min-w-0 truncate text-xs ${
                       prompt.blocked
-                        ? 'text-rose-300'
+                        ? 'text-status-error-text'
                         : prompt.state === 'granted'
-                          ? 'text-emerald-300'
+                          ? 'text-status-success-text'
                           : 'text-primary'
                     }`}
                     data-testid={`permission-${prompt.id}`}
@@ -563,7 +584,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                   </span>
                   <button
                     type="button"
-                    class="rounded border border-bdr px-2 py-1 text-[11px] font-semibold text-secondary hover:border-brand-primary/50 hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:opacity-50"
+                    class="btn btn-secondary"
                     disabled={prompt.state === 'granted' || prompt.state === 'unavailable'}
                     data-testid={`permission-action-${prompt.id}`}
                     onClick={() =>
@@ -588,7 +609,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             <span class="text-xs font-medium text-secondary">Screen context</span>
             <button
               type="button"
-              class="rounded border border-bdr px-2 py-1 text-[11px] font-semibold text-secondary hover:border-rose-400/60 hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary disabled:opacity-50"
+              class="btn btn-secondary"
               disabled={screenContextMode() === 'off'}
               data-testid="stop-screen-context-button"
               onClick={() => props.onStopScreenContext?.()}
@@ -604,7 +625,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                   class={`rounded-md border px-2 py-1.5 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
                     screenContextMode() === mode
                       ? 'border-brand-primary bg-brand-primary/10 text-primary'
-                      : 'border-bdr bg-surface-hover text-secondary'
+                      : 'border-bdr-interactive bg-surface-input text-primary hover:border-brand-primary/50'
                   }`}
                   aria-pressed={screenContextMode() === mode}
                   data-testid={`screen-context-${mode}`}
@@ -619,18 +640,12 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
       </div>
 
       <div class="rounded-lg border border-bdr bg-surface-card p-3">
-        <div
-          class="mb-3 flex gap-2 border-b border-bdr pb-2"
-          role="tablist"
-          aria-label="Voice conversation panes"
-        >
+        <div class="segmented mb-3" role="tablist" aria-label="Voice conversation panes">
           <button
             type="button"
             role="tab"
             aria-selected={activePane() === 'transcript'}
-            class={`rounded-md px-3 py-1.5 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
-              activePane() === 'transcript' ? 'bg-surface-hover text-primary' : 'text-secondary'
-            }`}
+            class="segmented-item flex-none px-3"
             data-testid="voice-pane-transcript"
             onClick={() => setActivePane('transcript')}
           >
@@ -640,9 +655,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             type="button"
             role="tab"
             aria-selected={activePane() === 'assistants'}
-            class={`rounded-md px-3 py-1.5 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
-              activePane() === 'assistants' ? 'bg-surface-hover text-primary' : 'text-secondary'
-            }`}
+            class="segmented-item flex-none px-3"
             data-testid="voice-pane-assistants"
             onClick={() => setActivePane('assistants')}
           >
@@ -671,7 +684,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                         <span class={`text-xs font-medium ${speakerTextClass(segment.speaker)}`}>
                           {getSpeakerLabel(segment.speaker)}
                         </span>
-                        <span class="font-mono text-[10px] text-muted">
+                        <span class="font-mono text-[11px] text-muted">
                           {formatVoiceDuration(segment.timestamp)}
                         </span>
                       </div>
@@ -702,10 +715,10 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                   >
                     <div class="mb-1 flex items-center gap-2">
                       <span class="text-xs font-semibold">{finding.assistant}</span>
-                      <span class="font-mono text-[10px] opacity-75">
+                      <span class="font-mono text-[11px] text-secondary">
                         {formatVoiceDuration(finding.timestamp)}
                       </span>
-                      <span class="ml-auto text-[10px] font-semibold uppercase opacity-80">
+                      <span class="ml-auto text-[11px] font-semibold uppercase">
                         {finding.status}
                       </span>
                     </div>

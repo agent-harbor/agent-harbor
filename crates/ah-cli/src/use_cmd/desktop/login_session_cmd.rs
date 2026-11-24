@@ -677,7 +677,7 @@ async fn run_embedded_login_with_display(
     let (pid_tx, pid_rx) = mpsc::sync_channel(1);
     let login = tokio::task::spawn_blocking(move || -> Result<String> {
         let electron_config = ah_core::find_electron_for_automation()
-            .map_err(|e| anyhow!("Could not find Electron for automation: {e}"))?;
+            .map_err(|e| anyhow!("The browser automation host cannot start: {e}"))?;
         let mut client = crate::cloud_coding::ElectronRpcClient::spawn(
             &electron_config,
             &profile_root,

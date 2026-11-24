@@ -64,7 +64,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
   return (
     <div class="border-t border-bdr bg-surface-overlay p-3" data-testid="suggest-composer">
       <div class="mb-1.5 flex items-center gap-2">
-        <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">Suggest</span>
+        <span class="text-xs font-bold tracking-wider text-brand uppercase">Suggest</span>
         <span class="text-[10px] text-muted">
           Your proposal is held for the owner to approve before it reaches the agent.
         </span>
@@ -84,24 +84,24 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
         }}
         placeholder="Suggest an instruction for the agent…"
         rows={2}
-        class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-cyan-500/40"
+        class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand-primary/40"
         data-testid="suggest-composer-input"
         aria-label="Suggestion message"
       />
 
       <Show when={error()}>
-        <p class="mt-1 text-[11px] text-red-400" data-testid="suggest-composer-error">
+        <p class="mt-1 text-[11px] text-status-error" data-testid="suggest-composer-error">
           {error()}
         </p>
       </Show>
 
       <Show when={confirmation() === 'held'}>
-        <p class="mt-1 text-[11px] text-cyan-400" data-testid="suggest-composer-held">
+        <p class="mt-1 text-[11px] text-brand" data-testid="suggest-composer-held">
           Suggestion sent — awaiting approval.
         </p>
       </Show>
       <Show when={confirmation() === 'delivered'}>
-        <p class="mt-1 text-[11px] text-green-400" data-testid="suggest-composer-delivered">
+        <p class="mt-1 text-[11px] text-status-success" data-testid="suggest-composer-delivered">
           ✓ Suggestion approved and delivered to the agent.
         </p>
       </Show>
@@ -111,7 +111,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
           type="button"
           onClick={() => void submit()}
           disabled={draft().trim().length === 0 || submitting()}
-          class="rounded border border-cyan-900/50 bg-cyan-900/10 px-3 py-1 text-[11px] font-bold text-cyan-400 transition-colors hover:bg-cyan-900/20 disabled:cursor-not-allowed disabled:opacity-50"
+          class="rounded border border-brand-primary/25 bg-brand-primary/5 px-3 py-1 text-[11px] font-bold text-brand transition-colors hover:bg-brand-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
           data-testid="suggest-composer-submit"
         >
           {submitting() ? 'Sending…' : 'Suggest'}

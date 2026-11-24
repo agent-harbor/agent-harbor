@@ -422,6 +422,7 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
+ah-memory-guard = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
@@ -505,6 +506,8 @@ ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }
+# `ah workspace repos` shows remote URLs with their user info removed.
+ah-git-remote-identity = { workspace = true }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
 # `HangEvidenceBundle` (Agent Notification Channel M7, class 1).
 ah-hang-diag = { workspace = true }
@@ -523,6 +526,8 @@ ah-llm-traffic = { workspace = true }
 ah-llm-usage = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# BPP-M4 (c): `ah system check-macos-install`.
+ah-macos-install-check = { workspace = true }
 # Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
@@ -568,6 +573,10 @@ ah-remote-exec = { workspace = true }
 ah-remote-session = { workspace = true }
 ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
+# RSF-M1 stage 4: `ah workspace repos` derives a checkout remote's identity as
+# the repository state fetcher does and reads its model; the daemon applies the
+# `[repository-fetcher]` section to the fetcher's typed configuration.
+ah-repository-fetcher = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-mock-client = { workspace = true }

@@ -1,0 +1,41 @@
+#+TITLE: A session's Git end capture goes through the repositories one after another
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 3576914f62c (origin/agents), pin 24 build ah 0.6.17
+  :area: crates/ah-rest-server/src/session_git.rs
+  :END:
+
+* Observed
+
+  =Inspection::refresh=, which captures the session's end (=finalize_end=) and
+  every live capture, loops over the repositories one after another. The launch
+  baseline captures them several at a time (=in_parallel=, at most eight).
+  AH-EXIT-HANG: an =ah claude --working-copy in-place= wrapper on macOS, run in
+  a workspace of many repositories (=/Users/zahary/m/dev=), had been in that
+  loop for over an hour after its agent exited. =sample= showed a single
+  blocking-pool thread in =refresh= → =capture_with= → =git_output=, and about
+  85% of its samples were in =posix_spawn= of =git=. Every other thread was
+  parked.
+
+  The fix for AH-EXIT-HANG bounds the end (SESSEND-AREQ1): repositories not
+  captured within the end bound are recorded as abandoned. On a large workspace,
+  a serial end capture therefore loses repositories that a parallel one would
+  have captured.
+
+* Expected
+
+  specs/CLI/session.md § "Capture cost": "The repositories are found and
+  captured several at a time (at most eight), never one after another." The
+  paragraph describes the launch baseline. The end capture is not exempted, and
+  the reason that paragraph gives (#672, a campaign root of hundreds of
+  repositories) applies to it in the same way.
+
+* Next step
+
+  Capture the end with =in_parallel=, as =capture_baseline= does. Keep the
+  per-repository abandonment that SESSEND-AREQ1 added. Also measure why
+  =posix_spawn= of =git= is so slow on that macOS host. Each repository costs
+  about ten spawns.

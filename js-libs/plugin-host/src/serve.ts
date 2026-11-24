@@ -31,7 +31,14 @@
  *     PF-AREQ3): the last box per tenant and contribution is kept and delivered
  *     to the plugin's worker as a `resize` contribution event, and a worker that
  *     activates after its box arrived (the server replays the kept boxes right
- *     after `hello`) is told it once it has activated.
+ *     after `hello`) is told it once it has activated, and
+ *   - asks the core for a tenant's sessions on behalf of a plugin granted the
+ *     `sessions.read` capability (protocol 1.3): a `sessions/query` line on
+ *     stdout, tagged with the worker's tenant, answered by one inbound
+ *     `sessions/result` line (applied as it arrives, so a plugin may read
+ *     during its activation); no answer within the timeout
+ *     (`AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, default 15 s; a core of an older
+ *     minor drops the query) answers the plugin `unavailable`.
  *
  * **Plugin options (protocol 1.2).** The enablement file carries, beside
  * `tenants`, an optional `options: { <tenant>: { <plugin>: { <key>: <value> } } }`
@@ -64,8 +71,14 @@ import { join } from 'node:path';
 import { CapabilityBroker } from './capabilities.js';
 import { deploymentAdmitsPlugin } from './extension-points.js';
 import type { PluginManifest } from './host.js';
-import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
-import type { ContributionEvent } from './plugin-api.js';
+import {
+  LiveServiceHost,
+  type CollectedFrame,
+  type FrameOrigin,
+  type SessionsAnswer,
+  type SessionsRequest,
+} from './live-services.js';
+import type { ContributionEvent, PluginSession } from './plugin-api.js';
 import { formatOptionDiagnostic } from './plugin-options.js';
 import {
   BoxMemory,
@@ -80,6 +93,116 @@ import { parseConsumes, parseProvides } from './services.js';
 
 /** The default tenant a single-tenant (pre-X9b) deployment runs under. */
 const DEFAULT_TENANT = 't1';
+
+/** How long a `sessions/query` waits for the core's `sessions/result` by default. */
+const DEFAULT_SESSIONS_TIMEOUT_MS = 15_000;
+
+/** The `sessions/query` timeout: `AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, else 15 s. */
+function sessionsTimeoutMs(): number {
+  const raw = Number(process.env['AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS']);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SESSIONS_TIMEOUT_MS;
+}
+
+/**
+ * One session of a `sessions/result`, keeping only the fields the capability
+ * defines with their types (anything else the core sent is dropped), or
+ * `undefined` when it is not a session.
+ */
+function pluginSessionOf(value: unknown): PluginSession | undefined {
+  const v = asObject(value);
+  if (!v) return undefined;
+  const { id, status, awaitingInput, updatedAt, description, host } = v;
+  if (typeof id !== 'string' || typeof status !== 'string' || typeof updatedAt !== 'string') {
+    return undefined;
+  }
+  return {
+    id,
+    status,
+    awaitingInput: awaitingInput === true,
+    updatedAt,
+    ...(typeof description === 'string' ? { description } : {}),
+    ...(typeof host === 'string' ? { host } : {}),
+  };
+}
+
+/**
+ * The host side of the `sessions/query` → `sessions/result` round-trip
+ * (protocol 1.3): each query gets a request id the core echoes, and an answer
+ * is accepted only for a pending query of the same tenant and plugin.
+ */
+class SessionsRoundTrip {
+  private seq = 0;
+  private readonly pending = new Map<
+    string,
+    { tenant: string; plugin: string; resolve: (a: SessionsAnswer) => void; timer: NodeJS.Timeout }
+  >();
+
+  constructor(private readonly timeoutMs: number) {}
+
+  /** Ask the core (one stdout line) and wait for its answer or the timeout. */
+  ask(request: SessionsRequest): Promise<SessionsAnswer> {
+    this.seq += 1;
+    const requestId = `${request.pluginId}:${request.tenant}:${this.seq}`;
+    return new Promise<SessionsAnswer>(resolve => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId);
+        resolve({
+          ok: false,
+          code: 'unavailable',
+          error: `the server did not answer the sessions query within ${this.timeoutMs} ms`,
+        });
+      }, this.timeoutMs);
+      timer.unref();
+      this.pending.set(requestId, {
+        tenant: request.tenant,
+        plugin: request.pluginId,
+        resolve,
+        timer,
+      });
+      emit(
+        'sessions/query',
+        {
+          requestId,
+          plugin: request.pluginId,
+          ...(request.query.status !== undefined ? { status: request.query.status } : {}),
+        },
+        { scope: 'tenant', tenant: request.tenant },
+      );
+    });
+  }
+
+  /** Apply an inbound `sessions/result` line. */
+  answer(msg: InboundMessage): void {
+    const p = msg.params;
+    const requestId = p && typeof p['requestId'] === 'string' ? p['requestId'] : undefined;
+    const waiting = requestId !== undefined ? this.pending.get(requestId) : undefined;
+    if (!p || !requestId || !waiting) {
+      logErr(`sessions/result for no pending query (${String(requestId)}); dropped`);
+      return;
+    }
+    const routed = typeof msg.tenant === 'string' ? msg.tenant : undefined;
+    if ((routed !== undefined && routed !== waiting.tenant) || p['plugin'] !== waiting.plugin) {
+      logErr(`sessions/result ${requestId}: tenant or plugin mismatch; dropped`);
+      return;
+    }
+    this.pending.delete(requestId);
+    clearTimeout(waiting.timer);
+    const error = asObject(p['error']);
+    if (error) {
+      waiting.resolve({
+        ok: false,
+        code: typeof error['code'] === 'string' ? error['code'] : 'failed',
+        error: typeof error['message'] === 'string' ? error['message'] : 'sessions read refused',
+      });
+      return;
+    }
+    const sessions = Array.isArray(p['sessions']) ? p['sessions'] : [];
+    waiting.resolve({
+      ok: true,
+      sessions: sessions.map(pluginSessionOf).filter((s): s is PluginSession => s !== undefined),
+    });
+  }
+}
 
 /** One NDJSON line the parent writes to this host's stdin. */
 interface InboundMessage {
@@ -254,8 +377,11 @@ async function main(): Promise<void> {
   };
 
   const caps = new CapabilityBroker();
+  const sessions = new SessionsRoundTrip(sessionsTimeoutMs());
   const host = new LiveServiceHost({
     caps,
+    // Protocol 1.3: a granted plugin's `ctx.sessions.list`, asked of the core.
+    sessionsSource: request => sessions.ask(request),
     onConsumerFrame: (pluginId, frame: CollectedFrame, origin) => {
       emit(
         'panel/web/frame',
@@ -445,6 +571,9 @@ async function main(): Promise<void> {
     }
     if (msg.method === 'contribution/resize') {
       applyResize(msg);
+    } else if (msg.method === 'sessions/result') {
+      // Applied as it arrives: a plugin may read sessions during activation.
+      sessions.answer(msg);
     } else if (ready) {
       applyMessage(msg);
     } else {

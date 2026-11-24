@@ -612,11 +612,13 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
-  - every `[repository-fetcher]` key (☐ planned, RSF-M1) — honoured only from
+  - every `[repository-fetcher]` key (✓ RSF-M1 stage 4) — honoured only from
     trusted scopes (`TrustedScopesOnly`). A repository could otherwise switch
     the user's background fetching off, make it fetch other remotes or point
     its mirrors at another location; an untrusted value is ignored and
     reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
+    The daemon goes further and reads the section only from the system,
+    managed and user files.
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -1134,6 +1136,7 @@ Examples:
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `enrollment.session-runtime`: string, `"host"` or `"guest"` (default: unset, which is `"host"`) — where an enrolled executor runs the sessions placed on it ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), "The phased plan", K2c). `"host"` (and unset) runs them on the host itself, exactly as before the key existed: personal, BYO and operator hosts and the local sandbox keep their zero setup tax. `"guest"` runs each session in a guest VM of its own while the host keeps the executor's identity, forwards every session-scoped request into the session's guest and serves none of them itself; such a host withdraws `operations.program` and `sessions.resume` from its `Hello` and refuses the branch verbs until Batch K2c-4. Its guest runtime is QEMU/KVM on Linux (Batch K2c-2): one microVM per session, booted from a QCOW2 overlay on `enrollment.guest.image`, in a `pasta` network namespace of its own with no route to the host, and no shared filesystem. It is usable when `/dev/kvm` opens, `qemu-system-*`, `qemu-img`, `pasta` and a cloud-init seed tool (`cloud-localds`, `genisoimage`, `mkisofs` or `xorrisofs`) are on the daemon's `PATH`, and the image exists; only then does the host report `session.shape = guest`. It **fails closed**: when its guest runtime is not usable (any other operating system, or a failed check), it refuses every session (`guest_runtime_unavailable`) and reports `session.shape = bare`; it never falls back to running a session on the host. Any other value is a configuration error treated the same way. Read from the host's own layers (system, user, environment), never a workspace's, once per daemon process, when the enrollment daemon first connects: every later connection keeps that answer (a guest-mode host's guests outlive its connections), so changing it takes a daemon restart. A configuration that cannot be loaded reads as unset (`"host"`), as the daemon's other host keys do, and the daemon logs it as an error; a guest-mode host therefore also names its runtime with `AH_EXECUTOR_SESSION_RUNTIME`, which overrides the key for the daemon process and which no configuration file can break. The NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime` sets that variable for the unit.
 - `enrollment.guest`: table — the guest runtime's settings, read only when `enrollment.session-runtime` is `"guest"`, from the host's own layers. `image` (string): the image a guest boots from when the session's starting point names none ([Session-Starting-Points.md](Session-Starting-Points.md), "Image-Backed Starting Point Layers"); `cpus`, `memory-mb` (integers, default `2` and `2048`), `disk-gb` (integer; unset keeps the image's size): each guest's size; `max-guests` (integer, default `4`): how many guests the host runs at once. A finished session's guest (its agent run over) is suspended to disk when it has had no call for `suspend-idle-secs` (integer, default `600`; `0` never suspends one for idleness), and a host at `max-guests` suspends its least recently used finished guest to admit a new session; a suspended guest does not count toward `max-guests` and is resumed by the next call for its session. A launch is refused (`guest_runtime_unavailable`) only when every live guest is still running its agent. `max-session-lifetime-secs` (integer, default `86400`): how long a guest may live, after which the host destroys it even when the server has not ended its session (`EndSession`, decision D8; this is D5's deadline as a backstop, and the server's own deadline, `ExecuteAgent.session_deadline_unix`, is used when it is earlier). `guests-dir` (string, absolute path; default `guests/` beside the daemon's database): where each guest's VM directory lives on the host (its overlay, its per-guest key, its cloud-init seed and its suspended memory, removed with the guest). The suspended memory is sealed under a key only the daemon's memory holds, so a daemon that restarts boots its suspended guests again from their disks rather than resuming them ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), K2c-2). `ssh-user` (string, default `root`): the account the host reaches its guests as. `boot-timeout-secs` (integer, default `300`): how long a new or resumed guest may take to answer. `dns-server` (string, an IP address; default: unset): where a guest's name lookups go. A guest's network reaches only what lies beyond the host's outbound interface, never the host's own addresses, so unset it is the host's first resolver (in `/etc/resolv.conf`, else systemd-resolved's upstream list) that is not one of the host's addresses; a host whose only resolver is local to it (a stub or DNS proxy on a bridge or an extra loopback address, as on WSL) sets it, and a host whose `/etc/resolv.conf` names a loopback stub (`127.0.0.53`) gives its guests no DNS through QEMU's user network. A malformed entry is logged and its default kept.
+- `network.quic-handshake-timeout`: duration (default `15s`) — how long an executor's QUIC handshake to its fleet endpoint may go unanswered before the attempt fails, is logged as `executor_handshake_timed_out` and is retried with the reconnect back-off ([Fleet-Observability.md FOBS-AREQ12](Fleet-Observability.md#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends)). Read by the enrollment daemon and the per-user daemon from the host's own layers (system, user, environment), never a workspace's, once when the daemon builds its connection pool, so changing it takes a daemon restart. A value that is not a positive duration is logged as an error and the default kept; one above `1h` is logged and capped at `1h`, well under the transport's six-hour idle timeout. The whole dial (loading the identity, redeeming a bootstrap token, resolving the address, then the handshake) is allowed 15 s more than this bound and at least 30 s, so an unanswered handshake usually fails at its own bound; a dial whose earlier steps are slow can still reach the dial's bound first. A bound above 45 s makes the dial's bound longer than the reconnect back-off's 60 s cap, so retries come at the timeout's pace. The per-hub override of FOBS-AREQ12 is not implemented: the daemon dials the hubs of `enrollments.toml`, which no `[servers.<name>]` entry names.
 - `cloud.public-address`: string (a host name or IP address; default: unset) — the address cloud guests reach this server at. An `aws-ec2` launch derives its guest's server and fleet URLs from the daemon's own URLs with their host replaced by this address (scheme and ports kept), and is refused, naming this key, when it is unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#guest-callbacks-and-the-server-tls-pin)). A value with a scheme, port or path, or a loopback, unspecified or link-local address, is logged and treated as unset. Read from the host's own layers (system, user, environment), never a workspace's, at every launch. `AH_CLOUD_PUBLIC_ADDRESS` overrides it for the daemon process.
 - `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean), `associate-public-ip` (boolean) and `plain-base-ah-binary` (string, an absolute path: the static Linux `ah` a session launched on the plain base image is given over SSH, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3); not a `RunInstances` parameter, and a session on the plain base image is refused before any EC2 request without it). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
 - `ui-default`: string — back-compat alias for `ui`.
@@ -2190,15 +2193,26 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 
 ### `[repository-fetcher]` Section
 
-☐ Planned (RSF-M1). The [repository state fetcher](Repository-State-Fetcher.md)
+✓ Implemented (RSF-M1 stage 4). The [repository state fetcher](Repository-State-Fetcher.md)
 of the daemon and of a server (`RepositoryFetcherConfig` in `ah-config-types`).
-The daemon reads it from the user and system scopes; every key is
+Every key is
 [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
-with the `TrustedScopesOnly` rule, so a value in a repository or workspace
-scope is ignored and reported by `ah config --explain-security`. The REST
-server reads the same section from its own TOML file (`deny_unknown_fields`,
-as [`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
-when an entry is malformed.
+with the `TrustedScopesOnly` rule, so a value in a repository scope or an
+un-enrolled workspace file is ignored and reported by
+`ah config --explain-security`. The daemon (and `ah server start`) reads the
+section only from the system file, the account's managed file and the user's
+own file: a value in any other layer (a repository's `.agents/config.toml`, a
+workspace file even at its enrolled revision, a database layer, the
+environment, the command line) is ignored and logged with its scope, because
+the daemon is a machine-wide background job, not a per-workspace process. A
+malformed or out-of-range value in those files turns the daemon's fetcher off
+(logged with the key; `ah workspace repos` shows the model as not being
+refreshed) and the rest of the daemon runs; so does one of those files that
+does not load at all, which the loader would otherwise drop whole, its
+`exclude` with it. The REST server reads the same
+section from its own TOML file (`deny_unknown_fields`, as
+[`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
+when an entry is malformed or out of range.
 
 | Key                                         | Type                            | Purpose                                                                                                                                             | Default                               |
 | ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
@@ -2226,7 +2240,13 @@ mirror-location = "reprobuild-clones"
 ```
 
 - Durations use the duration-string form [`[starting-point]`](#starting-point-section)
-  uses (`15m`, `1h`, `7d`).
+  uses (`15m`, `1h`, `7d`; a bare number is seconds) and are written as
+  strings (`interval = 300` is refused). Every duration must be positive,
+  `max-concurrent` and `max-per-host` at least 1, every `exclude` entry a
+  non-empty glob that compiles, and `reprobuild-clones-root` an absolute path.
+- A key the section does not set keeps the reader's built-in default: the
+  daemon's (5 minutes, blob-less mirrors) on a device daemon, a server's
+  (one minute, full mirrors) on `ah-rest-server` and `ah server start`.
 - Background fetching on by default, with the 5-minute and hourly intervals,
   is the operator's decision of 2026-11-19. Each round is an authenticated
   access to the remote that the forge logs and counts against its rate
@@ -2239,7 +2259,8 @@ mirror-location = "reprobuild-clones"
   the daemon's environment (`REPRO_WORKSPACE_CLONES`, then
   `$XDG_CACHE_HOME/reprobuild/clones`, then `%LOCALAPPDATA%\reprobuild\clones`
   on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
-  refuses to start with `reprobuild-clones`.
+  refuses to start with `reprobuild-clones`, checked when its TOML file is
+  loaded and again at boot.
 - On the server, `interval` replaces the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
 

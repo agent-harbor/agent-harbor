@@ -766,6 +766,40 @@ session id, prompt, model or path.
   snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
   `five_hour_state="absent"`.
 
+#### Usage metrics
+
+The tokens, list-price dollars and coverage of the traffic the proxy relays are
+specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
+(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+  which also counts, as `absent`, each fault answer the proxy replays or detours,
+  under the account that attempt was sent on.
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+  EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
+  provider's own `usage.cost`) or `price_table`, computed by the function the session
+  viewer's `request_cost` uses;
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+  exchanges with usage that cannot be priced, which add no dollar.
+- `account_ratelimit_limit`, `account_ratelimit_remaining` and
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  EWS12 S3): gauges of the headroom an API-key account's provider reports
+  (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
+  `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
+  subscription account's unified windows set none (they are
+  `account_window_*`), so the family is empty on a fleet of subscription accounts.
+
+The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
+dollars) are exported at `0` for every account served and every allow-listed model
+of its provider from the first scrape; the others are created at their first
+increment.
+
+`agent` and `account` are written as every `account_*` family writes them, and
+`model` is an id of the price table's section of the exchange's provider, else
+`other` (RUM-AREQ5).
+
 ## Decisions
 
 Every decision taken for this specification, with the section that holds its

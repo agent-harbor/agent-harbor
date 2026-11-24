@@ -454,8 +454,8 @@ A recorded launch with a terminal, and without `--non-interactive` or
 `--no-viewer`, shows the agent's own TUI inside the session viewer, with
 Agent Harbor's status bar at the bottom
 ([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
-the leader key that reaches Agent Harbor's commands
-(`Ctrl+6 to execute AH commands`). With
+the leader key that reaches Agent Harbor's commands at its right end
+(`Ctrl+6 then key`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 

@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
+ * The LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
  * LTV-AREQ8): one filter box in the sidebars' filter language, the two quick
  * chips (`!error`, `kind:other`) that toggle terms of the same query, the
  * live indicator with its Follow toggle, and an overflow menu on the shared
@@ -14,6 +14,8 @@ import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js'
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+
 import { HistorySearch } from '../task-details/HistorySearch';
 import {
   hasTerm,
@@ -21,6 +23,9 @@ import {
   toggleTerm,
   type TrafficColumn,
 } from '~/viewmodel/llm-traffic-table';
+
+/** A pressed toggle chip: the segmented control's selected look (brand tint and edge). */
+const TOGGLE_ON = 'border-brand-primary bg-brand/15 text-heading';
 
 export const QUICK_CHIPS = [
   { term: '!error', label: 'errors', title: 'Only failed calls (e)' },
@@ -35,6 +40,12 @@ export function PopupMenu(props: {
   label: string;
   testId?: string;
   align?: 'left' | 'right';
+  /** At a point (a context menu) instead of under the anchor. */
+  at?: { x: number; y: number } | undefined;
+  /** Opens upwards (an anchor near the bottom of the window). */
+  above?: boolean;
+  /** The surface's extra classes (width). */
+  class?: string;
 }): JSX.Element {
   let menu: HTMLDivElement | undefined;
   const box = props.anchor.getBoundingClientRect();
@@ -56,22 +67,39 @@ export function PopupMenu(props: {
     };
     document.addEventListener('pointerdown', away, true);
     document.addEventListener('keydown', key, true);
-    menu?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
+    // A menu at a point stays inside the window.
+    if (props.at && menu) {
+      const r = menu.getBoundingClientRect();
+      if (r.right > window.innerWidth - 4)
+        menu.style.left = `${Math.max(4, window.innerWidth - r.width - 4)}px`;
+      if (r.bottom > window.innerHeight - 4)
+        menu.style.top = `${Math.max(4, props.at.y - r.height)}px`;
+    }
+    // A radio menu opens on its current choice.
+    (
+      menu?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ??
+      menu?.querySelector<HTMLElement>('[role^="menuitem"]')
+    )?.focus();
     onCleanup(() => {
       document.removeEventListener('pointerdown', away, true);
       document.removeEventListener('keydown', key, true);
     });
   });
-  const style = () =>
-    props.align === 'left'
-      ? { left: `${box.left}px`, top: `${box.bottom + 4}px` }
-      : { right: `${Math.max(4, window.innerWidth - box.right)}px`, top: `${box.bottom + 4}px` };
+  const style = (): JSX.CSSProperties => {
+    if (props.at) return { left: `${props.at.x}px`, top: `${props.at.y}px` };
+    const vertical = props.above
+      ? { bottom: `${Math.max(4, window.innerHeight - box.top + 4)}px` }
+      : { top: `${box.bottom + 4}px` };
+    return props.align === 'left'
+      ? { left: `${box.left}px`, ...vertical }
+      : { right: `${Math.max(4, window.innerWidth - box.right)}px`, ...vertical };
+  };
   return (
     <div
       ref={menu}
       role="menu"
       aria-label={props.label}
-      class="popup-surface fixed z-50 min-w-[13rem] rounded-md border border-bdr-subtle py-1 text-xs shadow-lg"
+      class={`popup-surface popup-list fixed z-50 min-w-[13rem] ${props.class ?? ''}`}
       style={style()}
       data-testid={props.testId}
       onKeyDown={event => {
@@ -103,7 +131,7 @@ export function MenuItem(props: {
       type="button"
       role={props.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
       aria-checked={props.checked}
-      class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-primary hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
+      class="popup-item"
       data-testid={props.testId}
       onClick={() => props.onSelect()}
     >
@@ -114,7 +142,7 @@ export function MenuItem(props: {
       </Show>
       <span class="flex-1">{props.children}</span>
       <Show when={props.hint}>
-        <span class="font-mono text-[10px] text-muted">{props.hint}</span>
+        <kbd class="kbd">{props.hint}</kbd>
       </Show>
     </button>
   );
@@ -132,7 +160,7 @@ export function MenuLink(props: {
       role="menuitem"
       href={props.href}
       download=""
-      class="block w-full px-3 py-1.5 text-left text-primary no-underline hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
+      class="popup-item no-underline"
       data-testid={props.testId}
       onClick={() => props.onSelect()}
     >
@@ -141,7 +169,7 @@ export function MenuLink(props: {
   );
 }
 
-export const MenuSeparator = () => <div class="my-1 border-t border-bdr-subtle" role="separator" />;
+export const MenuSeparator = () => <div class="popup-divider mx-0" role="separator" />;
 
 export interface TrafficToolbarProps {
   query: string;
@@ -164,11 +192,59 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
   let menuButton: HTMLButtonElement | undefined;
   const [menuOpen, setMenuOpen] = createSignal(false);
   return (
-    <div
-      class="flex flex-none flex-wrap items-center gap-1.5 border-b border-bdr-subtle px-2 py-1.5"
-      data-testid="llm-traffic-toolbar"
-    >
-      <div class="min-w-[12rem] flex-1">
+    <div class="flex flex-none flex-col" data-testid="llm-traffic-toolbar">
+      {/* Two rows as the sidebars have them (VIEW-21, VIEW-47): a 42 px bar
+          (the quick chips, live, the menu), then the filter box in the same
+          8 px inset, so the three filter boxes line up across the columns. */}
+      <div class="flex min-h-[42px] flex-none items-center gap-1.5 border-b border-bdr px-2">
+        <For each={QUICK_CHIPS}>
+          {chip => {
+            const on = () => hasTerm(props.query, chip.term);
+            return (
+              <button
+                type="button"
+                aria-pressed={on()}
+                title={chip.title}
+                class={`btn btn-secondary btn-sm font-mono ${on() ? TOGGLE_ON : ''}`}
+                data-testid={`llm-traffic-chip-${chip.term.replace(/[^a-z]/g, '')}`}
+                onClick={() => props.onQuery(toggleTerm(props.query, chip.term))}
+              >
+                {chip.term}
+              </button>
+            );
+          }}
+        </For>
+        <span class="flex-1" />
+        <Show when={props.live}>
+          <button
+            type="button"
+            aria-pressed={props.follow}
+            title="Follow the newest exchange (f)"
+            class={`btn btn-secondary btn-sm ${props.follow ? TOGGLE_ON : ''}`}
+            data-testid="llm-traffic-follow"
+            onClick={() => props.onFollow(!props.follow)}
+          >
+            <span class="text-status-success" aria-hidden="true">
+              ●
+            </span>
+            live{props.follow ? ' · following' : ''}
+          </button>
+        </Show>
+        <button
+          ref={menuButton}
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen()}
+          aria-label="More: export, columns"
+          title="Export, columns, time"
+          class={barIconButtonClass({ size: 'md', on: menuOpen() })}
+          data-testid="llm-traffic-overflow"
+          onClick={() => setMenuOpen(open => !open)}
+        >
+          ⋮
+        </button>
+      </div>
+      <div class="flex-none border-b border-bdr-subtle p-2">
         <HistorySearch
           language={props.language}
           value={props.query}
@@ -182,59 +258,6 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
           {...(props.inputRef ? { inputRef: props.inputRef } : {})}
         />
       </div>
-      <For each={QUICK_CHIPS}>
-        {chip => {
-          const on = () => hasTerm(props.query, chip.term);
-          return (
-            <button
-              type="button"
-              aria-pressed={on()}
-              title={chip.title}
-              class="rounded-md px-2 py-1 font-mono text-[11px] transition-colors"
-              classList={{
-                'bg-brand/15 text-brand': on(),
-                'text-secondary hover:bg-surface-hover hover:text-primary': !on(),
-              }}
-              data-testid={`llm-traffic-chip-${chip.term.replace(/[^a-z]/g, '')}`}
-              onClick={() => props.onQuery(toggleTerm(props.query, chip.term))}
-            >
-              {chip.term}
-            </button>
-          );
-        }}
-      </For>
-      <Show when={props.live}>
-        <button
-          type="button"
-          aria-pressed={props.follow}
-          title="Follow the newest exchange (f)"
-          class="flex items-center gap-1 rounded-md px-2 py-1 text-[11px]"
-          classList={{
-            'bg-brand/15 text-brand': props.follow,
-            'text-secondary hover:bg-surface-hover': !props.follow,
-          }}
-          data-testid="llm-traffic-follow"
-          onClick={() => props.onFollow(!props.follow)}
-        >
-          <span class="text-status-success" aria-hidden="true">
-            ●
-          </span>
-          live{props.follow ? ' · following' : ''}
-        </button>
-      </Show>
-      <button
-        ref={menuButton}
-        type="button"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen()}
-        aria-label="More: export, columns"
-        title="Export, columns, time"
-        class="rounded-md px-1.5 py-1 text-secondary hover:bg-surface-hover hover:text-primary"
-        data-testid="llm-traffic-overflow"
-        onClick={() => setMenuOpen(open => !open)}
-      >
-        ⋮
-      </button>
       <Show when={menuOpen() && menuButton}>
         <PopupMenu
           anchor={menuButton!}
@@ -261,7 +284,7 @@ export function TrafficToolbar(props: TrafficToolbarProps): JSX.Element {
             Absolute times
           </MenuItem>
           <MenuSeparator />
-          <div class="px-3 py-1 text-[10px] uppercase tracking-wide text-muted">Columns</div>
+          <div class="popup-section-label">Columns</div>
           <For each={TRAFFIC_COLUMNS.filter(column => column.priority > 6)}>
             {column => (
               <MenuItem

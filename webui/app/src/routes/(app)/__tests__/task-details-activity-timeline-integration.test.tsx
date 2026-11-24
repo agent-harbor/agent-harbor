@@ -31,6 +31,8 @@ const apiClientMock = vi.hoisted(() => ({
   answerQuestion: vi.fn(),
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 function writeTestLog(name: string, body: string): string {
@@ -311,7 +313,7 @@ describe('TaskDetails durable activity timeline integration', () => {
         'route=/tasks/task-loop-1',
         'focused_session=implementation-session',
         'timeline_moment_type=log',
-        'expected=real ActivityTimeline renders REST timeline activity after the route resolves',
+        'expected=real ActivityFeed renders REST timeline activity after the route resolves',
       ].join('\n'),
     );
 
@@ -323,11 +325,17 @@ describe('TaskDetails durable activity timeline integration', () => {
       );
     });
 
+    // The durable record is a technical event: the feed holds it behind its
+    // hidden marker (activity-feed-gui.md FST-B-5), one card in the model.
     await waitFor(() => {
-      expect(screen.getByTestId('activity-timeline').textContent, `log: ${logPath}`).toContain(
-        'Durable route timeline activity rendered',
-      );
+      expect(
+        screen.getByTestId('activity-timeline').getAttribute('data-event-count'),
+        `log: ${logPath}`,
+      ).toBe('1');
     });
+    expect(screen.getByTestId('activity-timeline').textContent, `log: ${logPath}`).toContain(
+      '1 hidden event',
+    );
     const activityTimeline = screen.getByTestId('activity-timeline');
     expect(activityTimeline.getAttribute('data-session-id'), `log: ${logPath}`).toBe(
       'implementation-session',
@@ -395,7 +403,7 @@ describe('TaskDetails durable activity timeline integration', () => {
     render(() => <TaskDetailsPage />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('command-display'), `log: ${logPath}`).toBeTruthy();
+      expect(screen.getAllByTestId('command-display')[0], `log: ${logPath}`).toBeTruthy();
     });
     expect(
       screen.getByTestId('task-details').getAttribute('data-session-status'),
@@ -458,9 +466,12 @@ describe('TaskDetails durable activity timeline integration', () => {
         { optionIds: ['pg'] },
       ),
     );
-    expect(screen.queryByText('Postgres — Chosen')).toBeNull();
+    // The resolved card marks the chosen option (its row reads "label — Chosen").
+    const chosenOptions = () =>
+      [...document.querySelectorAll('[data-chosen]')].map(li => li.textContent ?? '');
+    expect(chosenOptions()).toEqual([]);
     receive({ type: 'session_resumed', deliverer: 'human', timestamp: 1783293433000 });
-    await screen.findByText('Postgres — Chosen');
+    await waitFor(() => expect(chosenOptions()).toEqual(['Postgres — Chosen']));
     expect(apiClientMock.answerQuestion).toHaveBeenCalledTimes(2);
   });
 });

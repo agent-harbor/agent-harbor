@@ -188,13 +188,14 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # recorded-session tests, whose agents run under it.
 # So does the shim's child-preload test, which checks what a child started
 # under it gets.
+# So does its dlopen-constructor test, which runs a program under it.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
 # ah-cli's live Anti-Halting recording tests run their stand-in agents under
 # it: a recorder that finds no shim in the target directory (none was built,
 # since `-p ah-cli` does not build a cdylib) or a stale one would observe an
 # older shim's behaviour, or none.
-filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────

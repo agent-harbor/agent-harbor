@@ -331,6 +331,7 @@ What "held" does not see, and what protects those cases instead:
 | `--min-idle-hours-below-floor` | 1                                          | Below the floor the gate shortens instead of switching off, so the sweep takes the oldest directories it needs but never one written within the hour (#692, m1).                                                                                                                                                                                                                                                         |
 | `--active-checkout-hours`      | 72                                         | A checkout whose git index, `HEAD` or reflog changed this recently holds its target dirs (CTL-AREQ10); the same 3 days as the age rule.                                                                                                                                                                                                                                                                                  |
 | `--min-interval-minutes`       | 60 from the dev shell, 5 below the floor   | At ~100 GB/day (§ 1) hourly is ample; at the ~70 GB per 20 min seen on 2026-11-05, a 100 GiB floor lasts about 30 min, so below it the interval drops to 5 min.                                                                                                                                                                                                                                                          |
+| `--max-run-seconds`            | 7200                                       | A run past it is stopped with everything it started, which frees the lock (CTL-AREQ11). A normal run takes minutes; one that evicts dozens of dirs on a busy macOS host, with two lsof scans per dir, can take an hour. Stopping one is safe, and the next run carries on.                                                                                                                                               |
 
 **Cost.** Free and used space come from `df`. If the whole volume's used space
 is under the cap and free space is above the floor, the root cannot be over the
@@ -347,6 +348,23 @@ workflows (§ 1). The gate cannot be `CI`, because a package setup hook in the
 dev shell (hypothesis's) exports `CI=1` into every dev shell on every host.
 Note also that `ionice -c 3` has no effect on ZFS, so the `du` a run over the
 cap performs competes with builds at normal I/O priority.
+
+**The lock cannot be held for ever** (CTL-AREQ11). Every run is bounded by
+`--max-run-seconds` (default 7200): the script runs itself under `timeout(1)`,
+which stops the run and everything it started (SIGTERM, then SIGKILL 30 s
+later, to its process group), and the run exits 124 saying so and whether the
+lock is free. The holder writes `<root>/.lru-sweep/lock-holder` (`pid=`,
+`start=`, `acquired=`, `bound=`). A run that finds the lock taken past that
+bound prints `STALE LOCK` on stderr, names the holder (or, when the recorded
+holder is gone, the pids that still have the lock file open) and exits 75; it
+never stops anything. To clear one, look at the named process (`lsof -p PID`,
+`sample PID` on macOS, `/proc/PID/stack` on Linux) and stop it by its pid.
+The bound exists because a sweep on m3 hung from 2026-11-15 to 2026-11-21 in
+a command substitution that had fed a listing to itself through a pipe
+(here-strings are now banned from both deleting scripts; the mechanism is at
+`ah_split_lines` in `scripts/lib/cargo-target-holders.sh`, the bound and the
+record in `scripts/lib/cargo-target-run-bound.sh`). § 7's pruner works the
+same way.
 
 **Trigger.** Dev-shell entry, from `nix/devshell.nix` (with
 `--max-idle-days=3` since #692), and the scheduled entry point of § 8, which a
@@ -503,7 +521,17 @@ exists for. The use-stamps protect those sessions' suites instead.
 lock Cargo takes for a whole build, so no build starts in it meanwhile; a
 build that already holds it defers the profile to the next run. The holder
 scan runs after that lock is taken, just before deleting. One run per target
-dir (`<target>/.unit-prune/lock`, skipped when busy).
+dir (`<target>/.unit-prune/lock`, skipped when busy). A pruner that hung
+would hold a `.cargo-lock`, and every build into the target would wait for
+it, so the run is bounded as § 6's sweep is (CTL-AREQ11): `--max-run-seconds`
+(default 3600, about five times the longest run measured: 11 minutes for the
+2026-11-13 dry run below, nearly all of it on one 945 GiB directory) stops it
+and everything it started, which frees both locks, and the run exits 124. The
+use-stamp and record are written before the bounded run starts. The run
+lock's holder writes `<target>/.unit-prune/lock-holder`, and a run that finds
+it held past its bound reports `STALE LOCK` and exits 75, never stopping it.
+`scripts/run-test-suite.sh` bounds its own calls more tightly still
+(`AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS`, 120 s).
 
 **Where holders cannot be seen.** Held is read from `/proc` on Linux and from
 lsof and ps on macOS (§ 6). On a host with neither, no unit can be proved not

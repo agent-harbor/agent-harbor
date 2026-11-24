@@ -1,0 +1,33 @@
+#+TITLE: =background_proc_cli= end-to-end test: the taken-over tool call never completes on macOS (m3)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agents at fe0788be178 (and with the control-socket path fix applied), macOS arm64 (m3), nextest, =ah agent record --headless= with the test harness
+  :area: crates/ah-cli/tests/background_proc_cli.rs; specs/Agent-Anti-Halting.md ("CLI Commands for Background Process Interaction"); the auto-background takeover
+  :END:
+
+* Observed
+
+  =ah-cli::background_proc_cli test_ah_agent_background_cli_commands_interact_with_backgrounded_process=
+  fails at =background_proc_cli.rs:256= ("the tool call must complete once its
+  command is taken over") after the test's own 90 s poll; under the default
+  nextest slow-timeout (60 s) it is reported as TIMEOUT instead. The recorder
+  does bind its control socket (=control_endpoint= log line), so the failure is
+  before any =ah agent list-background|kill|send-keys= step. The result is
+  identical with and without the fix for
+  [[file:2026-11-06-ah-agent-kill-and-list-background-say-no-recorder-while-the-recorder-is-recording.org][the "no recorder" report]].
+  The test also needs =cargo build -p ah-command-relay= first.
+
+* Expected
+
+  The command the harness runs stalls, is taken over, and the tool call
+  completes, as the test's comments describe, so the follow-up commands can be
+  exercised end to end on macOS.
+
+* Evidence
+  - Measured: two runs on m3, one on the unfixed tree and one on the fixed
+    tree, both failing at line 256 with an empty test log.
+  - Not determined: why the takeover does not happen (the harness' =bash -l=
+    shell, SIP-protected shells, or the relay) — not investigated.

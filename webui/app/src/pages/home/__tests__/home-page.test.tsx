@@ -144,7 +144,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       return r;
     });
     expect(row.className).toMatch(/\bpx-3\b/);
-    expect(row.className).toMatch(/\bpy-2\b/);
+    // One 32 px row (LSB-38).
+    expect(row.className).toMatch(/\bmin-h-8\b/);
     expect(row.className).toMatch(/\brounded-lg\b/);
   });
 
@@ -245,17 +246,22 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
   });
 
-  it('opens the Advanced Launch Task dialog with Send to from the settings icon', async () => {
+  it('opens the Advanced Launch dialog with Send to from the settings icon', async () => {
     setup();
     fireEvent.click(await screen.findByTestId('options-button'));
-    const select = (await screen.findByTestId('launch-send-to')) as HTMLSelectElement;
-    expect([...select.options].map(o => o.value)).toEqual([
-      'auto',
-      'manager',
-      'web-chat',
-      'coding-task',
+    // One title on every entry point (the dashboard's cards, the task page).
+    expect(await screen.findByRole('dialog', { name: 'Advanced Launch Options' })).toBeTruthy();
+    const group = await screen.findByTestId('launch-send-to');
+    expect(
+      [...group.querySelectorAll('[role="radio"]')].map(o => o.getAttribute('data-testid')),
+    ).toEqual([
+      'launch-send-to-auto',
+      'launch-send-to-manager',
+      'launch-send-to-web-chat',
+      'launch-send-to-coding-task',
     ]);
-    fireEvent.change(select, { target: { value: 'manager' } });
+    fireEvent.click(screen.getByTestId('launch-send-to-manager'));
+    expect(screen.getByTestId('launch-send-to-manager').getAttribute('aria-checked')).toBe('true');
     fireEvent.click(screen.getByTestId('launch-options-apply'));
     const chip = await screen.findByTestId('home-send-to-chip');
     expect(chip.textContent).toContain('Manager conversation');
@@ -445,9 +451,7 @@ describe('robustness (review of increment 1)', () => {
   it('a destination that is not wired yet keeps the typed text', async () => {
     const { navigate } = setup();
     fireEvent.click(await screen.findByTestId('options-button'));
-    fireEvent.change(await screen.findByTestId('launch-send-to'), {
-      target: { value: 'web-chat' },
-    });
+    fireEvent.click(await screen.findByTestId('launch-send-to-web-chat'));
     fireEvent.click(screen.getByTestId('launch-options-apply'));
     fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Hello web' } });
     fireEvent.click(screen.getByTestId('submit-button'));

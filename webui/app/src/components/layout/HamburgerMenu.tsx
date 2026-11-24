@@ -151,7 +151,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         ref={button}
         type="button"
         class={`
-          inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium sm:px-4
+          inline-flex items-center gap-1 rounded-lg px-2 py-2 text-sm font-medium sm:px-4
           ${barIconToneClass()} ${isOpen() ? 'bg-surface-hover text-heading' : ''}
         `}
         aria-expanded={isOpen()}
@@ -182,7 +182,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         <div
           ref={panel}
           id={panelId}
-          class="popup-surface absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1.5rem)] overflow-y-auto py-1"
+          class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] overflow-y-auto"
           data-testid="nav-hamburger-menu-panel"
           onKeyDown={onPanelKeyDown}
         >
@@ -190,17 +190,13 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
             {section => {
               const headingId = `${panelId}-${createUniqueId()}`;
               return (
-                <div class={section.title ? 'mt-1 border-t border-bdr-subtle pt-1' : ''}>
+                <div class={section.title ? 'popup-divider mx-0' : ''}>
                   <Show when={section.title}>
-                    <p
-                      id={headingId}
-                      class="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted"
-                    >
+                    <p id={headingId} class="popup-section-label">
                       {section.title}
                     </p>
                   </Show>
                   <ul
-                    class="py-0.5"
                     {...(section.title
                       ? { 'aria-labelledby': headingId }
                       : { 'aria-label': 'Navigation' })}
@@ -210,12 +206,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
                         <li>
                           <A
                             href={item.href}
-                            class="flex items-center gap-3 px-3 py-2 font-mono text-sm transition-colors duration-150 focus:outline-none focus-visible:bg-surface-hover focus-visible:text-heading"
-                            classList={{
-                              'bg-surface-hover text-heading': props.isActive(item.href),
-                              'text-secondary hover:bg-surface-hover/50 hover:text-heading':
-                                !props.isActive(item.href),
-                            }}
+                            class="popup-item"
                             aria-current={props.isActive(item.href) ? 'page' : undefined}
                             data-testid={menuEntryTestId(item.href)}
                             onClick={() => close()}

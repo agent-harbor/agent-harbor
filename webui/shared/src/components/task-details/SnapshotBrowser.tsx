@@ -200,7 +200,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                 isCurrent
                   ? 'border-brand-primary bg-brand-primary'
                   : node.snapshot.isBranchPoint
-                    ? 'border-amber-400 bg-amber-400/20'
+                    ? 'border-status-waiting bg-status-waiting/20'
                     : 'border-bdr-subtle bg-surface-card'
               }`}
             />
@@ -221,7 +221,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               <div class="flex items-center gap-2">
                 <span class="font-medium text-heading text-sm">{node.snapshot.label}</span>
                 <Show when={node.snapshot.isBranchPoint}>
-                  <span class="inline-flex items-center rounded-full bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+                  <span class="inline-flex items-center rounded-full bg-status-waiting/10 border border-status-waiting/20 px-1.5 py-0.5 text-[10px] font-medium text-status-waiting-text">
                     Fork Point
                   </span>
                 </Show>
@@ -287,7 +287,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           {/* Availability dot */}
           <span
             class={`h-2 w-2 rounded-full ${
-              props.providerStatus.available ? 'bg-green-400' : 'bg-red-400'
+              props.providerStatus.available ? 'bg-status-success' : 'bg-status-error'
             }`}
           />
         </div>
@@ -299,9 +299,9 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               <div
                 class={`h-full rounded-full transition-all ${
                   storageUsage().percent > 90
-                    ? 'bg-red-400'
+                    ? 'bg-status-error'
                     : storageUsage().percent > 70
-                      ? 'bg-amber-400'
+                      ? 'bg-status-waiting'
                       : 'bg-brand-primary'
                 }`}
                 style={{ width: `${storageUsage().percent}%` }}
@@ -349,9 +349,9 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                     <div
                       class={`h-full rounded-full transition-all ${
                         reclaimBar()!.percent > 90
-                          ? 'bg-red-400'
+                          ? 'bg-status-error'
                           : reclaimBar()!.percent > 70
-                            ? 'bg-amber-400'
+                            ? 'bg-status-waiting'
                             : 'bg-brand-primary'
                       }`}
                       style={{ width: `${reclaimBar()!.percent}%` }}
@@ -400,7 +400,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                         <span class="truncate text-sm text-heading">{change.label}</span>
                         <Show when={change.pinned}>
                           <span
-                            class="inline-flex items-center rounded-full border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
+                            class="inline-flex items-center rounded-full border border-status-waiting/20 bg-status-waiting/10 px-1.5 py-0.5 text-[10px] font-medium text-status-waiting-text"
                             data-testid="reclamation-pinned-badge"
                             title={change.pinnedReason ?? 'pinned'}
                           >
@@ -436,13 +436,16 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
             </div>
             <div class="flex items-center gap-2">
               <Show when={reclaimStore()!.lastRejected.length > 0}>
-                <span class="text-[11px] text-amber-400" data-testid="reclamation-rejected">
+                <span
+                  class="text-[11px] text-status-waiting-text"
+                  data-testid="reclamation-rejected"
+                >
                   {reclaimStore()!.lastRejected.length} pinned skipped
                 </span>
               </Show>
               <button
                 type="button"
-                class="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+                class="btn btn-sm btn-danger"
                 disabled={!canReclaim()}
                 data-testid="reclamation-delete-selected"
                 onClick={() => setConfirmingReclaim(true)}
@@ -456,7 +459,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
 
       {/* Reclaim confirmation dialog */}
       <Show when={confirmingReclaim() && reclaimStore()}>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+        <div class="fixed inset-0 z-50 modal-backdrop flex items-center justify-center">
           <div class="popup-surface w-96 rounded-xl p-6">
             <h4 class="mb-2 text-sm font-semibold text-heading">Delete recorded changes?</h4>
             <p class="mb-4 text-xs text-muted">
@@ -475,7 +478,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               </button>
               <button
                 type="button"
-                class="rounded-lg bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500"
+                class="btn btn-sm btn-danger"
                 data-testid="reclamation-confirm-delete"
                 onClick={() => void handleReclaim()}
               >
@@ -574,7 +577,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
 
       {/* Create fork dialog */}
       <Show when={branchDialogSnapshotId()}>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+        <div class="fixed inset-0 z-50 modal-backdrop flex items-center justify-center">
           <div class="popup-surface rounded-xl p-6 w-96">
             <h4 class="text-sm font-semibold text-heading mb-4">Create fork</h4>
             <div>
@@ -596,11 +599,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
-                onClick={handleCreateBranch}
-              >
+              <button type="button" class="btn btn-primary" onClick={handleCreateBranch}>
                 Create
               </button>
             </div>

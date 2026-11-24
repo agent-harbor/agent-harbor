@@ -111,9 +111,12 @@ and shown as well.
 
 ### FM-AREQ10: Review in order of importance, extracted from milestones files
 
-Task details show what a campaign changed in this order: spec changes (a summary by
-default, the actual diff on request), the tests developed and which pass or fail,
-the implementation details, then the code. All of it is extracted from the
+Task details show what a campaign changed in this order: the requirements (AREQs),
+the spec changes (a summary by default, the actual diff on request), the
+implementation details, the tests developed and which pass or fail, then the code
+(the changes sidebar's tabs Requirements, Specs, Implementation Details, Tests and
+Code as the operator ordered them on 2026-11-18/19,
+[Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)). All of it is extracted from the
 milestones files, whose structure is defined in their spec, which implementation
 agents are told to maintain, and which the milestone review gates enforce.
 
@@ -123,9 +126,12 @@ No surface spends LLM tokens to render a screen. (Non-negotiable constraint.)
 
 ### FM-AREQ12: The inbox is navigation, not a screen
 
-The inbox is two buttons beside the notifications icon that move to the previous
-and next item's task-details or feedback-request page in inbox priority order; the
-useful screen area is not reduced by a modal.
+The inbox is navigation: in the WebUI, the notifications bell and **Next in inbox**
+at the left of the status bar, with Alt+[ going back
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
+move to the next and the previous item's task-details page in inbox priority
+order, with a waiting feedback request opened at the top of its central column
+(TDP-AREQ22); the useful screen area is not reduced by a modal.
 
 ### FM-AREQ13: Two manager roles
 
@@ -404,7 +410,7 @@ check whether it contains durable statements that should be captured in:
 ### FM-AREQ29: At-a-glance review and post-hoc undo/refinement for AREQ and wide-blast-radius changes
 
 Rather than blocking behind pre-approval gates by default (which remain an optional
-workspace policy), the Task Details Review Sidebar (`Spec Changes` tab) and Manager
+workspace policy), the Task Details Review Sidebar (the `Requirements` and `Specs` tabs) and Manager
 surfaces highlight **AREQ changes** and **wide-blast-radius changes** (edits to
 `AGENTS.md`, Manager behavior files, and `.ah/autonomy.md`) at a glance, giving the
 developer one-click **Undo / Revert** and **Request Changes** actions after the fact.
@@ -661,7 +667,7 @@ An AREQ is in exactly one stage at a time:
 
 | Stage                | Means                                                                               | Computed from                                                                                     |
 | -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card                                                                   |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
 | `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
 | `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
 | `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
@@ -679,6 +685,12 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+The stage tags are read from the card's heading only, with or without code-span
+backticks around them. A `☐ Proposed` marker is the documentation conventions'
+implementation-status mark for design text (planned, not built), not an AREQ
+stage: it does not make a card `proposed`, and a card that carries it is staged
+by its heading tags like any other.
 
 An approved AREQ is **stuck** when its stage has not changed for
 `areq-ledger.stuck-after` (default 3 days), or when a plan or spec change citing
@@ -726,8 +738,9 @@ or `withdrawn`) is in the **undelivered inventory**, which the operator can
 examine at any time. This requirement owns its grouping: by stage and by active
 branch, each AREQ with its milestones, its sessions, its age in its stage and
 its stuck flag. It is a view of the ledger, not a list anyone maintains. The
-changes sidebar shows it under its Requirements tab, the dashboard page shows
-it beside the active branches
+changes sidebar shows it under its Requirements tab, the dashboard page
+(`/dashboard`, a page of its own since 2026-11-18, WHOME-AREQ1 and WHOME-AREQ3)
+shows it beside the active branches
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)), and
 `ah agent areq list --undelivered` prints it.
 
@@ -769,18 +782,24 @@ programming language, product scope, …) and reads the user's expertise in it
 from the user's profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)):
 
-- **Where the user is expert**, or the profile has no evidence for the domain,
-  only an AREQ whose text is close to verbatim to the user's words and
-  unambiguous is approved; one the agent had to reword, combine or interpret is
-  written `[status:proposed]` and the user is asked.
+- **Where the profile has no evidence for the domain**, the Manager asks the
+  user first how well they know it (operator decision, 2026-11-24), records the
+  answer as the domain's line in the profile, and then applies the rule below
+  for that level. Until the user answers, the AREQ is written
+  `[status:proposed]`.
+- **Where the user is expert**, only an AREQ whose text is close to verbatim to
+  the user's words and unambiguous is approved; one the agent had to reword,
+  combine or interpret is written `[status:proposed]` and the user is asked.
 - **Where the user is less expert** (`familiar` or `novice`), the agent also
   approves a reworded AREQ whose interpretation it is confident in, and asks
   only when the readings it cannot choose between would lead to materially
   different products. The less expert the user, the fewer such questions.
 
-Treating a domain with no evidence as expert is this spec's choice: a profile
-that has learnt nothing yet asks rather than decides for the user, and it
-learns from the answers (Agent-Memory.md).
+A domain with no evidence is asked about, not assumed (operator decision,
+2026-11-24, replacing this spec's choice of 2026-11-19 to treat it as expert):
+the question about the user's expertise is asked once per domain, its answer is
+the profile's evidence for that domain, and later AREQs in the domain are judged
+without asking again (Agent-Memory.md).
 
 **Provenance and attribution.** Every AREQ card carries its provenance, using
 the vocabulary of
@@ -826,7 +845,12 @@ not, or when both hold it and the expertise profile
 them more expert in the AREQ's domain. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
-when, and the message, so the card keeps its history. An override by someone
+when, and the message, so the card keeps its history. The line reads
+`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+(the overriding person first, then the approver overridden, both spelled as in
+`[approved-by:…]`); a card overridden more than once has one such line per
+override, oldest first. A reader that finds another form shows the text after
+`Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
 for the approver's side, through the ordinary `requirements.change` decision.
 
@@ -2101,11 +2125,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
   and in the Manager Chat / Workspace Feed:
   1. **AREQ changes at a glance**: every added, modified, or removed
      `<NS>-AREQ<n>` requirement card across all repositories in the
-     branch/workspace, in the sidebar's first tab, **Requirements** (RS-AREQ9; until
-     2026-11-18 a block pinned at the top of Spec Changes).
+     branch/workspace, in the sidebar's first tab, **Requirements** (RS-AREQ9;
+     until 2026-11-18 a block pinned at the top of Spec Changes, then a tab
+     titled AREQs until 2026-11-19).
   2. **Wide-blast-radius behavior changes at a glance**: edits to `AGENTS.md`,
      Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace
-     role definitions, at the top of **Spec Changes** (RS-AREQ3).
+     role definitions, at the top of **Specs** (RS-AREQ3).
   3. **1-Click Undo & Request Changes**: Every `AREQ` and wide-blast-radius change card
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
@@ -2136,20 +2161,33 @@ rewording, what is global); the REST surface is owned by
 [REST-Service/API.md → AREQ Ledger](REST-Service/API.md#areq-ledger), which
 follows them where the two differ.
 
+A proposed AREQ, including one proposed in a Manager conversation, is a card in
+its governing spec file marked with the existing `[status:proposed]` tag; there
+are no `.ah/areqs/` proposal records (FM-AREQ41; confirmed by the operator,
+2026-11-24, verbatim: "I think we already have a way to indicate that an AREQ
+is proposed in the spec file itself. It should go there").
+
 #### Approving, rewording and rejecting
 
 The operator acts on a proposed AREQ in the changes sidebar
 ([RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)):
 
-- **Editing** the card's text inline (there is no Reword button; RS-AREQ11)
-  is a spec edit of the card, which keeps `[status:proposed]`.
+- **Editing** the card's text inline (there is no Reword button; RS-AREQ11;
+  ☐ amended, operator 2026-11-18: "AREQs don't need a "Reword" button IMO. They
+  can just be inline editable.") is a spec edit of the card, which keeps
+  `[status:proposed]`.
 - **Approve** records the operator's approval at once (the ledger shows it
   `approved`, and it is in the undelivered inventory from then on) and writes
   the spec edit itself: the card, as edited, with `[status:approved]` and
   `[origin:developer]` in place of `[status:proposed]` (operator, 2026-11-19,
-  Q9). Approve on an agent-added card (FM-AREQ50) confirms it the same way.
+  Q9). The card is already in its governing spec file, so Approve changes its
+  marker in place and moves nothing (operator, 2026-11-24). Approve on an
+  agent-added card (FM-AREQ50) confirms it the same way.
 - **Reject** writes `[status:rejected]` with an optional reason the Manager
   reads.
+- **Comment** (operator, 2026-11-18) sends `Regarding "<selection>": <comment>`
+  to the conversation the AREQ came from
+  ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
 Every such edit lands the way any change to that repository lands: through the
 landing queue for a repository with an `agents` branch, or as a pull request to

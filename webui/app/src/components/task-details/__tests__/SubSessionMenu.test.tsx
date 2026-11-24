@@ -262,7 +262,7 @@ describe('SubSessionMenu Component', () => {
       ));
 
       const currentItem = screen.getByTestId('sub-session-item-session-2');
-      expect(currentItem.classList.contains('text-cyan-400')).toBe(true);
+      expect(currentItem.getAttribute('aria-current')).toBe('true');
     });
 
     it('does not highlight non-current sessions', () => {
@@ -278,7 +278,7 @@ describe('SubSessionMenu Component', () => {
       ));
 
       const otherItem = screen.getByTestId('sub-session-item-session-3');
-      expect(otherItem.classList.contains('text-cyan-400')).toBe(false);
+      expect(otherItem.getAttribute('aria-current')).toBeNull();
     });
   });
 

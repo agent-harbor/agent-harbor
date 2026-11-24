@@ -472,7 +472,7 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
 
       // In the UI component, this would apply CSS class like:
-      // class="border-2 border-blue-500 ring-2 ring-blue-200"
+      // class="border-2 border-brand ring-2 ring-brand/40"
       // This test verifies the state that drives that styling
       expect(navMachine.getSelectedIndex()).toBe(0);
     });
@@ -486,7 +486,7 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       expect(navMachine.getSelectedItem()?.id).toBe('draft-2');
 
       // In the UI component, this would apply CSS class like:
-      // class="bg-blue-50 dark:bg-blue-900/20"
+      // class="bg-brand-light"
       // This test verifies the state that drives that styling
       expect(navMachine.getSelectedIndex()).toBe(1);
     });

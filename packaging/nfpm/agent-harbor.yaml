@@ -25,6 +25,9 @@
 #                                        Standard library (review agents, skills, prompts)
 #   /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
 #                                        The Electron app (electron-builder's linux-unpacked)
+#   /usr/bin/agent-harbor-gui           - Stable launcher of the activated app
+#   /usr/share/applications/agent-harbor.desktop, /usr/share/icons/hicolor/*/apps/agent-harbor.png
+#                                        The desktop entry and its icons
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -388,9 +391,68 @@ contents:
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
     type: tree
 
-  # M2: Desktop entry for Electron app
+  # The desktop integration electron-builder's .deb and .rpm installed
+  # (BPP-M2p, specs/Packaging.md § Package Hierarchy); postinstall.sh does
+  # the rest (chrome-sandbox mode, the desktop and MIME databases, AppArmor).
+  #
+  # The desktop entry starts the app through /usr/bin/agent-harbor-gui, the
+  # stable launcher, which runs the activated payload's
+  # opt/agent-harbor/electron/agent-harbor-gui.
   - src: ${DESKTOP_DIR}/agent-harbor.desktop
     dst: /usr/share/applications/agent-harbor.desktop
+    file_info:
+      mode: 0644
+
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/agent-harbor-gui
+    file_info:
+      mode: 0755
+
+  # The app's icons (electron-app/assets/icons, through the desktop/icons
+  # link), under the name the desktop entry's Icon= gives, in the hicolor
+  # theme's sizes, the ones electron-builder installed
+  # (https://specifications.freedesktop.org/icon-theme-spec/latest/).
+  - src: ${DESKTOP_DIR}/icons/16x16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/24x24.png
+    dst: /usr/share/icons/hicolor/24x24/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/32x32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/48x48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/64x64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/128x128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/256x256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/512x512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/1024x1024.png
+    dst: /usr/share/icons/hicolor/1024x1024/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+
+  # The AppArmor profile postinstall.sh copies to /etc/apparmor.d where
+  # AppArmor accepts it (Ubuntu 24.04 and later).
+  - src: ${DESKTOP_DIR}/apparmor/agent-harbor
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/apparmor/agent-harbor
     file_info:
       mode: 0644
 
@@ -402,9 +464,15 @@ scripts:
   preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # RPM-specific settings
+# %posttrans restores /usr/bin/agent-harbor-gui after electron-builder's
+# agent-harbor's %postun removed it, and names the snapshot socket's enable
+# command when an earlier package's removal left it disabled (BPP-M2p;
+# packaging/nfpm/scripts/posttrans-rpm.sh).
 rpm:
   group: 'Development/Tools'
   compression: xz
+  scripts:
+    posttrans: ${SCRIPTS_DIR}/posttrans-rpm.sh
 
 # DEB-specific settings
 deb:
