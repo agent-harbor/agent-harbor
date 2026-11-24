@@ -175,7 +175,9 @@ outside `UsageBreakdown` and outside this spec.
   timestamp. Subscription accounts keep `account_window_utilization_ratio` and
   `account_window_reset_timestamp_seconds` ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)); these
   gauges are added only for accounts whose provider sends the headers above, and none of the fleet's accounts is
-  such an account today, so the family may be empty at first.
+  such an account today, so the family may be empty at first. Each resource's three gauges come from the latest
+  response that carried any of its headers: a field that response lacks is not exported, never taken from an
+  older one.
 - _Measure_: [RUM-T-4](#rum-tests): a recorded response with the headers sets the three gauges to their
   values; a subscription response sets none of them.
 - _Observation_: `remaining / limit` per account and resource.
@@ -200,9 +202,11 @@ outside `UsageBreakdown` and outside this spec.
   `rate` and `increase` handle.
   Prometheus's `rate` and `increase` do not see the first increment of a series, so a counter that moves rarely
   can lose all of what it counted: `usage_unpriced_exchanges_total`, and the `source="provider_reported"` series of
-  the dollar counter, are therefore exported at `0` for every account and allow-listed model the proxy knows at
-  start (about 405 series each), and a series for a pair first seen later is created at `0` before its first
-  increment is added. The token and exchange counters are not pre-created: one lost exchange per new label set
+  the dollar counter, are therefore exported at `0`, from the first scrape, for every account the proxy serves and
+  every allow-listed model of the provider its agent is served by (about 405 series each). An account first seen
+  in an exchange (its agent speaks to several providers, it was added since the last scrape, or it is served
+  through another provider's host) gets the series of every other model of that exchange's provider at `0` with
+  it; the first increment of its first pair is then not seen by `increase()`, as for any new series. The token and exchange counters are not pre-created: one lost exchange per new label set
   is negligible against their volume.
 - _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`),
   and an OpenAI model id served on a Claude account is `other`;

@@ -626,11 +626,40 @@ fn test_usage_exposition_passes_promtool() {
             response.as_bytes(),
         ));
     }
+    // A rate-limit reading with a fractional reset, so the gauges' samples go
+    // through promtool too.
+    counters.observe_rate_limits(
+        "codex",
+        "account-B",
+        &[
+            (
+                "x-ratelimit-limit-tokens".to_string(),
+                "30000000".to_string(),
+            ),
+            (
+                "x-ratelimit-remaining-tokens".to_string(),
+                "29990000".to_string(),
+            ),
+            ("x-ratelimit-reset-tokens".to_string(), "120ms".to_string()),
+        ],
+        chrono::Utc::now(),
+    );
     let filled = render(&counters);
+    log.check(
+        filled.contains("ah_llm_proxy_account_ratelimit_reset_timestamp_seconds{"),
+        "vacuity: the filled exposition carries a rate-limit sample",
+    );
     for text in [&empty, &filled] {
         for family in [TOKENS, REASONING, EXCHANGES, DOLLARS, UNPRICED] {
             log.check(
                 text.contains(&format!("# TYPE {family} counter")),
+                format!("{family} is described"),
+            );
+        }
+        for family in ["limit", "remaining", "reset_timestamp_seconds"] {
+            let family = format!("ah_llm_proxy_account_ratelimit_{family}");
+            log.check(
+                text.contains(&format!("# TYPE {family} gauge")),
                 format!("{family} is described"),
             );
         }
@@ -818,6 +847,26 @@ fn test_usage_list_price_dollars_match_request_cost() {
             ) == 0.0,
         "usage.cost is used verbatim as provider_reported",
     );
+    // RUM-INV2: two huge provider figures never make the counter infinite.
+    let huge = UsageCounters::default();
+    for _ in 0..2 {
+        huge.record_on(
+            &exchange(
+                "account-I",
+                "api.anthropic.com",
+                "/v1/messages",
+                200,
+                br#"{"model":"claude-sonnet-4-5"}"#,
+                br#"{"usage":{"input_tokens":1,"output_tokens":1,"cost":1e308}}"#,
+            ),
+            day,
+        );
+    }
+    let huge_usd = total(&render(&huge), DOLLARS, &[("account", "account-I")]);
+    log.check(
+        huge_usd.is_finite() && huge_usd == 1e308,
+        format!("a sum past the finite range is not added: {huge_usd}"),
+    );
     // RUM-INV3: no series carries both tokens and dollars.
     log.check(
         samples(&text, DOLLARS).iter().all(|(labels, _)| !labels.contains_key("type"))
@@ -935,6 +984,25 @@ fn test_usage_ratelimit_headroom_gauges() {
     log.check(
         !text.lines().any(|line| line.contains("account=\"account-C\"")),
         "the subscription response sets no rate-limit gauge",
+    );
+    // A later response carrying only the limit replaces the whole reading:
+    // the three gauges never mix two responses.
+    counters.observe_rate_limits(
+        "codex",
+        "account-B",
+        &headers(&[("x-ratelimit-limit-requests", "12000")]),
+        now,
+    );
+    let later = render(&counters);
+    let requests_b = [("account", "account-B"), ("resource", "requests")];
+    log.check(
+        total(&later, "ah_llm_proxy_account_ratelimit_limit", &requests_b) == 12_000.0
+            && samples(&later, "ah_llm_proxy_account_ratelimit_remaining").iter().all(
+                |(labels, _)| {
+                    !(labels["account"] == "account-B" && labels["resource"] == "requests")
+                },
+            ),
+        "the latest response's reading replaces the older one",
     );
     for family in ["limit", "remaining", "reset_timestamp_seconds"] {
         log.check(
@@ -1129,7 +1197,12 @@ async fn test_usage_rare_counters_are_zero_born() {
     )
     .await;
     assert_eq!(answer.status, 200, "{}", answer.body_text());
-    let unpriced_a = [("account", "account-A"), ("model", OTHER_MODEL)];
+    let unpriced_a = [
+        ("agent", "claude"),
+        ("provider", "anthropic"),
+        ("account", "account-A"),
+        ("model", OTHER_MODEL),
+    ];
     let mut second = String::new();
     for _ in 0..50 {
         second = scrape(&proxy, &ca_pem).await;
@@ -1150,6 +1223,63 @@ async fn test_usage_rare_counters_are_zero_born() {
         total(&second, DOLLARS, &[("account", "account-A")]) == 0.0,
         "the unpriced exchange adds no dollar",
     );
+    log.check(
+        total(&second, UNPRICED, &[]) == 1.0,
+        "the one unpriced exchange moved only the series that was 0",
+    );
+}
+
+/// RUM-AREQ5: an account the proxy had not seeded (its agent speaks to
+/// several providers, or it was added since the last scrape) gets the rare
+/// series of every other model of its provider at 0 with its first exchange,
+/// so the next unpriced exchange of another model is not lost to
+/// `increase()`.
+#[test]
+fn test_usage_rare_series_of_a_new_account_are_zero_born() {
+    let mut log = TestLog::new("test_usage_rare_series_of_a_new_account_are_zero_born");
+    let counters = UsageCounters::default();
+    counters.record(&exchange(
+        "account-N",
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        br#"{"model":"claude-not-in-any-table"}"#,
+        br#"{"usage":{"input_tokens":5,"output_tokens":5}}"#,
+    ));
+    let text = render(&counters);
+    let models = allowed_models(UsageProvider::Anthropic);
+    // Vacuity guard: the provider has more models than the one counted.
+    log.check(models.len() > 2, "several allow-listed models");
+    for model in &models {
+        let labels = [
+            ("account", "account-N"),
+            ("provider", "anthropic"),
+            ("model", model.as_str()),
+        ];
+        let expected = if model == OTHER_MODEL { 1.0 } else { 0.0 };
+        log.check(
+            samples(&text, UNPRICED).iter().any(|(found, _)| {
+                labels
+                    .iter()
+                    .all(|(name, value)| found.get(*name).map(String::as_str) == Some(*value))
+            }) && total(&text, UNPRICED, &labels) == expected,
+            format!("account-N {model} unpriced at {expected}"),
+        );
+        let reported = [
+            labels[0],
+            labels[1],
+            labels[2],
+            ("source", "provider_reported"),
+        ];
+        log.check(
+            samples(&text, DOLLARS).iter().any(|(found, _)| {
+                reported
+                    .iter()
+                    .all(|(name, value)| found.get(*name).map(String::as_str) == Some(*value))
+            }),
+            format!("account-N {model} provider_reported dollars exist"),
+        );
+    }
 }
 
 /// RUM-T-6 (and the account join of RUM-T-5), through the real binary: a

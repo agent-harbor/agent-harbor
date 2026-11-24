@@ -2876,7 +2876,7 @@
 
 ** EWS12: Usage metrics on the remote proxy (OBS-AREQ16, RUM-AREQ1 to RUM-AREQ5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS11
    :complexity: medium
    :requires: os.linux
@@ -2913,7 +2913,7 @@
    =price_table= dollar series are created at their first increment.
 
 *** Deliverables
-    - [ ] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
+    - [X] *S1, tokens and coverage (RUM-AREQ1, RUM-AREQ2, RUM-AREQ5).*
       =usage_tokens_total{agent,provider,account,model,type}=, =type= in =input=, =cache_read=,
       =cache_write_5m=, =cache_write_1h=, =cache_write=, =output=, from =normalize_usage= and
       =UsageBreakdown::from_usage= per the spec's table (a count the response does not carry adds nothing);
@@ -2928,7 +2928,7 @@
       account it was sent on, through a new =UpstreamRequestHooks::record_replayed_fault= call in the loop
       (manager, 2026-11-23); the usage feed is not touched. The model allow-list and the =provider= mapping;
       =promtool= joins the dev shell for RUM-T-7.
-    - [ ] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
+    - [X] *S2, list-price dollars (RUM-AREQ3, RUM-AREQ5 zero-born).*
       =usage_list_price_cost_usd_total{agent,provider,account,model,source}=, =source= =provider_reported=
       (=reported_cost_usd=, verbatim) or =price_table= (=PriceTable::builtin_shared()=, the UTC day of the
       response), computed by the code =session_cost::request_cost= uses, factored to take the model,
@@ -2936,12 +2936,12 @@
       =usage_unpriced_exchanges_total{agent,provider,account,model}= for an exchange with usage that cannot be
       priced, adding nothing to the dollars; the zero-born series of the two rare families. Never
       =RealCostBasis= or =plan_real_cost=.
-    - [ ] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
+    - [X] *S3, rate-limit headroom (RUM-AREQ4).* =account_ratelimit_limit=, =account_ratelimit_remaining= and
       =account_ratelimit_reset_timestamp_seconds{agent,account,resource}=, gauges, =resource= in =requests=,
       =tokens=, =input_tokens=, =output_tokens=, from the =anthropic-ratelimit-*= and =x-ratelimit-*= response
       headers of API-key accounts (a reset as an RFC 3339 time or a duration becomes a Unix timestamp);
       subscription accounts set none. The family may be empty on today's fleet.
-    - [ ] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
+    - [X] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families, each with the
       slice that implements it; =tests/admin_surface.rs= pins the new family set.
 
 *** Verification
@@ -3020,11 +3020,18 @@
       vacuity_guard: the dialects' expected dollars are pairwise different and non-zero, and the stale table of M3a prices the fixture differently
     - test_name: test_usage_rare_counters_are_zero_born
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
-      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the series that was 0; a pair first seen later is at 0 before its first increment.
+      description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the one series (agent, provider, account, model) that was 0, and nothing else moved.
       status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
       falsifying_mutation: M8, create the rare series at their first increment: red
       vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)
+    - test_name: test_usage_rare_series_of_a_new_account_are_zero_born
+      file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
+      description: S2 review fix (RUM-AREQ5): an account the proxy had not seeded gets, with its first exchange, the rare series of every other model of that exchange's provider at 0; the counted one reads 1.
+      status: passed
+      allowed_mocks: none
+      falsifying_mutation: M8c, drop the seeding in UsageCounters::add (keep the scrape-time seeding): red
+      vacuity_guard: the provider has more allow-listed models than the one counted
     - test_name: test_usage_ratelimit_headroom_gauges
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-4 (S3): a recorded API-key response with the anthropic-ratelimit-* headers, and one with the x-ratelimit-* headers, set limit, remaining and reset_timestamp_seconds per resource (an RFC 3339 reset and a duration reset both as Unix timestamps); a subscription response sets none of them.
@@ -3069,7 +3076,17 @@
       =estimated=). The switch's locally synthesized answer was counted as an exchange of the new account; it is
       now marked (=MitmCapture::local_answer=, the manager's decision of 2026-11-24) and skipped. ah-status-row's
       M2e (the usage feed) is not pushed and its working tree does not touch =MitmCapture= or the replay loop.
-    - *Honest limits.* The Codex overload retries (=send_upstream_absorbing_overload=) are upstream responses
+    - *The S2 and S3 review (independent agent, 2026-11-24).* Every named mutation red except M7 on a rate-limit
+      family (RUM-T-7 checked only the usage families' # TYPE lines and carried no gauge sample; it now does). Fixed
+      in the review-fix commit: RUM-T-8 checked the increment as a sum over account and model only (now the whole
+      label set, and that nothing else moved); nothing checked a newly seen account's other models (new test, M8c);
+      two huge provider dollar figures made the counter infinite (a sum leaving the finite range is now not added);
+      a rate-limit field missing from a response kept an older response's value (each resource's reading is now
+      replaced whole). Spec wording amended: the rare series exist from the first scrape, not "at start".
+    - *Honest limits.* An account served through another provider's host (a Claude account on Vertex) is seeded
+      under its agent's provider and counted under the host's: its first exchange there seeds that provider's
+      series, and that first increment is lost to =increase()=. The rate-limit gauges of an account that stops
+      sending the headers keep its last response's values. The Codex overload retries (=send_upstream_absorbing_overload=) are upstream responses
       the metrics do not count (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org;
       the manager kept that loop out of EWS12). Proxy-hosted traffic only; a stream cut before any usage event, or an OpenAI stream cut
       before =response.completed=, carries no usage object and counts =absent=. Counters restart at 0 with the

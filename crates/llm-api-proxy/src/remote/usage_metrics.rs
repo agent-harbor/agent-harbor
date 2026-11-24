@@ -568,14 +568,11 @@ impl UsageCounters {
         }
         let mut counts = self.counts();
         for (resource, reading) in readings {
-            let kept = counts
+            // The latest response's reading replaces the resource's whole
+            // reading, so the three gauges always come from one response.
+            counts
                 .ratelimits
-                .entry((agent.to_string(), account.to_string(), resource))
-                .or_default();
-            kept.limit = reading.limit.or(kept.limit);
-            kept.remaining = reading.remaining.or(kept.remaining);
-            kept.reset_timestamp_seconds =
-                reading.reset_timestamp_seconds.or(kept.reset_timestamp_seconds);
+                .insert((agent.to_string(), account.to_string(), resource), reading);
         }
     }
 
@@ -592,7 +589,15 @@ impl UsageCounters {
         match observation.price {
             ExchangePrice::NoUsage => {}
             ExchangePrice::Priced { usd, source } => {
-                *counts.dollars.entry((observation.series.clone(), source)).or_insert(0.0) += usd;
+                // A counter never decreases (RUM-INV2) and never becomes
+                // infinite: a sum that would leave the finite range is not
+                // added (a provider's `usage.cost` is any finite figure).
+                let total =
+                    counts.dollars.entry((observation.series.clone(), source)).or_insert(0.0);
+                let next = *total + usd;
+                if next.is_finite() {
+                    *total = next;
+                }
             }
             ExchangePrice::Unpriced => {
                 let total = counts.unpriced.entry(observation.series.clone()).or_insert(0);
@@ -788,8 +793,8 @@ impl RateLimitResource {
     }
 }
 
-/// One resource's latest reading; a field its response did not carry keeps
-/// the previous reading's value.
+/// One resource's reading from the latest response that carried any of its
+/// headers; a field that response did not carry is not exported.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RateLimitReading {
     pub limit: Option<f64>,
