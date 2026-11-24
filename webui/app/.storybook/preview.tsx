@@ -205,9 +205,9 @@ export const globalTypes = {
       })),
     },
   },
-  // The macOS app's traffic lights over a full-page story, with the production
-  // safe area applied (./window-controls.tsx, WUI-SH-9). Windows and Linux
-  // keep the native frame, so they need no option.
+  // The desktop app's OS window controls (macOS, Windows, Linux right or left)
+  // over a full-page story, with the production safe area applied from a
+  // simulated Window Controls Overlay (./window-controls.tsx, WUI-SH-9).
   windowControls: WINDOW_CONTROLS_GLOBAL_TYPE,
   network: {
     name: 'Network',

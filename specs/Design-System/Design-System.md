@@ -1,3 +1,5 @@
+<!-- cspell:words braket -->
+
 # Agent Harbor Design System
 
 ## Purpose
@@ -6,9 +8,11 @@ This document is the canonical design system reference for all Agent Harbor prod
 
 - [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (Neon Cyan, the default in a dark OS)
 - [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean, the default in a light OS)
-- [Themes.md](Themes.md) — every WebUI theme: the six added ones inspired by
+- [Themes.md](Themes.md) — every WebUI theme: the nine added ones inspired by
   editor colour schemes (Nocturne/Dracula, Fjord/Nord, Onyx/One Dark, Solar
-  Dark and Solar Light/Solarized, Daylight/GitHub Light; all MIT), their token
+  Dark and Solar Light/Solarized, Daylight/GitHub Light, and the neutral grey
+  Graphite/VS Code Dark Modern, Charcoal/JetBrains New UI Dark, Dusk/GitHub
+  Dark Dimmed; MIT, Charcoal Apache-2.0), their token
   values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
   rules every theme must pass
 
@@ -84,8 +88,8 @@ close to each other, but not aligned".
    panels, tables, grouped lists and section rules use `--border-default`
    (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
    badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
-   card's state (waiting, failed, proposed) is an accent bar or a chip, not a
-   full-colour frame. The one segmented control (`.segmented`: the composer's
+   card's state (waiting, failed, proposed) is a chip, not a full-colour
+   frame and not a left-edge bar (rule 7). The one segmented control (`.segmented`: the composer's
    GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
    think levels, the raw-LLM view) reads as a switch with one edge: its
    track is an edgeless fill (12 % of the primary text over the surface it
@@ -105,6 +109,39 @@ close to each other, but not aligned".
    (`bg-surface-hover`). Every select, native or TomSelect, draws the one
    chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
    never a fixed colour.
+7. **No left-edge accent bars.** The operator (2026-11-24): "I don't quite
+   like the braket-like left border highlight on the Areqs cards in the
+   right sidebar. This is very commonly used design techniques by agents
+   which is turning into a cliche. Can we avoid it?" (earlier the feature
+   catalog's left-edge brackets were removed too,
+   [Specialized-Spec-Renderers.md](../Specialized-Spec-Renderers.md)). No card, row,
+   callout, toast or selected item carries a coloured bar, rule, stripe or
+   inset shadow on its left edge, in any state. The cues are the ones the
+   system already has:
+   - a state or stage (proposed, waiting, failed, paused, running, a
+     question, an error) is the status or stage **chip** (or the status dot
+     and word), plus an **icon** where the chip alone is too quiet;
+   - an alert or error message is a **tinted fill** (`--status-<state>-bg`)
+     with its text in the state's text tone;
+   - **selection** is a brand-tinted fill (with heading-coloured text) edged
+     all round by the brand: a card's brand border (`SESSION_CARD_SELECTED`),
+     a list or table row's 1 px inset brand outline (≥ 3:1); a
+     collapsed row holding the selection is a fainter brand tint; a menu
+     row's keyboard highlight is the hover fill with a 1 px brand outline;
+     keyboard focus is the focus ring. A selected row is never marked by a
+     bar;
+   - who wrote a message (a role, an author) is told by its label, name or
+     avatar in that colour, not a coloured rail.
+
+   Allowed: **neutral structural lines** in the border tokens
+   (`--border-default`, `--border-subtle`, `--border-interactive`, the
+   feed's `--af-guide` / `--af-edge`): thread and tree guides, the rail of
+   nested or expanded content, column dividers and splitters, and the rule
+   of a **genuine quote** (a markdown `blockquote` in rendered content, a
+   quoted selection or excerpt). Data graphs (the LLM view's thread lanes,
+   timelines) are not accents. `webui/app/src/__tests__/no-left-accent-bars.test.ts`
+   fails on a coloured left border, an inset left shadow or a thin left
+   strip in the app and shared sources.
 
 WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
 information needed to _identify_ a component or its state. A container is

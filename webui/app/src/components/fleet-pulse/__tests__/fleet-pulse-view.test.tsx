@@ -45,7 +45,9 @@ describe('the strip', () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().getAttribute('aria-label')).toContain('4 overloaded'));
     const sessions = strip().querySelector('[data-cell="sessions"]')!;
-    expect(sessions.textContent).toMatch(/^\d+\?\d+4m/);
+    // The working count and the answer time; the waiting count is the inbox bell's.
+    expect(sessions.textContent).toMatch(/^\d+4m/);
+    expect(screen.queryByTestId('fleet-pulse-waiting')).toBeNull();
     expect(screen.getByTestId('fleet-pulse-waiting-line')).toBeTruthy();
     expect(screen.getByTestId('fleet-pulse-response').dataset['kind']).toBe('median');
     expect(strip().querySelector('[data-cell="burn"]')?.getAttribute('data-position')).toBe(
@@ -114,7 +116,7 @@ describe('the strip', () => {
 });
 
 describe('offline executors', () => {
-  it('label the box N/M executors and hatch the offline share', async () => {
+  it('label the box N/M executors and mark the offline machines at the ends of the line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -126,10 +128,13 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('5/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-offline-slot]')).toHaveLength(1);
+    expect(profile.querySelector('[data-offline]')?.getAttribute('data-offline')).toBe('1');
+    expect(profile.dataset['points']).toBe('5');
+    expect(profile.querySelector('[data-line]')).toBeTruthy();
+    expect(profile.querySelector('[data-ideal]')).toBeTruthy();
   });
 
-  it('draw an all-offline fleet as empty slots only', async () => {
+  it('draw an all-offline fleet as offline ends only, with no line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -141,8 +146,8 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('0/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-bar]')).toHaveLength(0);
-    expect(profile.querySelectorAll('[data-offline-slot]').length).toBeGreaterThan(0);
+    expect(profile.querySelector('[data-line]')).toBeNull();
+    expect(profile.querySelectorAll('[data-offline]').length).toBeGreaterThan(0);
   });
 });
 

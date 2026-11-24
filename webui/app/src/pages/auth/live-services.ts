@@ -18,6 +18,7 @@ import type { AuthPageServices } from './services';
 
 export function createLiveAuthPageServices(): AuthPageServices {
   return {
+    api: apiClient,
     verifyEmail: token => submitVerifyEmail(apiClient, token),
     acceptInvitation: token => submitAcceptInvitation(apiClient, token),
     decideDevice: (decision, userCode) => submitDeviceDecision(decision, userCode),

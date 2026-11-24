@@ -118,7 +118,7 @@ import {
   convertSessionEventToCard,
   convertEventsToCards,
   createTimelineFromEvents,
-} from '~/hooks/useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { ActivityTimelineVM } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 // =============================================================================

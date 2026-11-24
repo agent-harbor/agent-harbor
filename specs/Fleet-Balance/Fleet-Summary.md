@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi -->
+<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc -->
 
 # Fleet Summary
 
@@ -205,9 +205,25 @@ never a bridged segment.
 
 ### Fleet CPU profile
 
-The operator's design (2026-11-24, above): the fleet's CPU as **one bar per
-executor, sorted by CPU use**, whose overall shape tells the health of the
-fleet at a glance.
+The operator's design went through three steps on 2026-11-24: one vertical
+bar per executor sorted by CPU use (above), then horizontal rows, and then,
+to be consistent with the strip's other two plots (verbatim):
+
+<!-- cspell:disable -->
+
+> I've chagned my mind again regarding the CPU indiactor. I think we need to
+> make it visually consistent with the other two plots, so let's draw it as a
+> horizontal line that would have been just the top of the previous bars, but
+> uninterrupted somehow. The ideal shape is then a straight line. We can
+> experiment with the sort order to potentially put the loaded executors near
+> the center and less loaded on both sides. A signle executor get a straign
+> line, but it may be below or above target.
+
+<!-- cspell:enable -->
+
+The profile is a **line**: the executors along x, each one's CPU demand over
+the ideal as y, so its overall shape tells the health of the fleet at a
+glance.
 
 **Per executor**, from its latest CPU sample (G4):
 
@@ -219,7 +235,7 @@ pressure  = the demand its cores could not serve               (0..1)
             no PSI (macOS, Windows): max(0, load1 / cores − 1), capped at 1
             and at least `steal`, the share a VM's host took from it
 demand    = util + pressure
-height    = demand / target          target = fleet.pulse.cpu-target (0.75)
+length    = demand / target          target = fleet.pulse.cpu-target (0.75)
 ```
 
 **Overloaded**, the suitable indicator beyond CPU %: CPU % saturates at 100 %
@@ -236,33 +252,51 @@ VM, **steal over 0.10** is overload too: the host is taking the cores.
 
 **Drawing** (one algorithm for every presentation):
 
-- The online executors are sorted by `height`, most loaded at the left.
-- **Offline executors** (no heartbeat within the liveness window) take the
-  **right end**, after the least-used online machines, their share of the
-  width **proportional to their number**: empty slots outlined and hatched,
-  at the ideal height, so "offline" never reads as "idle at 0 %". With few
-  machines each offline machine has its own slot; otherwise the share is
-  `round(width × offline / all)` px, at least 1 px when any machine is
-  offline and leaving at least 1 px when any is online.
-- **Label**: above the box, **"N/M executors"** (available / all, the
-  executor summary's numbers and words, `formatExecutorCount`), the label the
-  old top bar carried. Without CPU samples (G4) the label stays and the box
-  shows the dashed ideal over the online share and the hatched offline share.
-- **The ideal** is a dashed rectangle at `height = 1` across the bars. A
-  healthy fleet fills it: the shape is a rectangle. Under-used machines leave
-  it incomplete toward the right. Demand past the ideal rises above it as
-  **excess**, filled with a vertical gradient from the warning colour at the
-  ideal to the error colour at the top. The box holds 1.6 ideal heights;
-  taller bars are capped.
-- **Width** (of the online share): with at most `width / 3` executors in
-  all, each executor, online or offline, gets an equal whole-pixel slot with
-  a 1 px gap, so 3 machines draw three wide bars; up to the online share's
-  width each online executor gets a 1 px column; beyond that each pixel column
-  `j` of `w` stands for the executors `floor(j·n/w)` to `floor((j+1)·n/w) − 1`
-  of the sorted order, its height their **arithmetic mean** (each machine
-  weighs the same: the profile is of machines, not of cores). A column that
-  averages an overloaded machine carries a 1.5 px error tick at its top, so
-  averaging never hides an overload.
+- **The line.** One point per executor at `y = length` on a scale whose
+  top is 1.5 ideals, so the **ideal** sits at two thirds of the height, drawn
+  as a thin solid horizontal reference line, the tok/s target's style. The
+  line runs uninterrupted through the points (straight segments, no steps),
+  flat from the online share's left edge to the first point and from the
+  last point to its right edge, over a faint area of the brand colour. A
+  healthy fleet is a **straight line on the ideal**; machines under the
+  target dip below it; **one executor is a flat line** at its load, above or
+  below the ideal. The part of the area above the ideal is the **excess**,
+  shaded with a vertical gradient from the warning colour at the ideal to the
+  error colour at the top. Higher points are capped at the top.
+- **The order along x: a hump.** The online executors, sorted by `length`
+  (ties by name), are laid out from the centre: the most loaded in the
+  middle, the next alternately to its left and right, so the line rises to
+  the centre and falls to both sides. Chosen over a descending order (most
+  loaded at the left) after comparing both in every scenario
+  (`components-fleetpulse--cpu-order-compare`): beside two time series, a
+  line that falls from left to right reads as a decline over time, which it
+  is not; the symmetric hump reads as a distribution, puts the loaded
+  machines where the eye lands, and leaves both ends for the offline
+  machines. A healthy fleet is a straight line in either order.
+- **Width** in a box `W` px wide: with at most `W` executors in all, each
+  executor (online or offline) gets an equal slot `W / n`, a point at the
+  centre of each online one. Beyond that each pixel column `j` of the online
+  share stands for the executors `floor(j·n/w)` to `floor((j+1)·n/w) − 1` of
+  the order, at their **arithmetic mean** (each machine weighs the same: the
+  profile is of machines, not of cores); a column that holds an overloaded
+  machine carries a 1.75 px error dot on the line, so averaging never hides
+  an overload.
+- **Offline executors** (no heartbeat within the liveness window) take
+  **both ends**, half on each side (the odd one on the right), their share of
+  the width **proportional to their number** (`round(W × offline / all)` px
+  when there are more executors than pixels, at least 1 px when any machine
+  is offline and leaving at least 1 px when any is online). The line breaks
+  over them, as a sparkline breaks over a gap, and a **dotted baseline**
+  marks them, so "offline" never reads as "idle at 0 %" (which is a line at
+  the bottom). All offline: no line, the box a dotted baseline.
+- **Label**: above the box, **"N/M"** executors (available / all, the
+  executor summary's numbers; "N/M executors", `formatExecutorCount`'s words,
+  where the cell has room), the label the old top bar carried. Without CPU
+  samples (G4) the label stays and the box shows the ideal over the online
+  share and the dotted offline ends.
+- **Readout** (the dialog's profile): hover or the left and right arrows
+  mark a point and show its machines, their CPU and waiting shares and
+  whether they are overloaded; a hidden table lists every executor.
 - **The fleet number** printed beside the profile is the core-weighted mean
   `util` of the online executors (busy cores over cores), with the counts of
   overloaded and under-used machines.
@@ -608,7 +642,9 @@ window):
   (`agent-harbor://fleet/<factor>`), because the drill-down's plots need more
   room than the window.
 - **Fleet rows**: Machines ("N/M executors", `▲n` overloaded, and the
-  [fleet CPU profile](#fleet-cpu-profile) at 120 × 16 px), Accounts, Work.
+  [fleet CPU profile](#fleet-cpu-profile) at 120 × 16 px, the same line as
+  the WebUI's: one algorithm, so the tray and the strip draw the same shape;
+  120 machines one a pixel before columns aggregate), Accounts, Work.
 - **Remedies** (two) and the footer.
 
 ## WebUI presentation
@@ -622,57 +658,78 @@ becomes `[fleet pulse strip | + New]`:
 ```text
 ┌──────────────────────────────────────────┐
 │┌──────────────────────────────┐┌───────┐ │
-││12 ?3   4m│▼3.4k /s │62% cpu ▲2││ + New │ │  34 px
-││▁▂▃▅▅▆▅▅▆ │∿∿∿∿∿∿∿∿ │█▇▆▆▅▅▃▂▁ ││       │ │
-││-–-–-–-–- │———————— │----------││       │ │
+││12    ↩4m │▼3.4k /s │5/6     ▲ ││ + New │ │  34 px
+││▁▂▃▅▅▆▅▅▆ │∿∿∿∿∿∿∿∿ │··⁀⁀‾‾⁀⁀··││       │ │
+││-–-–-–-–- │———————— │──────────││       │ │
 │└──────────────────────────────┘└───────┘ │
 │ [ Filter branches… Type ? for help     ] │
 └──────────────────────────────────────────┘
 ```
 
+The operator, 2026-11-24 (verbatim):
+
+<!-- cspell:disable -->
+
+> I think the sessions/tokens/cpu indicators should be equal in width. [...]
+> In the sessiosns indicator, we don't need to display the ?N number of
+> waiting sessions since this is already displayed in the footer with the
+> inbox bell.
+
+<!-- cspell:enable -->
+
 - **The strip** is one button (`aria-haspopup="dialog"`) that opens the fleet
-  dialog. Its cells, left to right, each a value line over an 11 px graphic:
-  - **sessions**: the working sessions, `?`
-    and the waiting count in the waiting colour, and the operator response latency at the
-    right (a reply arrow and the median, else an hourglass and the longest
-    wait) from a row width of 250 px; below, the two
-    lines of the last hour on one scale (working solid, waiting dashed);
+  dialog. It pads its cells by 4 px on every side, the same distance as its
+  gap to + New: one spacing token, `pulse` (`--spacing-pulse`, the operator,
+  2026-11-24: "a little bit of padding around the indicators (the same
+  amount of distance they have to the + New button)"). Its cells, left to
+  right, each a value line over a 10 px graphic, the three graphics alike
+  (a line over a faint area, a thin reference line where there is one):
+  - **sessions**: the working sessions and, at the right, the operator
+    response latency (a reply arrow and the median, else an hourglass and the
+    longest wait) from a row width of 250 px; below, the two lines of the
+    last hour on one scale (working solid, waiting dashed in the waiting
+    colour). The waiting count itself is not printed: the inbox bell in the
+    status bar carries it, and the dashed line shows its course;
   - **tok/s**: the burn rate with its grade glyph and "/s"; below, the last hour's
     line and the **target as a thin solid line**, the scale reaching
     1.5 × the target so the target sits at two thirds of the height and a
     rate above or below it reads against a fixed mark;
-  - **cpu**: "N/M executors" (A5; the words also in its accessible name)
-    with `▲n` overloaded machines and the mean utilization; below, the [fleet CPU profile](#fleet-cpu-profile) with the
-    offline share hatched at its right.
+  - **cpu**: "N/M" executors (A5; the words also in its accessible name)
+    with the overload badge; below, the
+    [fleet CPU profile](#fleet-cpu-profile), a line like the other two plots,
+    the offline machines its dotted ends.
     The balance is not in the strip (the operator, 2026-11-24: "The 3rd
     indicator is not needed"); it stays in the dialog. "On you" is gone too:
-    the waiting count is in the first cell.
-- **Widths: nothing truncates.** At the default 288 px sidebar and at every
-  width down to the 220 px minimum, every value in the strip is shown whole;
-  no text is cut off or shortened with an ellipsis. The rules that make it so:
+    the inbox bell carries the waiting count.
+- **Widths: equal thirds, nothing truncates.** The shown cells are equal
+  shares of the strip (`flex: 1 1 0`) at every width: thirds from a row
+  width of 250 px, halves below it. At the default 288 px sidebar and at
+  every width down to the 220 px minimum, every value is shown whole; no text
+  is cut off or shortened with an ellipsis. The rules that make it so:
   - The row is the CSS container (`@container/pulse`, the sidebar's width
     less its 16 px of insets). The cpu cell shows from a row width of
-    250 px, so the 220 px sidebar keeps sessions and tok/s; the latency
-    figure shows from 250 px; "executors" after "N/M" from 320 px; "tok/s"
-    instead of "/s" and the mean utilization from 420 px.
-  - Each cell is as wide as its value line and the cells share what is left
-    (`flex: 1 1 auto`); a cell never shrinks below its text. The graphics
-    (sparklines, the CPU profile) fill their cell's width without adding to
-    it, so the text alone sets the widths.
-  - The values are compact: durations as "4m", "19m", "1h12"; the rate as
-    "3.3k"; executor counts as "454/500"; the overload badge as "▲37". The
-    - New button is 34 px tall with 10 px of horizontal padding.
+    250 px, so the 220 px sidebar keeps sessions and tok/s as halves.
+  - Each value has a compact form that fits a third at the narrowest row
+    that shows it (a third of a 250 px row, inside the strip's 4 px padding, is about 57 px, 53 px of text inside its 2 px padding):
+    durations as "4m", "19m", "1h12"; the rate as "3.3k" with "/s"; executor
+    counts as "454/500"; the overload badge as "▲". The longer forms appear
+    as the row widens: the overload count ("▲37") from 320 px; "tok/s" and
+    the mean utilization from 420 px; "executors" after "N/M" from 560 px.
+  - The graphics (sparklines, the CPU profile) fill their cell without
+    adding to its width.
   - Where a state needs a shorter wording at a narrow width, it has one ("Fleet
     activity unavailable" becomes "Unavailable" below a row width of 250 px).
+  - The + New button is 34 px tall with 10 px of horizontal padding, 4 px
+    (`pulse`) from the strip.
   - The `components-fleetpulse--strip-fits` story renders every strip state
     at the default and the minimum width; its play function fails when any
-    text overflows its box (`scrollWidth > clientWidth`) or a cell runs past
-    the strip.
+    text overflows its box (`scrollWidth > clientWidth`), a cell runs past
+    the strip, or the shown cells differ in width by more than 1 px.
 - **The row keeps 34 px** (LSB-45), so the header block still ends on the
   right sidebar's line (LSB-52). The extra room the operator mentions is
   horizontal: the strip spends the width the old full-width button wasted.
-- **The strip's accessible name** carries every glance value in words ("Fleet:
-  12 working sessions; 3 waiting for your input; you answer in 4m (median of
+- **The strip's accessible name** carries every glance value in words, the
+  waiting count included ("Fleet: 12 working sessions; 3 waiting for your input; you answer in 4m (median of
   37 in 24 h); burning 3.4k tokens per second, on target: 88% of 3.9k; the
   target is the thin line; fleet CPU 62% on 6 machines, 2 overloaded. Open
   the fleet overview"); each graphic is an `img` with its own name; the
@@ -681,9 +738,9 @@ becomes `[fleet pulse strip | + New]`:
   _live_; _disconnected_ (the last frames stay drawn, the name says the feed
   is reconnecting); _activity unavailable_ (a dashed pulse glyph and "Fleet
   activity unavailable"; still opens the dialog, which shows what the server
-  does serve); _CPU unavailable_ ("N/M executors" over the dashed ideal and the hatched
-  offline share; "CPU –" when the summary is unavailable too); _all offline_
-  (the box all hatched slots, "0/M executors");
+  does serve); _CPU unavailable_ ("N/M" over the ideal line and the dotted
+  offline ends; "CPU –" when the summary is unavailable too); _all offline_
+  (no line, the box a dotted baseline, "0/M");
   _no answer times yet_ (the hourglass and the longest wait instead of the
   reply arrow and the median).
 - **+ New** keeps LSB-2's rest and LSB-3's selected states, 34 px tall, the
@@ -693,10 +750,86 @@ becomes `[fleet pulse strip | + New]`:
   plot (zoom? add a series?) and is the only one that needs its tooltip to be
   understood; "New" alone reads as a heading. "+ New" is the convention of the
   tools the sidebar is modelled on (Linear, GitHub, Notion), is understood
-  without hovering, and at 62 px leaves the strip 194 px of a 288 px sidebar
-  (142 px at the 220 px minimum, the two cells that matter most).
+  without hovering, and at about 58 px leaves the strip about 198 px of a
+  288 px sidebar (about 130 px at the 220 px minimum, the two cells that
+  matter most).
 - Without fleet services (a page that does not wire them), the row holds
   **+ New** alone at full width.
+
+### Updates in real time
+
+The operator, 2026-11-24 (verbatim):
+
+<!-- cspell:disable -->
+
+> You need to also consider the fact the these plots will be updated in
+> real-time. You can actually design the stand-ins to drive the UI already
+> with some plausible data
+>
+> The performance needs to be good (no excessive CPU usage)
+
+<!-- cspell:enable -->
+
+The strip is redrawn **stepwise, at the data's own cadence**, and nothing in
+it animates:
+
+- **Cadence.** The activity stream (A1) delivers a frame every 2 s; each
+  frame updates the latest 15 s bucket and moves the window's end to the
+  frame's time, and the strip's three paths are recomputed once per frame
+  (0.5 Hz) by Solid's fine-grained updates: only the paths' `d` and the
+  changed text nodes are written, no element is recreated. The CPU samples
+  (G4), the executor counts (A5), the answer times (G6) and the balance are
+  re-read every 60 s. No `requestAnimationFrame` loop or timer runs for the
+  drawing.
+- **Scrolling.** The window is the last hour, so at the default width a
+  2 s frame moves the plot by about 0.04 px and a new 15 s bucket adds a
+  point 0.26 px to the right: the line drifts left continuously with no
+  jump and no animation. Continuous scrolling (a CSS transform on the path
+  group between frames) was not adopted: at under a pixel per frame it
+  would show nothing while costing a compositor update every frame, and the
+  operator values low CPU over animation.
+- **Scale.** A plot's y-scale has hysteresis: it grows at once when the
+  data outgrows it, and shrinks only when the data has fallen below 70 % of
+  its range (the floor rises when the data leaves the bottom 30 %), so a
+  live plot's scale changes rarely and never flickers between frames. It
+  changes in one step, without easing.
+- **Re-sorting.** The CPU profile's order is recomputed only when the CPU
+  samples are re-read (every 60 s); ties keep the executors' name order, so
+  a machine changes place only when its load crosses another's, and then by
+  one slot of the hump. Points do not animate between orders.
+- **Reduced motion.** Nothing animates in the strip in any case; under
+  `prefers-reduced-motion` the loading skeleton's pulse stops too.
+- **Hidden pages.** While the page is hidden (`document.visibilityState`)
+  frames are still recorded but nothing is redrawn and nothing is re-read;
+  the strip is redrawn once when the page shows again.
+- **Budget.** With the strip live and the dialog closed, the page's
+  main-thread time stays under **2 % of one core** on a laptop-class CPU at
+  real-time speed. `webui/app/scripts/measure-fleet-pulse-cpu.mjs` measures
+  it with the Chrome DevTools Protocol's Performance metrics (TaskDuration,
+  ScriptDuration, LayoutDuration, `RecalcStyleDuration`) over 60 s, against a
+  production Storybook build, comparing the sidebar with the strip live
+  (`components-fleetpulse--perf-live`) and still
+  (`components-fleetpulse--perf-still`), and fails above the budget.
+  Measured 2026-11-24 over 60 s on the development machine (a laptop-class
+  x86-64 CPU under other load), with the simulated busy fleet at 1×: the
+  still sidebar 0.50 ms/s of main-thread tasks (0.05 % of a core), the live
+  one 2.66 ms/s (script 1.39, layout 0.10, style 0.13 ms/s): **0.27 % of a
+  core**, the strip adding 0.22 %. These numbers come from the Storybook
+  development server, which adds its own module and HMR work, so they
+  overstate a production page; the production Storybook build could not be
+  made on that machine because it records the stories' session fixtures,
+  which needs a native build the machine's disk did not allow.
+- **Stand-in.** Storybook drives the strip with a simulated fleet
+  (`webui/app/src/stand-ins/fleet-sim.ts`) through the same service
+  interface the SSE feeds, so the ViewModel's real update path runs:
+  sessions arrive as a Poisson process, work, ask for input with a constant
+  hazard and finish; the operator answers after a log-normal time (or not,
+  while away); the burn follows the working sessions with noise and bursts;
+  each machine's CPU follows its sessions with slow noise, past saturation
+  as CPU pressure; a machine drops offline now and then and comes back. It
+  is seeded, so captures repeat, and runs at 1× or 10× in four scenarios
+  (calm, busy, overloaded, operator away):
+  `components-fleetpulse--sidebar-simulated`.
 
 ### The dialog
 
@@ -727,7 +860,7 @@ backdrop and × close it; focus returns to the strip.
 switch (a radio group) at the right, one line on what the factor measures
 with its current supply, then the factor's plots
 ([§ Drill-downs](#drill-downs)). Compute starts with **Fleet CPU now**, the
-profile at 96 px with a readout per column on hover or the arrow keys (the
+profile 96 px tall with a readout per row on hover or the arrow keys (the
 machines it stands for, their CPU and waiting shares, overloaded or not) and
 a hidden table of every executor. A plot whose read is a gap shows the
 **unavailable panel**: a dashed frame of the plot's height, "_Plot_: not
@@ -743,7 +876,7 @@ their specified paths, reporting a gap as `unavailable`), and the stand-in
 and tests: on target, above, below, today's server, unavailable, loading; CPU
 healthy, under-used, overloaded, 500 machines, 3 machines, unavailable), `fleet-pulse-vm.ts`, `FleetPulseStrip.tsx`,
 `FleetDialog.tsx`. The derivations (burn grade, losses, account spans,
-activity buffer, CPU demand and profile bars) are pure functions in `webui/shared/src/lib/fleet-summary/`,
+activity buffer, CPU demand and profile rows, the square's geometry) are pure functions in `webui/shared/src/lib/fleet-summary/`,
 and the charts in `webui/shared/src/components/charts/`. The sidebar's
 services carry `fleet`; the home, conversation and task pages all wire it.
 
@@ -764,18 +897,20 @@ library), in `webui/shared/src/components/charts/`:
   series (values first); the plot is focusable and the arrow keys, Home and
   End move the crosshair, Escape hides it. A visually hidden table carries up
   to 24 evenly picked samples.
-- **CpuProfile**: the [fleet CPU profile](#fleet-cpu-profile) at any size
-  (11 px in the strip, 16 px in a tile, 96 px in the compute drill-down),
-  measured to whole pixels so its columns map to machines exactly; the excess
-  gradient runs from `--status-warning` to `--status-error`; an `img` with
-  the fleet's numbers as its name, and in the dialog a readout per column and
-  a hidden table.
-- **BalanceSquare** (_proposed 2026-11-24_): the
-  [balance square](#the-balance-square) at any size from 64 px, the polygon
-  in `--text-secondary` over a faint fill, the dashed throughput square in
-  `--text-muted`, the binding corners in `--brand-primary` with a dot;
-  each corner a focusable control in the dialog; an `img` whose name is the
-  four values and the binding factor.
+- **CpuProfile**: the [fleet CPU profile](#fleet-cpu-profile) as a line at
+  any size (10 px tall in the strip, 16 px in a tile, 96 px in the compute
+  drill-down), measured to whole pixels so its columns map to machines
+  exactly; the line in `--brand-primary` (1.5 px) over a faint area of it,
+  the ideal a thin `--text-secondary` reference line, the excess area's
+  gradient from `--status-warning` to `--status-error`, the offline ends a
+  dotted `--text-secondary` baseline; an `img` with the fleet's numbers as
+  its name, and in the dialog a readout per point and a hidden table.
+- **BalanceSquare**: the [balance square](#the-balance-square) at 96 and
+  152 px, the polygon in `--brand-primary` over a faint fill of it, the dashed
+  throughput square in `--text-secondary`, the binding corners a larger
+  `--brand-primary` dot, the other corners a small `--text-secondary` dot,
+  the initials outside the corners; each corner a focusable control in the
+  dialog; an `img` whose name is the four values and the binding factor.
 - **Small multiples** for many entities (executors, accounts): one row each,
   name, a sparkline on a shared scale, the latest value. No categorical
   palette is needed, and a ninth entity is one more row.
@@ -814,10 +949,12 @@ library), in `webui/shared/src/components/charts/`:
 - **Live services** (unit, scripted fetch): `404`/`501` map to the gap; a
   served body is accepted; the SSE parser reads frames split across chunks;
   `501` on the stream is `unavailable` and not retried.
-- **CPU profile** (unit): demand at the target is the ideal height; PSI,
-  load-per-core and steal pressure and their overload thresholds; sorting;
-  whole-pixel bars for few machines, a column per machine, and averaged
-  columns for 500 machines keeping an overloaded one's tick.
+- **CPU profile** (unit): demand at the target is the ideal; PSI,
+  load-per-core and steal pressure and their overload thresholds; the hump
+  order and the descending one; one executor a single point across the box;
+  slots for few machines; pixel columns averaging several machines and
+  keeping an overloaded one's dot; the offline share at both ends, in
+  proportion and at least a pixel; all offline and none offline.
 - **Balance square** (unit): corner coordinates for each state (balanced,
   one, two and three binding factors), the 2.5 T clip and its chevron, `T = 0`,
   an `unknown` factor, a `capped` operator supply; a balanced snapshot draws

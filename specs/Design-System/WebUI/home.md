@@ -151,7 +151,7 @@ fork in mono, the Markdown text; every other row has a faint tint.
   `ConversationSummary.originEvent` (`{kind, title, url?, at?}`,
   [API.md](../../REST-Service/API.md) § Manager Conversations) and falls back
   to `originReason` without a link; a schedule origin gets a clock glyph.
-  ☐ The server does not send `originEvent` yet.
+  The server keeps and sends `originEvent`; ☐ `ah agent conversation start` does not send it yet.
 
 ### 2.5 Page states
 
@@ -230,8 +230,8 @@ composer 120 px.
   muted metadata (dark `--text-muted` #475c85 is 2.6:1 on the shell
   background — the master brief's fix applies here).
 - **HOME-40** The alternating turn tint is ≤ 1.1:1 against the page (a hint,
-  not a band); author colour lives in the avatar and an optional 2–3 px
-  rail, not in full-row fills.
+  not a band); author colour lives in the avatar and the name, not in
+  full-row fills or a left rail (Design-System.md, "Borders", rule 7).
 - **HOME-41** Banners and inline alerts use status-derived tokens, not
   Tailwind palette classes (`amber-300`, `sky-300`, `red-300` today).
 

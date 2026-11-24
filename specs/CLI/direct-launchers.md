@@ -149,6 +149,34 @@ COMMON OPTIONS
                            working directory they never learn
                            ([session.md](session.md#ah-session-new)). None by
                            default; nothing derives one.
+  --auto-answer <SET>     The session's consent to the Manager: which waiting
+                           items (`questions`, `permissions`, `feedback`,
+                           `product-decisions`, `all`, `none`; plus
+                           `safety-prompts`, which `all` does not cover) a
+                           Manager may answer on the operator's behalf while
+                           the session stays open. Precedence: the flag >
+                           `AH_AUTO_ANSWER` > `[manager] auto-answer`; the
+                           default is `none` (`--task-executor agent-harbor`:
+                           `all`). A set that grants something is recorded
+                           with the session as its `manager` block, the block a
+                           task carries on `POST /api/v1/tasks` and an
+                           interactive session on `POST /api/v1/sessions`: on
+                           its row on this machine, on every server this
+                           machine's daemon registers it with (`PUT
+                           /api/v1/sessions/{id}/direct`), and on the task a
+                           `--server` launch creates. It is enforced there the
+                           same way ([Manager-Agent.md](../Manager-Agent.md)
+                           FM-AREQ8; operator decision 2026-11-24). A session
+                           that grants nothing carries no block, and a Manager
+                           only drafts for it.
+  --auto-answer-timing <MODE>
+                           When the Manager evaluates the session's waiting
+                           items: `elapsed`, `cache-deadline` or `earliest`, as
+                           for `ah task` ([task.md](task.md)). Precedence: the
+                           flag > `AH_AUTO_ANSWER_TIMING` > `[manager]
+                           auto-answer-timing`; `elapsed` by default. Recorded
+                           in the `manager` block, so it has effect only with
+                           a consent `--auto-answer` grants.
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is
