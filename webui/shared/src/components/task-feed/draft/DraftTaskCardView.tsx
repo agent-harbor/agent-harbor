@@ -29,11 +29,12 @@ import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
 /**
  * A toolbar selector (repository, branch) inside the launcher: a 28 px ghost
  * select — no edge of its own (the launcher is the input and carries the one
- * control edge), a hover fill and a focus ring — an icon segment, then the
+ * control edge), the shared chevron in --text-secondary (app.css), the hover
+ * fill on hover and focus, and a focus ring — an icon segment, then the
  * control (Design-System.md "Borders": no strong frame inside a strong frame).
  */
 const DRAFT_SELECT =
-  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
+  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
 /** A toolbar button inside the launcher (Arena at rest, Options): a ghost button. */
 const DRAFT_GHOST_BUTTON =
   'border-transparent text-secondary hover:text-primary hover:bg-surface-hover';

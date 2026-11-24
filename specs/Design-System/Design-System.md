@@ -87,14 +87,24 @@ close to each other, but not aligned".
    card's state (waiting, failed, proposed) is an accent bar or a chip, not a
    full-colour frame. The one segmented control (`.segmented`: the composer's
    GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
-   think levels, the raw-LLM view) has no edge at all: its track is an inset
-   fill and its selected segment a raised brand-tinted fill with heading
-   text and weight, no ring (a ring 2–3 px inside the track's edge drew two
-   edges side by side); keyboard focus shows the focus ring.
+   think levels, the raw-LLM view) reads as a switch with one edge: its
+   track is an edgeless fill (12 % of the primary text over the surface it
+   sits on, ≥ 1.2:1 against every surface in every theme), and its selected
+   segment is a brand-tinted fill with heading text and weight, edged by a
+   1 px brand hairline (≥ 3:1 against the track) with a soft shadow. The
+   track never has an edge of its own, so no two edges run side by side;
+   keyboard focus shows the focus ring.
 5. **Close edges align exactly, or one goes.** Two parallel edges within
    12 px of each other share the same coordinate, taken from the same inset
    or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
    cannot, one of them is removed.
+6. **A ghost control keeps a ≥ 3:1 indicator.** A control drawn without an
+   edge (a ghost button, a borderless select inside a framed field such as
+   the launcher's Repository and Branch selects) is identified by its icon
+   or chevron and by a fill on hover and keyboard focus
+   (`bg-surface-hover`). Every select, native or TomSelect, draws the one
+   chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
+   never a fixed colour.
 
 WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
 information needed to _identify_ a component or its state. A container is
@@ -211,7 +221,9 @@ palette classes.
 - Secondary (`.btn-secondary`): no fill, so the control edge
   (`--border-interactive`, ≥ 3:1) is its affordance.
 - Ghost (`.btn-ghost`): no edge, a hover fill; for dense rows and for
-  actions inside a framed field.
+  actions inside a framed field. A ghost select (inside the launcher) is
+  the same: no edge, the `--text-secondary` chevron, the hover fill on hover
+  and focus.
 - Danger (`.btn-danger`): the error tone as edge and text.
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
 

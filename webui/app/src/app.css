@@ -1632,11 +1632,25 @@ select:not([multiple], [size]) {
   padding-bottom: 0;
   padding-right: 1.75rem;
   text-overflow: ellipsis;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b95a5' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.5rem center;
-  background-size: 0.875rem;
   cursor: pointer;
+}
+/* The one select chevron, the native select's and TomSelect's (whose own is a
+   fixed #343a40: 1.17-1.57:1 on the dark themes, so a borderless select read
+   as a label): two 1.5 px strokes drawn in --text-secondary, a theme token
+   (>= 4.5:1 on every surface in every theme), so it follows the theme, a
+   scoped theme preview and the overlay chrome. */
+select:not([multiple], [size]),
+.ts-wrapper:not(.form-control, .form-select).single .ts-control {
+  --chevron-stroke:
+    transparent calc(50% - 1.25px), var(--text-secondary) calc(50% - 0.5px),
+    var(--text-secondary) calc(50% + 0.5px), transparent calc(50% + 1.25px);
+  background-image:
+    linear-gradient(45deg, var(--chevron-stroke)), linear-gradient(-45deg, var(--chevron-stroke));
+  background-repeat: no-repeat;
+  background-position:
+    right calc(0.625rem + 5px) center,
+    right 0.625rem center;
+  background-size: 5px 5px;
 }
 /* A call site that draws its own chevron icon after the select keeps it (as
    specific as the rule above, or its chevron is drawn twice). */
@@ -2353,20 +2367,22 @@ select option {
 
   /* The one segmented control (Share mode, history kind/origin, the centre
      view switch, Milestones | Sessions, Send to, Arena think levels): one
-     control, one look and no edge inside it — an inset track that is a
-     fill without a border, and a selected segment that is a raised
-     brand-tinted fill with heading text, no edge (a ringed segment 2–3 px
-     inside the track's edge drew two edges side by side; Design-System.md
-     "Borders"). Focus shows the focus ring. Selection comes from
-     aria-pressed/-selected/-checked (or data-selected on a segment that
-     wraps two controls). */
+     control, one edge — a track that is a fill without a border (12 % of
+     the primary text over whatever it sits on: >= 1.2:1 against every
+     surface in every theme, so the group's extent reads), and a selected
+     segment that is a brand-tinted fill with heading text and the one
+     edge, a 1 px brand hairline (>= 3:1 against the track) plus a soft
+     shadow. The track has no edge, so no two edges run side by side
+     (Design-System.md "Borders"; theme-contrast.test.ts). Focus shows the
+     focus ring. Selection comes from aria-pressed/-selected/-checked (or
+     data-selected on a segment that wraps two controls). */
   .segmented {
     display: inline-flex;
     align-items: stretch;
     gap: 2px;
     padding: 2px;
     border-radius: 0.5rem;
-    background-color: var(--surface-inset);
+    background-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
   }
   .segmented-item {
     display: inline-flex;
@@ -2405,8 +2421,10 @@ select option {
     color: var(--text-heading);
     font-weight: 600;
     background-color: color-mix(in oklab, var(--brand-primary) 24%, var(--surface-popup));
-    /* Raised by a soft shadow, not outlined. */
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+    /* Its one edge (the brand hairline) and a soft lift. */
+    box-shadow:
+      inset 0 0 0 1px var(--brand-primary),
+      0 1px 2px rgb(0 0 0 / 0.25);
   }
   .segmented-item:focus-visible {
     outline: 2px solid var(--border-active);

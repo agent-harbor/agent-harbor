@@ -138,8 +138,9 @@ Top workflows the surfaces must make fast:
   `:focus-visible` only. No control removes the outline without a ring
   (`focus:outline-none` with `focus:ring-1 ring-brand/30` is a 1 px, ~1.5:1
   ring today on every Settings select: fails).
-- **SET-15 Select.** A custom chevron (14 px, ≥ 3:1) inside the right
-  padding, value text 14 px `--text-primary`, min-width fits the longest
+- **SET-15 Select.** The one shared chevron (two strokes in
+  `--text-secondary`, a theme token, ≥ 4.5:1 in every theme; app.css)
+  inside the right padding, value text 14 px `--text-primary`, min-width fits the longest
   option; the native option list follows the theme (`color-scheme`). Selects
   that open a custom listbox use the shared popup surface
   ([WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
