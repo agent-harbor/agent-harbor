@@ -105,8 +105,10 @@ conversation and the new-conversation page show only the "every page" slots
   applies the tokens to its `left` and `crumbs` slots, so every page with
   its own top bar (task, home, conversation, workspace index) and every page
   in the shell's `Navbar` gets them; the window-controls inset (TOP-57)
-  only moves where the toggle starts. The `TopBarSpacing` story measures the
-  glyphs' and the fill's drawn boxes, not the buttons'.
+  only moves where the toggle starts. The `TopBarSpacing` story renders the
+  shell's own bar (`AppShellView` in the story frame) at two widths and
+  under each OS's window controls, and measures the glyphs' and the fill's
+  drawn boxes, not the buttons'.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
