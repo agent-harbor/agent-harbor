@@ -14,13 +14,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
-import { useTheme } from '~/contexts/ThemeContext';
-import {
-  parseThemeSetting,
-  SYSTEM_THEME_LABEL,
-  THEMES,
-  themeLabel,
-} from '@agent-harbor/webui-shared/lib/themes';
+import { ThemeList } from '~/components/common/ThemeList';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
@@ -908,7 +902,6 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
-  const { selection, setSetting } = useTheme();
   return (
     <div class="max-w-2xl space-y-6">
       <div>
@@ -916,24 +909,24 @@ function GeneralSettings() {
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
       <div class="space-y-4">
-        <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select
-            value={selection()}
-            onChange={event => setSetting(parseThemeSetting(event.currentTarget.value))}
-            data-testid="settings-theme-select"
-          >
-            <option value="system" selected={selection() === 'system'}>
-              {SYSTEM_THEME_LABEL}
-            </option>
-            <For each={THEMES}>
-              {theme => (
-                <option value={theme.id} selected={selection() === theme.id}>
-                  {themeLabel(theme)}
-                </option>
-              )}
-            </For>
-          </select>
-        </SettingRow>
+        <section
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
+          aria-labelledby="settings-theme-heading"
+        >
+          <p id="settings-theme-heading" class="text-sm font-medium text-heading">
+            Theme
+          </p>
+          <p class="text-xs text-secondary">
+            Choose your color theme. It applies at once; the top bar's menu shows the same choice.
+          </p>
+          <ThemeList
+            layout="page"
+            itemTestIdPrefix="settings-theme"
+            aria-labelledby="settings-theme-heading"
+            class="mt-3"
+            data-testid="settings-theme-list"
+          />
+        </section>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
           <select>
             <option>VS Code</option>

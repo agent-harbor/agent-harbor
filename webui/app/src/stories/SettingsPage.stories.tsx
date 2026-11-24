@@ -45,7 +45,11 @@ type Story = StoryObj<typeof Settings>;
 // Stories
 // =============================================================================
 
-/** All settings sections rendered with the General tab active by default. */
+/**
+ * The General tab, active by default: the Theme chooser's grid of preview
+ * cards (the menu's theme list, SET-51) with the theme on screen checked,
+ * then Default IDE and Activity Lines. Captured in dark and light.
+ */
 export const Default: Story = {
   render: () => (
     <AppPageLayout>

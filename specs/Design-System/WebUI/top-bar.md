@@ -159,6 +159,10 @@ conversation and the new-conversation page show only the "every page" slots
   entry closes it after 250 ms, so the pointer can cross entries on its way
   in. A pick applies the theme at once, saves the personal setting
   `ui.theme` and keeps the submenu open, so the next theme can be tried.
+  The submenu is the shared `ThemeList` in its `menu` layout; the Settings
+  page's General tab shows the same component as a grid of radio cards
+  ([settings.md SET-51](settings.md)), on the same state, so a choice in
+  either is checked in both.
   Where the submenu fits beside the panel on neither side (a phone), it
   opens in place below the row, one column, with the same items and keys
   (hover does not open it there). The page itself does not preview a
