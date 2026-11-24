@@ -675,6 +675,21 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked (a native TUI session), as `DeliverManagerQuestionAnswer`. The
+    /// recorder's question pipe drives it into the agent's question.
+    ///
+    /// Like [`Self::inject_message`], it is fire-and-forget: success means
+    /// the recorder was handed the answer. The default errors: a controller
+    /// with no recorder must not report a delivery it did not make.
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        _answer: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -944,6 +959,14 @@ impl TaskController for TaskExecutor {
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         self.inject_message(session_id, message).await
+    }
+
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {

@@ -83,6 +83,11 @@ pub struct InboundRoutes {
     /// runner answers on this link with `UpgradePrepared`
     /// ([`RecorderControlLink::send_frame`]).
     pub prepare: mpsc::UnboundedSender<ah_core::task_manager_wire::PrepareUpgradePayload>,
+    /// `DeliverQuestionAnswer` (a human's) and `DeliverManagerQuestionAnswer`
+    /// (the Manager's): an answer for the parked native-TUI question, which
+    /// the record loop hands to its question pipe. The task manager sends
+    /// them here first, as it does `InjectInput`.
+    pub answer: mpsc::UnboundedSender<crate::record::QuestionAnswer>,
 }
 
 /// What identifies the recorder to the task manager.
@@ -484,9 +489,15 @@ async fn read_inbound(
             Ok(TaskManagerMessage::PrepareUpgrade(request)) => {
                 let _ = routes.prepare.send(request);
             }
-            // `SendPrompt` belongs to an ACP launcher's prompt subscription and
-            // `DeliverQuestionAnswer` to the session socket; nothing else is
-            // addressed to a recorder.
+            Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                let _ = routes.answer.send((ah_rest_api_contract::SessionDeliverer::Human, bytes));
+            }
+            Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(bytes)) => {
+                let _ =
+                    routes.answer.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
+            }
+            // `SendPrompt` belongs to an ACP launcher's prompt subscription;
+            // nothing else is addressed to a recorder.
             Ok(other) => {
                 debug!(session_id = %session_id, frame = ?other, "ignoring a control frame not addressed to the recorder");
             }
@@ -519,12 +530,15 @@ mod tests {
         let (signal, signal_rx) = mpsc::unbounded_channel();
         let (resize, resize_rx) = mpsc::unbounded_channel();
         let (prepare, prepare_rx) = mpsc::unbounded_channel();
+        // A test that reads answers installs its own sender.
+        let (answer, _) = mpsc::unbounded_channel();
         (
             InboundRoutes {
                 inject,
                 signal,
                 resize,
                 prepare,
+                answer,
             },
             inject_rx,
             signal_rx,
@@ -566,6 +580,54 @@ mod tests {
         .await
         .expect("a frame in time")
         .expect("read frame")
+    }
+
+    /// An answer for the parked native-TUI question reaches the record loop
+    /// over the control connection, tagged with who gave it: the task
+    /// manager sends the Manager's answer here first, as it does terminal
+    /// input (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question).
+    #[tokio::test]
+    async fn the_link_routes_question_answers_with_who_gave_them() {
+        use ah_rest_api_contract::SessionDeliverer;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (mut routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let (answer, mut answer_rx) = mpsc::unbounded_channel();
+        routes.answer = answer;
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let _link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-answers".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        TaskManagerMessage::DeliverManagerQuestionAnswer(b"JWT".to_vec())
+            .write_to(&mut stream)
+            .await
+            .expect("send the Manager's answer");
+        TaskManagerMessage::DeliverQuestionAnswer(b"Sessions".to_vec())
+            .write_to(&mut stream)
+            .await
+            .expect("send a human answer");
+
+        for expected in [
+            (SessionDeliverer::Manager, b"JWT".to_vec()),
+            (SessionDeliverer::Human, b"Sessions".to_vec()),
+        ] {
+            let answer = tokio::time::timeout(Duration::from_secs(10), answer_rx.recv())
+                .await
+                .expect("an answer in time")
+                .expect("the answer route is open");
+            assert_eq!(answer, expected);
+        }
     }
 
     /// The link survives the task manager going away: it reconnects to the
