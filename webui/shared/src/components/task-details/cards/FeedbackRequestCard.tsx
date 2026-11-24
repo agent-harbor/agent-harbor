@@ -66,7 +66,7 @@ function StatusBadge(props: { status: FeedbackRequestStatus }): JSX.Element {
   const display = () => {
     switch (props.status) {
       case 'pending':
-        return { text: 'Waiting', class: 'chip-warning' };
+        return { text: 'Waiting', class: 'chip-waiting' };
       case 'responded':
         return { text: 'Answered', class: 'chip-success' };
       case 'expired':

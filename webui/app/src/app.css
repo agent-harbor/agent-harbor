@@ -227,6 +227,9 @@
      values, never redefined by the light theme, so the light remap cannot
      turn their controls dark-on-dark. */
   --overlay-scrim: rgb(0 0 0 / 0.9);
+  /* The lightbox's toolbar band: opaque, so the page's top bar never reads
+     through it (the scrim's colour over black). */
+  --overlay-bar: #0b0d12;
   --overlay-text: #e5e7eb;
   --overlay-text-muted: #aab2c2;
   --overlay-heading: #ffffff;
@@ -510,6 +513,7 @@
   --color-brand: var(--brand-primary);
 
   --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-bar: var(--overlay-bar);
   --color-overlay-text: var(--overlay-text);
   --color-overlay-text-muted: var(--overlay-text-muted);
   --color-overlay-heading: var(--overlay-heading);

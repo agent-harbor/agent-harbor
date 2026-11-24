@@ -39,8 +39,10 @@
 
 import type { CreateTaskRequest, DraftTask } from '../api.js';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus.js';
-import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect.js';
-import type { DraftRepository } from '../components/task-feed/draft/draftCardUtils.js';
+import type {
+  AgentSelection,
+  DraftRepository,
+} from '../components/task-feed/draft/draftCardUtils.js';
 import type {
   LaunchExtraOption,
   LaunchOptions,

@@ -15,6 +15,7 @@ import {
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
 import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { feedbackKindTextClass } from './QuestionStrip';
 import {
   feedbackPresentedItems,
   resolveFeedbackContentSrc,
@@ -338,7 +339,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
           2026-11-19, later): the user's side of a feedback request. */}
       <p class="m-0 text-xs text-secondary" data-testid="feedback-response-kind">
-        <span class="font-semibold text-question-fg">
+        <span class={`font-semibold ${feedbackKindTextClass(props.feedbackType)}`}>
           {feedbackRequestKindLabel(props.feedbackType)}
         </span>
         <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>

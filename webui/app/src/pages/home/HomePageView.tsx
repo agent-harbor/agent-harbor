@@ -264,14 +264,16 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             }
           >
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
-              <span class="shrink-0 text-[10px] text-muted uppercase">
-                started by the Manager ({vm.conversation()!.origin})
+              {/* A meta of the title: 11 px sentence case, the secondary text
+                  (WUI-HF-2), not a 10 px uppercase tag. */}
+              <span class="shrink-0 text-[11px] text-secondary">
+                Started by the Manager ({vm.conversation()!.origin})
               </span>
             </Show>
             <Show when={vm.conversation()?.currentSessionId}>
               {fork => (
                 <a
-                  class="shrink-0 font-mono text-[10px] text-secondary hover:text-heading"
+                  class="shrink-0 font-mono text-[11px] text-secondary hover:text-heading"
                   href={`/tasks/${encodeURIComponent(fork())}`}
                   title="The fork serving the current turn: its terminal and activity"
                   data-testid="home-live-fork"
