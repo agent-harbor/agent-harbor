@@ -143,10 +143,10 @@ pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
             path.display()
         )));
     }
-    let key = crate::daemon_db_key::daemon_database_key(path);
-    if key.is_none() {
-        refuse_unkeyed_open_of_encrypted_file(path)?;
-    }
+    // SDS3: the daemon key this process holds or loads for the file
+    // (`crate::daemon_db_key::key_for_open`); an encrypted file it has no key
+    // for is refused here, naming the file, before anything opens it.
+    let key = crate::daemon_db_key::key_for_open_async(path).await?;
     ensure_drivers_installed();
     let url = SqliteConnectOptions::new()
         .filename(path)
@@ -577,7 +577,7 @@ pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
 /// file and corrupt it (issue
 /// `2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic`).
 /// The daemon opens its `daemon.sqlite` many times in one process, and each
-/// open looked at the header first ([`refuse_unkeyed_open_of_encrypted_file`]).
+/// open looks at the header first ([`crate::daemon_db_key::key_for_open`]).
 ///
 /// The read therefore goes through SQLite's default VFS
 /// (<https://www.sqlite.org/c3ref/vfs.html>, <https://www.sqlite.org/c3ref/io_methods.html>).
@@ -885,25 +885,6 @@ async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::R
             Err(crate::Error::DatabaseInUse { path, reason })
         }
     }
-}
-
-/// Refuse an open without a key of a SQLite file that is not plaintext: a
-/// SQLCipher file (SDS3, the encrypted `daemon.sqlite`), or a file that is not
-/// a database at all. Without this, the open would fail deep in the migration
-/// path with SQLite's "file is not a database", which names neither the file
-/// nor the remedy. A missing or empty file passes (the open creates it).
-fn refuse_unkeyed_open_of_encrypted_file(path: &Path) -> crate::Result<()> {
-    let length = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(crate::Error::Io(error)),
-    };
-    if length == 0 || sqlite_file_is_plaintext(path).map_err(crate::Error::Io)? {
-        return Ok(());
-    }
-    Err(crate::Error::EncryptedWithoutKey {
-        path: path.to_path_buf(),
-    })
 }
 
 /// Whether the SQLite file behind `url` exists, is in WAL mode and is already
@@ -2071,18 +2052,17 @@ impl Database {
                 ));
             }
 
-            // SDS3: an open of the file this process holds the daemon key for
-            // (the daemon, or a child it handed the key to) is keyed with it,
-            // whichever opener asks (`crate::daemon_db_key`). Any other
-            // unkeyed open of an encrypted file fails here, naming the file,
-            // before anything touches it.
+            // SDS3: an open of a daemon database is keyed with the daemon key
+            // this process holds, was handed, or loads now, whichever opener
+            // asks (`crate::daemon_db_key::key_for_open`). Such a key never
+            // converts a plaintext file: only a key passed explicitly (the
+            // daemon's start-time open) does. An encrypted file this process
+            // has no key for fails here, naming the file, before anything
+            // touches it.
             let mut key = key;
             if key.is_none() && backend == DatabaseBackend::Sqlite && !is_in_memory {
                 if let Some(path) = sqlite_file_path_from_url(url)? {
-                    key = crate::daemon_db_key::daemon_database_key(&path);
-                    if key.is_none() {
-                        refuse_unkeyed_open_of_encrypted_file(&path)?;
-                    }
+                    key = crate::daemon_db_key::key_for_open_async(&path).await?;
                 }
             }
 

@@ -2379,8 +2379,10 @@ production).**
   variant) and `open_sqlite_read_only` refuse a non-empty file that does not
   start with the plaintext SQLite header when they hold no key for it and
   cannot load it. They
-  return `Error::EncryptedWithoutKey`, which names the file and says that the
-  daemon key could not be loaded, and they do this before anything touches the file:
+  return `Error::EncryptedWithoutKey`, which names the file and says why
+  the daemon key could not be loaded (a sandboxed process, a file that is
+  not a daemon database, or the keystore's answer), and they do this before
+  anything touches the file:
   nothing is created, migrated or changed. A raw `sqlx` or `rusqlite` opener
   without the key gets SQLite's "file is not a database". A non-empty file
   that is not a database at all is refused the same way. The header is read
@@ -2545,6 +2547,96 @@ file can load the key as the daemon does.
   process that loads the key opens an encrypted file keyed, or a plaintext
   one unkeyed, and never converts.
 
+**Built on Linux (2026-11-24, plan steps 1 and 2; amendments of this
+section).** Implementation made five choices the decision left open; each is
+part of the rule:
+
+- **Which file is "the daemon's file".** A key is loaded only for a _daemon
+  database_ (`daemon_db_key::is_daemon_database`): the process's own
+  (`Database::default_daemon_path`: `AH_DAEMON_DB_PATH`, else
+  `$AH_HOME/daemon.sqlite`, else the platform's daemon directory with the
+  development build's worktree suffix), one the process declared
+  (`daemon_db_key::declare_daemon_database`, used by
+  `ah daemon activate-installed-version` for another isolated daemon's file,
+  item 10), or one it already holds a key for. Files are compared by identity
+  (absolute path, directory resolved through symbolic links), never by
+  name: a `daemon.sqlite` a test or a tool keeps elsewhere is not the
+  daemon's, and loading for it would reach for the user's real keystore
+  entry. An encrypted file that is not a daemon database is refused without
+  a keystore call.
+- **An opener reads an existing key; only a creating `ah` process makes
+  one.** An opener of an encrypted file loads with the loader in
+  read-only mode (`ChatHistoryMasterKeyLoader::existing_only`): it never
+  creates, stores, imports or retires a key, because a key minted for a file
+  encrypted under another would not open it, and the daemon would then load
+  the wrong one. When the file is being created while keying is on, a
+  program that installed the daemon's loader
+  (`daemon_db_key::install_daemon_database_key_loader`; every `ah` process
+  does at start) may create the key where the policy keeps it, as the daemon
+  would. A program without it (the standalone `llm-api-proxy`), or a load
+  that fails, creates the file plaintext, logs why, and the daemon converts
+  it at its next start.
+- **The storage policy is the host's.** The daemon key's loader applies
+  `[history] key-storage` from the host's own layers (system, user,
+  environment; `ah_cli::config::load_host_config`), in the daemon and in
+  every opener, never from a workspace's: the key is one per host, and
+  reading a workspace's configuration can itself open `daemon.sqlite`
+  (item 1). The daemon previously read the full configuration of its
+  working directory. A keystore dialog may appear only for a command a
+  person runs at a terminal (`KeystoreInteraction::of_command_line_process`);
+  the daemon never asks.
+- **One load per file per process.** Concurrent opens wait for the first
+  load; a failed load is remembered for the process, so an opener that opens
+  the file many times asks the keystore once.
+- **A loaded or installed key never converts.** An open that finds the file
+  plaintext opens it without the key, even when the process holds one; only
+  the daemon's start-time open, which passes the key explicitly
+  (`Database::open_daemon_database`), converts.
+
+**The sandbox marker.** A process knows it runs in an agent's sandbox from
+`AH_AGENT_SANDBOX=1` (`ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV`).
+On Linux every sandboxed workload passes through `sandbox-core`'s setup
+helper, which sets it after the caller's environment and after a cleared
+environment, so neither an inherited value nor the launcher's environment can
+remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
+and does not get it. `container=agent-harbor-sandbox`, which the same helper
+has always set, is also read as the marker. The marker only spares a
+sandboxed process a futile keystore call; the protection is that the key's
+storage is out of reach. The macOS and Windows launchers do not set it yet
+(Outstanding Tasks of SDS3).
+
+**The key file was not hidden (found by the measurement, fixed).**
+`daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
+could read it whenever the key is kept in a file. It is now in
+`SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
+key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
+monitor`'s queue pool and its endpoint fallback pool, the notification drain's
+write probe (`database_accepts_writes`) and `live_sessions` of an isolated
+daemon. The notification store's presence reader
+(`MonitorPresence::open_read_only`) goes through the store's connect hook,
+which `ah` and the standalone `llm-api-proxy` install
+(`daemon_db_key::key_sqlite_connect_options_or_log`); a hook cannot fail, so
+without a key it opens unkeyed and SQLite refuses the file. Left raw: the
+fleet hub's volume check (`hub_selection::sqlite_holds_hub_state`), which
+opens the file only after it found the plaintext header and counts an
+encrypted file as holding state.
+
+**Tests.** `ah-local-db` `tests/sds3_daemon_db_keying.rs`: a process the
+daemon did not start (this test binary again, keys injected, keying on) opens
+the encrypted file with no hand-off, loading once for two opens; a process
+marked by either marker never calls the loader (a counting loader factory)
+and gets `EncryptedWithoutKey`; a plaintext file opens with no load and stays
+plaintext; an encrypted file that is not the daemon database is not loaded
+for; a file created while keying is on is created encrypted; an installed
+key never converts a plaintext file. `ah-cli`
+`tests/sandbox_repository_boundary.rs`
+`sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked`: in the real
+Linux sandbox, in both postures and the release, development and named-daemon
+layouts, `daemon-db.key` is unreadable, a sibling control file is readable,
+and the agent sees `AH_AGENT_SANDBOX=1`.
+
 The open items under this decision:
 
 | Item                                      | Route                                                                                                                                                                                                                                                                                                           |
@@ -2577,10 +2669,12 @@ true in release builds only after these steps, each with its tests:
    raw `sqlx`/`rusqlite` openers of `daemon.sqlite` move onto them. Tests: a
    process the daemon did not start opens the keyed file with no hand-off; a
    process marked as sandboxed never calls the loader and gets
-   `EncryptedWithoutKey`; a plaintext file opens without a key load.
+   `EncryptedWithoutKey`; a plaintext file opens without a key load. Built
+   on Linux, 2026-11-24 (above).
 2. The sandbox: the daemon key's storage is unreachable from a sandboxed
    agent, measured with the real sandbox (the key file is hidden; on macOS
-   and Windows the keystore item is not readable).
+   and Windows the keystore item is not readable). Linux measured,
+   2026-11-24 (above); macOS and Windows not yet.
 3. The daemon endpoints of items 8 and 9, with the in-sandbox file fallback
    removed.
 4. The fleet-hub backup command and the access point's open after keying
