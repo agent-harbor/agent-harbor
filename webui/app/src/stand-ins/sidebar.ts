@@ -13,6 +13,7 @@
  * the same fixture shows in the tree on its next read.
  */
 
+import type { ExecutorSummaryService } from '../services/executor-summary';
 import type { Session, SessionEvent, SessionPriority } from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
@@ -235,6 +236,8 @@ export interface StandInSidebarOptions {
    * `onTarget` scenario.
    */
   fleet?: StandInFleetOptions | false;
+  /** The shell's executor-summary service, which the fleet pulse's executor count then reads. */
+  executors?: ExecutorSummaryService;
 }
 
 export function createStandInWorkspaceSidebarServices(
@@ -289,6 +292,7 @@ export function createStandInWorkspaceSidebarServices(
       : {
           fleet: createStandInFleetPulseServices({
             ...(options.navigate ? { navigate: options.navigate } : {}),
+            ...(options.executors ? { executors: options.executors } : {}),
             ...options.fleet,
           }),
         }),
