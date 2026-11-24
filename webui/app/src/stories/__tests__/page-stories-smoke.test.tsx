@@ -16,6 +16,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as marketplace from '../pages/Marketplace.stories';
 import * as plan from '../pages/Plan.stories';
+import * as scheduledTasks from '../pages/ScheduledTasks.stories';
+import * as sessionAnalytics from '../pages/SessionAnalytics.stories';
+import * as sharedSession from '../pages/SharedSession.stories';
 
 afterEach(() => {
   cleanup();
@@ -31,6 +34,21 @@ interface StoryLike {
 const files: [string, Record<string, unknown>, string][] = [
   ['marketplace', marketplace, '[role="tablist"]'],
   ['plan', plan, '[data-testid="plan-page"]'],
+  [
+    'scheduled tasks',
+    scheduledTasks,
+    '[data-testid="scheduled-tasks-list"], [data-testid="scheduled-task-detail"]',
+  ],
+  [
+    'session analytics',
+    sessionAnalytics,
+    '[data-testid="analytics-screen"], [data-testid="session-analytics-loading"]',
+  ],
+  [
+    'shared session',
+    sharedSession,
+    '[data-testid="shared-session-view"], [data-testid="shared-session-missing"]',
+  ],
 ];
 
 describe('page stories run over their stand-ins', () => {
