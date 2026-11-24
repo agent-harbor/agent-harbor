@@ -24,6 +24,9 @@ ah-credentials = { workspace = true }
 # quick_check).
 ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
+# Reads a server secret through `server_secrets::var`, which survives the
+# server taking its secrets out of its environment at start-up.
+ah-proc-contain = { workspace = true }
 ah-process-output = { workspace = true }
 # `alloc` enables `decrypt_padded_vec_mut` (default features already provide
 # `block-padding`; the method is gated on both). See chromium::decrypt_v10_value.

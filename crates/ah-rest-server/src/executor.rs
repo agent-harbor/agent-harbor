@@ -2965,7 +2965,9 @@ impl TaskExecutor {
             &scope.org_id,
             scope.team_id.as_deref(),
         );
-        self.campaign_telemetry.emit(&table, span, &|name| std::env::var(name).ok());
+        self.campaign_telemetry.emit(&table, span, &|name| {
+            ah_proc_contain::server_secrets::var(name).ok()
+        });
     }
 
     /// The session capability environment for `session_id`, appended after
