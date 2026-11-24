@@ -52,9 +52,9 @@ export interface SemanticSearchPanelProps {
 // =============================================================================
 
 const RELEVANCE_BADGE_CLASSES = {
-  high: 'bg-status-success/15 text-status-success',
-  medium: 'bg-status-waiting/15 text-status-waiting-text',
-  low: 'bg-surface-hover text-muted',
+  high: 'chip-success',
+  medium: 'chip-waiting',
+  low: 'chip-neutral',
 } as const;
 
 // =============================================================================
@@ -317,9 +317,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
                         {result.path}
                       </span>
                       <span
-                        class={`px-2 py-0.5 rounded-full text-[10px] font-medium uppercase tracking-wider ml-2 flex-shrink-0 ${
-                          RELEVANCE_BADGE_CLASSES[result.relevance]
-                        }`}
+                        class={`chip ml-2 ${RELEVANCE_BADGE_CLASSES[result.relevance]}`}
                         data-testid="result-relevance"
                       >
                         {result.relevance}

@@ -363,10 +363,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         id={metaId()}
         class={`flex min-w-0 flex-wrap items-center gap-1.5 pl-6 ${isHero() ? 'mb-3' : 'mb-1.5'}`}
       >
-        <span
-          aria-label={`Status: ${statusLabel()}`}
-          class={`${metaSize()} rounded border px-1.5 py-0.5 font-medium ${statusPillClass(props.status)}`}
-        >
+        <span aria-label={`Status: ${statusLabel()}`} class={statusPillClass(props.status)}>
           {statusLabel()}
         </span>
         <span class={`${metaSize()} min-w-0 truncate text-secondary`}>{props.agentName}</span>

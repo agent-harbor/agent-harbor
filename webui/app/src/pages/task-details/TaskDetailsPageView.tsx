@@ -251,10 +251,7 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand"
-                data-testid="chat-session-provider-badge"
-              >
+              <span class="chip chip-brand" data-testid="chat-session-provider-badge">
                 {props.detail.provider}
               </span>
               <Show when={accountBadge()}>
