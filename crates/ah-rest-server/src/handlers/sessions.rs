@@ -15430,15 +15430,23 @@ mod tests {
     async fn durable_inspection_response_work_does_not_block_runtime_worker() {
         let log_path = create_test_log("durable-inspection-response-blocking-boundary");
         let _failure_log = FailureLog(log_path.clone());
+        // The proof is causal, not timed: this task releases the blocking
+        // closure itself, AFTER it has run a timer of its own. If the closure
+        // had run on the single worker, the worker would be inside it and
+        // could never reach the release below -- the closure's own
+        // `recv_timeout` then ends the test with the fixture's message
+        // instead of hanging.
+        //
+        // It used to be timed: a thread released the closure after 500 ms and
+        // the assertion demanded the worker get here within 250 ms. On the
+        // x86_64-linux shard of run 45300517689 it got here in 275.85 ms and
+        // the cell failed, having proved exactly what it set out to prove --
+        // 275 ms is still inside the 500 ms the closure was blocked for. The
+        // bound measured the runner, which had 29 slow cells in that suite.
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let blocking_entered = Arc::clone(&entered);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = release_tx.send(());
-        });
 
-        let started = std::time::Instant::now();
         let work = tokio::spawn(async move {
             run_durable_inspection_blocking(move || {
                 blocking_entered.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -15452,18 +15460,15 @@ mod tests {
         while !entered.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
+        // A timer, on the worker, while the closure holds its thread.
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "durable response work stalled the single Tokio worker for {:?}; log={}",
-            started.elapsed(),
-            log_path.display()
-        );
+        release_tx
+            .send(())
+            .expect("the blocking closure is still waiting to be released");
 
         work.await
             .expect("join durable response blocking task")
             .expect("durable response blocking task succeeds");
-        release.join().expect("join response fixture release thread");
         std::fs::write(
             &log_path,
             "durable response transformation stayed outside the Tokio worker\n",
