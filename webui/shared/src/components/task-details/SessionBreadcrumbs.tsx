@@ -12,6 +12,11 @@
 
 import { Present } from '../common/Present';
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
@@ -106,8 +111,24 @@ function ChevronSeparator(): JSX.Element {
 // Component
 // =============================================================================
 
+/** The session navigator's width (clamped to the viewport). */
+const NAVIGATOR_WIDTH_PX = 520;
+
 export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element {
   const [isDropdownOpen, setIsDropdownOpen] = createSignal(false);
+  // The navigator is placed on the viewport under its trigger (`fixed`), so the
+  // nav's sideways clip, which truncates a long title, never cuts its rows.
+  let trigger: HTMLButtonElement | undefined;
+  const [navigatorAt, setNavigatorAt] = createSignal<AnchoredPopupPosition | null>(null);
+  const toggleNavigator = () => {
+    const open = !isDropdownOpen();
+    setNavigatorAt(
+      open && trigger
+        ? anchoredPopupPosition(trigger, NAVIGATOR_WIDTH_PX, { side: 'below' })
+        : null,
+    );
+    setIsDropdownOpen(open);
+  };
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
   const hasWorkspace = () => props.workspaceName !== undefined;
@@ -202,9 +223,10 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                 <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
                   {props.leading}
                   <button
+                    ref={trigger}
                     onClick={e => {
                       e.stopPropagation();
-                      setIsDropdownOpen(!isDropdownOpen());
+                      toggleNavigator();
                     }}
                     class={`
                       flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 transition-colors sm:max-w-[40rem]
@@ -243,10 +265,13 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
-                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
+                      class={`z-50 flex flex-col overflow-hidden popup-surface ${
+                        navigatorAt() ? 'fixed' : 'absolute top-full left-0 mt-1 w-[360px]'
+                      }`}
+                      style={navigatorAt() ? anchoredPopupStyle(navigatorAt()!) : undefined}
                       data-testid="session-navigator"
                     >
-                      <div class="popup-scroll max-h-[70vh]">
+                      <div class="popup-scroll max-h-[70vh] min-h-0 flex-1">
                         <SessionGraph
                           sessions={props.sessions!}
                           currentSessionId={props.currentSessionId ?? ''}
