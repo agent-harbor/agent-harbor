@@ -21,6 +21,7 @@ import { createStandInWorkspaceSidebarServices } from '../../../components/sideb
 import { createFixtureHomeApi } from '../../home/fixture-api';
 import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
+import type { WorkspaceIndexApi } from '../services';
 import {
   AGENT_HARBOR_INDEX,
   standInWorkspaceIndexApi,
@@ -32,6 +33,7 @@ function renderPage(
   item?: string,
   workspaceId = 'ws-agent-harbor',
   sidebars?: { left?: boolean; right?: boolean },
+  api: WorkspaceIndexApi = standInWorkspaceIndexApi(),
 ) {
   const [currentTab, setTab] = createSignal(tab);
   const [currentItem, setItem] = createSignal(item);
@@ -46,7 +48,7 @@ function renderPage(
     };
     const vm = createWorkspaceIndexPageVM(
       {
-        api: standInWorkspaceIndexApi(),
+        api,
         navigate,
         sidebar: createStandInWorkspaceSidebarServices({
           tree: createFixtureHomeApi(),
@@ -69,6 +71,10 @@ function renderPage(
   });
   return { visits, item: currentItem, tab: currentTab };
 }
+
+/** The issues tab of this repository's workspace over `api`. */
+const renderPageWith = (api: WorkspaceIndexApi) =>
+  renderPage('issues', undefined, 'ws-agent-harbor', undefined, api);
 
 const rows = () => screen.queryAllByTestId('workspace-index-row');
 const press = (key: string) => fireEvent.keyDown(document, { key });
@@ -180,8 +186,40 @@ describe('workspace index page', () => {
     expect(await within(sidebar).findByTestId('workspace-index-areq-detail')).toBeTruthy();
   });
 
-  it('says so when the server does not host the workspace', async () => {
+  it('wsi_45_says_so_when_the_server_does_not_host_the_workspace', async () => {
     renderPage('issues', undefined, 'ws-elsewhere');
-    expect(await screen.findByText(/not available for this workspace/)).toBeTruthy();
+    const notice = await screen.findByTestId('workspace-index-unavailable');
+    expect(within(notice).getByText(/does not host the checkout of ws-elsewhere/)).toBeTruthy();
+    // A 409 cannot be retried; the count and the hint are absent, the filter disabled.
+    expect(within(notice).queryByTestId('workspace-index-retry')).toBeNull();
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
+    expect(screen.queryByText(/or move with j and k/)).toBeNull();
+    expect(filterInput().matches(':disabled')).toBe(true);
+  });
+
+  it('wsi_45_offers_retry_when_the_request_failed', async () => {
+    let calls = 0;
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => {
+        calls += 1;
+        if (calls === 1) throw new Error('network down');
+        return api.listIssues(id);
+      },
+    });
+    fireEvent.click(await screen.findByTestId('workspace-index-retry'));
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+  });
+
+  it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
+    renderPageWith({
+      ...standInWorkspaceIndexApi(),
+      listIssues: () => new Promise(() => {}),
+    });
+    expect(await screen.findByTestId('workspace-index-loading')).toBeTruthy();
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe('');
+    expect(screen.queryByText(/or move with j and k/)).toBeNull();
   });
 });

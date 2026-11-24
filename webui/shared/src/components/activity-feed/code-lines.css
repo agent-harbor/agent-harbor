@@ -130,7 +130,7 @@
 }
 
 .af-code-line[data-stderr] .af-code-text {
-  color: var(--status-error);
+  color: var(--status-error-text);
 }
 
 .af-code-g[data-type='+'],
@@ -223,5 +223,5 @@
 }
 
 .af-code-row[data-stderr] .af-code-text {
-  color: var(--status-error);
+  color: var(--status-error-text);
 }

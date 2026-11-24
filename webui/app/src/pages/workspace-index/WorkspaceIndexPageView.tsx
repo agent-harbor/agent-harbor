@@ -53,7 +53,7 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
-import { orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
+import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,
   ISSUE_SORTS,
@@ -67,20 +67,26 @@ import {
 import type { WorkspaceIndexPageVM } from './workspace-index-page-vm';
 
 const TONE_CLASS: Record<StatusTone, string> = {
-  active: 'bg-status-active/15 text-status-active',
-  warning: 'bg-status-warning/15 text-status-warning',
-  success: 'bg-status-success/15 text-status-success',
-  error: 'bg-status-error/15 text-status-error',
-  neutral: 'bg-status-neutral/15 text-status-neutral',
+  neutral: 'chip-neutral',
+  brand: 'chip-brand',
+  active: 'chip-active',
+  queued: 'chip-queued',
+  waiting: 'chip-waiting',
+  warning: 'chip-warning',
+  success: 'chip-success',
+  skipped: 'chip-skipped',
 };
 
 const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
 const NO_FACETS = emptyHistoryFacets();
 
+/** The status word in the shared `.chip`; `nonconforming` (a file that should not exist) is outlined. */
 function StatusPill(props: { status: WorkspaceIssueStatus | WorkspaceAreqStatus }): JSX.Element {
   return (
     <span
-      class={`inline-flex h-5 flex-none items-center whitespace-nowrap rounded px-1.5 text-[10px] font-semibold uppercase tracking-wide ${TONE_CLASS[statusTone(props.status)]}`}
+      class={`chip ${TONE_CLASS[statusTone(props.status)]} ${
+        props.status === 'nonconforming' ? 'bg-transparent ring-1 ring-current ring-inset' : ''
+      }`}
     >
       {statusLabel(props.status)}
     </span>
@@ -92,6 +98,9 @@ const isTyping = (target: EventTarget | null) =>
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
 const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
+const SORT_CLASS =
+  'h-7 rounded-md border border-bdr-interactive bg-surface-input px-1.5 text-xs text-primary disabled:opacity-50';
 
 const CARD_CLASS = (selected: boolean) =>
   `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
@@ -106,6 +115,9 @@ const CARD_CLASS = (selected: boolean) =>
 
 /** An issue file: its title and the drawer's status, area and recorded date. */
 function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: () => void }) {
+  // Org inline markup (`=verbatim=`, `~code~`) as plain text (WSI-16).
+  const title = () => orgInlineText(props.issue.title);
+  const area = () => (props.issue.area ? orgInlineText(props.issue.area) : '');
   return (
     <li
       id={cardId(props.issue.name)}
@@ -121,10 +133,12 @@ function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: 
           {props.issue.recorded ?? ''}
         </span>
       </div>
-      <div class="line-clamp-2 text-[13px] leading-snug text-heading">{props.issue.title}</div>
-      <Show when={props.issue.area}>
-        <div class="truncate font-mono text-[11px] text-muted" title={props.issue.area!}>
-          {props.issue.area}
+      <div class="line-clamp-2 text-[13px] leading-snug text-heading" title={title()}>
+        {title()}
+      </div>
+      <Show when={area()}>
+        <div class="truncate font-mono text-[11px] text-muted" title={area()}>
+          {area()}
         </div>
       </Show>
     </li>
@@ -196,7 +210,9 @@ function IssueContents(props: { issue: WorkspaceIssueDetail }): JSX.Element {
             <span class="text-xs text-muted">{props.issue.statusText}</span>
           </Show>
         </div>
-        <h2 class="text-base font-semibold leading-snug text-heading">{props.issue.title}</h2>
+        <h2 class="text-base font-semibold leading-snug text-heading">
+          {orgInlineText(props.issue.title)}
+        </h2>
         <dl class="flex flex-col gap-1">
           <Field label="File">{props.issue.path}</Field>
         </dl>
@@ -281,9 +297,11 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
   return (
     <Switch
       fallback={
-        <p class="py-10 text-center text-xs text-muted" hidden={!!vm.error()}>
-          Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
-        </p>
+        <Show when={!vm.error() && !vm.loading()}>
+          <p class="py-2 text-xs text-secondary">
+            Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
+          </p>
+        </Show>
       }
     >
       <Match when={vm.selected() && vm.detailError()}>
@@ -376,29 +394,77 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       aria-label={TAB_TITLES[vm.tab()]}
       data-testid="workspace-index-center"
     >
-      {/* Tabs, the filter box and the sort. */}
-      <div class="flex flex-wrap items-center gap-2 border-b border-bdr-subtle px-3 py-2">
-        <div role="tablist" aria-label="Index" class="flex rounded border border-bdr-subtle p-0.5">
-          <For each={['issues', 'areqs'] as const}>
-            {tab => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={vm.tab() === tab}
-                class={`h-6 rounded px-2.5 text-xs font-medium ${
-                  vm.tab() === tab
-                    ? 'bg-surface-hover text-heading'
-                    : 'text-secondary hover:text-heading'
-                }`}
-                onClick={() => vm.setTab(tab)}
-                data-testid={`workspace-index-tab-${tab}`}
+      {/*
+        The toolbar in two rows, the left sidebar's header block (WSI-7): row
+        one (New Conversation's height) the tabs, the count and the sort; row
+        two the filter box; one bottom rule on the left header's y.
+      */}
+      <div class="flex flex-col gap-2 border-b border-bdr-subtle p-2">
+        <div class="flex min-w-0 items-center gap-3">
+          <div
+            role="tablist"
+            aria-label="Index"
+            class="flex flex-none rounded-md border border-bdr-interactive p-0.5"
+          >
+            <For each={['issues', 'areqs'] as const}>
+              {tab => (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={vm.tab() === tab}
+                  class={`h-7 rounded px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                    vm.tab() === tab
+                      ? 'bg-brand-primary/15 text-heading shadow-[inset_0_-2px_0_var(--brand-primary)]'
+                      : 'text-secondary hover:bg-surface-hover hover:text-heading'
+                  }`}
+                  onClick={() => vm.setTab(tab)}
+                  data-testid={`workspace-index-tab-${tab}`}
+                >
+                  {TAB_TITLES[tab]}
+                </button>
+              )}
+            </For>
+          </div>
+          {/* No count while the listing loads or failed (WSI-12): never `0 of 0`. */}
+          <span
+            class="ml-auto truncate font-mono text-[11px] tabular-nums text-secondary"
+            aria-live="polite"
+            data-testid="workspace-index-count"
+          >
+            <Show when={!vm.loading() && !vm.error()}>
+              {shown()} of {total()} {total() === 1 ? noun() : `${noun()}s`}
+            </Show>
+          </span>
+          <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
+            Sort
+            <Show
+              when={vm.tab() === 'issues'}
+              fallback={
+                <select
+                  class={SORT_CLASS}
+                  value={vm.areqSort()}
+                  disabled={!!vm.error()}
+                  onChange={event => vm.setAreqSort(event.currentTarget.value as AreqSort)}
+                  data-testid="workspace-index-sort"
+                >
+                  <For each={AREQ_SORTS}>{s => <option value={s.value}>{s.label}</option>}</For>
+                </select>
+              }
+            >
+              <select
+                class={SORT_CLASS}
+                value={vm.issueSort()}
+                disabled={!!vm.error()}
+                onChange={event => vm.setIssueSort(event.currentTarget.value as IssueSort)}
+                data-testid="workspace-index-sort"
               >
-                {TAB_TITLES[tab]}
-              </button>
-            )}
-          </For>
+                <For each={ISSUE_SORTS}>{s => <option value={s.value}>{s.label}</option>}</For>
+              </select>
+            </Show>
+          </label>
         </div>
-        <div class="min-w-[14rem] flex-1">
+        {/* Disabled with the listing missing (WSI-45): a fieldset disables the box's controls. */}
+        <fieldset disabled={!!vm.error()} class="min-w-0 disabled:opacity-50">
           <HistorySearch
             language={vm.filterLanguage()}
             value={vm.filter()}
@@ -411,56 +477,80 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             testId="workspace-index-filter"
             inputTestId="workspace-index-filter-input"
           />
-        </div>
-        <span class="font-mono text-[11px] tabular-nums text-muted" aria-live="polite">
-          {shown()} of {total()}
-        </span>
-        <label class="flex items-center gap-1.5 text-xs text-secondary">
-          Sort
-          <Show
-            when={vm.tab() === 'issues'}
-            fallback={
-              <select
-                class="h-7 cursor-pointer pl-2.5 text-xs font-medium text-primary"
-                value={vm.areqSort()}
-                onChange={event => vm.setAreqSort(event.currentTarget.value as AreqSort)}
-                data-testid="workspace-index-sort"
-              >
-                <For each={AREQ_SORTS}>{s => <option value={s.value}>{s.label}</option>}</For>
-              </select>
-            }
-          >
-            <select
-              class="h-7 cursor-pointer pl-2.5 text-xs font-medium text-primary"
-              value={vm.issueSort()}
-              onChange={event => vm.setIssueSort(event.currentTarget.value as IssueSort)}
-              data-testid="workspace-index-sort"
-            >
-              <For each={ISSUE_SORTS}>{s => <option value={s.value}>{s.label}</option>}</For>
-            </select>
-          </Show>
-        </label>
+        </fieldset>
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto p-3">
         <Switch>
-          <Match when={vm.error()}>
-            <p class="py-6 text-center text-xs text-muted">
-              The index is not available for this workspace: {vm.error()}
-            </p>
+          <Match when={vm.unavailable()}>
+            {kind => (
+              <div
+                class="mx-auto flex max-w-md flex-col items-center gap-2 py-16 text-center"
+                role="status"
+                data-testid="workspace-index-unavailable"
+              >
+                <svg
+                  class="h-8 w-8 text-muted"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2h9A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5v-10ZM9.5 12.5l5 5m0-5-5 5"
+                  />
+                </svg>
+                <h2 class="text-sm font-semibold text-heading">
+                  {kind() === 'not-hosted'
+                    ? `${vm.workspaceName()} has no index here`
+                    : `The ${noun()} list could not be loaded`}
+                </h2>
+                <p class="text-xs leading-relaxed text-secondary">
+                  {kind() === 'not-hosted'
+                    ? `This server does not host the checkout of ${vm.workspaceName()}, so its issues and AREQs cannot be listed. Open the workspace on the machine that hosts it, or pick another workspace in the top bar.`
+                    : `The request failed: ${vm.error()}`}
+                </p>
+                <Show when={kind() === 'failed'}>
+                  <button
+                    type="button"
+                    class="btn btn-secondary mt-2"
+                    onClick={() => vm.retry()}
+                    data-testid="workspace-index-retry"
+                  >
+                    Retry
+                  </button>
+                </Show>
+              </div>
+            )}
           </Match>
           <Match when={vm.loading() && total() === 0}>
+            {/* Card-shaped skeletons in the grid's columns (WSI-42). */}
             <div
               class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2"
-              aria-hidden="true"
+              aria-busy="true"
+              aria-label="Loading"
+              data-testid="workspace-index-loading"
             >
               <For each={[0, 1, 2, 3, 4, 5]}>
-                {() => <span class="h-20 animate-pulse rounded-md bg-surface-hover" />}
+                {i => (
+                  <div class="flex flex-col gap-2 rounded-md border border-bdr-subtle bg-surface-card px-3 py-2.5 motion-safe:animate-pulse">
+                    <div class="flex items-center justify-between">
+                      <span class="h-[1.125rem] w-14 rounded bg-surface-hover" />
+                      <span class="h-3 w-16 rounded bg-surface-hover" />
+                    </div>
+                    <span class="h-3.5 w-11/12 rounded bg-surface-hover" />
+                    <span class={`h-3.5 rounded bg-surface-hover ${i % 2 ? 'w-1/2' : 'w-2/3'}`} />
+                    <span class="h-3 w-3/4 rounded bg-surface-hover" />
+                  </div>
+                )}
               </For>
             </div>
           </Match>
           <Match when={shown() === 0}>
-            <p class="py-6 text-center text-xs text-muted">No {noun()} matches the filter.</p>
+            <p class="py-6 text-center text-xs text-secondary">No {noun()} matches the filter.</p>
           </Match>
         </Switch>
         <ul
@@ -469,7 +559,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           aria-label={TAB_TITLES[vm.tab()]}
           aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
           tabindex="0"
-          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] items-start gap-2 focus:outline-none"
+          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2 focus:outline-none"
           data-testid="workspace-index-list"
           hidden={!!vm.error() || shown() === 0}
         >
