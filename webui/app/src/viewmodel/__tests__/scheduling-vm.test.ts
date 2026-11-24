@@ -24,7 +24,7 @@ import {
   ScheduledTasksClientError,
   type ValidateScheduleRequest,
   type ValidateScheduleResponse,
-} from '../../services/scheduled-tasks-client';
+} from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 // =============================================================================
 // Fake timer harness (deterministic, no vi.useFakeTimers global mutation)

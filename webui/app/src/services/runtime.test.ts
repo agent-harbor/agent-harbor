@@ -5,10 +5,15 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { Effect, Layer } from 'effect';
-import { Clock, TestClock, resetTestTime, advanceTime } from './clock';
+import {
+  Clock,
+  TestClock,
+  resetTestTime,
+  advanceTime,
+} from '@agent-harbor/webui-shared/services/clock';
 import { ApiClient, TestApiClient } from './api-client';
 import { SSEManager, createMockEventSourceFactory, TestSSEManager } from './sse-manager';
-import { Storage, TestStorage } from './storage';
+import { Storage, TestStorage } from '@agent-harbor/webui-shared/services/storage';
 
 describe('Runtime Composition', () => {
   describe('test_runtime_composes_services', () => {

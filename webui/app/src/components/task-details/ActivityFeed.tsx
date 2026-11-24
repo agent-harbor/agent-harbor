@@ -68,7 +68,7 @@ import {
   planActivityLinkSpansHydration,
   sessionEventTimestampOrderKey,
   type SSEConnectionState,
-} from '../../hooks/useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
 import {
   ActivityTimelineVM,

@@ -17,7 +17,7 @@ import type { ScheduledTasksListClient } from '@agent-harbor/webui-shared/viewmo
 import type {
   ScheduledTaskDto,
   ScheduledTaskListResponse,
-} from '../../services/scheduled-tasks-client';
+} from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 
 // =============================================================================
 // Mock client + fixture rows
