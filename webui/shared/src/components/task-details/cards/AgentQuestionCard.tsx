@@ -105,6 +105,14 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
     const answer = props.answer;
     return answer && 'optionIds' in answer && answer.optionIds.includes(optionKey(option));
   };
+  /** The confirmed answer in words, when the options do not already show it. */
+  const answerSummary = (): string | undefined => {
+    const answer = props.answer;
+    if (!answer) return undefined;
+    if ('text' in answer) return `Answered: ${answer.text}`;
+    if ('confirm' in answer) return answer.confirm ? 'Approved.' : 'Rejected.';
+    return 'Answered.';
+  };
   const [submitError, setSubmitError] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
   const [text, setText] = createSignal('');
@@ -173,8 +181,8 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 
   return (
     <ActivityCard
-      type={props.answered ? 'completed' : 'agent-question'}
-      title={props.answered ? 'AGENT QUESTION — RESOLVED' : 'AGENT QUESTION — PENDING'}
+      type="agent-question"
+      title={props.answered ? 'Resolved' : 'Pending'}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
@@ -190,11 +198,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
         <Show when={!props.answered}>
           {/* Blocked banner — the agent is STOPPED (distinct from async feedback) */}
           <div
-            class="flex items-center gap-2 px-3 py-2 mb-3 rounded-lg bg-amber-500/10 border border-amber-500/30"
+            class="flex items-center gap-2 px-3 py-2 mb-3 rounded-lg bg-question-bg border border-question-border"
             data-testid="agent-question-blocked-banner"
           >
-            <span class="h-2 w-2 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />
-            <span class="text-xs text-amber-400 font-medium">
+            <span class="h-2 w-2 rounded-full bg-status-waiting animate-pulse" aria-hidden="true" />
+            <span class="text-xs text-question-fg font-medium">
               {props.onSubmit
                 ? 'Agent has stopped and is waiting for your answer'
                 : 'Agent is waiting for an answer'}
@@ -209,38 +217,74 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           <p role="alert">{submitError()}</p>
         </Show>
 
-        {/* Prompt */}
+        {/* Prompt: boxed while it asks; resolved, plain text in the card's one frame. */}
         <div
           id={promptId}
-          class={`px-4 py-3 rounded-lg mb-3 border ${props.answered ? 'bg-green-950/20 border-green-800/30' : 'bg-amber-950/20 border-amber-500/20'}`}
+          class={
+            props.answered
+              ? 'mb-2'
+              : 'px-4 py-3 rounded-lg mb-3 border bg-question-bg border-question-border'
+          }
           data-testid="agent-question-prompt"
         >
           <p class="text-sm text-primary whitespace-pre-wrap break-words">{props.prompt}</p>
         </div>
 
-        {/* Answered state */}
-        <Show when={props.answered}>
-          <div
-            class="px-4 py-2 rounded-lg bg-green-950/20 border border-green-800/30"
-            data-testid="agent-question-answered"
-          >
-            <p class="text-xs text-green-400 italic">
-              Resolved — this question is no longer awaiting an answer.
-            </p>
-          </div>
-        </Show>
-
+        {/* Read-only options: the chosen one checked and marked, the others muted. */}
         <Show when={props.answered || !props.onSubmit}>
-          <ul aria-labelledby={promptId} class="space-y-2 mb-3 text-sm text-secondary">
+          <ul aria-labelledby={promptId} class="mb-2 space-y-1 text-sm">
             <For each={options()}>
               {option => (
-                <li>
-                  {option.label}
-                  {chosen(option) ? ' — Chosen' : ''}
+                <li
+                  class={`flex items-center gap-2 rounded-lg border px-3 py-1.5 ${
+                    chosen(option)
+                      ? 'border-bdr-interactive text-primary'
+                      : 'border-transparent text-secondary'
+                  }`}
+                  data-chosen={chosen(option) ? '' : undefined}
+                >
+                  <span
+                    class={`flex size-4 flex-none items-center justify-center ${
+                      props.kind === 'multi_choice' ? 'rounded' : 'rounded-full'
+                    } ${
+                      chosen(option)
+                        ? 'bg-status-success text-inverse'
+                        : 'border border-bdr-interactive'
+                    }`}
+                    aria-hidden="true"
+                  >
+                    <Show when={chosen(option)}>
+                      <svg
+                        class="size-3"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="3"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M20 6 9 17l-5-5" />
+                      </svg>
+                    </Show>
+                  </span>
+                  <span class="min-w-0 break-words">{option.label}</span>
+                  <Show when={chosen(option)}>
+                    <span class="sr-only"> — </span>
+                    <span class="flex-none rounded bg-status-success-bg px-1.5 text-[11px] font-medium leading-4 text-status-success-text">
+                      Chosen
+                    </span>
+                  </Show>
                 </li>
               )}
             </For>
           </ul>
+        </Show>
+
+        {/* Resolved: one quiet line (the answer, or that none is awaited any more). */}
+        <Show when={props.answered}>
+          <p class="text-xs text-secondary" data-testid="agent-question-answered">
+            {answerSummary() ?? 'No longer waiting for an answer.'}
+          </p>
         </Show>
 
         {/* Controls are available only while pending and writable. */}
