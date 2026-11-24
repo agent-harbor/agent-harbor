@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (96b45a5bb4), M22 and M6 (ah zcode, --zcode-model, the ZCode tool profile) landed 2026-11-24; next the remaining M1 captures with the CLI rebuilt on nixos-ci-bare-001, then M2/M4 and the M8 session watcher. M1 PoC findings are recorded in the spec (§ Measured behaviour).
+  :next_steps: M5 (96b45a5bb4), M22 (63e596abe4) and M6 (56170d5b23) landed 2026-11-24, and M4 (session store format) with this change; next the remaining M1 captures (TUI screens and the AskUserQuestion picker, hooks, telemetry hosts) with the CLI rebuilt on nixos-ci-bare-001, M2 and the M8 SQLite session watcher.
   :last_updated: 2026-11-24
   :current_milestone: M1
   :manager: @subs-mgr
@@ -120,7 +120,7 @@
     - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
     - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
     - [X] Capture request fixtures (=tools.json=) — =agent-requests/zcode/0.18.0/= (the CLI's own version of tag =v4.0.0=), captured in M6 from a rebuild on nixos-ci-bare-001
-    - [ ] Dump the SQLite schema of a minimal session
+    - [X] Dump the SQLite schema of a minimal session (=docs/research/ZCode-Session-File-Format.md=)
     - [ ] Confirm user-scope hooks run without workspace trust; telemetry hosts contacted
 
 *** Verification
@@ -163,19 +163,19 @@
 
 ** M4: Session Store Format Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] =docs/research/ZCode-Session-File-Format.md=: tables, IDs, message/tool rows, tool_use_id source
-    - [ ] Decide watcher source: read-only SQLite polling vs stream-json; WAL handling
-    - [ ] Trim feasibility on a backup copy, relaunch with =--resume=
+    - [X] =docs/research/ZCode-Session-File-Format.md=: tables, IDs, message/tool rows, tool_use_id source (a tool part's =callID= is the provider's =tool_use= id)
+    - [X] Decide watcher source: read-only SQLite polling (through SQLite, so WAL rows are seen) over stream-json, which only headless turns have; OpenCode's message/part shape, so the OpenCode SQLite watcher is the M8 starting point
+    - [X] Trim feasibility on a backup copy, relaunch with =--resume= — deleting trailing messages (parts cascade) and resuming the same id works; the deleted reply is absent from the provider history
 
 *** Verification
     - test_name: zcode_session_schema_documented
       description: Schema and example rows documented for the pinned version; a manual parse extracts messages and tool calls
-      status: pending
+      status: passing
       file: docs/research/ZCode-Session-File-Format.md
 
 ** M5: Core AgentExecutor Implementation
