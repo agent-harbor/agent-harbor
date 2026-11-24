@@ -884,14 +884,19 @@ input[type='radio']::before {
   height: 0.375rem;
   border-radius: 9999px;
 }
-input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate) {
+/* Only a checkbox's :indeterminate is a state: a radio matches it whenever
+   no radio of its group is checked, which must still draw unchecked. */
+input:is([type='checkbox'], [type='radio']):checked,
+input[type='checkbox']:indeterminate {
   border-color: var(--brand-primary);
   background-color: var(--brand-primary);
 }
-input:is([type='checkbox'], [type='radio']):is(:checked, :indeterminate)::before {
+input:is([type='checkbox'], [type='radio']):checked::before,
+input[type='checkbox']:indeterminate::before {
   transform: scale(1);
 }
-input:is([type='checkbox'], [type='radio']):hover:not(:disabled, :checked, :indeterminate) {
+input[type='radio']:hover:not(:disabled, :checked),
+input[type='checkbox']:hover:not(:disabled, :checked, :indeterminate) {
   border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
 }
 input:is([type='checkbox'], [type='radio']):focus-visible {
