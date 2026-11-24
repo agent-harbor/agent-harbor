@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:words SSR AREQ AREQs prioritise prioritised reprioritised Prioritising -->
+<!-- cspell:words SSR AREQ AREQs prioritise prioritised reprioritised Prioritising braket -->
 
 # Specialized Spec Renderers
 
@@ -118,7 +118,8 @@ only when its files' patches changed, and the renderer keeps its state
 A renderer shows what the session changed in its own terms, not as lines:
 
 - each item the session **added**, **changed** or **removed** carries a
-  chip and a left rule in the change's tone (success, brand, error); a
+  chip in the change's tone (success, brand, error) that names it in words
+  ("new", "changed", "P3 → P7", "removed"); a
   changed item's detail lists the fields that moved ("Priority P5 → P2",
   "Depends on +websocket-infrastructure", "Acceptance criteria +2");
 - removed items stay visible in a "Removed" group, struck through;
@@ -189,8 +190,16 @@ levels | 10**, **Changes only**, and **Sort now** when staged edits wait.
 
 Each row is two lines at the type floor or above: the priority badge, the
 status dot, the title, a ◆ for a developer-stated feature (`:origin:
-developer`, authoritative) and the change chip; then the status word,
-complexity, milestone, "needs N" and "unblocks N".
+developer`, authoritative), the change chip and the comment button
+(SSR-AREQ16); then the status word, complexity, milestone, "needs N" and
+"unblocks N".
+
+☐ Amended (operator, 2026-11-24): "I don't understand what the braket-like
+symbols near the left edge of the feature catalog listing are for. I think
+they can be removed." They were a 2 px left rule in the change's tone on a
+rounded row (green added, brand changed, red removed), repeating the change
+chip on the same row. They are removed from the rows and the graph's nodes;
+the chip carries the change, in words.
 
 ### SSR-AREQ10: Prioritising is staged, then sent to the Manager as one turn
 
@@ -213,6 +222,54 @@ complexity, milestone, "needs N" and "unblocks N".
   the catalog is a file in a session's workspace that an agent may be
   editing, so the UI never writes it behind the agent, and a batch keeps
   "adjust several, then sort" one decision.
+
+### SSR-AREQ16: Comment on a feature, a criterion or a selection, in the same turn
+
+The operator, 2026-11-24: "There should be an easy way to comment on the
+items in the feature catalog."
+
+- **From the list:** every row has a comment button (a speech bubble at its
+  right end, shown on hover and keyboard focus, always where nothing hovers,
+  and with the count once the feature has staged comments). It opens the
+  composer under the row, on the whole feature, without opening the feature.
+- **From the detail:** **Comment** in the detail's header comments on the
+  text selected inside the feature, or on the whole feature when nothing is
+  selected (the AREQ card's Comment, RS-AREQ11); every acceptance criterion
+  has its own comment button, whose composer opens under that criterion with
+  the criterion quoted.
+- **The composer** is the changes sidebar's one comment composer (the AREQ
+  card's and the range popover's, RSB-22/23): the quote, the comment, "To
+  the Manager, sent with your other changes", **Cancel** and **Add**; Escape
+  cancels and Ctrl/⌘+Enter adds.
+- **Staged with the priorities:** an added comment joins the staged review —
+  the detail lists the feature's comments under "Your comments · not sent",
+  each removable, and the bar counts them ("1 priority change · 2 comments
+  not sent"). **Send to the Manager** posts one operator turn with both, by
+  the route every sidebar comment takes (`ChangesApi.sendToManager`, into
+  the scope's Manager conversation or a new one, RS-AREQ18); **Discard**
+  drops both. A catalog review is a batch the operator assembles, then
+  sends: one turn the agent acts on at once, not a turn per remark.
+- **The turn** names each comment's feature by its file id and title, in
+  the AREQ comments' phrasing:
+
+  ```text
+  Review of the feature catalog `specs/Whiteboard/features/`:
+
+  Re-prioritise:
+
+  - `export-formats` (Export Formats): P7 → P5
+
+  Comments:
+
+  - On `offline-mode` (Offline Mode): Is this needed for the first release?
+  - On `real-time-collaboration` (Real-Time Collaboration), acceptance criterion "Two users see each other’s edits within 200 ms": Measured where?
+  - On `canvas-engine` (Canvas Rendering Engine), regarding "WebGL2": Why not WebGPU?
+
+  Set `:priority:` in each feature file and rebuild `Feature-Index.org`.
+  ```
+
+Whether staged edits should instead be written to the files directly is
+open with the operator (SSR-AREQ10); until decided, both stay staged.
 
 ### SSR-AREQ11: The dependency graph is layered and traceable
 

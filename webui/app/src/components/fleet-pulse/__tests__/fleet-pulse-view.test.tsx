@@ -234,7 +234,7 @@ describe('the sidebar top row', () => {
     const button = within(row).getByRole('button', { name: 'New Conversation' });
     expect(button.textContent?.trim()).toBe('New');
     fireEvent.click(button);
-    expect(navigate).toHaveBeenCalledWith('/home');
+    expect(navigate).toHaveBeenCalledWith('/');
   });
 
   it('holds + New alone, full width, without fleet services', () => {

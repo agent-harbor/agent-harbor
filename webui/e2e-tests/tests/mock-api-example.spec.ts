@@ -131,7 +131,7 @@ test.describe('Mock API Example Tests', () => {
     ]);
 
     // ========== ACT ==========
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`);
 
     // ========== ASSERT ==========
     // Check draft card exists
@@ -162,7 +162,7 @@ test.describe.parallel('Parallel Test Execution', () => {
       },
     ]);
 
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`);
     // Scope the assertion to THIS test's own session card by data-task-id.
     // list_sessions_for_tenant intentionally returns URL-tenant sessions +
     // default-tenant sessions in SingleUser mode (so POST /tasks tests still
@@ -188,7 +188,7 @@ test.describe.parallel('Parallel Test Execution', () => {
       },
     ]);
 
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
+    await page.goto(`/dashboard?${new URLSearchParams(context.getQueryParams())}`);
     // See "test A" above — scope by data-task-id to survive default-tenant
     // session leakage under parallel execution.
     await expect(page.locator('[data-testid="task-card"][data-task-id="session-b"]')).toContainText(

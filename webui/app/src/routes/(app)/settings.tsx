@@ -14,13 +14,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
-import { useTheme } from '~/contexts/ThemeContext';
-import {
-  parseThemeSetting,
-  SYSTEM_THEME_LABEL,
-  THEMES,
-  themeLabel,
-} from '@agent-harbor/webui-shared/lib/themes';
+import { ThemeList } from '~/components/common/ThemeList';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
@@ -227,11 +221,11 @@ export default function Settings(props: { initialTab?: TabId }) {
       <div class="flex h-full flex-col">
         {/* The page title above its tabs, as on Arena and Leaderboard: one
             header pattern for the secondary pages in the app frame. */}
-        <div class="border-b border-bdr px-6">
+        <div class="border-b border-bdr px-gutter-page">
           <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
             Settings
           </h2>
-          <nav class="-ml-2 flex gap-1" aria-label="Settings tabs" role="tablist">
+          <nav class="flex gap-1" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
@@ -247,7 +241,7 @@ export default function Settings(props: { initialTab?: TabId }) {
           </nav>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-6">
+        <div class="flex-1 overflow-y-auto p-gutter-page">
           <Show when={activeTab() === 'general'}>
             <GeneralSettings />
           </Show>
@@ -895,9 +889,17 @@ function VoiceSettings() {
   );
 }
 
+/**
+ * The settings of one tab as one grouped list: one card (the hairline card
+ * surface) with hairline dividers between its rows, so the rows' bordered
+ * selects are the only strong edges (Design-System.md, "Borders"); a card per
+ * row drew a frame around every control.
+ */
+const SETTING_GROUP = `divide-y divide-bdr rounded-lg border ${SESSION_CARD_SURFACE}`;
+
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
+    <div class="flex items-center justify-between gap-4 p-4">
       <div>
         <p class="text-sm font-medium text-heading">{props.label}</p>
         <p class="text-xs text-secondary">{props.description}</p>
@@ -908,32 +910,28 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
-  const { selection, setSetting } = useTheme();
   return (
     <div class="max-w-2xl space-y-6">
       <div>
         <h2 class="text-base font-semibold text-heading">General Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
-      <div class="space-y-4">
-        <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select
-            value={selection()}
-            onChange={event => setSetting(parseThemeSetting(event.currentTarget.value))}
-            data-testid="settings-theme-select"
-          >
-            <option value="system" selected={selection() === 'system'}>
-              {SYSTEM_THEME_LABEL}
-            </option>
-            <For each={THEMES}>
-              {theme => (
-                <option value={theme.id} selected={selection() === theme.id}>
-                  {themeLabel(theme)}
-                </option>
-              )}
-            </For>
-          </select>
-        </SettingRow>
+      <div class={SETTING_GROUP}>
+        <section class="p-4" aria-labelledby="settings-theme-heading">
+          <p id="settings-theme-heading" class="text-sm font-medium text-heading">
+            Theme
+          </p>
+          <p class="text-xs text-secondary">
+            Choose your color theme. It applies at once; the top bar's menu shows the same choice.
+          </p>
+          <ThemeList
+            layout="page"
+            itemTestIdPrefix="settings-theme"
+            aria-labelledby="settings-theme-heading"
+            class="mt-3"
+            data-testid="settings-theme-list"
+          />
+        </section>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
           <select>
             <option>VS Code</option>
@@ -1009,7 +1007,7 @@ function AgentSettings() {
         <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
-      <div class="space-y-4">
+      <div class={SETTING_GROUP}>
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
           <select>
             <option>Claude Code</option>

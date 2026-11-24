@@ -20,7 +20,7 @@ import { test, expect } from '@playwright/test';
 // These tests work when running the app normally in a browser.
 test.describe.skip('TOM Select Integration', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForLoadState('load'); // Use 'load' instead of 'networkidle' due to persistent SSE connections
   });
 

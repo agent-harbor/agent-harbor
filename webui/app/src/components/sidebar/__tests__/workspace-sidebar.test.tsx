@@ -336,7 +336,7 @@ describe('the left sidebar', () => {
     fireEvent.click(row('sess-typeahead')!.querySelector('[data-row-title]')!);
     expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-typeahead');
     fireEvent.click(screen.getByTestId('sidebar-new-conversation'));
-    expect(navigate).toHaveBeenLastCalledWith('/home');
+    expect(navigate).toHaveBeenLastCalledWith('/');
   });
 
   it('opens the progress popup from a pie, with the plan of that row', async () => {

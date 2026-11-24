@@ -42,12 +42,36 @@ in `webui/shared/src/components/task-details/`, and the dashboard's
 ## 1. Purpose and top workflows
 
 The left sidebar is the tree of live work, the same View and ViewModel on the
-home page, the Manager conversation page and the task-details page. The
-operator likes its current row spacing and size ("I like the spacing and size
-of the rows in the task details page", 2026-11-18): the campaign fixes its
-imperfections and does not redesign it. It should read like the explorer of
-a modern pro tool (Linear's sidebar, VS Code's tree, GitHub's repo list): a
-calm list where state is legible at a glance.
+home page, the Manager conversation page and the task-details page — and,
+since 2026-11-24, on every other page of the shell (LSB-58).
+
+- **LSB-58 Open by default on every page.** The operator, 2026-11-24:
+
+  > As a general rule, I think most pages should keep the left sidebar open.
+  > Where appropriate they can also have a right sidebar as a content area for
+  > loading stuff clicked in the central column. THis would keep the design
+  > consistent. The sidebar buttons should remain drawn in the top bar, so the
+  > top bar contents don't move around when the user moves between screens.
+  > When a particular page doesn't have a right sidebar, we can gray its button
+  > out.
+
+  The tree is the left column of every page in the shell — home, task,
+  conversation, workspace index, settings, arena, leaderboard, marketplace,
+  dashboard, org chart, analytics, traffic, plan, portal, admin — open unless
+  the user closed it, and the same View, filter box, toggle, resize handle
+  and maximize everywhere
+  ([WUI-SH-10](../WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11)).
+  On a page with no current branch or conversation no row is selected. The
+  open or closed choice is the user's setting `ui.sidebar.left`, the same on
+  every page (closing it on Settings keeps it closed on the task page). A
+  phone-sized window (< 768 px) starts with it hidden. Exceptions, pages with
+  no shell where the tree makes no sense: `/auth/*` (signed out: no workspace
+  to show), onboarding (no workspace yet) and the not-found page. The
+  operator likes its current row spacing and size ("I like the spacing and size
+  of the rows in the task details page", 2026-11-18): the campaign fixes its
+  imperfections and does not redesign it. It should read like the explorer of
+  a modern pro tool (Linear's sidebar, VS Code's tree, GitHub's repo list): a
+  calm list where state is legible at a glance.
 
 Top workflows:
 
@@ -127,8 +151,9 @@ Top workflows:
 
 - **LSB-10** A tree row shows exactly three items, left to right: the pie,
   the title, and at the row's end the sub-session count when more than one
-  active session is under the row. No numeric progress, no progress bar,
-  no badge, tag or unread marker. History rows add only their relative
+  active session is under the row (a filled pill, no ring: the interactive
+  grey filled while collapsed, the hover tint while expanded). No numeric
+  progress, no progress bar, no badge, tag or unread marker. History rows add only their relative
   date at the end (operator, 2026-11-21).
 - **LSB-11** **Row box:** 32 px tall for a one-line row (12 px text,
   16 px line height, 8 px vertical padding), 8 px radius, 12 px left
@@ -388,8 +413,11 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 - **LSB-52** **Header heights:** the left header block (the top row +
   filter) and the right sidebar's tab bar + filter row end on the same y;
-  both header blocks' bottom rules are one continuous line across the page
-  where the centre's own header allows.
+  neither header block has a rule under it: each ends at its filter box's
+  bottom edge (one boundary per separation, Design-System.md "Borders"), and
+  the two filter boxes' bottom edges are on one y. Both sidebars inset their
+  top row, filter box, tab bar and lists by the one `inset-panel` token
+  (8 px).
 - **LSB-53** **Filter boxes aligned:** the two filter boxes' top edges are
   equal (±0 px at 1280 and 1920, ±1 px at 900 and 1600) and their heights,
   radii, fills, borders, placeholder colours and advanced toggles are

@@ -1,4 +1,4 @@
-<!-- cspell:words lightbox keycap keycaps -->
+<!-- cspell:words lightbox keycap keycaps launchoptionsmodal -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Modals and popups — design brief (prefix `POP`)
@@ -236,9 +236,20 @@ modals are where they configure something larger. Top workflows:
   the input until cleared. Footer: Cancel, Apply (or "Schedule" when
   scheduling is on). The section headers use one style (today `text-sm
 font-bold uppercase` — use POP-22's label style); the title 16 px 600.
-  Deferred (design campaign, 2026-11-24): the Account, Fleet and Scheduling
-  sections are not built; the campaign's scope is craft; tracked as a
-  separate task ([WebUI-PRD.md](../../WebUI-PRD.md), WHOME-AREQ4).
+  Deferred by the design campaign (2026-11-24) and then built on branch
+  `ux-gaps` (the operator, 2026-11-24: "You should build the gaps that were
+  identified."): Account (one row per agent, the account picker, WPAR-AREQ4),
+  Fleet (Run on: This machine / a connected server, its executor, required
+  features; with no server connected it says the task runs here, and an
+  unreadable server list is an inline error) and Scheduling (after Task
+  Management; the footer reads Schedule while it is on; a refused schedule
+  keeps the dialog open with the reason) apply to a task: the dashboard's
+  draft card, and the home page's Send to: Coding task, which also offers the
+  task's Agent, Repository and Branch ([WebUI-PRD.md](../../WebUI-PRD.md),
+  WHOME-AREQ4). Stories: `task-feed-launchoptionsmodal--{account-fleet-scheduling,
+  scheduling-preview,schedule-refused,fleet-no-servers,fleet-unreadable}`,
+  `pages-home--advanced-launch-{coding-task,scheduling,account-picker,
+  nothing-configured,coding-task-unavailable}`, `pages-home--coding-task-chosen`.
 - **POP-30 Export dialog** — retired (2026-11-24): the Share popup's
   Download section took its place (#8); `ExportDialog` was removed.
 - **POP-31 LLM request detail** — retired (2026-11-24): an LLM request

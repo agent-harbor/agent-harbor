@@ -30,6 +30,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { STATUS_DOT_CLASS, statusTone } from '../common/status-tone.js';
+import { CommentComposer } from '../common/CommentComposer.js';
 import {
   catalogProblems,
   changeSummaryText,
@@ -50,6 +51,7 @@ import {
   withStagedPriorities,
   type CatalogProblem,
   type FeatureChange,
+  type FeatureComment,
   type FeatureEntry,
   type FeatureField,
   type FeaturePriority,
@@ -77,6 +79,11 @@ export interface FeatureCatalogProps {
   staged?: Readonly<Record<string, FeaturePriority>>;
   onStage?: (featureId: string, priority: FeaturePriority) => void;
   onDiscardStaged?: () => void;
+  /** The operator's staged comments (SSR-AREQ16); they go in the same turn as the priorities. */
+  comments?: readonly FeatureComment[];
+  /** Stages a comment; absent: no comment affordance. */
+  onAddComment?: (comment: Omit<FeatureComment, 'id'>) => void;
+  onRemoveComment?: (id: string) => void;
   /** Sends the staged edits (to the Manager); the bar shows while it runs. */
   onSendStaged?: () => Promise<void> | void;
   /** Where sending lands ("in this conversation"). */
@@ -160,14 +167,6 @@ function changeChip(change: FeatureChange | undefined): { text: string; cls: str
       return { text: 'changed', cls: 'chip-brand' };
     }
   }
-}
-
-/** The left rule of a changed row or node: green added, brand changed, red removed. */
-function changeEdge(change: FeatureChange | undefined): string {
-  if (!change) return 'border-l-transparent';
-  if (change.kind === 'added') return 'border-l-status-success';
-  if (change.kind === 'removed') return 'border-l-status-error';
-  return 'border-l-brand-primary';
 }
 
 // =============================================================================
@@ -389,6 +388,48 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
     return m;
   });
   const blocking = createMemo(() => problems().filter(p => p.kind !== 'priority_inversion'));
+  // The one open comment composer: on a feature, a criterion, or a selection.
+  const [composing, setComposing] = createSignal<Omit<FeatureComment, 'id' | 'text'> | null>(null);
+  const [draft, setDraft] = createSignal('');
+  const commentsOf = (id: string) => (props.comments ?? []).filter(c => c.featureId === id);
+  const commentCount = () => (props.comments ?? []).length;
+  const openComposer = (target: Omit<FeatureComment, 'id' | 'text'>) => {
+    setDraft('');
+    setComposing(target);
+  };
+  const addComment = () => {
+    const target = composing();
+    if (!target || draft().trim() === '') return;
+    props.onAddComment?.({ ...target, text: draft().trim() });
+    setComposing(null);
+    setDraft('');
+  };
+  const composer = (featureId: string) => (
+    <Show when={composing()?.featureId === featureId ? composing() : undefined}>
+      {target => (
+        <div
+          class="mt-1 rounded-lg border border-bdr-popup bg-surface-popup p-2.5 text-xs"
+          data-testid={`feature-comment-composer-${featureId}`}
+          onClick={e => e.stopPropagation()}
+        >
+          <CommentComposer
+            quote={target().quote}
+            whole={`the whole feature “${byId().get(featureId)?.name ?? featureId}”`}
+            destination="sent with your other changes"
+            value={draft()}
+            onInput={setDraft}
+            sending={false}
+            sent={false}
+            onCancel={() => setComposing(null)}
+            onSend={addComment}
+            sendLabel="Add"
+            testId={part => `feature-comment-${part}-${featureId}`}
+          />
+        </div>
+      )}
+    </Show>
+  );
+  const commenting = () => props.onAddComment !== undefined;
   const stagedCount = () =>
     Object.entries(staged()).filter(
       ([id, p]) => props.features.find(f => f.id === id)?.priority !== p,
@@ -437,6 +478,11 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
       editable={editable()}
       onStage={p => props.onStage?.(f.id, p)}
       onSelect={() => select(f.id)}
+      comments={commentsOf(f.id).length}
+      {...(commenting()
+        ? { onComment: () => openComposer({ featureId: f.id, on: 'feature', quote: null }) }
+        : {})}
+      composer={selectedId() === f.id ? undefined : () => composer(f.id)}
       detail={!wide() && selectedId() === f.id ? () => detailPanel() : undefined}
       {...(extra ? { extra } : {})}
     />
@@ -460,6 +506,16 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
           onStage={p => props.onStage?.(f().id, p)}
           onSelect={id => setSelectedId(id)}
           onClose={() => setSelectedId(null)}
+          comments={commentsOf(f().id)}
+          composer={() => composer(f().id)}
+          composing={composing()?.featureId === f().id ? composing() : null}
+          {...(commenting()
+            ? {
+                onComment: (on: FeatureComment['on'], quote: string | null) =>
+                  openComposer({ featureId: f().id, on, quote }),
+              }
+            : {})}
+          {...(props.onRemoveComment ? { onRemoveComment: props.onRemoveComment } : {})}
           {...(props.renderOrg ? { renderOrg: props.renderOrg } : {})}
           {...(props.onOpenSource ? { onOpenSource: props.onOpenSource } : {})}
         />
@@ -700,13 +756,21 @@ export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
       </div>
 
       {/* The staged edits: one turn to the Manager, never a write behind the agent. */}
-      <Show when={stagedCount() > 0}>
+      <Show when={stagedCount() + commentCount() > 0}>
         <div
           class="popup-surface sticky bottom-0 z-20 flex flex-wrap items-center gap-2 px-3 py-2"
           data-testid="feature-catalog-staged"
         >
           <span class="min-w-0 flex-1 text-xs text-primary">
-            {stagedCount()} priority change{stagedCount() === 1 ? '' : 's'} not sent
+            {[
+              stagedCount()
+                ? `${stagedCount()} priority change${stagedCount() === 1 ? '' : 's'}`
+                : '',
+              commentCount() ? `${commentCount()} comment${commentCount() === 1 ? '' : 's'}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}{' '}
+            not sent
             <Show when={props.sendDestination}>
               <span class="text-muted"> · goes to the Manager {props.sendDestination}</span>
             </Show>
@@ -815,6 +879,12 @@ function FeatureRow(props: {
   editable: boolean;
   onStage: (p: FeaturePriority) => void;
   onSelect: () => void;
+  /** How many staged comments the feature has. */
+  comments: number;
+  /** Opens a comment on the whole feature; absent: no comment button. */
+  onComment?: () => void;
+  /** The open comment composer, when it is this row's. */
+  composer: (() => JSX.Element) | undefined;
   detail: (() => JSX.Element) | undefined;
   extra?: () => JSX.Element;
 }): JSX.Element {
@@ -823,7 +893,7 @@ function FeatureRow(props: {
   const removed = () => props.change?.kind === 'removed';
   return (
     <div
-      class={`rounded-md border-l-2 ${changeEdge(props.change)} ${
+      class={`group rounded-md ${
         props.selected
           ? 'bg-[color-mix(in_oklab,var(--brand-primary)_12%,transparent)]'
           : props.related
@@ -879,13 +949,25 @@ function FeatureRow(props: {
                 ◆
               </span>
             </Show>
-            <Show when={chip()}>
-              {c => (
-                <span class={`chip ${c().cls} ml-auto`} data-testid={`feature-change-${f().id}`}>
-                  {c().text}
-                </span>
-              )}
-            </Show>
+            <span class="ml-auto flex flex-none items-center gap-1">
+              <Show when={chip()}>
+                {c => (
+                  <span class={`chip ${c().cls}`} data-testid={`feature-change-${f().id}`}>
+                    {c().text}
+                  </span>
+                )}
+              </Show>
+              <Show when={props.onComment}>
+                {comment => (
+                  <CommentButton
+                    count={props.comments}
+                    label={`Comment on ${f().name}`}
+                    testId={`feature-comment-${f().id}`}
+                    onClick={() => comment()()}
+                  />
+                )}
+              </Show>
+            </span>
           </div>
           <div class="flex min-w-0 flex-wrap gap-x-2 text-[11px] text-muted">
             <span>{STATUS_LABEL[f().status]}</span>
@@ -911,8 +993,59 @@ function FeatureRow(props: {
           <Show when={props.extra}>{extra => extra()()}</Show>
         </div>
       </div>
+      <Show when={props.composer}>{c => <div class="px-2 pb-2 empty:hidden">{c()()}</div>}</Show>
       <Show when={props.detail}>{detail => <div class="px-2 pb-2">{detail()()}</div>}</Show>
     </div>
+  );
+}
+
+/**
+ * The comment affordance of a row or a criterion: a speech-bubble icon button,
+ * quiet until the row is hovered or focused (always shown where nothing
+ * hovers, and while comments are staged), with the staged count.
+ */
+function CommentButton(props: {
+  count: number;
+  label: string;
+  testId: string;
+  onClick: () => void;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      class={`inline-flex h-6 min-w-6 flex-none items-center justify-center gap-0.5 rounded px-1 text-[11px] text-secondary hover:bg-surface-hover hover:text-heading focus-visible:opacity-100 ${
+        props.count > 0
+          ? 'text-brand opacity-100'
+          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+      }`}
+      aria-label={props.count > 0 ? `${props.label} (${props.count} not sent)` : props.label}
+      title={props.label}
+      data-testid={props.testId}
+      // Keep a text selection: a mouse-down on a button would clear it first.
+      onMouseDown={e => e.preventDefault()}
+      onClick={e => {
+        e.stopPropagation();
+        props.onClick();
+      }}
+    >
+      <svg
+        class="h-3.5 w-3.5"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
+        <path
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          stroke-width="2"
+          d="M8 10h8M8 14h5m-9 6 3.5-3H19a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h0z"
+        />
+      </svg>
+      <Show when={props.count > 0}>
+        <span class="tabular-nums">{props.count}</span>
+      </Show>
+    </button>
   );
 }
 
@@ -934,9 +1067,30 @@ function FeatureDetail(props: {
   onClose: () => void;
   renderOrg?: (org: string) => JSX.Element;
   onOpenSource?: (featureId: string) => void;
+  /** The feature's staged comments. */
+  comments: readonly FeatureComment[];
+  /** The open composer (the catalog's one), and what it is on. */
+  composer: () => JSX.Element;
+  composing: Omit<FeatureComment, 'id' | 'text'> | null;
+  /** Opens a comment: on the feature, a criterion, or the selection. */
+  onComment?: (on: FeatureComment['on'], quote: string | null) => void;
+  onRemoveComment?: (id: string) => void;
 }): JSX.Element {
   const f = () => props.feature;
+  let article: HTMLElement | undefined;
+  /** The header's Comment: on the text selected in this feature, else the whole feature. */
+  const commentOnSelectionOrFeature = () => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    const inside =
+      sel && !sel.isCollapsed && article && sel.anchorNode && article.contains(sel.anchorNode);
+    const quote = inside ? sel.toString().trim() : '';
+    props.onComment?.(quote ? 'selection' : 'feature', quote || null);
+  };
+  const criterionComposing = (text: string) =>
+    props.composing?.on === 'criterion' && props.composing.quote === text;
   const byId = () => new Map(props.all.map(x => [x.id, x]));
+  const criterionIndex = (text: string) =>
+    (f().acceptanceCriteria ?? []).findIndex(c => c.text === text);
   const dependents = () => dependentsOf(props.all, f().id);
   const fieldChange = (field: FeatureField): FieldChange | undefined =>
     props.change?.kind === 'modified'
@@ -992,6 +1146,7 @@ function FeatureDetail(props: {
   };
   return (
     <article
+      ref={article}
       class="flex flex-col gap-3 rounded-lg border border-bdr-interactive bg-surface-elevated p-3"
       data-testid="feature-detail"
       data-feature={f().id}
@@ -1007,6 +1162,19 @@ function FeatureDetail(props: {
             {f().path ?? `${f().id}.org`}
           </p>
         </div>
+        <Show when={props.onComment}>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="feature-detail-comment"
+            title="Comment to the Manager: on the selected text, or on the whole feature"
+            // Keep the selection: a mouse-down on a button would clear it first.
+            onMouseDown={e => e.preventDefault()}
+            onClick={commentOnSelectionOrFeature}
+          >
+            Comment
+          </button>
+        </Show>
         <Show when={props.onOpenSource && props.change?.kind !== 'removed'}>
           <button
             type="button"
@@ -1026,6 +1194,47 @@ function FeatureDetail(props: {
           ✕
         </button>
       </header>
+
+      <Show when={props.composing && props.composing.on !== 'criterion'}>{props.composer()}</Show>
+      <Show when={props.comments.length > 0}>
+        <section data-testid="feature-staged-comments">
+          <h5 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand">
+            Your comments · not sent
+          </h5>
+          <ul class="flex flex-col gap-1">
+            <For each={props.comments}>
+              {c => (
+                <li
+                  class="flex items-start gap-1.5 rounded-md bg-surface-inset px-2 py-1 text-xs"
+                  data-testid={`feature-staged-comment-${c.id}`}
+                >
+                  <span class="min-w-0 flex-1">
+                    <Show when={c.quote}>
+                      {q => (
+                        <span class="block truncate text-[11px] text-muted">
+                          {c.on === 'criterion' ? 'Criterion: ' : 'Regarding: '}“{q()}”
+                        </span>
+                      )}
+                    </Show>
+                    <span class="text-primary">{c.text}</span>
+                  </span>
+                  <Show when={props.onRemoveComment}>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm h-6 px-1"
+                      aria-label="Remove the comment"
+                      data-testid={`feature-remove-comment-${c.id}`}
+                      onClick={() => props.onRemoveComment?.(c.id)}
+                    >
+                      ✕
+                    </button>
+                  </Show>
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
 
       <div class="flex flex-wrap items-center gap-1.5">
         <PriorityBadge
@@ -1101,17 +1310,33 @@ function FeatureDetail(props: {
           <ul class="flex flex-col gap-1" data-testid="feature-criteria">
             <For each={f().acceptanceCriteria}>
               {c => (
-                <li class="flex gap-1.5 text-xs">
-                  <span
-                    class={c.done ? 'text-status-success-text' : 'text-muted'}
-                    aria-label={c.done ? 'met' : 'open'}
-                  >
-                    {c.done ? '☑' : '☐'}
-                  </span>
-                  <span class="min-w-0 flex-1 text-secondary">{c.text}</span>
-                  <Show when={addedCriteria().has(c.text)}>
-                    <span class="chip chip-success">added</span>
-                  </Show>
+                <li class="group text-xs">
+                  <div class="flex items-start gap-1.5">
+                    <span
+                      class={c.done ? 'text-status-success-text' : 'text-muted'}
+                      aria-label={c.done ? 'met' : 'open'}
+                    >
+                      {c.done ? '☑' : '☐'}
+                    </span>
+                    <span class="min-w-0 flex-1 text-secondary">{c.text}</span>
+                    <Show when={addedCriteria().has(c.text)}>
+                      <span class="chip chip-success">added</span>
+                    </Show>
+                    <Show when={props.onComment}>
+                      {comment => (
+                        <CommentButton
+                          count={
+                            props.comments.filter(x => x.on === 'criterion' && x.quote === c.text)
+                              .length
+                          }
+                          label="Comment on this criterion"
+                          testId={`feature-criterion-comment-${f().id}-${criterionIndex(c.text)}`}
+                          onClick={() => comment()('criterion', c.text)}
+                        />
+                      )}
+                    </Show>
+                  </div>
+                  <Show when={criterionComposing(c.text)}>{props.composer()}</Show>
                 </li>
               )}
             </For>
@@ -1370,7 +1595,7 @@ function DependencyGraph(props: {
               return (
                 <button
                   type="button"
-                  class={`absolute flex flex-col justify-center gap-0.5 rounded-md border border-l-[3px] px-2 text-left transition-opacity ${changeEdge(props.changes.get(n.id))} ${
+                  class={`absolute flex flex-col justify-center gap-0.5 rounded-md border px-2 text-left transition-opacity ${
                     props.selectedId === n.id
                       ? 'border-brand-primary bg-[color-mix(in_oklab,var(--brand-primary)_16%,var(--surface-elevated))]'
                       : 'border-bdr-interactive bg-surface-elevated hover:border-brand-primary/60'

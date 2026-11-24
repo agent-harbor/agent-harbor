@@ -164,7 +164,7 @@ describe('the Feature Catalog renderer (SSR-AREQ9..SSR-AREQ13)', () => {
     fireEvent.click(screen.getByTestId('feature-catalog-send'));
     await waitFor(() => expect(api.state.sentToManager).toHaveLength(1));
     const turn = api.state.sentToManager![0]!;
-    expect(turn.text).toContain(`Re-prioritise the feature catalog \`${CATALOG_DIR}/\``);
+    expect(turn.text).toContain(`Review of the feature catalog \`${CATALOG_DIR}/\``);
     expect(turn.text).toContain('`offline-mode` (Offline Mode): P7 → P5');
     expect(turn.text).toContain('`plugin-api` (Plugin API): P10 → P3');
     await waitFor(() => expect(screen.queryByTestId('feature-catalog-staged')).toBeNull());
@@ -211,6 +211,81 @@ describe('the Feature Catalog renderer (SSR-AREQ9..SSR-AREQ13)', () => {
           .map(r => r.getAttribute('data-testid')),
       ).toEqual(['feature-row-real-time-collaboration']),
     );
+  });
+});
+
+describe('comments on features (SSR-AREQ16)', () => {
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  it('a row’s Comment and a criterion’s Comment are staged and sent with the priorities in one turn', async () => {
+    const api = renderSession();
+    await openCatalog();
+    // From the list: the row's comment button, without opening the feature.
+    fireEvent.click(await screen.findByTestId('feature-comment-offline-mode'));
+    fireEvent.input(await screen.findByTestId('feature-comment-input-offline-mode'), {
+      target: { value: 'Is this needed for the first release?' },
+    });
+    fireEvent.click(screen.getByTestId('feature-comment-send-offline-mode'));
+    expect(screen.queryByTestId('feature-comment-composer-offline-mode')).toBeNull();
+    expect(screen.getByTestId('feature-comment-offline-mode').textContent).toContain('1');
+    // From the detail: one acceptance criterion.
+    fireEvent.click(screen.getByTestId('feature-row-open-real-time-collaboration'));
+    fireEvent.click(
+      await screen.findByTestId('feature-criterion-comment-real-time-collaboration-0'),
+    );
+    fireEvent.input(await screen.findByTestId('feature-comment-input-real-time-collaboration'), {
+      target: { value: 'Measured where?' },
+    });
+    fireEvent.click(screen.getByTestId('feature-comment-send-real-time-collaboration'));
+    expect(screen.getByTestId('feature-staged-comments').textContent).toContain('Measured where?');
+    // A priority too: one bar, one turn.
+    fireEvent.keyDown(screen.getByTestId('feature-priority-export-formats'), { key: 'ArrowUp' });
+    expect(screen.getByTestId('feature-catalog-staged').textContent).toContain(
+      '1 priority change · 2 comments not sent',
+    );
+    fireEvent.click(screen.getByTestId('feature-catalog-send'));
+    await waitFor(() => expect(api.state.sentToManager).toHaveLength(1));
+    const text = api.state.sentToManager![0]!.text;
+    expect(text).toContain('- `export-formats` (Export Formats): P7 → P5');
+    expect(text).toContain(
+      '- On `offline-mode` (Offline Mode): Is this needed for the first release?',
+    );
+    expect(text).toContain(
+      '- On `real-time-collaboration` (Real-Time Collaboration), acceptance criterion "Two users see each other’s edits within 200 ms": Measured where?',
+    );
+    await waitFor(() => expect(screen.queryByTestId('feature-catalog-staged')).toBeNull());
+  });
+
+  it('a staged comment can be removed, and Discard drops comments with the priorities', async () => {
+    renderSession();
+    await openCatalog();
+    fireEvent.click(await screen.findByTestId('feature-row-open-canvas-engine'));
+    fireEvent.click(await screen.findByTestId('feature-detail-comment'));
+    fireEvent.input(await screen.findByTestId('feature-comment-input-canvas-engine'), {
+      target: { value: 'WebGPU instead?' },
+    });
+    fireEvent.click(screen.getByTestId('feature-comment-send-canvas-engine'));
+    const staged = screen.getByTestId('feature-staged-comments');
+    fireEvent.click(within(staged).getByRole('button', { name: 'Remove the comment' }));
+    expect(screen.queryByTestId('feature-catalog-staged')).toBeNull();
+    fireEvent.click(screen.getByTestId('feature-detail-comment'));
+    fireEvent.input(await screen.findByTestId('feature-comment-input-canvas-engine'), {
+      target: { value: 'Again' },
+    });
+    fireEvent.click(screen.getByTestId('feature-comment-send-canvas-engine'));
+    fireEvent.click(screen.getByTestId('feature-catalog-discard'));
+    expect(screen.queryByTestId('feature-staged-comments')).toBeNull();
+  });
+
+  it('list rows carry no left rule: the change is the chip', async () => {
+    renderSession();
+    await openCatalog();
+    const row = await screen.findByTestId('feature-row-comments-and-mentions');
+    expect(row.className).not.toMatch(/border-l/);
+    expect(screen.getByTestId('feature-change-comments-and-mentions').textContent).toBe('new');
   });
 });
 

@@ -86,9 +86,9 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   12 px uppercase `--text-secondary` `h2`, then a row of the app's underline
   tabs (`.tab`), one link per nav-registry item filtered by capability, the
   current one with `aria-current="page"` (brand underline, heading text). A
-  titled section (Organization, Billing, Compute, Platform) follows a 1 px
-  × 16 px `--border-interactive` divider with 12 px on both sides and its
-  title as an eyebrow: 11 px semibold uppercase `--text-muted` with letter
+  titled section (Organization, Billing, Compute, Platform) follows a 16 px
+  gap (no divider bar: the title separates the groups) and its title as an
+  eyebrow: 11 px semibold uppercase `--text-muted` with letter
   spacing, not selectable, never underlined, so it cannot read as a tab. No
   label repeats in the row: the invoices page is the Billing group's
   "Invoices" tab, and the org roster is "Members" next to "Teams". One component,
@@ -104,7 +104,8 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   column, reading surfaces (Arena) at most `max-w-6xl`, and tables and
   dashboards at the full content width.
   Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
-  `AppPageFrame` around `SectionTabsPage` with the hosted nav-registry items
+  `AppPageFrame` (the shell's View, `AppShellView`, over the stand-ins)
+  around `SectionTabsPage` with the hosted nav-registry items
   (the route's `<A>` links; a story names its current section).
 - **PORT-6 Alignment with the app.** Crossing from `/settings` to
   `/portal/credentials` changes only the content: the same top bar, header

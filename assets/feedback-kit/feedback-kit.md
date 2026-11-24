@@ -88,7 +88,7 @@ those variables and the page follows Fjord, Daylight and the rest too). Styled w
 
 Colours, if you need them in your own CSS: `var(--ah-text)`,
 `--ah-text-secondary`, `--ah-text-muted`, `--ah-page`, `--ah-card`,
-`--ah-border`, `--ah-brand`, `--ah-success`, `--ah-warning`, `--ah-error`,
+`--ah-border`, `--ah-brand`, `--ah-action` (the main button), `--ah-success`, `--ah-warning`, `--ah-error`,
 `--ah-chart-1` … `--ah-chart-6`. Never hard-code a colour: it breaks a theme.
 
 ## Fields: `feedback-client.js`

@@ -2,7 +2,7 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The dashboard route that `scripts/build-csr.sh` promotes for the Electron bundle: client reads scoped by team, with a team switcher. The page itself is `DashboardPageView` driven by
+ * The `/dashboard` route that `scripts/build-csr.sh` promotes to `dashboard.tsx` for the Electron bundle: client reads scoped by team, with a team switcher. The page itself is `DashboardPageView` driven by
  * `createDashboardPageVM` (specs/WebUI-Testing-Architecture.md, WTA-AREQ3,
  * WTA-AREQ4 and WTA-AREQ9); this module only obtains the services of its variant
  * (the live ones, unless a provider supplies others) and renders the View, so
