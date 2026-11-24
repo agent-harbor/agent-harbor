@@ -284,6 +284,25 @@ rule before it delivers, so it records such an evaluation as deferred. This is t
 rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
 states for the deadline evaluation, applied to every Manager delivery.
 
+The answer reaches the held question by the route that parked it:
+
+- **A feedback request** (an SDK or ACP question, parked under the feedback
+  request's id) is answered through the feedback table, which releases the held
+  RPC.
+- **A native TUI question** (parked by the session recorder's question pipe,
+  under the agent's own id for it) is answered through that recorder. The server
+  sends it `DeliverManagerQuestionAnswer`. The pipe drives the answer into the
+  agent's question exactly as it drives a human's `DeliverQuestionAnswer`:
+  recognize, drive, confirm. It then resumes the session as `Manager`. A human
+  answer marks the session attended; the Manager's does not. The recorder takes
+  either frame on its control connection or on its session socket. Nothing is
+  typed into the terminal, where it would be taken as the reply.
+  When the question is a native tool-approval dialog (a permission gate,
+  § Answering a permission gate), the answer is first mapped onto the option it
+  chooses by that section's rules. The pipe drives that option's label. An
+  answer that chooses none is refused, and the dialog stays open for the
+  operator.
+
 <a id="answering-a-permission-gate"></a>
 
 ### Answering a permission gate
@@ -302,10 +321,20 @@ ACP `session/request_permission`, and any other wait the server cannot tell apar
   it needs `permissions`.
 - A native agent's tool-approval dialog that the recorder's screen recognizers turn into an
   `agentQuestion` (OpenCode's "Allow once / Allow always / Reject", Cursor's "Run (once)", and the
-  like) is a gate too, and its options must carry their permission kinds as an ACP gate's do. ☐
-  Not built: the recognizers do not mark them yet. Until they do, the Manager does not deliver to
-  native-TUI questions at all (their request ids are not feedback requests), so no such dialog is
-  answered under `questions`; marking them is a precondition of that delivery.
+  like) is a gate too, and its options carry their permission kinds as an ACP gate's do. ✓ Built
+  (2026-11-24). Each recognition says whether it read a gate (`RecognizedQuestion::gate`). The
+  approval-dialog recognizers of Amp, Copilot, Cursor, OpenCode, Goose and the Antigravity CLI
+  read only gates. So does Claude Code's tool-permission dialog recognizer ("Do you want to
+  …?" over `1. Yes` … `N. No, …`). It runs before the `AskUserQuestion` one, which would
+  otherwise read the dialog as a question. A gate's options are marked from their labels:
+  - `Reject`, `Skip` and `No` refuse;
+  - `Always`, `All`, "don't ask again", or an allowlist or auto-run grant allows from now on;
+  - `Allow`, `Run` and `Yes` allow once.
+
+  A bare yes/no dialog gets the options `Yes` (allow once) and `No` (reject once)
+  (`ah_agents::native_tui_question::recognized_to_contract`). Marking them is what lets the
+  Manager deliver to native-TUI questions without answering a dialog under `questions` alone
+  (§ Delivering to a held question).
 
 **How an answer releases it.** The Manager's answer to a gate is text, and a gate takes an
 option. The release maps one onto the other, and never approves what it cannot read as an

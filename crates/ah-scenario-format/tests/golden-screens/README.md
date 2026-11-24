@@ -121,3 +121,15 @@ rebuilt at 80 columns from the WebUI fixture recordings
 (a `❯` row between two rules, its wrapped lines indented), and `/exit` typed
 to quit, with the slash-command menu right under the composer's lower rule.
 Neither is a question: both are the user's own keystrokes.
+
+## Claude Code's tool-permission dialog
+
+`claude_2_1_322_permission_prompt.screen` is a real capture: `tmux
+capture-pane` of Claude Code 2.1.322 (the dev shell's pin) at 80×24. It was
+started with `--dangerously-skip-permissions` in a project whose
+`.claude/settings.json` holds `{"permissions":{"ask":["Bash"]}}`, against the
+LLM API Proxy test server scripting one `Bash` call. An `ask` rule still
+shows the dialog in bypass mode. Pressing Enter on the focused `Yes` ran the
+command. The only edit is the working-directory path in the banner, shortened.
+`claude_2_1_322_permission_prompt` in `../agent_question_tui.rs` asserts the
+recognizer reads it as a permission gate with options `Yes` and `No`.

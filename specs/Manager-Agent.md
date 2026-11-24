@@ -118,6 +118,14 @@ a supported configuration. Which agent drafts — the campaign's manager or a fr
 agent given the specs — is configurable. Every answer reaches the agent through Agent
 Harbor's wrapper, its only writer ([How a decision is delivered](#how-a-decision-is-delivered)).
 
+Which waiting items a manager may answer on its own is the session's consent:
+the `manager` block (`autoAnswer`, `autoAnswerTiming`) given when the session
+starts. A task carries it on `POST /api/v1/tasks`, and an interactive session
+carries the same block on `POST /api/v1/sessions`. Both are stored with the
+session and enforced the same way. So an interactive session can let the
+manager answer its questions and permission requests while it stays open
+(operator decision, 2026-11-24). A session with no consent gets drafts only.
+
 ### FM-AREQ9: The inbox models the operator's memory of a session
 
 A session the operator interacted with recently is shown plainly: the agent's
