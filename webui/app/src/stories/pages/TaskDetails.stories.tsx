@@ -23,7 +23,16 @@ import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import {
+  createFakeWorkspaceSwitcher,
+  EMPTY_INDEX_SUMMARY,
+  LONG_NAME_WORKSPACE,
+  pendingIndexSummary,
+  STORY_WORKSPACES,
+} from '../fixtures/workspaces';
+import { standInIndexSummary } from '../fixtures/workspace-index';
 import {
   defaultStandInAccount,
   withStandInAccount,
@@ -116,18 +125,24 @@ export const ModelDialog: Story = {
   render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
 };
 
-/** Another agent software chosen: the confirmation that the session stops and resumes. */
+/**
+ * Another agent software chosen (the recorded session runs Codex; Claude Code
+ * is chosen): the confirmation that the session stops and resumes.
+ */
 export const ModelDialogAgentSwitch: Story = {
   render: () =>
     page(defaultTaskDetailsFixture(), {
       modelDialog: {
         initialStep: 'confirm',
-        initialChoice: { agentId: 'codex', modelId: 'gpt-5.2-codex' },
+        initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
       },
     }),
 };
 
-/** The switch fails at the server: the dialog stays open and says why (press Switch model). */
+/**
+ * A model switch within the session's agent software (Codex) fails at the
+ * server: the dialog stays open on the model list and says why.
+ */
 export const ModelSwitchFails: Story = {
   render: () =>
     page(
@@ -135,10 +150,19 @@ export const ModelSwitchFails: Story = {
       {
         modelDialog: {
           initialStep: 'choose',
-          initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+          initialChoice: { agentId: 'codex', modelId: 'gpt-5.2' },
         },
       },
-    ),
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
 };
 
 /**
@@ -178,11 +202,44 @@ export const ForkedSession: Story = {
   },
 };
 
+/**
+ * The usage summary's spend split over the session's own model and `others`
+ * (70/20/10 % of the total; all of it for the session's alone): the cost
+ * popup's "By model".
+ */
+function withSpendByModel(fixture: TaskDetailsFixture, others: string[]): TaskDetailsFixture {
+  const summary = planSessionSummary();
+  const own = fixture.session.agent?.settings?.['model'];
+  const models = [typeof own === 'string' && own ? own : 'gpt-5.1-codex', ...others];
+  const shares = models.length === 1 ? [1] : [0.7, 0.2, 0.1].slice(0, models.length);
+  const total = summary.cost.apiEquivalentMicroUsd;
+  return {
+    ...fixture,
+    usageSummaries: [
+      {
+        ...summary,
+        cost: {
+          ...summary.cost,
+          byModel: models.map((key, i) => ({
+            key,
+            apiEquivalentMicroUsd: Math.round(total * shares[i]!),
+            realMicroUsd: Math.round(total * shares[i]!),
+            requests: Math.max(1, Math.round(summary.requests * shares[i]!)),
+          })),
+        },
+      },
+    ],
+  };
+}
+
 /** The spend popup with several models: the main session's and the sub-agents'. */
 export const MultiModelSpend: Story = {
   render: () =>
     page(
-      { ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } },
+      withSpendByModel({ ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } }, [
+        'claude-haiku-4-5',
+        'claude-sonnet-4-6',
+      ]),
       { usagePopup: 'cost' },
     ),
 };
@@ -232,12 +289,31 @@ export const FeedbackScreenshots: Story = {
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
 export const PiePopupClipboardRefuses: Story = {
   render: () =>
     page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+  // The branch's Copy, refused: the button says so.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const copy = await body.findByTestId('task-progress-branch-copy');
+    await userEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('failed'));
+  },
 };
 
 /**
@@ -309,6 +385,95 @@ export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+// -----------------------------------------------------------------------------
+// The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
+// -----------------------------------------------------------------------------
+
+/** The counts on their way: two skeletons of the counters' size (WSIX-AREQ2). */
+export const WorkspaceCountersLoading: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({ loadIndexSummary: pendingIndexSummary }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    expect(within(crumb).getByTestId('workspace-counters-loading')).toBeVisible();
+  },
+};
+
+/** A workspace with nothing live and nothing outstanding: `0` and `0`, shown. */
+export const WorkspaceCountersZero: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: async () => EMPTY_INDEX_SUMMARY,
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() =>
+      expect(within(crumb).getByTestId('workspace-counter-issues')).toHaveTextContent('0'),
+    );
+    expect(within(crumb).getByTestId('workspace-counter-areqs')).toHaveTextContent('0');
+  },
+};
+
+/** The server does not host the checkout (409): no counters, the name and its ▾ only. */
+export const WorkspaceCountersUnavailable: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: () => Promise.reject(new Error('409: not hosted')),
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() => expect(crumb.getAttribute('data-state')).toBe('unavailable'));
+    expect(within(crumb).queryByRole('link')).toBeNull();
+  },
+};
+
+const LONG_TITLE =
+  'Migrate the OAuth2 token store from the legacy session table to the encrypted ' +
+  'key-value backend, keeping refresh tokens valid across the rollout and documenting the fallback';
+
+/** A long task title and a long workspace name: the name and then the title truncate. */
+function longNamesFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    session: { ...base.session, prompt: LONG_TITLE },
+    workspaceSwitcher: createFakeWorkspaceSwitcher({
+      workspaces: [...STORY_WORKSPACES, LONG_NAME_WORKSPACE],
+      current: LONG_NAME_WORKSPACE,
+      // The long-named workspace shows this repository's counts.
+      loadIndexSummary: () => standInIndexSummary('ws-agent-harbor'),
+    }),
+  };
+}
+
+export const LongNames: Story = { render: () => page(longNamesFixture()) };
+
+/**
+ * The same at 900 px: only the workspace's initials beside its counters, so
+ * the title keeps its 120 px (TOP-37, TOP-61).
+ */
+export const LongNames900: Story = {
+  render: () => page(longNamesFixture()),
+  parameters: {
+    viewport: {
+      options: { w900: { name: '900 px', styles: { width: '900px', height: '1000px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w900' } },
 };
 
 /**
@@ -410,7 +575,7 @@ export const PriorityMenuOpen: Story = {
 export const WorkspaceSwitcherOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
   play: openPopup('workspace-switcher-trigger', s =>
-    s.findByRole('listbox', { name: 'Select workspace' }),
+    s.findByRole('dialog', { name: 'Select workspace' }),
   ),
 };
 
@@ -441,9 +606,9 @@ export const ContextPopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'context' }),
 };
 
-/** The spend chip's popup with one model (MultiModelSpend shows several). */
+/** The spend chip's popup with one model, the session's (MultiModelSpend shows several). */
 export const CostPopupOpen: Story = {
-  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'cost' }),
+  render: () => page(withSpendByModel(defaultTaskDetailsFixture(), []), { usagePopup: 'cost' }),
 };
 
 /** The changes filter's `?` completion: the filter language's keys. */
@@ -473,7 +638,20 @@ export const HistorySearchOptionsOpen: Story = {
 /** The feed row's ⋯ menu. */
 export const RowMenuOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
-  play: openPopup('activity-row-menu-button', s => s.findByTestId('activity-row-menu')),
+  // The feed's row menu opens from a row's context menu (the menu key or a
+  // right click); raised from the keyboard it opens at the row's top right.
+  // The first row that has actions takes it.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
+    await waitFor(() => {
+      for (const row of canvasElement.querySelectorAll('[data-feed-row]')) {
+        if (doc.querySelector('[data-af-menu]')) break;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      }
+      expect(doc.querySelector('[data-af-menu]')).not.toBeNull();
+    });
+  },
 };
 
 /** The Advanced Launch dialog, from the composer's ≡ button. */

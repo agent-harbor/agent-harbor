@@ -4,7 +4,7 @@
 
 **Prefix:** `FEED` · **Surface:** (d) of the campaign plan · **Priority:**
 first among the centre surfaces; **this brief is the yardstick for the three
-alternative feed styles** ([feed-styles.md](feed-styles.md)): every
+alternative feed styles** ([activity-feed-gui.md](activity-feed-gui.md)): every
 requirement below is written so that any style (a compact log, a chat, a
 document, or another) can pass or fail it. Where a requirement names a
 mechanism ("a rail", "a mark"), it is an example; the measurable outcome is
@@ -106,9 +106,9 @@ The feed has five author roles. Every row belongs to exactly one.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
   warning / failed": no author hue is the success green, the error red,
-  the warning yellow or the running orange of
-  [Design-System.md → Status](../Design-System.md#status). Today `self`
-  is orange, the same hue as `--status-active` (fails).
+  the waiting amber, the warning orange or the running blue
+  (`--status-active`) of
+  [Design-System.md → Status](../Design-System.md#status).
 - **FEED-4** **Other operators** each get a distinct, stable colour derived
   from a hash of their identity (account id, not display name), from a
   palette of at least 8 hues that excludes the `self`, agent, sub-agent and
@@ -655,12 +655,13 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
   wait 3 s, capture; Jump to latest with a count).
 
-### `feed-styles`
+### `activity-feed-gui`
 
-The three styles of [feed-styles.md](feed-styles.md) rendered on the three
-reference recordings at 1280 and 1920, dark and light, top and middle
-scroll positions, each style rated against **this brief**; plus the
-colour-blind captures and the measurement table per style.
+The activity feed of [activity-feed-gui.md](activity-feed-gui.md) in each
+GUI style on the reference recordings and the synthetic multi-author
+session at 1280 and 1920, dark and light, top and middle scroll positions,
+rated against **this brief**; plus the colour-blind captures. (Until
+2026-11-24 the `feed-styles` group compared three proposed styles.)
 
 ### `components` (model marks and author marks)
 
@@ -693,7 +694,7 @@ The three GUI stories at 1600, dark vs light side by side.
 - `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
   with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
-  vision-deficiency emulation for the `feed` and `feed-styles` groups.
+  vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 
 ### Target and stop criteria
 

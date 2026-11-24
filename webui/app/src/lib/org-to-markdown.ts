@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * An org document as Markdown, for the safe Markdown renderer
- * (`components/markdown`): the workspace index shows an issue file this way
+ * (`webui-shared/components/markdown`): the workspace index shows an issue file this way
  * (specs/Workspace-Index.md, WSIX-AREQ4). It covers what issue files use
  * (ah-lib/specs/Issue-Files.md § Document Structure): `#+TITLE:`, `*`
  * headings, property drawers, source and example blocks, Markdown fences

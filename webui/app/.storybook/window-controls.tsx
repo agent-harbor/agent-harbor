@@ -14,8 +14,9 @@
  * circles with a 1 px darker rim, 8 px apart, centred at x = 23, 43, 63 and
  * y = 32. The stand-in ignores the pointer and paints above everything.
  *
- * Both only on full-page stories (`layout: 'fullscreen'`): a component story
- * is not at the window's corner. There is no Windows or Linux option: those
+ * Both only on full-page stories: `layout: 'fullscreen'` and a title under one
+ * of WINDOW_LEVEL_ROOTS (pages and the shell). A component story is not at
+ * the window's corner, even when it fills the frame (a sidebar, a panel). There is no Windows or Linux option: those
  * apps keep the native window frame, so nothing is drawn over the WebUI there.
  */
 
@@ -88,10 +89,18 @@ export function TrafficLights(): JSX.Element {
   );
 }
 
+/** The Storybook title roots whose stories render a whole window. */
+const WINDOW_LEVEL_ROOTS = ['Pages', 'Platform', 'Shell', 'Admin', 'Sign In', 'Prototypes'];
+
+/** True for a story that renders a whole window (a page or the shell). */
+export function isWindowLevelStory(context: { title?: string; parameters?: any }): boolean {
+  const root = (context.title ?? '').split('/')[0];
+  return context.parameters?.layout === 'fullscreen' && WINDOW_LEVEL_ROOTS.includes(root);
+}
+
 /** The decorator: the attribute and the stand-in lights on full-page stories. */
 export const withWindowControls = (Story: () => JSX.Element, context: any) => {
-  const on =
-    context.globals.windowControls === 'macos' && context.parameters?.layout === 'fullscreen';
+  const on = context.globals.windowControls === 'macos' && isWindowLevelStory(context);
   setWindowControlsMode(on ? 'macos-inset' : null);
   return (
     <>

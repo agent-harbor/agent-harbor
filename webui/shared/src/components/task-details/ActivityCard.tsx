@@ -28,6 +28,8 @@
 
 import { createSignal, Show, type JSX, type ParentComponent } from 'solid-js';
 
+import { AVATAR_DISC_CLASS, avatarDiscStyle } from './AgentAvatar.js';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -215,16 +217,18 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
         <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           {/* Avatar */}
           <Show when={props.senderName}>
-            <div
-              class={`
-                w-5 h-5 rounded-full flex-shrink-0
-                flex items-center justify-center
-                text-[9px] font-bold
-                ${props.type === 'user' ? 'bg-orange-500/20 text-orange-400' : 'bg-brand/20 text-brand'}
-              `}
+            {/* The one avatar disc (AgentAvatar's): the operator in the
+                user colour, an agent in the brand colour. */}
+            <span
+              class={AVATAR_DISC_CLASS}
+              style={avatarDiscStyle(
+                props.type === 'user' ? 'var(--color-orange-400)' : 'var(--brand-primary)',
+                'xs',
+              )}
+              aria-hidden="true"
             >
               {props.senderName!.charAt(0).toUpperCase()}
-            </div>
+            </span>
           </Show>
 
           <Show

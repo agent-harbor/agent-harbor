@@ -92,7 +92,7 @@ describe('TaskListItem progress', () => {
   it('keeps a plain dot without progress', () => {
     render(() => <TaskListItem sessionId="s4" prompt="Plain" status="paused" />);
     const dot = screen.getByTestId('task-list-item-status-s4');
-    expect(dot.getAttribute('data-tone')).toBe('waiting');
+    expect(dot.getAttribute('data-tone')).toBe('paused');
     expect(dot.getAttribute('aria-label')).toBe('Paused');
     expect(dot.hasAttribute('data-fraction')).toBe(false);
     expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).toBeNull();

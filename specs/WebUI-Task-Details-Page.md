@@ -44,15 +44,18 @@ time I worked on its design." The row, left to right:
 | 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
 | 10   | Right sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                          | every page                                            |
 
-☐ Proposed variant (operator, 2026-11-24, verbatim): "I'd like to see a
-version where the issue counts and the areqs count are visibile right in the
-breadcrumps for the selected workspace. We can also move the title before the
-progress bar circle and the priority setter." A second layout of the same row,
-`workspace-counts`, offered for comparison (not chosen; the table above stays
-the default): slot 3 also shows the workspace's live-issue and outstanding-AREQ
-counters ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed)),
-and the order is 3, 6, 4, 5, 7, 8: the title before the pie and the priority
-([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-proposed-variant-the-workspace-counts-layout-top-60top-63)).
+☐ Amended (operator, 2026-11-24, verbatim): "I'd like to see a version where
+the issue counts and the areqs count are visibile right in the breadcrumps for
+the selected workspace. We can also move the title before the progress bar
+circle and the priority setter."; then, adopting it: "OK, I see the stories
+that you are mentioning, but the task details pages are still using the old
+designs. You really need to reduce the proliferation of duplicated code and
+alternative implementations. Let's try to drop the black background on the
+issues and areqs counters in the top bar." The row's order is now 1, 2, 3, 6,
+4, 5, 7, 8, 9, 10: the title before the pie and the priority, and slot 3 also
+shows the workspace's live-issue and outstanding-AREQ counters, without a chip
+fill ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed),
+[top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
 
 The session timeline is a thin strip along the top edge of the viewport, above
 the row (TDP-AREQ7). Where the rest went: the inbox's bell and Next in inbox

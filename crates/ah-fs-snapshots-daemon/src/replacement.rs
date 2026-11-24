@@ -25,7 +25,10 @@
 //! re-exec". The OpenRC side is `packaging/openrc/ah-fs-snapshots-daemon`.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+// `FromRawFd` serves `adopt_inherited_listener` and the tests, both Linux only.
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

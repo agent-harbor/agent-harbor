@@ -4,7 +4,7 @@
  *
  * Session-Viewer-UI-Extensions Follow-ups FM3 — WebUI production agent-thought
  * link emission. This renders the REAL activity timeline
- * (`ActivityTimeline` → `ThoughtCard` → `LinkifiedText`) driven by the
+ * (`ActivityFeed` → `ThoughtCard` → `LinkifiedText`) driven by the
  * production-shaped `SessionEvent` stream the executor now emits in `ah serve`:
  * a `thinking` event immediately followed by an activity `link_spans`
  * source-map event (`SessionEvent::LinkSpans`, `source: SPAN_ACTIVITY`) whose
@@ -22,7 +22,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
 
-import { ActivityTimeline } from '../components/task-details/ActivityTimeline';
+import { ActivityFeed } from '../components/task-details/ActivityFeed';
 import type { SessionEvent } from '../lib/api';
 
 afterEach(cleanup);
@@ -76,7 +76,7 @@ describe('FM3 WebUI production agent-thought link emission', () => {
     const pathEnd = pathStart + 'src/lib.rs'.length;
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId}
         subscribeToSessionEvents={noopSubscribe}
         // Production emission ordering: the thought event, then its link spans.

@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page over the home fixture, in the app frame: the one place the
- * page stories build it (Home.stories.tsx, TopBarLayouts.stories.tsx), so
- * every story is the same page.
+ * page stories build it (Home.stories.tsx), so every story is the same page.
  */
 
 import { createSignal } from 'solid-js';

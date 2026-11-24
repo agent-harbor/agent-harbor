@@ -53,7 +53,7 @@ of an approved proposal receives it, never the agent's session.
   proposal file under `departments/finance/inbox/quickbooks/reads/` (the
   answer cut at 16 KiB) and whole in `ah proposals show <id> --json`.
 - Every tool takes the company id (`realm_id`) as an argument.
-- The credential status card in the WebUI lists no credential for this
-  connector, because it reports only session credentials (an open issue).
+- The credential status card in the WebUI lists `qbo-write-oauth` as this
+  connector's executor credential and shows _Needs Setup_ until it is sealed.
 - The Intuit webhook and the scheduled uncategorized-transaction poll are not
   declared yet.

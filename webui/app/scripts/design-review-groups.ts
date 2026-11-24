@@ -89,7 +89,8 @@ const INSTRUCTION_CARD_POPUPS: GroupEntry[] = [
   'pages-taskdetails--model-dialog',
   'pages-taskdetails--model-dialog-agent-switch',
   'pages-taskdetails--model-switch-fails',
-  'pages-taskdetails--multi-model-spend',
+  // The spend chip shows from ~1440 px wide (as cost-popup-open).
+  { id: 'pages-taskdetails--multi-model-spend', sizes: ['1600', '1920'] },
   // The spend and context chips show from ~1440 px wide.
   { id: 'pages-taskdetails--cost-popup-open', sizes: ['1600', '1920'] },
   { id: 'pages-taskdetails--context-popup', sizes: ['1600', '1920'] },
@@ -204,16 +205,13 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     ],
   },
 
-  'feed-styles': {
-    // feed-styles.md FST-18/33: each style (`current` = today's feed, `chat`;
-    // compact log dropped in round 3, document in round 4) × the three reference
-    // recordings and the synthetic multi-author session, in the prototype
-    // frame and inside the real task details page
-    // (stories/prototypes/feed-styles). The story arg `feedStyle` is the
-    // prototype-only switch; production is unchanged.
-    description: 'the alternative feed styles on the same recordings',
+  'activity-feed-gui': {
+    // activity-feed-gui.md: the activity feed in each GUI style over every
+    // scenario (the recordings and the synthetic multi-author session), the
+    // spacing settings and the 2,000-call session.
+    description: 'the activity feed in each GUI style on the same recordings',
     sizes: PAGE_SIZES,
-    entries: [{ title: 'Prototypes/Feed Styles' }, { title: 'Prototypes/Feed Styles/In Page' }],
+    entries: [{ title: 'Components/TaskDetails/ActivityFeed' }],
   },
 
   'instruction-card': {

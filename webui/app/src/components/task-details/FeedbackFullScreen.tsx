@@ -87,19 +87,22 @@ const isTyping = (target: EventTarget | null): boolean => {
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
 };
 
+// The viewer is dark in both themes (POP-28): its controls use the fixed
+// overlay tokens, never the theme's (the light theme's remapped gray and cyan
+// classes would draw them dark on dark).
 const controlShape =
-  'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-40';
+  'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-overlay-accent disabled:cursor-not-allowed disabled:opacity-40';
 /** A control of the viewer's bar: at rest, pressed (on) or the primary action. */
 const control = (tone: 'rest' | 'on' | 'primary' = 'rest') =>
   `${controlShape} ${
     tone === 'on'
-      ? 'border-cyan-400/70 bg-cyan-500/25 text-cyan-100 hover:bg-cyan-500/35'
+      ? 'border-overlay-accent bg-overlay-accent/25 font-semibold text-overlay-heading hover:bg-overlay-accent/35'
       : tone === 'primary'
-        ? 'border-cyan-400 bg-cyan-500 font-semibold text-gray-950 hover:bg-cyan-400'
-        : 'border-white/15 bg-white/5 text-gray-200 hover:bg-white/15'
+        ? 'border-overlay-accent bg-overlay-accent font-semibold text-overlay-accent-text hover:bg-overlay-accent/85'
+        : 'border-overlay-border bg-overlay-control text-overlay-text hover:bg-overlay-control-hover hover:text-overlay-heading'
   }`;
 const navButton =
-  'absolute top-1/2 z-10 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/60 text-2xl text-white transition-colors hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400';
+  'absolute top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-overlay-border bg-overlay-nav text-xl leading-none text-overlay-heading transition-colors hover:bg-overlay-control-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-overlay-accent';
 
 export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element {
   const count = () => props.items.length;
@@ -296,14 +299,17 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
   return (
     <Portal>
       <div
-        class="fixed inset-0 z-[70] flex flex-col bg-black/95 text-gray-200"
+        class="fixed inset-0 z-[70] flex flex-col bg-overlay-scrim text-overlay-text"
         role="dialog"
         aria-modal="true"
         aria-label={`Full screen: ${props.title}`}
         data-testid="feedback-fullscreen"
         data-mode={side() ? 'side-by-side' : 'single'}
       >
-        <div class="flex flex-none flex-wrap items-center gap-2 border-b border-white/10 px-4 py-2">
+        {/* The overlay covers the window's top bar, so its toolbar is the
+            title bar: in the macOS app it starts after the window controls,
+            centres its row on them and is the drag area (WUI-SH-9). */}
+        <div class="overlay-chrome window-titlebar flex flex-none flex-wrap items-center gap-2 border-b border-overlay-divider px-4 py-2 window-inset:min-h-[var(--window-titlebar-height)] window-inset:pl-[var(--window-controls-inset-start)]">
           <div class="mr-auto flex min-w-0 items-baseline gap-2 text-sm">
             <Show
               when={!side()}
@@ -313,13 +319,16 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
                 </span>
               }
             >
-              <span class="flex-none text-gray-400" data-testid="feedback-fullscreen-position">
+              <span
+                class="flex-none tabular-nums text-overlay-text-muted"
+                data-testid="feedback-fullscreen-position"
+              >
                 {props.index + 1} / {count()}
               </span>
               <Show when={current()?.optionLabel}>
                 {label => (
                   <span
-                    class="flex-none font-semibold text-white"
+                    class="flex-none font-semibold text-overlay-heading"
                     data-testid="feedback-fullscreen-option"
                   >
                     {label()}
@@ -329,7 +338,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
               <Show when={current()?.caption}>
                 {caption => (
                   <span
-                    class="min-w-0 truncate text-gray-300"
+                    class="min-w-0 truncate text-overlay-text"
                     data-testid="feedback-fullscreen-caption"
                   >
                     {caption()}
@@ -420,7 +429,7 @@ export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element 
                           class="flex items-center gap-2 text-sm"
                           style={{ height: `${CANDIDATE_HEADER_PX}px` }}
                         >
-                          <span class="font-semibold text-white">{candidate.label}</span>
+                          <span class="font-semibold text-overlay-heading">{candidate.label}</span>
                           <Show when={props.onChoose}>
                             {chooseButton(
                               candidate.optionId,

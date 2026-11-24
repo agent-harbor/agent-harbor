@@ -482,7 +482,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   glyphs/monograms once for every surface (open question for the operator);
   until then the feed's model mark is designed with two interchangeable
   variants, a plain glyph/monogram (default, AL44-safe) and a logo slot
-  ([feed-styles.md](feed-styles.md) FST-7).
+  ([activity-feed-gui.md](activity-feed-gui.md) FST-7).
 - **FEED-1..FEED-9.** **Requires:** author roles with colour coding, always
   paired with a non-colour cue, distinct from status hues. **Spec:** TDP-AREQ23
   and [Multi-Participant-Sessions.md](../../Multi-Participant-Sessions.md) have

@@ -41,7 +41,11 @@ the shell. Do not bypass the hook with `--no-verify`.
 
 On native Windows the hooks run prek directly on the PATH of the Reprobuild
 environment, and when Reprobuild's hook dispatcher owns `pre-commit` the
-installer only prepares prek's hook environments. A bare `prek install` replaces
+installer only prepares prek's hook environments, as long as prek is chained
+behind the dispatcher (`<hook>.repro-local`) for every hook type in
+`default_install_hook_types`. When one is missing (a checkout with
+`pre-commit.repro-local` but no `pre-push.repro-local` runs none of the
+pre-push checks), it installs and chains each of them. A bare `prek install` replaces
 the wrappers with prek's plain shims; the next dev-shell entry wraps them
 again. `scripts/test_install_git_hooks.py` (`just test-git-hook-install`)
 specifies the wrapper's behaviour.

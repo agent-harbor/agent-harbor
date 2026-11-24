@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The shared OutputInspectionModal (Agent-Activity-TUI-PRD "Output
- * Inspection Modal"; feed-styles.md FST-B-29): it follows its `isOpen` prop
+ * Inspection Modal"; activity-feed-gui.md FST-B-29): it follows its `isOpen` prop
  * (it used to read it once, so RanCard's Inspect never opened it), and its
  * `bytes` mode shows binary as a hex viewer with an ASCII column. The shared
  * package's own vitest renders to strings (SSR), so this DOM test lives here.
@@ -14,10 +14,7 @@ import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { OutputInspectionModal } from '@agent-harbor/webui-shared/components/task-details/OutputInspectionModal';
-import {
-  PipelineCommandDisplay,
-  RanCard,
-} from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
+import { PipelineCommandDisplay } from '@agent-harbor/webui-shared/components/task-details/cards/CommandLine';
 
 afterEach(cleanup);
 
@@ -51,13 +48,31 @@ describe('OutputInspectionModal', () => {
     expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
   });
 
-  it("opens from RanCard's Inspect button", () => {
-    render(() => <RanCard command="ls" output={'a\nb'} exitCode={0} timestamp="10:30:00" />);
-    expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
-    fireEvent.click(screen.getByTestId('inspect-output-button'));
-    expect(screen.getByTestId('output-inspection-modal')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('close-button'));
-    expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
+  it('marks stderr lines with a gutter glyph, warnings apart from errors', () => {
+    render(() => (
+      <OutputInspectionModal
+        isOpen
+        onClose={() => {}}
+        command="npm run build"
+        lines={[
+          { content: 'building', isStderr: false },
+          { content: '[WARN] Large bundle size detected', isStderr: true },
+          { content: 'npm WARN deprecated package@1.0.0', isStderr: true },
+          { content: 'error TS2304: Cannot find name', isStderr: true },
+        ]}
+        totalBytes={80}
+        exitCode={143}
+      />
+    ));
+    const kinds = [0, 1, 2, 3].map(i =>
+      screen.getByTestId(`output-line-${i}`).getAttribute('data-kind'),
+    );
+    expect(kinds).toEqual(['stdout', 'warning', 'warning', 'stderr']);
+    expect(screen.getByTestId('output-line-3').textContent).toContain('!');
+    expect(screen.getByTestId('output-line-1').textContent).toContain('▲');
+    expect(screen.getByTestId('output-exit-chip').textContent).toBe('SIGTERM');
+    expect(screen.getByText('1 stderr line')).toBeTruthy();
+    expect(screen.getByText('2 warnings')).toBeTruthy();
   });
 
   it('shows binary bytes as hex with an ASCII column', () => {

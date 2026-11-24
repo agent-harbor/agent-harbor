@@ -19,7 +19,14 @@ import '../src/app.css';
 // app.css's own `@import`s of these two are not inlined by Storybook's
 // Tailwind pipeline (the served app.css has none of their rules), so every
 // <Markdown> story rendered unstyled; load them directly.
-import '../src/components/markdown/markdown.css';
+import '../../shared/src/components/markdown/markdown.css';
+import '../../shared/src/components/activity-feed/tokens.css';
+import '../../shared/src/components/activity-feed/feed-detail.css';
+import '../../shared/src/components/activity-feed/code-lines.css';
+import '../../shared/src/components/activity-feed/stage-panel.css';
+import '../../shared/src/components/activity-feed/activity-feed.css';
+import '../../shared/src/components/activity-feed/sticky-message.css';
+import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
@@ -230,7 +237,9 @@ const preview: Preview = {
     layout: 'centered',
     backgrounds: {
       options: {
-        dark: { name: 'dark', value: '#030712' },
+        // The page colour of the selected theme (the `theme` global), so a
+        // component story in light renders on the light page, not on black.
+        dark: { name: 'Theme page', value: 'var(--surface-page)' },
         terminal: { name: 'terminal', value: '#0d1117' },
         light: { name: 'light', value: '#ffffff' },
       },

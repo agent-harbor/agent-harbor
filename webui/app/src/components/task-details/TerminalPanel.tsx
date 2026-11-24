@@ -90,6 +90,11 @@ import {
 import { createCatchUpGate, type CatchUpGate } from '../../lib/terminal-catch-up';
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
 import {
+  followTerminalTheme,
+  terminalThemeColors,
+  type TerminalThemeColors,
+} from '../../lib/terminal-theme';
+import {
   describeTerminalLink,
   type ResolvedTerminalLink,
   type TerminalLinkResolver,
@@ -135,6 +140,8 @@ interface TerminalInstance {
   onData(handler: (data: string) => void): void;
   /** Give the terminal keyboard focus; present on real xterm. */
   focus?(): void;
+  /** Give the keyboard focus back; present on real xterm. */
+  blur?(): void;
   open(container: HTMLElement): void;
   dispose(): void;
   /** Registers a link provider; present on real xterm (absent in test mocks). */
@@ -155,6 +162,8 @@ interface TerminalInstance {
   rows?: number;
   /** Visible columns; present on real xterm. */
   cols?: number;
+  /** Live options (the theme follows the page's); present on real xterm. */
+  options?: { theme?: Partial<TerminalThemeColors> };
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -254,8 +263,18 @@ export interface TerminalPanelProps {
   loadLatest?: () => Promise<TerminalAtMoment | undefined>;
 }
 
-/** The line a recording's playback ends with. */
-const END_OF_RECORDING = '\r\n\x1b[2m[end of recording]\x1b[0m\r\n';
+/**
+ * The line a recording's playback ends with. The cursor is hidden after it:
+ * nobody types into a recording (VIEW-6).
+ */
+const END_OF_RECORDING = '\r\n\x1b[2m[end of recording]\x1b[0m\r\n\x1b[?25l';
+
+/** The strip's tones: neutral (ended), warning (watch only), error (disconnected). */
+const STRIP_TONE = {
+  neutral: 'border border-bdr bg-surface-inset text-secondary',
+  warning: 'border border-status-warning/40 bg-status-warning-bg text-status-warning-text',
+  error: 'border border-status-error/40 bg-status-error-bg text-status-error-text',
+} as const;
 
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
@@ -463,6 +482,35 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   const readOnly = () => props.readOnly === true || grantedReadOnly() !== null;
   const readOnlyReason = () =>
     props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
+  // The session's state as the strip at the top of the pane says it (VIEW-8,
+  // VIEW-12): ended (a recording, or the agent exited) or disconnected.
+  const [exited, setExited] = createSignal(false);
+  const [disconnected, setDisconnected] = createSignal(false);
+  const strip = (): { tone: 'neutral' | 'warning' | 'error'; text: string } | null => {
+    if (props.recordingUrl)
+      return { tone: 'neutral', text: 'Session ended: replaying the recording' };
+    if (exited()) return { tone: 'neutral', text: 'Session ended: the agent exited' };
+    if (disconnected())
+      return { tone: 'error', text: 'Disconnected: reconnecting to the terminal…' };
+    // Watching only says so in words even when nobody said why (VIEW-8).
+    return readOnly()
+      ? { tone: 'warning', text: readOnlyReason() ?? 'Watching only: what you type is not sent.' }
+      : null;
+  };
+  // Nobody types into a read-only terminal or an ended one: no cursor, even
+  // while it has focus (VIEW-6).
+  const cursorHidden = () => readOnly() || exited() || Boolean(props.recordingUrl);
+  // When the session's grid is larger than the pane, the pane scrolls, a
+  // chip in the row above the grid says how much (VIEW-3), and a fade marks
+  // each edge with more grid beyond it.
+  const [sizeNote, setSizeNote] = createSignal<{ short: string; long: string } | null>(null);
+  // Each fade stops short of the scrollbars (their thickness in px).
+  const [moreBeyond, setMoreBeyond] = createSignal({
+    right: false,
+    bottom: false,
+    barX: 0,
+    barY: 0,
+  });
   // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
   const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
   // Predictive local echo: on by default, toggled per viewer and kept in this
@@ -568,10 +616,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
     let disposed = false;
     let cleanup = () => {};
+    let stopTheme = () => {};
 
     // Until it has caught up, the terminal writes hidden. `drain` waits for
     // xterm to parse what was written; `onRevealed` runs at the swap.
     let drainTerminal: (done: () => void) => void = done => done();
+    // Set once the terminal exists: the session's grid changed.
+    let gridChanged = () => {};
     let onRevealed = () => {};
     const gate = createCatchUpGate({
       reveal: () => {
@@ -620,12 +671,29 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         // 25 ms to every echo (specs/WebUI-Terminal-Size.md, TSIZE-AREQ8).
         cursorBlink: false,
         disableStdin: props.readOnly === true,
+        cursorInactiveStyle: 'outline',
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
         fontSize: TERMINAL_FONT_PX,
-        theme: { background: '#0b0f14' },
+        theme: terminalThemeColors({ hideCursor: cursorHidden() }),
       });
       term.open(host);
+      stopTheme = followTerminalTheme(term, cursorHidden);
+      // Granted read-only by the server, or the agent exited: the cursor goes
+      // (VIEW-6), and so does the focus, whose edge says keys reach the agent
+      // (VIEW-7).
+      runWithOwner(owner, () =>
+        createEffect(
+          on(
+            cursorHidden,
+            hidden => {
+              if (term.options) term.options.theme = terminalThemeColors({ hideCursor: hidden });
+              if (readOnly()) term.blur?.();
+            },
+            { defer: true },
+          ),
+        ),
+      );
       drainTerminal = done => term.write('', done);
 
       // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
@@ -654,7 +722,58 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Set once the live socket's viewer report exists (a recording has none).
       let paneResized = () => {};
       let lastViewerSize = '';
+      // VIEW-3: a grid larger than the pane scrolls; the chip says how much,
+      // and a fade marks each edge the grid continues past.
+      const updateMoreBeyond = () => {
+        const next = {
+          right: host.scrollWidth - host.clientWidth - host.scrollLeft > 1,
+          bottom: host.scrollHeight - host.clientHeight - host.scrollTop > 1,
+          barX: Math.max(0, host.offsetWidth - host.clientWidth),
+          barY: Math.max(0, host.offsetHeight - host.clientHeight),
+        };
+        const shown = moreBeyond();
+        if (
+          shown.right !== next.right ||
+          shown.bottom !== next.bottom ||
+          shown.barX !== next.barX ||
+          shown.barY !== next.barY
+        )
+          setMoreBeyond(next);
+      };
+      host.addEventListener('scroll', updateMoreBeyond, { passive: true });
+      let lastSizeNote = '';
+      const updateSizeNote = () => {
+        updateMoreBeyond();
+        const size = measurePane();
+        const gridCols = term.cols;
+        const gridRows = term.rows;
+        if (!(size && gridCols && gridRows && (gridCols > size.cols || gridRows > size.rows))) {
+          lastSizeNote = '';
+          setSizeNote(null);
+          return;
+        }
+        const shownCols = Math.min(size.cols, gridCols);
+        const shownRows = Math.min(size.rows, gridRows);
+        const key = `${gridCols}x${gridRows}/${shownCols}x${shownRows}`;
+        if (key === lastSizeNote) return;
+        lastSizeNote = key;
+        setSizeNote({
+          short: `${gridCols} × ${gridRows} · showing ${shownCols} × ${shownRows}`,
+          long: `Session is ${gridCols} × ${gridRows}; this view shows ${shownCols} × ${shownRows}. Scroll for the rest.`,
+        });
+      };
+      let noteFrame = 0;
+      gridChanged = () => {
+        cancelAnimationFrame(noteFrame);
+        noteFrame = requestAnimationFrame(updateSizeNote);
+      };
+      const stopNoteFrame = stopTheme;
+      stopTheme = () => {
+        cancelAnimationFrame(noteFrame);
+        stopNoteFrame();
+      };
       const reportViewerSize = () => {
+        updateSizeNote();
         const size = measurePane();
         if (!size) return;
         const key = `${size.cols}x${size.rows}`;
@@ -679,7 +798,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // An interactive terminal is ready to type into as soon as it shows
       // (a hidden one cannot take focus: again at the swap).
       const focusIfInteractive = () => {
-        if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
+        if (!readOnly() && props.inputEnabled !== false) term.focus?.();
       };
       focusIfInteractive();
       onRevealed = focusIfInteractive;
@@ -802,7 +921,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           on(
             () => props.inputEnabled !== false,
             enabled => {
-              if (enabled && props.readOnly !== true) term.focus?.();
+              if (enabled && !readOnly()) term.focus?.();
             },
             { defer: true },
           ),
@@ -833,7 +952,10 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           recordingUrl,
           anchorTracker,
           () => linkDisposable,
-          grid => props.onGrid?.(grid),
+          grid => {
+            props.onGrid?.(grid);
+            gridChanged();
+          },
           props.createEventSource,
           () => props.onRecordingWithoutTerminal?.(),
           gate,
@@ -962,11 +1084,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           // A successful connection resets the backoff, so a link that flaps
           // repeatedly recovers quickly each time rather than compounding.
           reconnectAttempts = 0;
+          setDisconnected(false);
           // Every connection is a new viewer: report from scratch.
           reporter.connected();
         });
         next?.addEventListener('close', () => {
           reporter.disconnected();
+          if (!closedForGood) setDisconnected(true);
           scheduleReconnect();
         });
         next?.addEventListener('message', onMessage);
@@ -1038,6 +1162,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               if (rollback) writeLive(rollback);
               term.resize(nextCols, nextRows);
               props.onGrid?.({ cols: nextCols, rows: nextRows });
+              gridChanged();
             }
             break;
           }
@@ -1047,7 +1172,9 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             // agent is gone, and the page may not have switched to read-only yet.
             const rollback = localEcho.setEnabled(false);
             if (rollback) writeLive(rollback);
-            writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n');
+            // The cursor goes with the agent (VIEW-6).
+            writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n\x1b[?25l');
+            setExited(true);
             gate.end();
             // The agent is gone: the next attach would be refused with 409
             // (the session has ended), so the drop that follows is final.
@@ -1065,6 +1192,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         closedForGood = true;
         fitObserver?.disconnect();
         cancelAnimationFrame(fitFrame);
+        host.removeEventListener('scroll', updateMoreBeyond);
         reporter.dispose();
         host.removeEventListener('focusin', onActivity);
         host.removeEventListener('pointerdown', onActivity);
@@ -1096,44 +1224,90 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
     onCleanup(() => {
       disposed = true;
+      stopTheme();
       cleanup();
     });
   });
 
   return (
-    <div ref={frame} class={`relative flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
-      <Show when={readOnly() && readOnlyReason()}>
-        <div
-          class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
-          data-testid="terminal-readonly-reason"
-          role="status"
-        >
-          {readOnlyReason()}
+    <div
+      ref={frame}
+      class={`relative flex h-full min-h-0 w-full flex-col gap-1.5 p-2 ${props.class ?? ''}`}
+    >
+      {/* One quiet strip above the terminal says why nothing typed is sent, or
+          that the session ended or dropped (VIEW-8, VIEW-12); it pushes the
+          grid down rather than covering it. The local-echo toggle shares the
+          row where a viewer can type (LECHO-AREQ2; the choice is this
+          browser's alone), and so does the size chip when the grid is
+          larger than the pane (VIEW-3), never over the grid. */}
+      <Show when={strip() || sizeNote() || (!readOnly() && props.recordingUrl === undefined)}>
+        <div class="flex min-h-7 shrink-0 items-center gap-2">
+          <Present when={strip()}>
+            {current => (
+              <div
+                class={`
+                  flex min-h-7 min-w-0 flex-1 items-center rounded-md px-2.5 py-1 text-xs
+                  ${STRIP_TONE[current().tone]}
+                `}
+                data-testid="terminal-readonly-reason"
+                data-tone={current().tone}
+                role="status"
+              >
+                <span class="truncate" title={current().text}>
+                  {current().text}
+                </span>
+              </div>
+            )}
+          </Present>
+          <Present when={sizeNote()}>
+            {note => (
+              <span
+                data-testid="terminal-size-note"
+                title={note().long}
+                class={`
+                  ml-auto shrink-0 whitespace-nowrap rounded border border-bdr px-2 py-0.5 text-xs
+                  tabular-nums text-muted
+                `}
+              >
+                {note().short}
+              </span>
+            )}
+          </Present>
+          <Show when={!readOnly() && props.recordingUrl === undefined}>
+            <button
+              type="button"
+              data-testid="terminal-local-echo-toggle"
+              aria-pressed={localEchoOn()}
+              title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
+              onClick={() => setLocalEchoEnabled(!localEchoOn())}
+              class={`btn btn-ghost btn-sm ${sizeNote() ? '' : 'ml-auto'}`}
+            >
+              Local echo: {localEchoOn() ? 'on' : 'off'}
+            </button>
+          </Show>
         </div>
       </Show>
-      {/* Per-viewer predictive local echo (LECHO-AREQ2): shown only where a
-          viewer can type. The choice is this browser's alone. */}
-      <Show when={!readOnly() && props.recordingUrl === undefined}>
-        <div class="flex shrink-0 justify-end bg-[#0b0f14] px-2 pt-1.5">
-          <button
-            type="button"
-            data-testid="terminal-local-echo-toggle"
-            aria-pressed={localEchoOn()}
-            title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
-            onClick={() => setLocalEchoEnabled(!localEchoOn())}
-            class="rounded border border-bdr bg-surface-card px-2 py-0.5 text-xs text-secondary"
-          >
-            Local echo: {localEchoOn() ? 'on' : 'off'}
-          </button>
-        </div>
-      </Show>
-      <div class="relative flex min-h-0 w-full flex-1 flex-col">
+      {/* The terminal: a framed panel in the theme's terminal colours (VIEW-4),
+          its edge in the brand colour while keys go to the agent (VIEW-7). */}
+      <div
+        class={`
+          relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md
+          border border-terminal-frame bg-terminal focus-within:border-brand-primary
+        `}
+      >
         {/* Hidden (laid out, not shown) until it has caught up: the backlog
-            is never replayed in view. */}
+            is never replayed in view. It keeps 8 px clear of the frame on
+            every side (VIEW-48); a grid larger than the pane scrolls both
+            ways, its bars shown (VIEW-3). */}
         <div
           ref={container}
-          class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
-          style={revealed() ? undefined : { visibility: 'hidden' }}
+          class="min-h-0 w-full flex-1 overflow-auto bg-terminal p-2"
+          style={{
+            ...(revealed() ? {} : { visibility: 'hidden' }),
+            ...(sizeNote()
+              ? { 'scrollbar-color': 'var(--scrollbar-thumb-hover) transparent' }
+              : {}),
+          }}
           data-testid="terminal-panel"
           data-session-id={props.sessionId}
           data-viewer-size={viewerSizeAttr()}
@@ -1150,6 +1324,30 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               {...(props.recordingUrl ? { trailer: END_OF_RECORDING } : {})}
             />
           )}
+        </Show>
+        {/* The grid continues past this edge: it fades out rather than
+            stopping mid-glyph at the frame. */}
+        <Show when={moreBeyond().right}>
+          <div
+            aria-hidden="true"
+            data-testid="terminal-more-right"
+            class={`
+              pointer-events-none absolute top-0 z-10 w-10 bg-gradient-to-l from-terminal
+              to-transparent
+            `}
+            style={{ right: `${moreBeyond().barX}px`, bottom: `${moreBeyond().barY}px` }}
+          />
+        </Show>
+        <Show when={moreBeyond().bottom}>
+          <div
+            aria-hidden="true"
+            data-testid="terminal-more-below"
+            class={`
+              pointer-events-none absolute left-0 z-10 h-6 bg-gradient-to-t from-terminal
+              to-transparent
+            `}
+            style={{ right: `${moreBeyond().barX}px`, bottom: `${moreBeyond().barY}px` }}
+          />
         </Show>
       </div>
       {/* Terminal links. Absolutely placed, so none of them changes the

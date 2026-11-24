@@ -13,7 +13,11 @@
 
 import { Show, type JSX } from 'solid-js';
 
-import { BAR_ICON_TONE_CLASS, barIconToneClass } from '../task-details/bar-icon-button.js';
+import {
+  BAR_ICON_ON_FILL_CLASS,
+  BAR_ICON_TONE_CLASS,
+  barIconToneClass,
+} from '../task-details/bar-icon-button.js';
 
 // =============================================================================
 // Types
@@ -28,6 +32,8 @@ export interface InputRequiredIndicatorProps {
   onActivate: () => void;
   /** The status bar's size: a 24 x 20 px button instead of 32 px. */
   compact?: boolean;
+  /** Its list is open: the button shows pressed. */
+  open?: boolean;
 }
 
 // =============================================================================
@@ -38,19 +44,21 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   const totalCount = () => props.blockedCount + props.feedbackCount;
   const hasBlocked = () => props.blockedCount > 0;
 
+  // Open shows as the pressed fill; the glyph keeps its urgency tone in
+  // every state (STAT-10), so opening the list never hides what waits.
   const tone = () =>
     hasBlocked()
-      ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
+      ? `${BAR_ICON_TONE_CLASS} text-status-waiting ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-status-waiting-bg'}`
       : totalCount() > 0
-        ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
-        : barIconToneClass();
+        ? `${BAR_ICON_TONE_CLASS} text-brand ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-brand-subtle'}`
+        : barIconToneClass(props.open);
   const title = () =>
     totalCount() > 0
       ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
       : 'No input required';
   const bell = () => (
     <svg
-      class={props.compact ? 'h-3.5 w-3.5 flex-none' : 'w-4 h-4'}
+      class="h-4 w-4 flex-none"
       fill="none"
       stroke="currentColor"
       viewBox="0 0 24 24"
@@ -64,8 +72,11 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
       />
     </svg>
   );
+  // The pill takes the glyph's own tone (one amber, one brand; light used two
+  // ambers). Its numeral: dark on the amber in both themes, the inverse text
+  // on the brand fill.
   const countClass = () =>
-    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-amber-400/85' : 'bg-cyan-500/85'}`;
+    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting text-on-waiting' : 'bg-brand text-on-brand'}`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">
@@ -76,12 +87,13 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
             onClick={props.onActivate}
             class={`relative flex items-center justify-center w-8 h-8 rounded-md cursor-pointer ${tone()}`}
             title={title()}
+            aria-expanded={props.open ?? false}
             data-testid="input-required-trigger"
           >
             {bell()}
             <Show when={totalCount() > 0}>
               <span
-                class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[14px] h-3.5 px-0.5 text-[8px] ${countClass()}`}
+                class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-4 h-4 px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
               >
                 {totalCount()}
               </span>
@@ -90,18 +102,21 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
         }
       >
         {/* The status bar's bell: its number inside the button, after the
-            bell, so it never runs over a neighbour (the operator, 2026-11-19). */}
+            bell, so it never runs over a neighbour (the operator, 2026-11-19);
+            one width for no, one or two digits, so the hints after it never
+            shift as items arrive (STAT-8). */}
         <button
           onClick={props.onActivate}
-          class={`flex h-5 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
+          class={`flex h-5 min-w-12 flex-none items-center gap-1 rounded-md px-1 cursor-pointer ${tone()}`}
           title={title()}
           aria-label={title()}
+          aria-expanded={props.open ?? false}
           data-testid="input-required-trigger"
         >
           {bell()}
           <Show when={totalCount() > 0}>
             <span
-              class={`inline-flex h-3.5 min-w-3.5 items-center justify-center px-1 text-[10px] leading-none ${countClass()}`}
+              class={`inline-flex h-4 min-w-4 items-center justify-center px-1 text-[11px] leading-none tabular-nums ${countClass()}`}
               data-testid="input-required-count"
             >
               {totalCount()}
