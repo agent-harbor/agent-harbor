@@ -48,10 +48,11 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use ah_cloud_bootstrap::launcher::LAUNCHER_IMAGES;
 use ah_cloud_bootstrap::launcher::{
-    CpuArch, DATA_VOLUME_LABEL, GCP_IMAGE_PROJECT, HUB_LAUNCHER_ENV_PATH, HUB_TLS_ENV_PATH,
-    LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
-    VOLUME_MOUNT_UNIT_PATH, data_volume_discovery_glob, default_data_volume_device, launcher_image,
-    parse_env_file, render_launcher_cloud_config, render_launcher_user_data, volume_mount_unit,
+    CpuArch, DATA_VOLUME_LABEL, DATABASE_BACKEND_DEFAULT, DATABASE_BACKENDS, GCP_IMAGE_PROJECT,
+    HUB_LAUNCHER_ENV_PATH, HUB_TLS_ENV_PATH, LauncherError, LauncherParams, TlsModeParam,
+    VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH, VOLUME_MOUNT_UNIT_PATH,
+    data_volume_discovery_glob, default_data_volume_device, launcher_image, parse_env_file,
+    render_launcher_cloud_config, render_launcher_user_data, volume_mount_unit,
 };
 use ah_cloud_bootstrap::{
     BootstrapPayload, GUEST_BOOTSTRAP_JSON_PATH, Platform, RenderedBootstrap, UserDataKind,
@@ -254,9 +255,19 @@ fn params(
     p
 }
 
-/// The two scenarios every parameterised template is rendered for.
+/// `p` with the database backend `backend`.
+fn with_database(mut p: LauncherParams, backend: &str) -> LauncherParams {
+    p.database_backend = backend.to_string();
+    p
+}
+
+/// The scenarios every parameterised template is rendered for. The first two
+/// leave `database_backend` at its default (`sqlite`); the last two are the
+/// same inputs with `postgresql`, so each template is compared with the crate
+/// for both values (callers that index the list rely on the first two staying
+/// first).
 fn scenarios() -> Vec<LauncherParams> {
-    vec![
+    let base = vec![
         params("ah-hub-1", TlsModeParam::Auto, "", "", &[PUBLIC_IP]),
         params(
             "ah-hub-1",
@@ -265,7 +276,9 @@ fn scenarios() -> Vec<LauncherParams> {
             "ops@example.com",
             &[PUBLIC_IP, "hub.tailnet.example"],
         ),
-    ]
+    ];
+    let postgresql: Vec<_> = base.iter().cloned().map(|p| with_database(p, "postgresql")).collect();
+    base.into_iter().chain(postgresql).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +452,7 @@ fn cfn_env(p: &LauncherParams, vm_id: &str) -> BTreeMap<String, String> {
         g(&p.custom_certificate_file),
     );
     e.insert("CustomKeyFile".into(), g(&p.custom_key_file));
+    e.insert("DatabaseBackend".into(), p.database_backend.clone());
     // The first SAN is the Elastic IP; the second, if any, TlsExtraSans.
     e.insert("ElasticIp".into(), p.tls_sans[0].clone());
     e.insert(
@@ -753,6 +767,7 @@ fn tf_vars(p: &LauncherParams, vm_id: &str, ssh_cidr: &str) -> BTreeMap<&'static
         ("acme_email", g(&p.acme_email)),
         ("custom_certificate_file", g(&p.custom_certificate_file)),
         ("custom_key_file", g(&p.custom_key_file)),
+        ("database_backend", p.database_backend.clone()),
     ])
 }
 
@@ -1146,7 +1161,17 @@ const AZURE_PLACEHOLDERS: &[(&str, Option<&str>, &str)] = &[
         "customCertificateFile",
     ),
     ("@@CUSTOM_KEY_FILE@@", Some("safeKeyFile"), "customKeyFile"),
+    (
+        "@@DATABASE_BACKEND@@",
+        Some("checkedDatabaseBackend"),
+        "databaseBackend",
+    ),
 ];
+
+/// The variables whose value is one of an `@allowed` list rather than free
+/// text: ARM rejects a value outside the list, so they carry no
+/// character denylist and no `split()` check.
+const ARM_ENUM_VARIABLES: &[&str] = &["checkedTlsMode", "checkedDatabaseBackend"];
 
 fn placeholders_of(template: &str) -> BTreeSet<String> {
     template.split("@@").skip(1).step_by(2).map(|n| format!("@@{n}@@")).collect()
@@ -1208,6 +1233,7 @@ fn arm_user_data(t: &serde_json::Value, vm: &serde_json::Value, p: &LauncherPara
             "@@ACME_EMAIL@@" => g(&p.acme_email),
             "@@CUSTOM_CERT_FILE@@" => g(&p.custom_certificate_file),
             "@@CUSTOM_KEY_FILE@@" => g(&p.custom_key_file),
+            "@@DATABASE_BACKEND@@" => p.database_backend.clone(),
             other => panic!("{other}"),
         };
         text = text.replace(ph, &value);
@@ -1323,7 +1349,7 @@ fn check_azure_arm() {
                 "main.bicep defines {v}"
             );
             // The mode is an @allowed value; its variable checks coherence.
-            if *v != "checkedTlsMode" {
+            if !ARM_ENUM_VARIABLES.contains(v) {
                 assert!(
                     bicep.contains(&format!("split({param}, ")),
                     "main.bicep checks {param}"
@@ -1381,7 +1407,7 @@ fn check_azure_arm() {
             && t["variables"]["safeVmName"].as_str().unwrap().contains("unsafeCharsWithSpace")
     );
     for (v, _) in AZURE_PLACEHOLDERS.iter().filter_map(|(_, v, p)| v.map(|v| (v, p))) {
-        if v != "checkedTlsMode" {
+        if !ARM_ENUM_VARIABLES.contains(&v) {
             assert!(
                 t["variables"][v].as_str().unwrap().contains("launcher-input-rejected"),
                 "{v} rejects a bad value"
@@ -2206,6 +2232,22 @@ fn check_launch_hcloud() {
         assert_eq!(code, Some(0), "{stderr}");
         assert_same_cloud_config(Platform::Hetzner, &ud.unwrap(), &p);
 
+        // The database backend flag reaches hub-launcher.env as the crate renders it.
+        let p = with_database(
+            params("ah-hub-1", TlsModeParam::Auto, "", "", &["192.0.2.1"]),
+            "postgresql",
+        );
+        let (code, _, stderr, ud) = run_launch_script(&[
+            "--name",
+            "ah-hub-1",
+            "--ssh-cidr",
+            CIDR,
+            "--database-backend",
+            "postgresql",
+        ]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_same_cloud_config(Platform::Hetzner, &ud.unwrap(), &p);
+
         // Several SSH ranges become one JSON array.
         let (code, _, stderr, ud) =
             run_launch_script(&["--ssh-cidr", CIDR, "--ssh-cidr", "198.51.100.0/24"]);
@@ -2234,6 +2276,9 @@ fn check_launch_hcloud() {
             vec!["--ssh-cidr", CIDR, "--arch", "riscv"],
             vec!["--ssh-cidr", CIDR, "--name", "x y"],
             vec!["--ssh-cidr", CIDR, "--tls-san", "1.2.3.4,evil"],
+            vec!["--ssh-cidr", CIDR, "--database-backend", "mysql"],
+            vec!["--ssh-cidr", CIDR, "--database-backend", "Postgresql"],
+            vec!["--ssh-cidr", CIDR, "--database-backend", ""],
         ] {
             let (code, _, stderr, ud) = run_launch_script(&bad);
             assert_eq!(code, Some(2), "{bad:?}: {stderr}");
@@ -2699,6 +2744,318 @@ fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
         let payload = p.bootstrap_payload(platform).unwrap();
         assert!(spec_for(platform).enrollment_methods.contains(&payload.enrollment.method));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The `database_backend` launcher parameter (decision (A), stage 4b): the
+// name each provider's template gives it, its allowed values and default, and
+// the line it writes into hub-launcher.env.
+// ---------------------------------------------------------------------------
+
+/// The sizing statement every parameter description and the guide carry. The
+/// PostgreSQL settings of the hub module assume a host with 8 GiB or more.
+const DATABASE_SIZING_NOTE: &str = "at least 8 GiB of RAM";
+
+/// The value list a `contains([...], var.x)` or `@allowed` or `AllowedValues`
+/// carries must be exactly the crate's.
+fn assert_allowed_values(found: &BTreeSet<String>, what: &str) {
+    assert_eq!(
+        found,
+        &DATABASE_BACKENDS.iter().map(|v| v.to_string()).collect::<BTreeSet<_>>(),
+        "{what} allows exactly the crate's database backends"
+    );
+}
+
+/// The quoted words of `text`, in either quote style.
+fn quoted_words(text: &str) -> BTreeSet<String> {
+    text.split(['"', '\''])
+        .skip(1)
+        .step_by(2)
+        .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A Terraform `variable "database_backend"`: default `sqlite`, validation
+/// restricted to the two values, description with the sizing note.
+fn assert_tf_database_variable(body: &hcl::Body, what: &str) {
+    let var = tf::labeled(body, "variable", &["database_backend"]);
+    assert_eq!(
+        tf::text(tf::attr(var.body(), "default")),
+        DATABASE_BACKEND_DEFAULT,
+        "{what}: default"
+    );
+    assert_eq!(DATABASE_BACKEND_DEFAULT, "sqlite");
+    let validations = tf::blocks(var.body(), "validation");
+    assert_eq!(validations.len(), 1, "{what}: one validation block");
+    let cond = tf::text(tf::attr(validations[0].body(), "condition"));
+    assert!(cond.contains("var.database_backend"), "{what}: {cond}");
+    assert_allowed_values(&quoted_words(&cond), &format!("{what} validation"));
+    let msg = tf::text(tf::attr(validations[0].body(), "error_message"));
+    assert!(
+        msg.contains("database_backend"),
+        "{what}: the error names the variable"
+    );
+    let desc = tf::text(tf::attr(var.body(), "description"));
+    assert!(desc.contains("AH_DATABASE_BACKEND"), "{what}: {desc}");
+    assert!(
+        desc.contains(DATABASE_SIZING_NOTE),
+        "{what}: sizing note in {desc}"
+    );
+}
+
+#[test]
+fn test_cloud_launcher_database_backend_parameter_is_named_and_restricted_in_every_template() {
+    // Terraform: the six modules call it `database_backend`, hand it to the
+    // first-boot template, and the template writes it as AH_DATABASE_BACKEND.
+    for provider in ["aws", "gcp", "azure", "oci", "hetzner", "digitalocean"] {
+        let vars = tf::parse(&format!("terraform/{provider}/variables.tf"));
+        assert_tf_database_variable(&vars, &format!("terraform/{provider}"));
+        assert!(
+            read(&format!("terraform/{provider}/main.tf"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("database_backend = var.database_backend"),
+            "terraform/{provider}/main.tf passes database_backend to the document"
+        );
+        let tpl = read(&format!("terraform/{provider}/user-data.yaml.tftpl"));
+        assert!(
+            tpl.contains("      AH_DATABASE_BACKEND=${database_backend}\n"),
+            "terraform/{provider}: the document writes AH_DATABASE_BACKEND"
+        );
+    }
+    // The OCI Resource Manager stack: the root variable, the schema's enum
+    // with its default and the pass-through to the module.
+    let oci_main = tf::parse("oci/main.tf");
+    assert_tf_database_variable(&oci_main, "oci stack");
+    let schema = yaml("oci/schema.yaml");
+    let v = &schema["variables"]["database_backend"];
+    assert_eq!(str_of(&v["type"]), "enum");
+    let values: BTreeSet<String> = v["enum"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_allowed_values(&values, "oci/schema.yaml");
+    assert_eq!(str_of(&v["default"]), DATABASE_BACKEND_DEFAULT);
+    assert!(str_of(&v["description"]).contains(DATABASE_SIZING_NOTE));
+    assert!(
+        schema["variableGroups"].as_sequence().unwrap().iter().any(|g| g["variables"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|x| str_of(x) == "${database_backend}")),
+        "the schema places database_backend in a group"
+    );
+    let module = tf::labeled(&oci_main, "module", &["hub"]);
+    assert_eq!(
+        tf::text(tf::attr(module.body(), "database_backend")),
+        "var.database_backend",
+        "the stack passes the variable to the module"
+    );
+
+    // CloudFormation: DatabaseBackend with AllowedValues and Default.
+    let cfn = yaml("aws/cloudformation.yaml");
+    let p = at(&cfn, "Parameters.DatabaseBackend");
+    assert_eq!(str_of(&p["Type"]), "String");
+    assert_eq!(str_of(&p["Default"]), DATABASE_BACKEND_DEFAULT);
+    let allowed: BTreeSet<String> =
+        p["AllowedValues"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_allowed_values(&allowed, "CloudFormation AllowedValues");
+    assert!(str_of(&p["Description"]).contains(DATABASE_SIZING_NOTE));
+    assert!(
+        yaml_contains_str(
+            at(
+                &cfn,
+                "Metadata.AWS::CloudFormation::Interface.ParameterGroups"
+            ),
+            "DatabaseBackend"
+        ),
+        "the console groups DatabaseBackend"
+    );
+    assert!(
+        read("aws/cloudformation.yaml").contains("AH_DATABASE_BACKEND=${DatabaseBackend}"),
+        "the document writes AH_DATABASE_BACKEND"
+    );
+
+    // Bicep and the ARM template it compiles to: `databaseBackend`.
+    let bicep = read("azure/main.bicep");
+    let head = &bicep[..bicep.find("param databaseBackend ").expect("main.bicep declares it")];
+    let allowed_list = head.rsplit("@allowed([").next().unwrap().split("])").next().unwrap();
+    assert_allowed_values(&quoted_words(allowed_list), "main.bicep @allowed");
+    assert!(
+        bicep.contains(&format!(
+            "param databaseBackend string = '{DATABASE_BACKEND_DEFAULT}'"
+        )),
+        "main.bicep default"
+    );
+    assert!(bicep.contains("      AH_DATABASE_BACKEND=@@DATABASE_BACKEND@@\n"));
+    let arm = json("azure/azuredeploy.json");
+    let ap = &arm["parameters"]["databaseBackend"];
+    assert_eq!(ap["type"], "string");
+    assert_eq!(ap["defaultValue"], DATABASE_BACKEND_DEFAULT);
+    let allowed: BTreeSet<String> = ap["allowedValues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_allowed_values(&allowed, "azuredeploy.json allowedValues");
+    assert!(
+        head.rsplit("@description('").next().unwrap().contains(DATABASE_SIZING_NOTE),
+        "the Bicep description carries the sizing note"
+    );
+    assert!(ap["metadata"]["description"].as_str().unwrap().contains(DATABASE_SIZING_NOTE));
+
+    // The portable Hetzner bundle and its launch script.
+    let init = read("hetzner/cloud-init.yaml");
+    assert!(init.contains("      AH_DATABASE_BACKEND=__AH_DATABASE_BACKEND__\n"));
+    assert!(
+        init.contains("sqlite | postgresql"),
+        "the bundle documents the values"
+    );
+    let script = read("hetzner/launch-hcloud.sh");
+    assert!(
+        script.contains("--database-backend"),
+        "the script has the flag"
+    );
+    assert!(
+        script.contains("database_backend=sqlite"),
+        "the script defaults to sqlite"
+    );
+    assert!(
+        script.contains(DATABASE_SIZING_NOTE),
+        "the usage text carries the sizing note"
+    );
+}
+
+/// Whether any string inside `v` equals `needle`.
+fn yaml_contains_str(v: &Value, needle: &str) -> bool {
+    match v {
+        Value::String(s) => s == needle,
+        Value::Sequence(a) => a.iter().any(|x| yaml_contains_str(x, needle)),
+        Value::Mapping(m) => m.values().any(|x| yaml_contains_str(x, needle)),
+        _ => false,
+    }
+}
+
+/// `LauncherParams::validate` refuses every value but the two, naming the
+/// parameter, before any instance exists.
+#[test]
+fn launcher_database_backend_other_than_the_two_values_is_refused_up_front() {
+    let default = params("ah-hub-1", TlsModeParam::InternalCa, "", "", &[PUBLIC_IP]);
+    assert_eq!(default.database_backend, "sqlite", "the default backend");
+    for ok in DATABASE_BACKENDS {
+        with_database(default.clone(), ok).validate().unwrap();
+    }
+    assert_eq!(DATABASE_BACKENDS, ["sqlite", "postgresql"]);
+    for bad in [
+        "",
+        "mysql",
+        "postgres",
+        "SQLite",
+        "Postgresql",
+        " sqlite",
+        "sqlite ",
+        "sqlite\nAH_TLS_MODE=custom",
+        "sqlite,postgresql",
+        "postgresql\r",
+    ] {
+        let p = with_database(default.clone(), bad);
+        match p.validate() {
+            Err(LauncherError::BadValue { field, reason }) => {
+                assert_eq!(field, "database_backend", "{bad:?}");
+                assert!(
+                    reason.contains("sqlite") && reason.contains("postgresql"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{bad:?} must be refused naming database_backend, got {other:?}"),
+        }
+        let err = render_launcher_cloud_config(Platform::Aws, &p).unwrap_err().to_string();
+        assert!(err.contains("database_backend"), "{err}");
+    }
+}
+
+/// The strict `hub-launcher.env` grammar of the image's selector
+/// (`crates/ah-cli/src/server/hub_selection.rs`, `parse_launcher_env`): blank
+/// lines and `#` lines are ignored; every other line is `KEY=value`, no
+/// quoting, no `export`, no whitespace around `=`; a duplicate key or a key
+/// outside the six is a refusal. `ah-cloud-bootstrap` cannot depend on
+/// `ah-cli` without a Cargo change, so the selector's grammar is restated
+/// here and its source is read to prove the restatement names the same key
+/// and the same values.
+fn strict_launcher_env(text: &str) -> BTreeMap<String, String> {
+    const KEYS: [&str; 6] = [
+        "AH_ACME_EMAIL",
+        "AH_DATABASE_BACKEND",
+        "AH_PUBLIC_DOMAIN",
+        "AH_TLS_CUSTOM_CERT_FILE",
+        "AH_TLS_CUSTOM_KEY_FILE",
+        "AH_TLS_MODE",
+    ];
+    let mut out = BTreeMap::new();
+    for line in text.split('\n') {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) =
+            line.split_once('=').unwrap_or_else(|| panic!("not KEY=value: {line:?}"));
+        assert!(
+            key.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+                && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
+            "malformed key in {line:?}"
+        );
+        assert!(
+            KEYS.contains(&key),
+            "{key} is not a key of the selection contract"
+        );
+        assert!(
+            !value.starts_with(char::is_whitespace) && !value.contains(['"', '\'', '`', '$']),
+            "quoting or whitespace in {line:?}"
+        );
+        assert!(
+            out.insert(key.to_string(), value.to_string()).is_none(),
+            "duplicate {key}"
+        );
+    }
+    out
+}
+
+#[test]
+fn launcher_env_carries_the_database_backend_in_the_selectors_strict_grammar() {
+    let selector = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ah-cli/src/server/hub_selection.rs"),
+    )
+    .expect("read the selector's source");
+    assert!(selector.contains("const KEY_DATABASE: &str = \"AH_DATABASE_BACKEND\";"));
+    for v in DATABASE_BACKENDS {
+        assert!(
+            selector.contains(&format!("Some(\"{v}\")")),
+            "the selector accepts {v}"
+        );
+    }
+    for v in DATABASE_BACKENDS {
+        let p = with_database(
+            params("ah-hub-1", TlsModeParam::Auto, "", "", &[PUBLIC_IP]),
+            v,
+        );
+        let env = p.launcher_env();
+        assert_eq!(
+            env.lines().filter(|l| *l == format!("AH_DATABASE_BACKEND={v}")).count(),
+            1,
+            "exactly one AH_DATABASE_BACKEND line: {env}"
+        );
+        assert!(env.ends_with('\n'));
+        let parsed = strict_launcher_env(&env);
+        assert_eq!(parsed["AH_DATABASE_BACKEND"], v);
+        // The five TLS keys stay, always present.
+        assert_eq!(parsed.len(), 6, "{env}");
+        // And the document the crate renders puts the same file on disk.
+        let doc = render_launcher_cloud_config(Platform::Gcp, &p).unwrap();
+        let on_disk = parse_cc(&doc).files[HUB_LAUNCHER_ENV_PATH].2.clone();
+        assert_eq!(strict_launcher_env(&on_disk)["AH_DATABASE_BACKEND"], v);
+    }
+    // The default is sqlite.
+    let d = LauncherParams::new("ah-hub-1", KEY);
+    assert!(d.launcher_env().contains("AH_DATABASE_BACKEND=sqlite\n"));
 }
 
 /// The provider constraint of every Terraform module and the oldest release
