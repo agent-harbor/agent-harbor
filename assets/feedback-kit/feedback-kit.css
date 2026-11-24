@@ -629,6 +629,37 @@ label.ah-card:has(input:checked) {
 .ah-actions > .ah-start {
   margin-right: auto;
 }
+/* While the page scrolls under the row, a fade above it says more is below,
+   and a focused field scrolls clear of it (never sits under the row). */
+html:has(.ah-actions) {
+  scroll-padding-bottom: 72px;
+}
+.ah-actions::before {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 1px);
+  left: 0;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--ah-page));
+  opacity: 0;
+  pointer-events: none;
+}
+@supports (animation-timeline: scroll()) {
+  .ah-actions::before {
+    animation: ah-more-below linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes ah-more-below {
+  0%,
+  98% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
 
 /* A chart's box (AhFeedback.chart draws into it). */
 .ah-chart {
