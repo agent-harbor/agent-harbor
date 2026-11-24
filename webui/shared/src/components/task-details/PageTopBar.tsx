@@ -363,7 +363,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           </Show>
           <Show when={state().kind === 'error' && (state() as { message: string }).message}>
             {message => (
-              <div class="px-2.5 py-1.5 text-xs text-status-error" role="alert">
+              <div class="px-2.5 py-1.5 text-xs text-status-error-text" role="alert">
                 The search failed: {message()}
               </div>
             )}

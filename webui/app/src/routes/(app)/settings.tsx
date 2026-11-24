@@ -1050,7 +1050,7 @@ function ActiveAgentsSettings() {
       <div class="space-y-3">
         <For each={agents}>
           {agent => (
-            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200 hover:shadow-[0_0_15px_var(--brand-glow)]">
+            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200">
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>
                 <p class="text-xs text-secondary">{agent.model}</p>

@@ -18,6 +18,10 @@
  */
 
 import { For, Show, createMemo, createSignal, type JSX } from 'solid-js';
+import {
+  STATUS_TEXT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import { FileDiff } from '../task-details/FileDiff';
 import { ModifiedFiles } from '../task-details/ModifiedFiles';
@@ -65,13 +69,6 @@ export interface ChangedFilesPanelProps {
   class?: string;
   testId?: string;
 }
-
-const STATUS_TONE: Record<string, string> = {
-  running: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
-  working: 'text-[color-mix(in_oklab,var(--status-active)_62%,var(--text-primary))]',
-  'waiting for review': 'text-[color-mix(in_oklab,var(--status-warning)_62%,var(--text-primary))]',
-  landing: 'text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]',
-};
 
 /** A file's status as the shared chip's letter (A / M / D / R), not a dot alone (RSB-29). */
 function StatusLetter(props: { status: string }): JSX.Element {
@@ -250,7 +247,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
             <Show when={props.status}>
               {status => (
                 <span
-                  class={`flex-none text-xs ${STATUS_TONE[status()] ?? 'text-secondary'}`}
+                  class={`flex-none text-xs ${STATUS_TEXT_CLASS[statusTone(status())]}`}
                   data-testid="changed-files-status"
                 >
                   ● {status()}

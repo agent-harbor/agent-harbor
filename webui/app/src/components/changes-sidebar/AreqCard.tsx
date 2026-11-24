@@ -57,9 +57,8 @@ export interface AreqCardProps {
 
 // The shared buttons (RSB-70/73): Approve the one primary action, Reject a
 // bordered secondary that turns to the error tone on hover, Comment and
-// more/less quiet ghosts — all 24 px targets.
-// The card's actions are 28 px tall (the dense .btn-sm is 24 px).
-const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error';
+// more/less quiet ghosts — 28 px tall.
+const BTN = 'btn btn-secondary btn-sm h-7 hover:text-status-error-text';
 const BTN_PRIMARY = 'btn btn-primary btn-sm h-7';
 const BTN_GHOST = 'btn btn-ghost btn-sm h-7';
 
@@ -412,7 +411,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       </Show>
 
       <Show when={failure()}>
-        {message => <p class="text-[11px] text-status-error">{message()}</p>}
+        {message => <p class="text-[11px] text-status-error-text">{message()}</p>}
       </Show>
 
       <footer
@@ -509,7 +508,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
                 }}
               />
               <Show when={draftError()}>
-                {message => <p class="mt-1 text-status-error">{message()}</p>}
+                {message => <p class="mt-1 text-status-error-text">{message()}</p>}
               </Show>
               <div class="mt-1.5 flex items-center justify-end gap-2">
                 <button

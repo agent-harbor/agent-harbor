@@ -274,7 +274,7 @@ export default function PlanPage(): JSX.Element {
               type="submit"
               data-testid="plan-submit-button"
               disabled={!vm().isSubmittable}
-              class="rounded bg-brand-primary px-4 py-2 text-sm font-semibold text-black transition-colors duration-200 hover:bg-brand-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+              class="btn btn-primary"
             >
               {vm().submitButtonText}
             </button>

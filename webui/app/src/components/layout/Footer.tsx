@@ -21,9 +21,9 @@
  *
  * M5: Also displays token usage from TurnComplete events when a session
  * is being viewed. Shows "Context: X%" with color coding:
- * - Green (text-green-400): 0-79% (low usage)
- * - Yellow (text-yellow-400): 80-94% (approaching limit)
- * - Red (text-red-400): 95-100% (near/at limit)
+ * - success (green): 0-79% (low usage)
+ * - warning (orange): 80-94% (approaching limit)
+ * - error (red): 95-100% (near/at limit)
  * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
@@ -369,7 +369,7 @@ export const Footer = (props: FooterProps = {}) => {
    *
    * Thresholds (from M5 spec):
    * - low (0-79%):    green — safe usage
-   * - medium (80-94%): yellow — approaching limit
+   * - medium (80-94%): orange — approaching limit
    * - high (95-100%):  red — near/at limit
    */
   const tokenUsageColorClass = createMemo(() => {
@@ -378,12 +378,12 @@ export const Footer = (props: FooterProps = {}) => {
 
     switch (usage.usageLevel) {
       case 'high':
-        return 'text-status-error';
+        return 'text-status-error-text';
       case 'medium':
-        return 'text-status-warning';
+        return 'text-status-warning-text';
       case 'low':
       default:
-        return 'text-status-success';
+        return 'text-status-success-text';
     }
   });
 

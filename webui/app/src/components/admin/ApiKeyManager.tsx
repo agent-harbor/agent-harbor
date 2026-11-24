@@ -205,10 +205,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
             Manage API keys for authentication. Store keys securely - they are only shown once.
           </p>
         </div>
-        <button
-          onClick={() => setShowCreateForm(true)}
-          class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
-        >
+        <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -548,10 +545,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
             Create an API key to enable programmatic access.
           </p>
           <div class="mt-6">
-            <button
-              onClick={() => setShowCreateForm(true)}
-              class="inline-flex items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
-            >
+            <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"

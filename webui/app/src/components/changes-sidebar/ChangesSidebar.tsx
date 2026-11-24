@@ -27,6 +27,10 @@ import {
   type JSX,
 } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
+import {
+  STATUS_DOT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import type {
   Areq,
@@ -596,12 +600,6 @@ const CHANGE_CHIP: Record<AreqChangeKind, string> = {
   removed: 'chip-error',
 };
 
-const STATUS_DOT: Record<string, string> = {
-  passing: 'bg-status-success',
-  failing: 'bg-status-error',
-  pending: 'bg-status-neutral',
-};
-
 function FileLink(props: { path: string; onOpenFile: ((path: string) => void) | undefined }) {
   return (
     <Show
@@ -704,7 +702,7 @@ function TestsByMilestone(props: {
                       <li class="text-xs" data-testid="verification-entry" data-status={v.status}>
                         <div class="flex items-center gap-1.5">
                           <span
-                            class={`h-2 w-2 flex-none rounded-full ${STATUS_DOT[v.status]}`}
+                            class={`h-2 w-2 flex-none rounded-full ${STATUS_DOT_CLASS[statusTone(v.status)]}`}
                             aria-hidden="true"
                           />
                           <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>

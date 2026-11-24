@@ -24,6 +24,7 @@ import {
   sessionCardSurface,
   statusPillClass,
 } from './SessionCardView.js';
+import { STATUS_DOT_CLASS, STATUS_ICON_CLASS, statusTone } from '../../common/status-tone.js';
 
 // =============================================================================
 // Types
@@ -149,7 +150,9 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
             <div class="flex items-center gap-1.5 text-[11px]">
               <span
                 class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                  thread.status === 'active' ? 'bg-violet-400 animate-pulse' : 'bg-gray-600'
+                  thread.status === 'active'
+                    ? `${STATUS_DOT_CLASS.active} animate-pulse`
+                    : STATUS_DOT_CLASS.neutral
                 }`}
               />
               <span
@@ -245,14 +248,8 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
           {m => (
             <div class="flex items-center gap-1.5 text-[11px]">
               <span
-                class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                  m.status === 'completed'
-                    ? 'bg-emerald-400'
-                    : m.status === 'in_progress'
-                      ? 'bg-blue-400 animate-pulse'
-                      : m.status === 'failed'
-                        ? 'bg-red-400'
-                        : 'bg-gray-600'
+                class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${STATUS_DOT_CLASS[statusTone(m.status)]} ${
+                  m.status === 'in_progress' ? 'animate-pulse' : ''
                 }`}
               />
               <span
@@ -351,7 +348,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           when={props.status !== 'completed'}
           fallback={
             <svg
-              class={`${isHero() ? 'w-5 h-5' : 'w-4 h-4'} text-emerald-400 flex-shrink-0 mt-0.5`}
+              class={`${isHero() ? 'w-5 h-5' : 'w-4 h-4'} ${STATUS_ICON_CLASS.success} flex-shrink-0 mt-0.5`}
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -366,14 +363,8 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           }
         >
           <span
-            class={`${isHero() ? 'w-2.5 h-2.5 mt-2' : 'w-2 h-2 mt-1.5'} rounded-full flex-shrink-0 ${
-              props.status === 'running'
-                ? 'bg-emerald-400 animate-pulse'
-                : props.status === 'failed'
-                  ? 'bg-red-400'
-                  : props.status === 'paused'
-                    ? 'bg-amber-400'
-                    : 'bg-gray-500'
+            class={`${isHero() ? 'w-2.5 h-2.5 mt-2' : 'w-2 h-2 mt-1.5'} rounded-full flex-shrink-0 ${STATUS_DOT_CLASS[statusTone(props.status)]} ${
+              props.status === 'running' ? 'animate-pulse' : ''
             }`}
           />
         </Show>
@@ -486,12 +477,12 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       {/* Input state banner */}
       <Show when={props.inputState === 'blocked'}>
         <div
-          class={`flex items-center gap-1.5 mb-1.5 ${isHero() ? 'ml-5' : 'ml-4'} px-2 py-1 rounded bg-amber-500/8 border border-amber-500/15`}
+          class={`flex items-center gap-1.5 mb-1.5 ${isHero() ? 'ml-5' : 'ml-4'} px-2 py-1 rounded bg-status-waiting-bg border border-status-waiting/25`}
         >
-          <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-          <span class={`${metaSize()} text-amber-400 font-medium`}>Needs input</span>
+          <span class="w-1.5 h-1.5 rounded-full bg-status-waiting animate-pulse" />
+          <span class={`${metaSize()} text-status-waiting-text font-medium`}>Needs input</span>
           <Show when={props.feedbackPreview}>
-            <span class={`${metaSize()} text-amber-300/60 truncate flex-1`}>
+            <span class={`${metaSize()} text-status-waiting-text truncate flex-1`}>
               — {props.feedbackPreview}
             </span>
           </Show>

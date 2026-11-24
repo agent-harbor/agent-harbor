@@ -605,7 +605,7 @@ describe('M7: Session Card Component Tests', () => {
       const statusIndicator = card.querySelector('[aria-label*="Status"]');
       expect(statusIndicator).toBeTruthy();
       expect(statusIndicator!.classList.contains('animate-pulse')).toBe(true);
-      expect(statusIndicator!.classList.contains('bg-emerald-400')).toBe(true);
+      expect(statusIndicator!.classList.contains('bg-status-active')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {

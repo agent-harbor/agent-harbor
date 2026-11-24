@@ -24,7 +24,8 @@ import { children, createSignal, Show, For, type JSX } from 'solid-js';
 
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { Icon } from '../common/Icon/index.js';
-import type { SaveStatusType } from '../task-feed/draft/SaveStatus.js';
+import { barIconButtonClass } from './bar-icon-button.js';
+import { SaveStatus, type SaveStatusType } from '../task-feed/draft/SaveStatus.js';
 import {
   SpecSuggestionsPanel,
   type SpecSuggestionsPanelProps,
@@ -70,6 +71,8 @@ export interface InstructionsCardProps {
   // -- Auto-save --
   /** Save status for auto-save indicator */
   saveStatus?: SaveStatusType;
+  /** Retry a failed save (offered by the save status). */
+  onSaveRetry?: () => void;
 
   // -- Validation --
   /** Validation error messages */
@@ -145,9 +148,9 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
   const strokeDashoffset = () => circumference - (props.percent / 100) * circumference;
 
   const getColor = () => {
-    if (props.percent >= 90) return 'text-red-400';
-    if (props.percent >= 70) return 'text-yellow-400';
-    return 'text-cyan-400';
+    if (props.percent >= 90) return 'text-status-error';
+    if (props.percent >= 70) return 'text-status-warning';
+    return 'text-brand';
   };
 
   return (
@@ -165,7 +168,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           fill="none"
           stroke="currentColor"
           stroke-width="2.5"
-          class="text-gray-700"
+          class="text-bdr-interactive"
         />
         <circle
           cx="12"
@@ -180,7 +183,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           class={`${getColor()} transition-all duration-300`}
         />
       </svg>
-      <span class={`text-[9px] font-mono ${getColor()}`}>{props.percent}%</span>
+      <span class="font-mono text-[11px] tabular-nums text-secondary">{props.percent}%</span>
     </div>
   );
 }
@@ -359,10 +362,45 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
       </Show>
 
+      {/* The submission's state, inline above the bottom row (CARD-32): never
+          floating over the feed; the glyph carries the hue, the words stay
+          the secondary text (AA in both themes). */}
+      <Show when={props.submissionState === 'unconfirmed' || props.submissionState === 'confirmed'}>
+        <div
+          class="flex items-center gap-1.5 px-3 pb-1.5 text-xs text-secondary"
+          role="status"
+          data-testid={
+            props.submissionState === 'unconfirmed'
+              ? 'unconfirmed-indicator'
+              : 'confirmed-indicator'
+          }
+        >
+          <Show
+            when={props.submissionState === 'unconfirmed'}
+            fallback={
+              <span class="text-status-success" aria-hidden="true">
+                ✓
+              </span>
+            }
+          >
+            <span
+              class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-status-warning border-t-transparent motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+          </Show>
+          <span>
+            {props.submissionState === 'unconfirmed'
+              ? 'Waiting for server confirmation…'
+              : 'Submitted successfully'}
+          </span>
+        </div>
+      </Show>
+
       {/* Action bar — one row that never wraps: [leading] [centre] [right controls]. The
           centre (the usage group) gives up, as the card narrows, its changes chip
           below 960 px, its halts chip below 740 px, its spending rate below
-          600 px and itself below 540 px (container queries), so the view
+          600 px and itself below 440 px (container queries; CARD-10: shown at 1280
+          with both sidebars open), so the view
           switch, the composer's buttons and Go keep their room at every width
           and the group is never clipped (the operator, 2026-11-19). */}
       <div
@@ -379,7 +417,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
         <Show when={center()}>
           <div
-            class="hidden min-w-0 flex-1 items-center justify-center @min-[540px]:flex"
+            class="hidden min-w-0 flex-1 items-center justify-center @min-[440px]:flex"
             data-testid="instructions-center"
           >
             {center()}
@@ -400,27 +438,15 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div
-          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
+          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[440px]:ml-0' : 'ml-auto'}`}
         >
-          <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
-            <span
-              class={`text-[9px] font-mono flex items-center gap-0.5 ${
-                props.saveStatus === 'error'
-                  ? 'text-red-400'
-                  : props.saveStatus === 'saving'
-                    ? 'text-yellow-400 animate-pulse'
-                    : 'text-muted'
-              }`}
-              title={`Save: ${props.saveStatus}`}
-            >
-              {props.saveStatus === 'saving'
-                ? '● saving'
-                : props.saveStatus === 'error'
-                  ? '✗ error'
-                  : props.saveStatus === 'unsaved'
-                    ? '○ draft'
-                    : ''}
-            </span>
+          <Show when={props.saveStatus}>
+            {status => (
+              <SaveStatus
+                status={status()}
+                {...(props.onSaveRetry ? { onRetry: props.onSaveRetry } : {})}
+              />
+            )}
           </Show>
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
@@ -461,12 +487,26 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     setShowOptions(true);
                   }
                 }}
-                class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+                class={barIconButtonClass({ on: showOptions() })}
                 title="Advanced launch options"
                 aria-label="Launch options"
                 data-testid="options-button"
               >
-                ≡
+                {/* Sliders: the launch options (CARD-22), the stroke icons of Attach and Record. */}
+                <svg
+                  class="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M4 7h9m4 0h3M4 17h3m4 0h9M15 5v4M9 15v4"
+                  />
+                </svg>
               </button>
               <button
                 type="button"
@@ -524,25 +564,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           onClose={() => setShowOptions(false)}
           onApply={options => console.log('Launch options:', options)}
         />
-      </Show>
-
-      {/* Submission state feedback */}
-      <Show when={props.submissionState === 'unconfirmed'}>
-        <div
-          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-yellow-500/20 border border-yellow-500/30 text-xs text-yellow-400"
-          data-testid="unconfirmed-indicator"
-        >
-          Waiting for server confirmation...
-        </div>
-      </Show>
-
-      <Show when={props.submissionState === 'confirmed'}>
-        <div
-          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-green-500/20 border border-green-500/30 text-xs text-green-400"
-          data-testid="confirmed-indicator"
-        >
-          Submitted successfully
-        </div>
       </Show>
     </div>
   );
