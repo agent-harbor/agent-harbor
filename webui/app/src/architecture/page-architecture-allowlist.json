@@ -1,6 +1,5 @@
 {
   "route": [
-    "routes/auth/callback.tsx",
     "routes/auth/passkey.tsx",
     "routes/auth/password.tsx",
     "routes/portal/account-limits.tsx",
