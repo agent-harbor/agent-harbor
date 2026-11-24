@@ -331,7 +331,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       // Pages.stories.tsx: the new-task, empty-state, admin and portal pages.
       { title: 'Pages' },
       { title: 'Admin/FleetDashboard' },
-      { title: 'Views/OrgChartView' },
+      { title: 'Pages/Org Chart' },
     ],
   },
 

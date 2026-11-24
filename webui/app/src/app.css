@@ -1262,9 +1262,10 @@ select option {
  * Tabs
  * =============================================================================
  * The one underline tab of a tab bar (the right sidebar's categories, the
- * Settings, Arena and Leaderboard sections): 32 px, 12 px label, a 2 px
- * brand underline and heading text when selected (`aria-selected`),
- * secondary text otherwise. A count rides after the label. A call site's
+ * Settings, Arena and Leaderboard sections; the Portal and Admin sections,
+ * where each tab is a link): 32 px, 12 px label, a 2 px brand underline and
+ * heading text when selected (`aria-selected`, or `aria-current="page"` on a
+ * link), secondary text otherwise. A count rides after the label. A call site's
  * padding utilities still apply (the sidebar's narrow tabs).
  */
 @layer components {
@@ -1289,7 +1290,8 @@ select option {
   .tab:hover {
     color: var(--text-heading);
   }
-  .tab[aria-selected='true'] {
+  .tab[aria-selected='true'],
+  .tab[aria-current='page'] {
     border-bottom-color: var(--brand-primary);
     color: var(--text-heading);
     font-weight: 500;

@@ -180,7 +180,7 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-xl font-semibold text-heading">Create New Tenant</h1>
+          <h2 class="text-xl font-semibold text-heading">Create New Tenant</h2>
           <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
