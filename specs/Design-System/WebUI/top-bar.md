@@ -71,6 +71,19 @@ conversation and the new-conversation page show only the "every page" slots
   ≥ 360 px; the title is the only `flex-1 min-w-0` element and truncates
   first; no absolute positioning in the row
   ([TDP-AREQ9](../../WebUI-Task-Details-Page.md#tdp-areq9-header-controls-never-overlap)).
+- **TOP-67 Spacing and edges.** The bar follows the border rule
+  ([Design-System.md, "Borders"](../Design-System.md#borders)): its one
+  bottom rule (TOP-1) is the only line between the bar and the page — no
+  column header, tab bar or toolbar under it draws a second rule or frame
+  edge within 8 px of it. The trailing controls (`PageTopBar`'s `actions`
+  slot and the `Navbar`'s primary nav) sit **8 px apart**, so two bordered
+  controls (Settle or Reopen and the search box on the conversation page,
+  the executor-fleet button and the search box on the `Navbar` pages) never
+  draw edges 2–4 px apart; the search box to the right separator is 8 px
+  too. Icon buttons without a frame (Share and Open in IDE, the crumb
+  buttons) keep their tight 2 px clusters. Key caps — the search box's
+  `⌘K` / `Ctrl K` and every status-bar hint key — are the one `.kbd` style:
+  a 11 px mono label on a tonal fill, no edge.
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
@@ -342,8 +355,11 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   dimmed non-mouse over state"). Share shows "pressed" while a link is active
   or its popup is open; a small viewer badge (≥ 11 px number) never overlaps
   a neighbour. Open in IDE uses a glyph that reads "open in an editor".
-- **TOP-23** Share popup: shared popup, 320 px, anchored below (left-aligned
-  for the crumb trigger, full-width minus 16 px on phones), sections Mode
+- **TOP-23** Share popup: shared popup, 320 px, placed by the shared popup
+  helper below its trigger (left-aligned for the crumb trigger, clamped 8 px
+  inside the viewport, so full-width minus 16 px on phones) with its edges
+  settled against the columns and cards under it (POP-54: its top edge on
+  the bar's bottom rule, a side never 1–7 px beside a card edge), sections Mode
   (View only / Can suggest / Can drive as a segmented control, only View for
   a completed session with a note), Scope, TTL, **Copy link** as the primary
   button (brand token, not `bg-cyan-500/80 text-black`), Manage (active links

@@ -656,9 +656,9 @@ describe('M8: Draft Card Component Tests', () => {
       render(() => <DraftTaskCard draft={draft} />);
 
       const card = screen.getByTestId('draft-task-card');
-      // The compact look on the session cards' surface (one card family),
-      // named for assistive technology now that the legend on its border is gone.
-      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
+      // The compact look: the launcher is an input (the input fill), named for
+      // assistive technology now that the legend on its border is gone.
+      expect(card.classList.contains('bg-surface-input')).toBe(true);
       expect(card.getAttribute('aria-label')).toBe('New task');
       // The prompt, then a divided toolbar below it.
       const toolbar = card.querySelector('.border-t');
@@ -701,11 +701,15 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected: the card surface inside the structural hairline, no ring
-      expect(card.classList.contains('bg-surface-elevated')).toBe(true);
-      expect(card.classList.contains('border-bdr')).toBe(true);
-      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
+      // When not selected: the launcher is the page's main input, as the task
+      // composer — the input fill inside the control edge, no ring (the one
+      // strong frame: its selects and buttons are ghosts).
+      expect(card.classList.contains('bg-surface-input')).toBe(true);
+      expect(card.classList.contains('border-bdr-interactive')).toBe(true);
       expect(card.classList.contains('ring-1')).toBe(false);
+      for (const select of card.querySelectorAll('[data-testid$="-selector"]')) {
+        expect(select.closest('.border-bdr-interactive'), 'a ghost select').toBe(card);
+      }
     });
   });
 });

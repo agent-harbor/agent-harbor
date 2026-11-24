@@ -27,13 +27,16 @@ import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
 
 /**
- * A toolbar selector (repository, branch): a 28 px box in the look of
- * every single-line select (app.css: the input fill, the >= 3:1 interactive
- * edge, 6 px radius), an icon segment, then the control. The dashboard's
- * filter selects (`FilterSelect`) are that select look at the same height.
+ * A toolbar selector (repository, branch) inside the launcher: a 28 px ghost
+ * select — no edge of its own (the launcher is the input and carries the one
+ * control edge), a hover fill and a focus ring — an icon segment, then the
+ * control (Design-System.md "Borders": no strong frame inside a strong frame).
  */
 const DRAFT_SELECT =
-  'flex h-7 items-center rounded-md border border-bdr-interactive bg-surface-input';
+  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
+/** A toolbar button inside the launcher (Arena at rest, Options): a ghost button. */
+const DRAFT_GHOST_BUTTON =
+  'border-transparent text-secondary hover:text-primary hover:bg-surface-hover';
 
 /**
  * Pure presentational view for a draft task card.
@@ -54,14 +57,18 @@ export const DraftTaskCardView = (
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
       aria-label="New task"
-      // The session cards' frame and surface (one card family, DASH-20/54):
-      // the structural hairline, a brand edge when selected or being typed in,
-      // no glow; its selects and buttons carry the strong edges.
+      // The launcher is the page's main input, as the task composer: the input
+      // fill and the >= 3:1 control edge, a brand edge when selected or being
+      // typed in, no glow. The selects and buttons inside it are ghosts, so it
+      // draws the one strong frame (DASH-81, Design-System.md "Borders").
       class={`
         group relative rounded-lg border text-xs leading-relaxed
         transition-colors duration-200
-        ${sessionCardSurface({ selected: Boolean(props.isSelected) })}
-        ${props.isSelected ? '' : 'focus-within:border-brand'}
+        ${
+          props.isSelected
+            ? sessionCardSurface({ selected: true })
+            : 'border-bdr-interactive bg-surface-input focus-within:border-brand'
+        }
       `}
     >
       {/* The reviewed design's compact box (the story's InstructionsCard): the
@@ -150,8 +157,7 @@ export const DraftTaskCardView = (
           `}
           classList={{
             'text-brand border-brand bg-brand/10': arenaMode(),
-            'text-secondary border-bdr-interactive hover:text-primary hover:bg-surface-hover':
-              !arenaMode(),
+            [DRAFT_GHOST_BUTTON]: !arenaMode(),
           }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
@@ -245,9 +251,7 @@ export const DraftTaskCardView = (
             class={`
               text-xs flex items-center justify-center
               h-7 w-7
-              border rounded-md
-              text-secondary border-bdr-interactive
-              hover:text-primary hover:bg-surface-hover
+              border rounded-md ${DRAFT_GHOST_BUTTON}
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-brand
             `}

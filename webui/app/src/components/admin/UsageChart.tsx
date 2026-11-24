@@ -15,9 +15,10 @@
 
 import { createSignal, Show, onMount } from 'solid-js';
 import type { UsageStats, Quotas } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface UsageChartProps {
   /** Tenant ID */
@@ -148,6 +149,7 @@ function StatCard(props: {
 }
 
 export function UsageChart(props: UsageChartProps) {
+  const api = useAdminApi();
   const [usage, setUsage] = createSignal<UsageStats | null>(props.initialUsageData ?? null);
   const [quotas, setQuotas] = createSignal<Quotas | null>(props.initialQuotasData ?? null);
   const [loading, setLoading] = createSignal(!props.initialUsageData);
@@ -162,8 +164,8 @@ export function UsageChart(props: UsageChartProps) {
 
     try {
       const [usageData, quotasData] = await Promise.all([
-        adminApiClient.getUsageStats(props.tenantId),
-        adminApiClient.getQuotas(props.tenantId),
+        api.getUsageStats(props.tenantId),
+        api.getQuotas(props.tenantId),
       ]);
 
       setUsage(usageData);

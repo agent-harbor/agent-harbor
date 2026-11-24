@@ -16,7 +16,8 @@
  *   the dots and rings (`--status-<state>`) >= 3:1, and the coloured states
  *   distinct hues;
  * - UI boundaries (the control edge, the popup edge, the focus/brand ring)
- *   >= 3:1 on the surfaces they separate; the structural hairline of cards
+ *   >= 3:1 on the surfaces they separate, the popup edge never weaker than
+ *   the control edge; the structural hairline of cards
  *   and panels (--border-default) 1.2-1.7:1, well under them;
  * - the accents that carry text (questions, the manager, the command line,
  *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1;
@@ -506,6 +507,22 @@ describe('themes', () => {
           .filter(p => p.ratio < min || p.ratio > max)
           .map(p => `--border-default on ${p.bg}: ${p.ratio.toFixed(2)} not in ${min}-${max}`);
         expect(outside).toEqual([]);
+      });
+
+      it('draws the popup edge at least as strong as the control edge', () => {
+        // A popup is drawn over controls: its edge must not read weaker than
+        // the inputs around it (Design-System.md "Borders", point 3).
+        const weaker = BOUNDARY_SURFACES.map(bg => ({
+          bg,
+          popup: contrast(colour('--border-popup'), colour(bg)),
+          control: contrast(colour('--border-interactive'), colour(bg)),
+        }))
+          .filter(p => p.popup < p.control)
+          .map(
+            p =>
+              `--border-popup on ${p.bg}: ${p.popup.toFixed(2)} < control ${p.control.toFixed(2)}`,
+          );
+        expect(weaker).toEqual([]);
       });
 
       it('keeps a row divider visible on a hovered row', () => {
