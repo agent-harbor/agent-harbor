@@ -8,22 +8,27 @@
  * right. One button that opens the fleet dialog; inside it, cells of a value
  * over a word-sized time series of the last hour:
  *
- * - **sessions**: the working sessions (the tray badge's number) and, dashed
- *   in the waiting colour, the sessions waiting for your input, on one scale;
- *   the waiting count marked `?`, and how quickly you answer (a reply arrow
- *   and the median answer time; an hourglass and the longest wait now, until
- *   the server records answers);
+ * - **sessions**: the working sessions (the tray badge's number) and how
+ *   quickly you answer (a reply arrow and the median answer time; an
+ *   hourglass and the longest wait now, until the server records answers);
+ *   below, the working sessions and, dashed in the waiting colour, the
+ *   sessions waiting for your input, on one scale. The waiting count itself
+ *   is the inbox bell's, in the status bar (the operator, 2026-11-24);
  * - **tok/s**: the burn rate against its target, drawn as a thin solid line
  *   at two thirds of the height, and a glyph that says below, on or above
  *   the target without colour;
- * - **cpu**: "N/M executors" (the executor summary) over the fleet CPU
- *   profile (one bar per executor, sorted; the ideal a dashed rectangle;
- *   overload rising above it; offline machines empty hatched slots at the
- *   right, in proportion to their number), from a row width of 250 px.
+ * - **cpu**: "N/M" executors (the executor summary) over the fleet CPU
+ *   profile: one horizontal row per executor, stacked with no gaps, the most
+ *   loaded at the top, the ideal a dashed vertical line, overload a tip past
+ *   it, offline machines empty rows at the bottom; from a row width of 250 px.
  *
- * The row is the CSS container (`@container/pulse`), so the cells follow the
- * sidebar's width; it keeps LSB-45's 34 px height, so LSB-52's header
- * alignment holds. Renders only from its ViewModel.
+ * The three cells are equal thirds of the strip at every width (the
+ * operator, 2026-11-24), and nothing in them truncates: each value has a
+ * compact form that fits a third at the narrowest width that shows it
+ * (Fleet-Summary.md § The top row → Widths; the `StripFits` story checks
+ * both). The row is the CSS container (`@container/pulse`); it keeps
+ * LSB-45's 34 px height, so LSB-52's header alignment holds. Renders only
+ * from its ViewModel.
  */
 
 import { Match, Show, Switch, type JSX } from 'solid-js';
@@ -35,11 +40,11 @@ import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/
 import type { BurnView, FleetPulseVM } from './fleet-pulse-vm';
 
 /**
- * A cell sizes to its content and shares the spare width with the others
- * (`flex: 1 1 auto`); it never shrinks below its text, so nothing truncates
- * (Fleet-Summary.md § The top row → Widths; the `StripFits` story checks it).
+ * Every cell is an equal share of the strip (`flex: 1 1 0`), whatever its
+ * content; the values' compact forms keep each within its share, so nothing
+ * truncates (Fleet-Summary.md § The top row → Widths; `StripFits` checks it).
  */
-const CELL = 'flex flex-auto flex-col justify-center gap-[3px] px-1';
+const CELL = 'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] px-[3px]';
 const SEP = 'my-1.5 w-px flex-none bg-bdr-subtle';
 /** A graphic fills its cell's width without adding to it: the text sets the width. */
 const GRAPHIC_SLOT = 'relative block h-[11px]';
@@ -91,7 +96,10 @@ export function ResponseIcon(props: { kind: 'median' | 'oldest' }): JSX.Element 
 
 function Skeleton(): JSX.Element {
   return (
-    <span class="flex min-w-0 flex-1 flex-col justify-center gap-[3px] px-1" aria-hidden="true">
+    <span
+      class="flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] px-1"
+      aria-hidden="true"
+    >
       <span class="h-2.5 w-8 max-w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
       <span class="h-[6px] w-full rounded-sm bg-surface-skeleton motion-safe:animate-pulse" />
     </span>
@@ -162,17 +170,6 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               >
                 {vm.latest()!.activeAgents}
               </span>
-              <Show
-                when={vm.waitingOnYou() !== null}
-                fallback={<span class="text-[10px] text-secondary">working</span>}
-              >
-                <span
-                  class="flex-none text-[11px] font-semibold tabular-nums text-status-waiting-text"
-                  data-testid="fleet-pulse-waiting"
-                >
-                  ?{vm.waitingOnYou()}
-                </span>
-              </Show>
               <Show when={vm.responseStat()}>
                 {stat => (
                   <span
@@ -255,12 +252,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                   </span>
                 }
               >
-                {/* "5/6" in a narrow row, "5/6 executors" from 320 px (the full words are in the name). */}
+                {/* "5/6", and "5/6 executors" where a third has room (from a 560 px
+                    row); the full words are always in the name. */}
                 <span class="text-[10px] tabular-nums text-secondary">
                   {vm.executorCounts()
                     ? `${vm.executorCounts()!.online}/${vm.executorCounts()!.total}`
                     : ''}
-                  <span class="hidden @min-[320px]/pulse:inline">
+                  <span class="hidden @min-[560px]/pulse:inline">
                     {vm.executorLabel()?.replace(/^\d+\/\d+/, '')}
                   </span>
                 </span>
@@ -271,12 +269,13 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                     <span class="ml-auto hidden flex-none text-[10px] font-semibold tabular-nums text-heading @min-[420px]/pulse:inline">
                       {Math.round(c().meanUtil * 100)}%
                     </span>
+                    {/* The overload badge: "▲" alone in a narrow row, "▲37" from 320 px. */}
                     <Show when={c().overloaded > 0}>
                       <span
                         class="ml-auto flex-none text-[10px] font-semibold tabular-nums text-status-error-text @min-[420px]/pulse:ml-0"
                         data-testid="fleet-pulse-overloaded"
                       >
-                        ▲{c().overloaded}
+                        ▲<span class="hidden @min-[320px]/pulse:inline">{c().overloaded}</span>
                       </span>
                     </Show>
                   </>
