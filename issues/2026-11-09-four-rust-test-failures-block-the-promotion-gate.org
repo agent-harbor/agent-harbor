@@ -3744,13 +3744,100 @@ itself proof that the config parses and the filterset compiles.
   were the last of their kind on the host: a scan for the fixture's command
   line afterwards found none.
 
+** The four cells the shards leave, and what each was measuring
+
+  With the orphans gone the darwin shard is not merely better, it is better
+  than the baseline this campaign started from: *21194 tests in 1062.8 s, 4
+  slow, 0 timed out*, against 1139 s with 8 slow on 2026-11-20 and 2724 s with
+  77 slow and 42 cells lost in draw 27. The linux shard ran 22142 in 1570 s
+  with 29 slow. Both lost exactly two cells, and all four are the same shape:
+  a bound that measures how promptly this host scheduled something, inside a
+  test named for a property that was in fact proved.
+
+  | shard | cell | what it reported | what it had already proved |
+  |-------+------+------------------+----------------------------|
+  | linux | =ah-server lifecycle::idle_timeout_fires_when_no_connection= | =elapsed 529.032039ms should be near the idle timeout, not much longer= | the 200 ms timeout fired and did not fire early: =run= returned, after 529 ms |
+  | linux | =ah-rest-server handlers::sessions::durable_inspection_response_work_does_not_block_runtime_worker= | =durable response work stalled the single Tokio worker for 275.850237ms= | the worker ran a timer 275 ms into a closure that holds its thread for 500 ms, so the closure is not on the worker |
+  | darwin | =ah-agents claude_code::session_verify::a_hanging_claude_is_killed_at_the_timeout_and_fails_verification= | =`.../hanging/claude --help` could not be run ... (the command did not finish within 2s and was killed); verification refused= | nothing: the probe failed before the resume under test ran |
+  | darwin | =ah-background-proc control::every_operation_round_trips_over_the_socket= | =assertion failed: matches!(answers.first(), Some(ControlAnswer::Background { session_id, .. }) if session_id == "ses_control")= | nothing readable -- the assertion printed no answer |
+
+  What draw 29 does with each:
+
+  - *The idle timeout* had two nested upper bounds, an outer
+    =tokio::time::timeout(800ms)= and an assertion at 500 ms, on a 200 ms
+    configured timeout. The inner one is gone. The lower bound (=>= 180 ms=)
+    proves the wait happened; =run= returning at all proves the timeout fired;
+    one generous =RETURNED= budget is the only ceiling, and it can only be
+    reached by a timeout that never fires.
+
+  - *The blocking boundary* raced a releasing thread (500 ms) against an
+    assertion (250 ms) and reached it in 275.85 ms -- inside the window, having
+    proved its point, and still failing. The proof is now causal rather than
+    timed: the test task releases the blocking closure *itself*, after running
+    a 25 ms timer of its own. A closure that had run on the single worker could
+    never be released, and its own =recv_timeout= turns that into the fixture's
+    message rather than a hang.
+
+  - *The hanging claude* is the one with a production edge. The probe budget
+    was =HELP_PROBE_TIMEOUT.min(timeout)=, so a test that picks a 2 s
+    verification timeout to make the resume time out quickly also demanded that
+    =/bin/sh= answer =--help= within 2 s -- twice, since =HELP_PROBE_ATTEMPTS=
+    is 2. It did not, and the probe's refusal reached the assertion instead of
+    the =TimedOut= the test is named for. This is the second time that budget
+    has been measured failing on a loaded runner: the first, run 44226093686,
+    is why the retry exists. The probe budget is now an explicit parameter of
+    =verify_claude_resume_checked=; the public entry points still pass =min=,
+    because a caller with a 300 ms budget means it, and the one test that is
+    *about* a squeezed probe keeps its 200 ms -- there, rather than in the
+    verification timeout.
+
+  - *The socket round trip was not a timing bound at all. It is a defect in
+    the control endpoint, and only macOS has it.* The assertion printed
+    nothing but =assertion failed: matches!(...)=, so the first change was to
+    make all four print the answers. Run locally, it then reproduced at once
+    and said what it was:
+
+    #+begin_example
+    Refused { message: "the request could not be read:
+    Resource temporarily unavailable (os error 35)" }
+    #+end_example
+
+    EAGAIN, 0.3 s into a test, against a 5 s =READ_DEADLINE= -- and a blocking
+    read cannot return EAGAIN, which rules the deadline out and leaves the
+    socket's flags. =ControlEndpoint::bind_in= sets =set_nonblocking(true)= on
+    its listener so that a dropped endpoint is noticed promptly (the accept
+    loop polls), and *on macOS the socket =accept= returns inherits that flag,
+    where on Linux it does not*. So on macOS every control connection was
+    non-blocking; =read_request= gives the connection a =READ_DEADLINE= and
+    then reads a line, which a read timeout cannot deliver on a non-blocking
+    socket; and the read returned EAGAIN the instant the client's bytes had
+    not yet landed. A client is under no obligation to have its bytes ready
+    at the microsecond it connects, so this refused real work -- an =ah=
+    listing, a PTY snapshot, keys sent to a backgrounded command, a kill --
+    with "the request could not be read". The answer's write had the same
+    exposure.
+
+    Draw 29 clears the flag on each accepted connection before it is read or
+    written, and adds
+    =a_request_written_after_its_connection_is_still_read=: connect, wait
+    100 ms, then write. With =set_nonblocking(false)= inverted that test
+    fails and with it in place it passes, so it is not vacuous. The cell this
+    started from now passes too.
+
+    This is the one finding of the campaign that was never about host load.
+    It had been read as a darwin timing flake for as long as it has been
+    failing, because the assertion that caught it would not say what it had
+    caught.
+
 ** What this draw does not settle
 
-  Whether the darwin shard passes once it is allowed to run, which is still
-  the tenth required context and still waiting on the 3 h 30 min build beside
-  it. Whether the =RUN_BUDGET= fix holds on the linux shard, which started
-  only after this was written. And nothing about the two host guards, which
-  are items (15), (21) and (24) and need capacity, not a commit.
+  Nothing about the two host guards: they are items (15), (21) and (24), and
+  they need capacity rather than a commit. Four of the ten required contexts
+  were theirs in this draw, and a re-run is the only thing that clears them.
+
+  The =RUN_BUDGET= fix of draw 28 did hold: the linux shard's
+  =passthrough_recorder= cell passed, and the cell that had failed in draw 27
+  is not in this draw's list.
 
 * The open questions of this campaign, and who can answer each
 
