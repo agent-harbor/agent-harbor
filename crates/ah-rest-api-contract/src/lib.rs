@@ -236,6 +236,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             BadgeForgeKind,
             BadgePullRequestState,
             BadgeMergeEvidence,
+            telemetry_badge::BadgeMergeObservation,
+            telemetry_badge::BadgeObservationsRequest,
             DeepResearchProvider,
             AwaitingInputKind,
             SessionResumedEvent,

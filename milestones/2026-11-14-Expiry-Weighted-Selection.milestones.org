@@ -2672,7 +2672,7 @@
       proxy host directly (a new trust boundary).
     - 2026-11-23, completed (=ews10@selection-and-accounts=, nixos-ci-bare-002). Four slices, each reviewed by a
       second agent and committed separately: (1+2) the contract fields, the hub table
-      =account_limit_latest_bindings= with its SQLite and Postgres migrations =20261123000100= (renumbered from =20261121000100= at the 2026-11-23 merge: upstream took that version for =repository_fetcher_interests_keeps= and added =20261122000100=), the
+      =account_limit_latest_bindings= with its SQLite and Postgres migrations =20261124000100= (renumbered from =20261121000100= at the 2026-11-23 merge, where upstream took that version for =repository_fetcher_interests_keeps= and added =20261122000100=, and again from =20261123000100= at the 2026-11-24 merge, where upstream took that version for =workspace_breaker_states=), the
       proxy-credential-only ingest and =latest_binding= on the list and single-account answers; (3) the remote
       proxy's sender (=llm-api-proxy= =IngestBufferSink::with_binding_store=), which keeps the bindings the
       hub has not acknowledged and sends them, one per account and the newest, until an answer's =accepted=

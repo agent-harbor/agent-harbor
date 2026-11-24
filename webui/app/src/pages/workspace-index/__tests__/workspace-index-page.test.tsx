@@ -120,7 +120,6 @@ describe('workspace index page', () => {
     const detail = await within(sidebar).findByTestId('workspace-index-issue-detail');
     const issue = AGENT_HARBOR_INDEX.issues.find(i => i.name === first)!;
     expect(within(detail).getAllByRole('heading', { level: 2 })[0]!.textContent).toBe(issue.title);
-    expect(screen.queryByTestId('workspace-index-accordion')).toBeNull();
   });
 
   it('wsix_areq4_slash_focuses_the_filter_and_brackets_switch_tabs', async () => {
@@ -146,19 +145,39 @@ describe('workspace index page', () => {
     expect(within(detail).getByText(/Spec section:/)).toBeTruthy();
   });
 
-  it('wsix_areq4_without_the_right_sidebar_the_card_opens_as_an_accordion', async () => {
+  it('wsix_areq4_without_the_right_sidebar_a_click_on_a_card_opens_the_sidebar_with_it', async () => {
     const issue = AGENT_HARBOR_INDEX.issues.find(i => i.status === 'open')!;
-    const page = renderPage('issues', issue.name, 'ws-agent-harbor', { left: false, right: false });
-    const accordion = await screen.findByTestId('workspace-index-accordion');
-    expect(await within(accordion).findByTestId('workspace-index-issue-detail')).toBeTruthy();
-    // The accordion follows the selected card's row (one column in jsdom: the card itself).
+    const page = renderPage('issues', undefined, 'ws-agent-harbor', { left: false, right: false });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.queryByTestId('workspace-index-detail')).toBeNull();
     const card = document.getElementById(
       `wsix-card-${issue.name.replace(/[^A-Za-z0-9_-]/g, '_')}`,
     )!;
-    expect(card.nextElementSibling).toBe(accordion);
-    press('Escape');
-    expect(page.item()).toBeUndefined();
-    await waitFor(() => expect(screen.queryByTestId('workspace-index-accordion')).toBeNull());
+    fireEvent.click(card);
+    expect(page.item()).toBe(issue.name);
+    // The right sidebar opens with the item; nothing opens in the list.
+    const sidebar = await screen.findByTestId('workspace-index-detail');
+    expect(await within(sidebar).findByTestId('workspace-index-issue-detail')).toBeTruthy();
+    expect(within(screen.getByTestId('workspace-index-list')).queryByRole('article')).toBeNull();
+    // A second click on the selected card keeps it selected and the sidebar open.
+    fireEvent.click(card);
+    expect(page.item()).toBe(issue.name);
+    expect(screen.getByTestId('workspace-index-detail')).toBeTruthy();
+  });
+
+  it('wsix_areq4_enter_on_the_selected_card_opens_the_sidebar_only_from_the_list', async () => {
+    const areq = AGENT_HARBOR_INDEX.areqs[0]!;
+    renderPage('areqs', areq.id, 'ws-agent-harbor', { right: false });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.queryByTestId('workspace-index-detail')).toBeNull();
+    // Enter elsewhere (here the document body) is not the list's.
+    press('Enter');
+    expect(screen.queryByTestId('workspace-index-detail')).toBeNull();
+    const list = screen.getByTestId('workspace-index-list');
+    list.focus();
+    fireEvent.keyDown(list, { key: 'Enter' });
+    const sidebar = await screen.findByTestId('workspace-index-detail');
+    expect(await within(sidebar).findByTestId('workspace-index-areq-detail')).toBeTruthy();
   });
 
   it('says so when the server does not host the workspace', async () => {

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-23
   :recorded: 2026-11-23
   :observed_in: code reading on origin/agents 01e10daab8c, while writing BPP-M4 (b)'s dotfiles deploy step (zah/dotfiles#8); not run on a Mac
   :area: =crates/ah-fs-snapshots-daemon/src/install.rs= (=install=), =electron-app/src/main/daemon-installer.ts= (=resolveDaemonBinaryPath=), =nix/macos-app.nix= (=cliPortable=), =electron-app/electron-builder.yml= (=extraResources=)
@@ -57,3 +58,47 @@
   of BPP-M4 (b) already calls =ah-fs-snapshots-daemon install= from the
   installed app and reports its failure as =DEPLOY CHECK FAILED=, so the
   first signed pin shows this until it is fixed.
+
+* Resolution
+
+  Fixed where it lives, test-first, on 2026-11-23 (BPP-M4, branch
+  =bpp-m4-check=), following [[file:../specs/Packaging.md][Packaging.md]] § "LaunchDaemon Installation",
+  which already said the daemon runs from
+  =/Library/Application Support/Agent Harbor/privileged/versions/<version>/=
+  through a =current= pointer, not from the bundle:
+
+  1. =install.rs= takes =cli/ah-fs-snapshots-daemon=, the binary both
+     bundles ship; there is no arch-suffixed lookup any more.
+  2. It copies that binary (and the bundle's =cli/lib= closure, when there
+     is one, as =bin/lib=, so its =@loader_path/lib= references resolve) into
+     =privileged/versions/<version>/bin/=, root-owned, and atomically points
+     =privileged/current= at it. It never writes inside the bundle; the
+     uninstaller no longer deletes the bundle's daemon either.
+     =com.agentharbor.daemon.plist= now runs
+     =privileged/current/bin/ah-fs-snapshots-daemon=, and =install= refuses
+     a bundle plist that names any other program, before it changes
+     anything.
+  3. =daemon-installer.ts= resolves the same path through the new
+     =daemon-binary.ts=.
+  4. A loaded daemon is booted out (waiting until launchd drops it) before
+     the bootstrap, so a reinstall runs the new payload and plist; a daemon
+     that does not run within 30 s fails the install instead of passing with
+     a warning; earlier versions are removed after the new one runs.
+
+  Tests: =install::tests= in =crates/ah-fs-snapshots-daemon/src/install.rs=
+  (a temporary root with the shipped layout and the real bundled plist; the
+  bundle tree is compared byte for byte before and after; launchd is a
+  recorder, justified in the module header). They failed against the
+  bundled plist that named the in-bundle path, and pass with the fix.
+  =electron-app/src/main/__tests__/daemon-binary.test.ts= reads the real
+  =electron-builder.yml= and =nix/macos-app.nix=. All in
+  =just test-macos-fleet-activation=.
+
+  The spec's install steps gained the copy source, the bundle rule, the
+  bootout before the bootstrap and the failure on a daemon that does not
+  start; its security note now names the staged path. The dotfiles deploy's
+  call (=sudo "$app/Contents/Resources/cli/ah-fs-snapshots-daemon" install=)
+  needs no change. Not yet run on a Mac: the first signed pin's deploy on m4
+  is the real test, and =ah system check-macos-install= checks that the
+  daemon runs from =privileged/current= and is the bundle's build.
+

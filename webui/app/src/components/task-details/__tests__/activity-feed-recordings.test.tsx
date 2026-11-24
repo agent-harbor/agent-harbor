@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
 
-import { ActivityTimeline } from '../ActivityTimeline';
+import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
 import {
   CLAUDE_CODE_ALL_EVENTS,
@@ -28,7 +28,7 @@ import {
 function feed(recording: RecordedFixture, events: SessionEvent[], verbosity: Verbosity) {
   return render(() => (
     <div style={{ height: '600px' }}>
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={recording.meta.sessionId}
         sessionStatus="completed"
         initialEvents={events.map(event => ({ ...event, sessionId: recording.meta.sessionId }))}
@@ -76,32 +76,28 @@ describe('afp_areq5 the agent messages of the recordings are agent rows', () => 
       expect(model).not.toBe('');
       expect(model).not.toMatch(/^Claude |\d \d/); // a name, not a cased id
       const { container } = feed(recording, events, 1);
-      await waitFor(() =>
-        expect(container.querySelector('[data-card-type="thought"]')).toBeTruthy(),
-      );
-      const card = [
-        ...container.querySelectorAll<HTMLElement>('[data-card-type="thought"]'),
-      ].pop()!;
-      expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe(model);
-      expect(card.textContent).not.toContain('Thinking');
-      expect(card.textContent?.toLowerCase()).not.toContain('thinking');
+      // FST-6/9: the agent's turn carries the model's mark (on its first entry), named by it.
+      const MESSAGE = '[data-row-kind="message"], [data-row-kind="completed"]';
+      await waitFor(() => expect(container.querySelector(MESSAGE)).toBeTruthy());
+      const marks = [
+        ...container.querySelectorAll<HTMLElement>(
+          '[data-author="agent"] [data-testid="activity-model-mark"]',
+        ),
+      ];
+      expect(marks.map(mark => mark.getAttribute('aria-label'))).toContain(model);
+      const message = [...container.querySelectorAll<HTMLElement>(MESSAGE)].pop()!;
+      expect(message.textContent?.toLowerCase()).not.toContain('thinking');
     });
   }
 
   it("claude_code_all_events: the agent's reasoning is a one-line stub at the default level", async () => {
     const events = upTo(CLAUDE_CODE_ALL_EVENTS, isReasoning);
     const { container } = feed(CLAUDE_CODE_ALL_EVENTS, events, 1);
-    await waitFor(() =>
-      expect(container.querySelector('[data-testid="activity-compact-row"]')).toBeTruthy(),
-    );
-    const stub = container.querySelector<HTMLElement>('[data-testid="activity-compact-row"]')!;
-    expect(stub.textContent).toContain('✻');
-    expect(stub.textContent).toContain('Thinking');
-    // One line of it, and the rest behind "show all".
-    const shown = stub.querySelector('pre')?.textContent ?? '';
-    expect(shown.split('\n')).toHaveLength(1);
-    expect(stub.textContent).toMatch(/\+\d+ lines \(show all\)/);
-    expect(container.querySelector('[data-card-type="thought"]')).toBeNull();
+    await waitFor(() => expect(container.querySelector('[data-row-kind="thought"]')).toBeTruthy());
+    const stub = container.querySelector<HTMLElement>('[data-row-kind="thought"]')!;
+    // FEED-21: one line of it, the rest counted ("+N lines") behind the disclosure.
+    expect(stub.querySelector('.af-line')?.textContent).toMatch(/\+\d+ lines/);
+    expect(stub.querySelector('.af-prose')).toBeNull();
   });
 });
 
@@ -129,26 +125,19 @@ describe('afp_areq3b a recorded sub-agent is one row', () => {
       expect(completion).toBeGreaterThan(spawn);
       const { container } = feed(recording, all.slice(spawn, completion + 1), 2);
       await waitFor(() =>
-        expect(container.querySelector('[data-testid="activity-subagent-row"]')).toBeTruthy(),
+        expect(container.querySelector('[data-row-kind="subagent"]')).toBeTruthy(),
       );
       let prompts = 0;
-      for (const row of container.querySelectorAll<HTMLElement>(
-        '[data-testid="activity-subagent-row"]',
-      )) {
-        expect(row.textContent).toMatch(/Agent\(.+\)/);
-        expect(row.querySelector('[data-testid="activity-subagent-status"]')?.textContent).toMatch(
-          /^Done \(/,
-        );
-        expect(row.querySelector('[data-testid="activity-subagent-report"]')).toBeTruthy();
+      for (const row of container.querySelectorAll<HTMLElement>('[data-row-kind="subagent"]')) {
+        expect(row.querySelector('.af-detail')?.textContent).toMatch(/^Done\b/);
         // FST-B-44: opened, the prompt it was started with, then its response.
-        const open = row.querySelector<HTMLButtonElement>('[data-testid="activity-subagent-open"]');
-        if (open) {
-          open.click();
+        const disclosure = row.querySelector<HTMLButtonElement>('[data-af-disclosure]');
+        if (disclosure) {
+          disclosure.click();
           await waitFor(() =>
-            expect(
-              row.querySelector('[data-testid="activity-subagent-prompt"]')?.textContent?.trim(),
-            ).toBeTruthy(),
+            expect(row.querySelector('[data-subagent-prompt]')?.textContent?.trim()).toBeTruthy(),
           );
+          expect(row.querySelector('[data-subagent-response]')).toBeTruthy();
           expect(row.textContent).toMatch(/Prompt[\s\S]*Response/);
           prompts++;
         }
@@ -176,7 +165,7 @@ describe("a recorded call's output is shown without the agent's wrapper", () => 
           wrapped.test(String((event as { tool_output?: unknown }).tool_output ?? '')),
         );
         const { container } = feed(recording, events, level);
-        await waitFor(() => expect(container.querySelector('[data-row-key]')).toBeTruthy());
+        await waitFor(() => expect(container.querySelector('[data-feed-row]')).toBeTruthy());
         await waitFor(() => expect(container.textContent).toMatch(/Error|\$|⎿|Read|lines/));
         expect(container.textContent).not.toMatch(shown);
       });

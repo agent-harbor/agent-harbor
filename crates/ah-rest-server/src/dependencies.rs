@@ -224,11 +224,14 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps. The feed log itself has hosted
+/// keeps, and the recorded workspace circuit-breaker states
+/// (`20261123000100_workspace_breaker_states`), which the dispatch gate
+/// writes beside the spend ledger and no hosted path reads or writes yet. The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "agents",
     "runtimes",
     "operations",
@@ -269,6 +272,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "workspace_breaker_states",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

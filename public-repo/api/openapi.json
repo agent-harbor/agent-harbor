@@ -5984,6 +5984,66 @@
           "combined_patch_id"
         ]
       },
+      "BadgeMergeObservation": {
+        "type": "object",
+        "description": "A merge the periodic detector observed in Git, recorded in no session\n(`specs/Public-Telemetry-Badges.md` §2 item 2, \"Session-less merge\nobservations\"): the fields of `SessionPullRequestMergeObserved` without\n`session_id`. Blinded fields only: no URL, repository, branch or remote\nname and no patch id. Unknown fields are refused.",
+        "required": [
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The request's forge."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The head commit checked: 40 or 64 lowercase hex characters."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number (never 0).",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "string",
+            "description": "The request's repository fingerprint: 64 lowercase hex characters."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the fetch round that showed the merge confirmed it, Unix\nseconds.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "BadgeObservationsRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/user/badge-observations`: at most\n[`MAX_BADGE_OBSERVATIONS`] observations in at most\n[`MAX_BADGE_OBSERVATIONS_BODY_BYTES`]. The answer is `204 No Content`\nwhether or not any of the caller's rows changed.",
+        "required": [
+          "observations"
+        ],
+        "properties": {
+          "observations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BadgeMergeObservation"
+            },
+            "description": "The observations."
+          }
+        },
+        "additionalProperties": false
+      },
       "BadgePullRequestState": {
         "type": "string",
         "description": "What a session did to a pull/merge request.",

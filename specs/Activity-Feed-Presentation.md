@@ -50,8 +50,8 @@ Expansion is local: it changes one group, not the style. A fuller GUI style
 **Amended (operator, 2026-11-23): details and raw events only in LLM.**
 The operator, verbatim: "The information that's currently displayed in
 DETAILS and RAW EVENTS should really be accessible only through the RAW LLM
-interface". The feed-styles prototype's expansion ladder (its FST-24, on the
-design branch) stepped an entry through rest, open, **details** (the facts
+interface". The feed's former prototype's expansion ladder (FST-24,
+[activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md)) stepped an entry through rest, open, **details** (the facts
 panel) and **raw** (the wire events as JSON). In the feed the ladder now has
 two steps:
 

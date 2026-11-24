@@ -1,7 +1,7 @@
 ---
 title: Voice Dictation Intents
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # Voice Dictation Intents
@@ -121,6 +121,10 @@ commands or launch agents without Agent Harbor's confirmation gate.
 | `project_draft`, `spec_draft` | a draft file; never marked approved                                                                                                                                          | the draft's id               |
 | `question`                    | a request to the Manager Agent                                                                                                                                               | the Manager message's id     |
 | `memo`                        | routed per [Communication Channels](Communication-Channels.md#voice-channel)                                                                                                 | the routed message's id      |
+
+A dictation reaches its destination on the user's OK, or at once when it goes ahead
+([Voice Read-Back → Going Ahead or Waiting for OK](Voice-Read-Back.md#going-ahead-or-waiting-for-ok));
+a project or spec draft is never approved by either. _Approved 2026-11-24 by Zahary Karadjov._
 
 The id is what `POST /api/v1/voice/readbacks/{readBackId}/confirm` returns
 ([REST-Service/API.md](REST-Service/API.md) § Voice Input, TTS, and Calls).
