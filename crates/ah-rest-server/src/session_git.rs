@@ -2957,13 +2957,72 @@ where
 pub(crate) fn open_requests_of(
     sessions: &[(String, Vec<ah_rest_api_contract::SessionEvent>)],
 ) -> Vec<(ah_badge_attribution::MergeCandidate, u64)> {
+    open_requests_with_sessions_of(sessions)
+        .into_iter()
+        .map(|(candidate, opened_at, _)| (candidate, opened_at))
+        .collect()
+}
+
+/// [`open_requests_of`], each request also with **its own sessions**: the
+/// ids of the given sessions whose events opened or updated it or named its
+/// base branch. The periodic detector delivers a request's observation only
+/// to the servers that hold one of them (`specs/Public-Telemetry-Badges.md`
+/// §2 item 2, "Session-less merge observations", D6).
+pub(crate) fn open_requests_with_sessions_of(
+    sessions: &[(String, Vec<ah_rest_api_contract::SessionEvent>)],
+) -> Vec<(
+    ah_badge_attribution::MergeCandidate,
+    u64,
+    std::collections::BTreeSet<String>,
+)> {
+    use ah_domain_types::telemetry_badge::BadgePullRequestAction;
     let observations: Vec<ah_analytics::BadgeObservations> = sessions
         .iter()
         .map(|(id, events)| ah_analytics::ledger_observations(id, events))
         .collect();
+    let mut owners: std::collections::BTreeMap<
+        (String, String, u64),
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    for ((session_id, _), session) in sessions.iter().zip(&observations) {
+        let requests = session
+            .pull_requests
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request.action,
+                    BadgePullRequestAction::Opened | BadgePullRequestAction::Updated
+                )
+            })
+            .map(|request| {
+                (
+                    request.repo_fingerprint.clone(),
+                    request.forge_kind.clone(),
+                    request.pr_number,
+                )
+            });
+        let bases = session.pull_request_bases.iter().map(|base| {
+            (
+                base.repo_fingerprint.clone(),
+                base.forge_kind.clone(),
+                base.pr_number,
+            )
+        });
+        for key in requests.chain(bases) {
+            owners.entry(key).or_default().insert(session_id.clone());
+        }
+    }
     ah_analytics::open_pull_requests(&observations)
         .into_iter()
         .filter_map(|request| {
+            let own = owners
+                .get(&(
+                    request.repo_fingerprint.clone(),
+                    request.forge_kind.clone(),
+                    request.pr_number,
+                ))
+                .cloned()
+                .unwrap_or_default();
             Some((
                 ah_badge_attribution::MergeCandidate {
                     forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
@@ -2973,6 +3032,7 @@ pub(crate) fn open_requests_of(
                     base_branch: request.base_branch,
                 },
                 request.opened_at,
+                own,
             ))
         })
         .collect()
