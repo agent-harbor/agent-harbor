@@ -271,7 +271,9 @@ export function AttachmentManager(props: AttachmentManagerProps) {
         {/* Drop Zone */}
         <div
           class={`relative border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
-            dragActive() ? 'border-cyan-500 bg-cyan-500/10' : 'border-bdr hover:border-bdr'
+            dragActive()
+              ? 'border-brand-primary bg-brand-primary/10'
+              : 'border-bdr hover:border-bdr'
           }`}
           onDragEnter={handleDragEnter}
           onDragLeave={handleDragLeave}
@@ -316,14 +318,14 @@ export function AttachmentManager(props: AttachmentManagerProps) {
 
         {/* Error Message */}
         <Show when={error()}>
-          <div class="bg-red-500/10 border border-red-500/50 rounded-lg p-3 text-sm text-status-error">
+          <div class="bg-status-error/10 border border-status-error/50 rounded-lg p-3 text-sm text-status-error">
             {error()}
           </div>
         </Show>
 
         {/* Size Warning */}
         <Show when={viewModel.sizeWarning.hasWarning}>
-          <div class="bg-yellow-500/10 border border-yellow-500/50 rounded-lg p-3 text-sm text-status-warning">
+          <div class="bg-status-warning/10 border border-status-warning/50 rounded-lg p-3 text-sm text-status-warning">
             {viewModel.sizeWarning.message}
           </div>
         </Show>
@@ -341,7 +343,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 onClick={handleToggleBatchMode}
                 class={`px-3 py-1 rounded text-sm transition-colors ${
                   batchMode()
-                    ? 'bg-cyan-500 text-heading'
+                    ? 'bg-brand-primary text-inverse'
                     : 'bg-surface-hover text-secondary hover:text-heading'
                 }`}
               >
@@ -351,7 +353,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 <button
                   type="button"
                   onClick={handleRemoveSelected}
-                  class="px-3 py-1 rounded text-sm bg-status-error/20 text-status-error hover:bg-red-500/30"
+                  class="px-3 py-1 rounded text-sm bg-status-error/20 text-status-error hover:bg-status-error/30"
                 >
                   Remove ({viewModel.selectedCount})
                 </button>
@@ -375,7 +377,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 <div
                   class={`relative group rounded-lg overflow-hidden border transition-colors ${
                     attachment.selected
-                      ? 'border-cyan-500 bg-cyan-500/10'
+                      ? 'border-brand-primary bg-brand-primary/10'
                       : 'border-bdr bg-surface-hover hover:border-bdr'
                   }`}
                   onClick={() => batchMode() && handleToggleSelection(attachment.id)}
@@ -387,7 +389,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                         type="checkbox"
                         checked={attachment.selected}
                         onChange={() => handleToggleSelection(attachment.id)}
-                        class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
+                        class="h-4 w-4 accent-brand-primary rounded border-bdr bg-surface-hover focus:ring-brand-primary"
                         onClick={e => e.stopPropagation()}
                       />
                     </div>
@@ -407,7 +409,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                     </Show>
                     <Show when={attachment.previewLoading}>
                       <div class="absolute inset-0 flex items-center justify-center bg-surface-overlay/50">
-                        <div class="animate-spin rounded-full h-6 w-6 border-b-2 border-cyan-500" />
+                        <div class="animate-spin rounded-full h-6 w-6 border-b-2 border-brand-primary" />
                       </div>
                     </Show>
                   </div>

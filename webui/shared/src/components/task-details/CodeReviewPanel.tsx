@@ -12,7 +12,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Dark surface backgrounds
  * - Severity colors: red (critical), amber (warning), blue (info)
  */
@@ -54,11 +54,11 @@ export interface CodeReviewPanelProps {
 function statusColorClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'text-emerald-400';
+      return 'text-status-success';
     case 'error':
-      return 'text-red-400';
+      return 'text-status-error';
     case 'warning':
-      return 'text-amber-400';
+      return 'text-status-waiting-text';
     case 'muted':
       return 'text-muted';
     default:
@@ -69,11 +69,11 @@ function statusColorClass(semanticColor: string): string {
 function statusBgClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'success':
-      return 'bg-emerald-400/10 border-emerald-400/20';
+      return 'bg-status-success/10 border-status-success/20';
     case 'error':
-      return 'bg-red-400/10 border-red-400/20';
+      return 'bg-status-error/10 border-status-error/20';
     case 'warning':
-      return 'bg-amber-400/10 border-amber-400/20';
+      return 'bg-status-waiting/10 border-status-waiting/20';
     case 'muted':
       return 'bg-surface-hover border-bdr';
     default:
@@ -84,11 +84,11 @@ function statusBgClass(semanticColor: string): string {
 function severityColorClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'error':
-      return 'text-red-400';
+      return 'text-status-error';
     case 'warning':
-      return 'text-amber-400';
+      return 'text-status-waiting-text';
     case 'info':
-      return 'text-blue-400';
+      return 'text-status-active-text';
     default:
       return 'text-secondary';
   }
@@ -97,11 +97,11 @@ function severityColorClass(semanticColor: string): string {
 function severityBadgeClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'error':
-      return 'bg-red-400/10 text-red-400';
+      return 'bg-status-error/10 text-status-error';
     case 'warning':
-      return 'bg-amber-400/10 text-amber-400';
+      return 'bg-status-waiting/10 text-status-waiting-text';
     case 'info':
-      return 'bg-blue-400/10 text-blue-400';
+      return 'bg-status-active/10 text-status-active-text';
     default:
       return 'bg-surface-hover text-secondary';
   }
@@ -213,7 +213,7 @@ function FindingRow(props: { finding: CodeReviewFinding }): JSX.Element {
           <div class="text-xs font-mono text-muted">
             {props.finding.file}
             <Show when={props.finding.line !== undefined}>
-              <span class="text-cyan-400/70">:{props.finding.line}</span>
+              <span class="text-brand/70">:{props.finding.line}</span>
             </Show>
           </div>
           {/* Message */}
@@ -222,7 +222,7 @@ function FindingRow(props: { finding: CodeReviewFinding }): JSX.Element {
           <Show when={props.finding.suggestion}>
             <button
               onClick={() => setShowSuggestion(!showSuggestion())}
-              class="text-xs text-cyan-400 hover:text-cyan-300 mt-1 transition-colors"
+              class="text-xs text-brand hover:text-brand-hover mt-1 transition-colors"
             >
               {showSuggestion() ? 'Hide suggestion' : 'Show suggestion'}
             </button>
@@ -306,7 +306,7 @@ export function CodeReviewPanel(props: CodeReviewPanelProps): JSX.Element {
           <button
             onClick={() => props.onRequestReview?.('general')}
             disabled={props.loading}
-            class="text-xs text-cyan-400 hover:text-cyan-300 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            class="text-xs text-brand hover:text-brand-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             data-testid="request-review-button"
           >
             Request Review
@@ -334,7 +334,7 @@ export function CodeReviewPanel(props: CodeReviewPanelProps): JSX.Element {
                   class={`
                     w-full flex items-center gap-3 p-3 text-left
                     transition-colors duration-200
-                    ${review.findings.length > 0 ? 'cursor-pointer hover:bg-white/[0.02]' : 'cursor-default'}
+                    ${review.findings.length > 0 ? 'cursor-pointer hover:bg-surface-hover' : 'cursor-default'}
                   `}
                   disabled={review.findings.length === 0}
                 >
@@ -358,17 +358,17 @@ export function CodeReviewPanel(props: CodeReviewPanelProps): JSX.Element {
                   <Show when={review.findings.length > 0}>
                     <div class="flex items-center gap-2 flex-shrink-0">
                       <Show when={counts().critical > 0}>
-                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-red-400/10 text-red-400">
+                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-status-error/10 text-status-error">
                           {counts().critical}
                         </span>
                       </Show>
                       <Show when={counts().warning > 0}>
-                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-amber-400/10 text-amber-400">
+                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-status-waiting/10 text-status-waiting-text">
                           {counts().warning}
                         </span>
                       </Show>
                       <Show when={counts().info > 0}>
-                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-blue-400/10 text-blue-400">
+                        <span class="text-xs px-1.5 py-0.5 rounded-full bg-status-active/10 text-status-active-text">
                           {counts().info}
                         </span>
                       </Show>
@@ -396,7 +396,7 @@ export function CodeReviewPanel(props: CodeReviewPanelProps): JSX.Element {
                 {/* Expanded findings */}
                 <Show when={isExpanded()}>
                   <div
-                    class="border-t border-bdr/50 bg-black/10"
+                    class="border-t border-bdr/50 bg-surface-inset/50"
                     data-testid={`findings-list-${review.reviewerType}`}
                   >
                     <For each={sorted()}>{finding => <FindingRow finding={finding} />}</For>

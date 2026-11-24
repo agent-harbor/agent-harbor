@@ -383,6 +383,28 @@ ELECTRON_DIR = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/ele
 ELECTRON_EXECUTABLE = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/agent-harbor-gui(\.bin)?$")
 
 
+def electron_mode_problems(package: Path, listing: dict[str, str]) -> list[str]:
+    """The Electron app's files that an ordinary user cannot read.
+
+    nFPM packages a tree with the modes its source has. An unpacked app that
+    arrives with `resources/app.asar` at 0600 installs a payload only root can
+    open: the app, started by anyone else, exits with status 1 and
+    FILE_ERROR_ACCESS_DENIED (release dry run 45219458527). `listing` maps each
+    regular file to its `ls -l` mode string (files() above); a symbolic link is
+    `l` and its own bits mean nothing, so it is skipped. Other-read is the
+    fourth column of the third triplet: the user that runs the app is neither
+    root nor in root's group.
+    """
+    unreadable = sorted(path for path, mode in listing.items()
+                        if ELECTRON_DIR.match(path) and mode != "l" and not (len(mode) >= 10 and mode[7] == "r"))
+    if not unreadable:
+        return []
+    shown = ", ".join(f"{path.rsplit('/', 1)[1]} ({listing[path]})" for path in unreadable[:3])
+    return [f"{package.name}: {len(unreadable)} Electron file(s) are not readable by other users, such as {shown}; "
+            "the app cannot start for an ordinary user (scripts/build-lightweight-packages.sh must chmod the tree "
+            "before nfpm)"]
+
+
 def declared_depends(packager: str, package: Path) -> set[str]:
     """The package names (deb: every alternative; rpm: the capabilities) a package hard-depends on."""
     if packager == "deb":
@@ -462,6 +484,7 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
             problems += upgrade_hook_problems(packager, packages[packager])
             if name == "agent-harbor":
                 problems += locale_problems(packages[packager], listing, languages)
+                problems += electron_mode_problems(packages[packager], listing)
             if electron_libraries and name == "agent-harbor":
                 problems += electron_library_problems(packager, packages[packager], listing)
             if ah_channel and name in CLI_PACKAGES and packager == "deb" and "ah" in payloads:

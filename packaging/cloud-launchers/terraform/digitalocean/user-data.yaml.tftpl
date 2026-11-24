@@ -18,6 +18,7 @@ write_files:
       AH_ACME_EMAIL=${acme_email}
       AH_TLS_CUSTOM_CERT_FILE=${custom_certificate_file}
       AH_TLS_CUSTOM_KEY_FILE=${custom_key_file}
+      AH_DATABASE_BACKEND=${database_backend}
   - path: /etc/ah/ah-hub-volume-mount.sh
     permissions: "0755"
     owner: root:root

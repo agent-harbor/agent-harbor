@@ -119,13 +119,9 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
     });
     tomSelectInstance.dropdown_content.id = dropdownId;
 
-    // Ensure dropdown opacity and z-index for dark theme
+    // The dropdown's surface, border and shadow are the popup surface's
+    // (styles/tom-select.css); only its stacking is set here.
     if (tomSelectInstance.dropdown) {
-      tomSelectInstance.dropdown.style.backgroundColor = '#1f2937';
-      tomSelectInstance.dropdown.style.border = '1px solid #374151';
-      tomSelectInstance.dropdown.style.borderRadius = '0.5rem';
-      tomSelectInstance.dropdown.style.boxShadow =
-        '0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 0 15px rgba(0, 255, 247, 0.05)';
       tomSelectInstance.dropdown.style.zIndex = '9999';
     }
 

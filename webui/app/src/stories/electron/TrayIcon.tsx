@@ -152,8 +152,14 @@ export function TrayIconStateLabel(props: {
   const state = createMemo(() => classifyActivity(props.activity, now()));
   const tooltip = createMemo(() => formatTooltip(props.activity, state()));
   return (
-    <span style={{ 'font-family': 'system-ui, sans-serif', 'font-size': '12px', color: '#475569' }}>
-      <strong style={{ color: '#0f172a' }}>{state()}</strong>
+    <span
+      style={{
+        'font-family': 'system-ui, sans-serif',
+        'font-size': '12px',
+        color: 'var(--text-secondary)',
+      }}
+    >
+      <strong style={{ color: 'var(--text-primary)' }}>{state()}</strong>
       <Show when={tooltip()}>
         {' '}
         — <span>{tooltip()}</span>

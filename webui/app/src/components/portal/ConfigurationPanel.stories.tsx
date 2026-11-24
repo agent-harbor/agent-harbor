@@ -10,6 +10,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { userEvent, within } from 'storybook/test';
 import { ConfigurationPanel } from './ConfigurationPanel';
 import type { ConfigEntry } from '~/viewmodel/config-vm';
 
@@ -31,11 +32,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -229,9 +225,14 @@ export const Default: Story = {
 };
 
 /**
- * Configuration with entries that would match a "pool" filter query.
+ * The panel filtered by the query "pool": the play function types it into the
+ * search field.
  */
 export const Filtered: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('config-search'), 'pool');
+  },
   render: () => (
     <ConfigurationPanel
       entries={defaultEntries}

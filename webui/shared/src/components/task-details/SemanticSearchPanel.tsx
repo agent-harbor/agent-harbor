@@ -14,10 +14,7 @@
  * **M5 Implementation**: Semantic search integration (WebUI-Backend-Integration).
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
- * - Surface: #1f2937 (bg-gray-800)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  */
 
 import { createSignal, createEffect, Show, For, onCleanup, type JSX } from 'solid-js';
@@ -55,9 +52,9 @@ export interface SemanticSearchPanelProps {
 // =============================================================================
 
 const RELEVANCE_BADGE_CLASSES = {
-  high: 'bg-green-900/50 text-green-400',
-  medium: 'bg-yellow-900/50 text-yellow-400',
-  low: 'bg-gray-800 text-gray-500',
+  high: 'bg-status-success/15 text-status-success',
+  medium: 'bg-status-waiting/15 text-status-waiting-text',
+  low: 'bg-surface-hover text-muted',
 } as const;
 
 // =============================================================================
@@ -200,7 +197,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
   return (
     <Show when={props.isOpen}>
       <div
-        class="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/50 backdrop-blur-sm"
+        class="fixed inset-0 z-50 flex items-start justify-center pt-16 modal-backdrop backdrop-blur-sm"
         onClick={() => props.onClose()}
         data-testid="semantic-search-overlay"
       >
@@ -211,9 +208,9 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
           data-testid="semantic-search-panel"
         >
           {/* Search input */}
-          <div class="flex items-center gap-3 px-4 py-3 border-b border-gray-800">
+          <div class="flex items-center gap-3 px-4 py-3 border-b border-bdr">
             {/* Magnifying glass icon */}
-            <div class="flex-shrink-0 text-gray-500">
+            <div class="flex-shrink-0 text-muted">
               <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
@@ -230,7 +227,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
               value={query()}
               onInput={e => setQuery(e.currentTarget.value)}
               placeholder="Semantic search..."
-              class="flex-1 min-w-0 bg-transparent text-gray-200 text-sm placeholder:text-gray-500 outline-none"
+              class="flex-1 min-w-0 bg-transparent text-primary text-sm placeholder:text-muted outline-none"
               data-testid="semantic-search-input"
               aria-label="Semantic search"
             />
@@ -239,7 +236,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
             <Show when={query().length > 0}>
               <button
                 onClick={handleClear}
-                class="p-1 rounded text-gray-400 hover:text-white hover:bg-gray-800 transition-colors duration-200"
+                class="p-1 rounded text-secondary hover:text-primary hover:bg-surface-hover transition-colors duration-200"
                 title="Clear search"
                 aria-label="Clear search"
                 data-testid="semantic-search-clear"
@@ -258,7 +255,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
             {/* Status text */}
             <div
               class={`flex-shrink-0 text-xs ${
-                status() === 'error' ? 'text-red-400' : 'text-gray-500'
+                status() === 'error' ? 'text-status-error' : 'text-muted'
               }`}
               data-testid="semantic-search-status"
             >
@@ -268,7 +265,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
             {/* Close button */}
             <button
               onClick={() => props.onClose()}
-              class="p-1 rounded text-gray-400 hover:text-white hover:bg-gray-800 transition-colors duration-200"
+              class="p-1 rounded text-secondary hover:text-primary hover:bg-surface-hover transition-colors duration-200"
               title="Close (Escape)"
               aria-label="Close search"
               data-testid="semantic-search-close"
@@ -289,10 +286,10 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
             <div class="px-4 py-3 space-y-3" data-testid="semantic-search-loading">
               <For each={[1, 2, 3]}>
                 {() => (
-                  <div class="bg-gray-900 border border-gray-800 rounded-lg p-3 animate-pulse">
-                    <div class="h-3 bg-gray-800 rounded w-1/3 mb-2" />
-                    <div class="h-3 bg-gray-800 rounded w-2/3 mb-2" />
-                    <div class="h-3 bg-gray-800 rounded w-1/2" />
+                  <div class="bg-surface-section border border-bdr rounded-lg p-3 animate-pulse">
+                    <div class="h-3 bg-surface-hover rounded w-1/3 mb-2" />
+                    <div class="h-3 bg-surface-hover rounded w-2/3 mb-2" />
+                    <div class="h-3 bg-surface-hover rounded w-1/2" />
                   </div>
                 )}
               </For>
@@ -310,16 +307,13 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
               <For each={formattedResults()}>
                 {(result, index) => (
                   <div
-                    class="px-4 py-3 border-b border-gray-800/50 hover:bg-gray-800/50 transition-colors duration-200 cursor-pointer"
+                    class="px-4 py-3 border-b border-bdr/50 hover:bg-surface-hover/50 transition-colors duration-200 cursor-pointer"
                     role="option"
                     data-testid={`semantic-result-${index()}`}
                   >
                     {/* File path and relevance badge */}
                     <div class="flex items-center justify-between mb-1">
-                      <span
-                        class="text-cyan-400 text-xs font-mono truncate"
-                        data-testid="result-path"
-                      >
+                      <span class="text-brand text-xs font-mono truncate" data-testid="result-path">
                         {result.path}
                       </span>
                       <span
@@ -334,25 +328,22 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
 
                     {/* Title */}
                     <Show when={result.title}>
-                      <div
-                        class="text-gray-200 text-sm font-medium mb-1"
-                        data-testid="result-title"
-                      >
+                      <div class="text-primary text-sm font-medium mb-1" data-testid="result-title">
                         {result.title}
                       </div>
                     </Show>
 
                     {/* Snippet preview */}
-                    <p class="text-gray-300 text-sm leading-relaxed" data-testid="result-snippet">
+                    <p class="text-secondary text-sm leading-relaxed" data-testid="result-snippet">
                       {result.snippetPreview}
                     </p>
 
                     {/* Match type and doc type */}
                     <div class="flex items-center gap-3 mt-1.5">
-                      <span class="text-gray-500 text-[10px] uppercase tracking-wider">
+                      <span class="text-muted text-[10px] uppercase tracking-wider">
                         {result.matchType}
                       </span>
-                      <span class="text-gray-600 text-[10px]">{result.docType}</span>
+                      <span class="text-muted text-[10px]">{result.docType}</span>
                     </div>
                   </div>
                 )}
@@ -362,9 +353,9 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
 
           {/* Empty state */}
           <Show when={status() === 'results' && formattedResults().length === 0}>
-            <div class="px-4 py-8 text-center text-gray-500" data-testid="semantic-search-empty">
+            <div class="px-4 py-8 text-center text-muted" data-testid="semantic-search-empty">
               <svg
-                class="w-12 h-12 mx-auto mb-3 text-gray-600"
+                class="w-12 h-12 mx-auto mb-3 text-muted"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -385,7 +376,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
           <Show when={status() === 'error'}>
             <div class="px-4 py-6 text-center" data-testid="semantic-search-error">
               <svg
-                class="w-10 h-10 mx-auto mb-2 text-red-500/60"
+                class="w-10 h-10 mx-auto mb-2 text-status-error/60"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -397,19 +388,19 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
                   d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z"
                 />
               </svg>
-              <p class="text-red-400 text-sm">{errorMsg()}</p>
-              <p class="text-gray-500 text-xs mt-1">Check your connection and try again</p>
+              <p class="text-status-error text-sm">{errorMsg()}</p>
+              <p class="text-muted text-xs mt-1">Check your connection and try again</p>
             </div>
           </Show>
 
           {/* Index status footer */}
           <div
-            class="flex items-center justify-between px-4 py-2 border-t border-gray-800 text-gray-500 text-xs"
+            class="flex items-center justify-between px-4 py-2 border-t border-bdr text-muted text-xs"
             data-testid="semantic-search-footer"
           >
             <span>{indexStatusText() || 'Checking index...'}</span>
             <span>
-              <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-500">Esc</kbd> Close
+              <kbd class="kbd">Esc</kbd> Close
             </span>
           </div>
         </div>

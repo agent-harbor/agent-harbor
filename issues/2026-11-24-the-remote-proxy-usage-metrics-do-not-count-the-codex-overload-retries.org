@@ -1,0 +1,30 @@
+#+TITLE: The remote proxy usage metrics do not count the Codex overload retries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor selmetrics at 27695469c5 (EWS12 S1 review)
+  :area: crates/llm-api-proxy/src/mitm.rs (send_upstream_absorbing_overload)
+  :spec: specs/Remote-LLM-Proxy-Usage-Metrics.md RUM-AREQ2
+  :reported_by: selmetrics@selection-and-accounts (the independent S1 reviewer found it)
+  :END:
+
+* Observed
+
+  =send_upstream_absorbing_overload= retries an OpenAI Responses request when the provider answers
+  =503 server_is_overloaded=, or a =200= stream fails before any output. Each answer it retries is an
+  upstream response the agent never sees, and none reaches the usage metrics. The replay loop's faults
+  are counted (=UpstreamRequestHooks::record_replayed_fault=); this loop has no such call. So
+  =ah_llm_proxy_usage_exchanges_total= under-counts the Codex exchanges while the provider is overloaded.
+
+* Expected
+
+  RUM-AREQ2: "One upstream response is one exchange". Each absorbed overload answer is one =absent=
+  exchange of the account it was sent on.
+
+* Why it is not fixed in EWS12
+
+  The manager limited EWS12's change to =mitm.rs= to the replay loop's hook (2026-11-23). A fix calls
+  =record_replayed_fault= for each absorbed answer, with the attempt's account, and adds a test that
+  absorbs one overload and counts two exchanges. It needs the manager's approval to touch that loop.

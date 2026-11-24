@@ -49,7 +49,9 @@ export async function standInIndexSummary(
 }
 
 const notHosted = (workspaceId: string) =>
-  new Error(`workspace ${workspaceId} is not hosted by this server`);
+  Object.assign(new Error(`workspace ${workspaceId} is not hosted by this server`), {
+    status: 409,
+  });
 
 /** The page's API over the generated data; a workspace without data answers like a 409. */
 export function standInWorkspaceIndexApi(): WorkspaceIndexServices['api'] {

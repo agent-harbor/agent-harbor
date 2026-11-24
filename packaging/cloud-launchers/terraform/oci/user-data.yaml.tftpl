@@ -18,6 +18,7 @@ write_files:
       AH_ACME_EMAIL=${acme_email}
       AH_TLS_CUSTOM_CERT_FILE=${custom_certificate_file}
       AH_TLS_CUSTOM_KEY_FILE=${custom_key_file}
+      AH_DATABASE_BACKEND=${database_backend}
 fs_setup:
   - label: ah-data
     filesystem: ext4

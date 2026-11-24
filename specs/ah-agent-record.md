@@ -1485,6 +1485,14 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 
 ### 7.7 Line Numbering and the Scrollback Cap
 
+> **Memory bound.** The scrollback cap is one of the bounds that keep a
+> recorder's memory from growing with the output it reads
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1,
+> operator 2026-11-23); the terminal parser also limits the payload it
+> keeps for one OSC sequence. Should a recorder still exceed its memory cap,
+> its memory guard stops it cleanly through the `SIGTERM` path, which stops
+> the agent and keeps the recording (PMB-AREQ2, PMB-AREQ3).
+
 `TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
 the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line
 drops the oldest one off the top, so the number of lines **held** stops growing

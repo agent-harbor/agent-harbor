@@ -76,7 +76,7 @@ function Turn(props: { turn: TurnRecord; index: number }) {
 function NewConversationIntro() {
   return (
     <div
-      class="flex flex-1 flex-col items-center justify-center gap-2 text-center"
+      class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
       <h1 class="text-xl font-bold text-heading">What should the Manager work on?</h1>
@@ -208,7 +208,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 fallback={
                   <button
                     type="button"
-                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary h-7 px-2 text-xs"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -218,7 +218,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  class="btn btn-secondary h-7 px-2 text-xs"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
@@ -268,7 +268,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           >
             <Show when={vm.deploymentNote}>
               <div
-                class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
+                class="border-b border-status-active/30 bg-status-active-bg px-4 py-1 text-[11px] text-status-active-text"
                 role="note"
                 data-testid="home-deployment-note"
               >
@@ -277,7 +277,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.mocked().length > 0}>
               <div
-                class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
+                class="border-b border-status-waiting/30 bg-status-waiting-bg px-4 py-1 text-[11px] text-status-waiting-text"
                 data-testid="home-mock-badge"
               >
                 Fixture data (the server has no route yet): {vm.mocked().join(', ')}
@@ -285,7 +285,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
             <Show when={vm.error()}>
               <div
-                class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
+                class="border-b border-status-error/30 bg-status-error-bg px-4 py-1 text-[11px] text-status-error-text"
                 role="alert"
               >
                 {vm.error()}
@@ -294,7 +294,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
 
             <div
               ref={element => onCleanup(stick.attach(element))}
-              class="flex flex-1 flex-col overflow-y-auto py-2"
+              class={`flex flex-col overflow-y-auto py-2 ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none'}`}
               data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
@@ -325,11 +325,21 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            {/* The instructions card as the task page draws it: flush, full
-                width, along the column's bottom edge. */}
-            <div class="border-t border-bdr-subtle" data-testid="home-instructions-host">
+            {/* In a conversation, the instructions card as the task page draws
+                it: flush, full width, along the column's bottom edge. On a new
+                conversation it is a card centred right under the intro, the
+                two read as one unit (HOME-8); it docks once the conversation
+                exists. */}
+            <div
+              class={
+                vm.conversationId()
+                  ? 'border-t border-bdr-subtle'
+                  : 'mx-auto mb-auto w-full max-w-[720px] px-4'
+              }
+              data-testid="home-instructions-host"
+            >
               <Show when={vm.notice()}>
-                <p class="px-3 pt-2 text-xs text-amber-300" role="status">
+                <p class="px-3 pt-2 text-xs text-status-waiting-text" role="status">
                   {vm.notice()}
                 </p>
               </Show>
@@ -360,7 +370,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <Show keyed when={vm.draft()}>
                 {draft => (
                   <InstructionsCard
-                    flush
+                    flush={Boolean(vm.conversationId())}
                     initialText={draft.text}
                     onSubmit={text => vm.send(text)}
                     showModelSelector={false}
@@ -392,7 +402,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal
           isOpen
-          title="Advanced Launch Task"
           onClose={() => vm.closeSettings()}
           onApply={options => vm.applySettings(options)}
           sendTo={{

@@ -23,9 +23,9 @@ import { HomeNotFoundError, HomeProblemError } from './types';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
 
-export const SEND_TO_CHOICES: { value: SendTo; label: string }[] = [
-  { value: 'auto', label: 'Auto (the router decides)' },
-  { value: 'manager', label: 'Manager conversation' },
+export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
+  { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
+  { value: 'manager', label: 'Manager conversation', short: 'Manager' },
   { value: 'web-chat', label: 'Web chat' },
   { value: 'coding-task', label: 'Coding task' },
 ];

@@ -1,0 +1,211 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Modal -- the one frame of every centred modal dialog (POP-17, POP-19 to
+ * POP-23 of specs/Design-System/WebUI/modals-and-popups.md): the backdrop,
+ * the popup surface at the modal radius, a header with the title (16 px 600
+ * sans) and a 28 px close icon button, a scrolling body and a footer whose
+ * actions sit at the right (`.btn` buttons, the primary last).
+ *
+ * Behaviour: the panel is a `dialog` with `aria-modal`, named by its title;
+ * focus moves into it on open (unless something inside already took it) and
+ * back to the trigger on close; Escape closes the top-most modal only (a
+ * nested one, such as the account picker over Advanced Launch, closes first),
+ * in the bubble phase and only when nothing inside consumed the key, and is
+ * consumed so page-level handlers do not act on it; a click on the backdrop
+ * closes it. `dismissible={false}` (an operation in flight) ignores Escape,
+ * the backdrop and disables the close button.
+ *
+ * The panel sets its own sans family, size and weight, so a dialog mounted
+ * under a `font-mono` ancestor (the task page's composer) does not inherit
+ * them.
+ */
+
+import { Show, children, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
+
+import { barIconButtonClass } from '../task-details/bar-icon-button.js';
+
+/** The widths of POP-19: 448, 672, 896 and 1024 px (never wider than the viewport less 32 px). */
+const WIDTH = {
+  sm: 'max-w-md',
+  md: 'max-w-2xl',
+  lg: 'max-w-4xl',
+  xl: 'max-w-5xl',
+} as const;
+
+export type ModalSize = keyof typeof WIDTH;
+
+/** The open modals, the top-most last: only it answers Escape. */
+const openModals: symbol[] = [];
+
+export interface ModalProps {
+  /** The title (the dialog's accessible name unless `ariaLabel` is given). */
+  title: JSX.Element;
+  /** An optional one-line subtitle under the title. */
+  subtitle?: JSX.Element;
+  /** Content before the title in the header (a status chip). */
+  headerStart?: JSX.Element;
+  /** Actions between the title and the close button (Copy, a view switch). */
+  headerActions?: JSX.Element;
+  /** The footer's right-aligned actions; no footer when absent. */
+  footer?: JSX.Element;
+  /** A hint at the footer's left (key hints, an estimate). */
+  footerStart?: JSX.Element;
+  /** The body. */
+  children?: JSX.Element;
+  /** Content after the panel (a modal opened from this one). */
+  after?: JSX.Element;
+  onClose: () => void;
+  size?: ModalSize;
+  /** False while an operation is in flight: Escape, the backdrop and × do nothing. */
+  dismissible?: boolean;
+  /** False for a dialog a stray click must not close (a destructive confirm, a secret shown once). */
+  closeOnBackdrop?: boolean;
+  /** False when the dialog handles Escape itself (its own key model). */
+  closeOnEscape?: boolean;
+  /** The body's padding and layout; `px-5 py-4` when absent. */
+  bodyClass?: string;
+  /** Extra classes on the panel. */
+  class?: string;
+  /** The accessible name, when the title is not a good one. */
+  ariaLabel?: string;
+  /** The close button's accessible name; "Close" when absent. */
+  closeLabel?: string;
+  panelRef?: (el: HTMLDivElement) => void;
+  onKeyDown?: JSX.EventHandlerUnion<HTMLDivElement, KeyboardEvent>;
+  /** data-testid of the panel, the backdrop and the close button. */
+  testId?: string;
+  backdropTestId?: string;
+  closeTestId?: string;
+  /** Extra attributes on the panel (data-*). */
+  panelAttrs?: Record<string, string | undefined>;
+}
+
+export function Modal(props: ModalProps): JSX.Element {
+  const titleId = createUniqueId();
+  const me = Symbol('modal');
+  const dismissible = () => props.dismissible !== false;
+  let panel: HTMLDivElement | undefined;
+  // Each slot resolved once: reading a JSX prop twice would build it twice.
+  const headerStart = children(() => props.headerStart);
+  const subtitle = children(() => props.subtitle);
+  const headerActions = children(() => props.headerActions);
+  const footerStart = children(() => props.footerStart);
+  const footer = children(() => props.footer);
+  // The trigger, read before anything inside the dialog takes focus.
+  const returnFocus: Element | null =
+    typeof document === 'undefined' ? null : document.activeElement;
+
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    if (openModals[openModals.length - 1] !== me || props.closeOnEscape === false) return;
+    event.preventDefault();
+    if (dismissible()) props.onClose();
+  };
+
+  onMount(() => {
+    openModals.push(me);
+    document.addEventListener('keydown', onKey);
+    queueMicrotask(() => {
+      if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
+    });
+  });
+  onCleanup(() => {
+    const index = openModals.indexOf(me);
+    if (index >= 0) openModals.splice(index, 1);
+    if (typeof document === 'undefined') return;
+    document.removeEventListener('keydown', onKey);
+    if (
+      returnFocus instanceof HTMLElement &&
+      returnFocus.isConnected &&
+      !panel?.contains(returnFocus)
+    ) {
+      returnFocus.focus({ preventScroll: true });
+    }
+  });
+
+  return (
+    <div
+      class="modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
+      data-testid={props.backdropTestId}
+      onClick={event => {
+        // A click inside a modal is not a click on what lies beneath it (the
+        // page, or the modal this one was opened from).
+        event.stopPropagation();
+        if (event.target !== event.currentTarget || props.closeOnBackdrop === false) return;
+        if (dismissible()) props.onClose();
+      }}
+    >
+      <div
+        ref={el => {
+          panel = el;
+          props.panelRef?.(el);
+        }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={props.ariaLabel ? undefined : titleId}
+        aria-label={props.ariaLabel}
+        tabindex="-1"
+        class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
+        data-testid={props.testId}
+        onKeyDown={props.onKeyDown}
+        {...props.panelAttrs}
+      >
+        <header class="flex min-h-[52px] flex-none items-center gap-3 border-b border-bdr px-5 py-2.5">
+          {headerStart()}
+          <div class="min-w-0 flex-1">
+            <h2
+              id={titleId}
+              class="truncate font-manrope text-base font-semibold leading-6 text-heading"
+            >
+              {props.title}
+            </h2>
+            <Show when={subtitle()}>
+              <p class="truncate text-xs text-secondary">{subtitle()}</p>
+            </Show>
+          </div>
+          <Show when={headerActions()}>
+            <div class="flex flex-none items-center gap-2">{headerActions()}</div>
+          </Show>
+          <button
+            type="button"
+            class={`${barIconButtonClass()} -mr-1.5`}
+            aria-label={props.closeLabel ?? 'Close'}
+            title="Close (Esc)"
+            data-testid={props.closeTestId}
+            disabled={!dismissible()}
+            onClick={() => props.onClose()}
+          >
+            <svg
+              class="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M6 18L18 6M6 6l12 12"
+              />
+            </svg>
+          </button>
+        </header>
+        <div class={`popup-scroll flex-1 ${props.bodyClass ?? 'px-5 py-4'}`}>{props.children}</div>
+        <Show when={footer() || footerStart()}>
+          <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
+            <Show when={footerStart()}>
+              <div class="mr-auto min-w-0 text-xs text-muted">{footerStart()}</div>
+            </Show>
+            {footer()}
+          </footer>
+        </Show>
+      </div>
+      {props.after}
+    </div>
+  );
+}
+
+export default Modal;

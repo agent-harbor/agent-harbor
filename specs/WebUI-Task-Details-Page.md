@@ -169,6 +169,20 @@ workspace name, a dropdown of the workspaces), shown once, as slot 3; the trail
 stays one breadcrumb. The design below that removed the workspace segment is
 superseded in that part.
 
+☐ Amended (operator, 2026-11-24): the title comes before the progress pie and
+the priority setter. The operator: "We can also move the title before the
+progress bar circle and the priority setter." After the workspace selector the
+row reads title › progress pie › priority (slots 6, 4, 5 of the Header model,
+amended the same day), then the active agents and the session's icons.
+
+- _Observed (amended):_ the unit test
+  `tdp_areq2_header_is_one_control_row_and_the_info_lives_in_the_status_bar`
+  (`webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx`)
+  gives the task a plan and asserts the header order sidebar toggle, menu,
+  workspace selector, `session-breadcrumbs` (the title), `breadcrumb-progress`
+  (the pie), `priority-light`, the IDE icon, the search, the right sidebar
+  toggle.
+
 - _Rationale:_ the operator: "The top-bar design doesn't match the spec IMO. It
   has two redundant breadcrumbs."
 - _Design:_ `(app).tsx` skips `Navbar` when the route is `/tasks/:id`

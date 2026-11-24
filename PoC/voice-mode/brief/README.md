@@ -28,8 +28,9 @@ conductor has.
   `check_markdown()` checks a Markdown brief without its `Brief`. The
   sections are Situation; Why now, for urgent calls only, with a reason from
   the spec's closed list and the cost of waiting; Questions, each with
-  options and a recommendation; Facts, grouped as the spec lists them; and
-  Not known.
+  options and a recommendation; Expected questions (optional, VUC-C9), each
+  with a short answer from the Facts or "Not known."; Facts, grouped as the
+  spec lists them; and Not known.
 - `writer.py`: the writer. The model fills the template's fields as JSON
   (constrained by a JSON schema), and `render()` writes the Markdown, so
   every brief has the template's sections. Why now is requested and kept only
@@ -54,6 +55,7 @@ conductor has.
 - `preregistration/`: the situations, questions and keys, and the judging
   method (`judging.md`). They were committed before the code and before any
   run. The reader and grader prompts are in `prompts/`.
+- `delegation.py`, `check_c9_results.py`, `c9_export.py`: VUC-C9 (below).
 - `tests/`: the template, the writer (with a scripted model) and the
   checker. Each test module writes `tests/logs/<module>.log`.
 
@@ -87,3 +89,30 @@ The threshold was approved 2026-11-22 by Zahary Karadjov. At least 48 of the
 summary must be within 4000 tokens in 12 of 12 situations.
 
 The results are in [`results/`](results/).
+
+## VUC-C9: Expected questions and the delegation contract
+
+VUC-C9 has two parts, pre-registered before either ran:
+
+- **Part A**, [`preregistration/run3.md`](preregistration/run3.md): run 3 of
+  the coverage measurement, with briefs that have Expected questions, the
+  same 60 questions and run 2's grader. `coverage.py --run 3` writes it.
+- **Part B**, [`preregistration/c9_delegation.md`](preregistration/c9_delegation.md):
+  18 spoken workspace questions to gpu-server-002's talker, with run 3's
+  summary as the call brief item and the delegation contract in the
+  instructions (`../conductor/talker_prompts.py`), judged on what the
+  talker states. `delegation.py sessions` runs them (it holds the
+  gpu-server-002 mutex and needs the talker to itself), and
+  `delegation.py judge` lists and grades the claims on gpu-server-001.
+
+`c9_export.py flags` lists what the hand check must read, and
+`c9_export.py build` writes `results/<date>-c9-run3.{json,md}`.
+`check_c9_results.py` recomputes both parts from that export and applies
+the threshold: exit 0 PASS, 2 valid but FAIL, 1 not valid.
+
+```bash
+./run.sh coverage --run 3 --export ~/vuc-work.noindex/c9/c9-partA
+python3 delegation.py sessions --part-a ~/vuc-work.noindex/c9/c9-partA.json --out ~/vuc-work.noindex/c9/c9-partB-sessions.json
+python3 delegation.py judge --sessions ~/vuc-work.noindex/c9/c9-partB-sessions.json --out ~/vuc-work.noindex/c9/c9-partB.json
+python3 check_c9_results.py results/2026-11-24-c9-run3.json
+```

@@ -42,7 +42,7 @@ function PlainBreadcrumb(): JSX.Element {
       <svg class="h-3 w-3 text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
       </svg>
-      <span class="text-cyan-300/70 font-medium">Claude Opus 4.6</span>
+      <span class="text-brand/70 font-medium">Claude Opus 4.6</span>
     </nav>
   );
 }
@@ -85,8 +85,8 @@ function TopBarManagerInput(props: TopBarManagerInputProps): JSX.Element {
       <div
         class={`flex items-center gap-2 rounded-full border bg-surface-page/70 transition-all ${
           isExpanded()
-            ? 'border-purple-400/40 ring-1 ring-purple-400/20'
-            : 'border-white/[0.06] hover:border-white/[0.12]'
+            ? 'border-manager/40 ring-1 ring-manager/20'
+            : 'border-bdr hover:border-bdr-interactive'
         }`}
         style={{ width: '420px' }}
       >
@@ -137,19 +137,20 @@ function TopBarManagerInput(props: TopBarManagerInputProps): JSX.Element {
       {/* Expanded popover: full InstructionsCard floats below the top bar */}
       <Show when={isExpanded()}>
         <div
-          class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
+          class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-manager/30 bg-surface-page shadow-lg shadow-black/40"
           data-testid="topbar-manager-popover"
         >
           <div
-            class="flex items-center gap-2 border-b border-white/[0.04] px-3 py-1.5 text-[10px] uppercase tracking-wider text-muted"
+            class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-[10px] uppercase tracking-wider text-muted"
             style={{
-              background: 'linear-gradient(90deg, rgba(192,132,252,0.06), transparent 60%)',
+              background:
+                'linear-gradient(90deg, color-mix(in oklab, var(--manager-accent) 6%, transparent), transparent 60%)',
             }}
           >
             <AgentAvatar agent={managerAgent} size="sm" hideStatus />
-            <span class="text-purple-200/80">Manager — OAuth2 task</span>
+            <span class="text-manager">Manager — OAuth2 task</span>
             <span class="ml-auto text-muted">
-              ⇧ Reads <code class="text-cyan-300">.ah/instructions.md</code> next iteration
+              ⇧ Reads <code class="text-brand">.ah/instructions.md</code> next iteration
             </span>
           </div>
           <div class="p-2">
@@ -180,7 +181,6 @@ export default {
   title: 'Prototypes/Manager Followup/Option 2 — Top-bar Manager Input',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:

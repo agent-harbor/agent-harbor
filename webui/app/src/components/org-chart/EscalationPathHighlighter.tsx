@@ -47,10 +47,10 @@ export const EscalationPathHighlighter = (props: EscalationPathHighlighterProps)
           {chain => (
             <button
               type="button"
-              class="rounded-full border px-3 py-1 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400"
+              class="rounded-full border px-3 py-1 font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-brand"
               classList={{
-                'border-cyan-400 bg-cyan-500/20 text-cyan-300': props.category === chain.category,
-                'border-bdr-subtle text-secondary hover:text-heading':
+                'border-brand bg-brand/15 text-heading': props.category === chain.category,
+                'border-bdr-interactive text-secondary hover:text-heading':
                   props.category !== chain.category,
               }}
               aria-pressed={props.category === chain.category}
@@ -72,7 +72,7 @@ export const EscalationPathHighlighter = (props: EscalationPathHighlighterProps)
       >
         {chain => (
           <div
-            class="rounded-lg border border-cyan-400/40 bg-cyan-500/5 p-3 text-sm"
+            class="rounded-lg border border-brand-primary/40 bg-brand-primary/5 p-3 text-sm"
             data-testid="escalation-chain"
           >
             <p class="text-heading">

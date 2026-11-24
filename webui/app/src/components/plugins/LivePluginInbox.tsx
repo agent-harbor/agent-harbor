@@ -57,9 +57,9 @@ export interface LivePluginInboxProps {
 }
 
 const URGENCY_CLASS: Record<string, string> = {
-  critical: 'bg-red-500/20 text-red-400',
-  high: 'bg-amber-500/20 text-amber-400',
-  normal: 'bg-cyan-500/20 text-cyan-400',
+  critical: 'bg-status-error-bg text-status-error-text',
+  high: 'bg-status-waiting-bg text-status-waiting-text',
+  normal: 'bg-brand-primary/20 text-brand',
   low: 'bg-surface-hover text-muted',
 };
 

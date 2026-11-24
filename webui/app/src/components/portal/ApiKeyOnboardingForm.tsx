@@ -39,9 +39,7 @@ export interface ApiKeyOnboardingFormProps {
   onCancel: () => void;
 }
 
-const INPUT_CLASS =
-  'w-full rounded-md border border-white/15 bg-white/5 px-3 py-1.5 text-sm text-heading ' +
-  'focus:border-blue-500/60 focus:outline-none';
+const INPUT_CLASS = 'input w-full px-3 text-sm';
 
 export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
   let formRef: HTMLFormElement | undefined;
@@ -84,7 +82,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
   return (
     <form
       ref={formRef}
-      class="space-y-3 rounded-lg border border-white/10 bg-white/5 p-4"
+      class="space-y-3 rounded-lg border border-bdr bg-surface-elevated p-4"
       data-testid="add-account-key-form"
       autocomplete="off"
       onSubmit={submit}
@@ -100,7 +98,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
         <Show when={props.form.helpUrl}>
           {href => (
             <a
-              class="mt-1 inline-block text-xs text-blue-300 underline"
+              class="mt-1 inline-block text-xs text-brand underline"
               href={href()}
               target="_blank"
               rel="noopener noreferrer"
@@ -155,7 +153,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
       <Show when={failure()}>
         <p
           role="alert"
-          class="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+          class="rounded-md border border-status-error/40 bg-status-error/10 px-3 py-2 text-xs text-primary"
           data-testid="add-account-key-error"
         >
           {failure()}
@@ -164,7 +162,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
       <Show when={done()}>
         <p
           role="status"
-          class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
+          class="rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-primary"
           data-testid="add-account-key-done"
         >
           {done()}
@@ -174,7 +172,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
       <div class="flex gap-2">
         <button
           type="submit"
-          class="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          class="btn btn-primary"
           disabled={busy()}
           data-testid="add-account-key-submit"
         >
@@ -182,7 +180,7 @@ export function ApiKeyOnboardingForm(props: ApiKeyOnboardingFormProps) {
         </button>
         <button
           type="button"
-          class="rounded-md border border-white/15 px-3 py-1.5 text-sm text-secondary"
+          class="btn btn-secondary"
           onClick={() => {
             forget();
             props.onCancel();

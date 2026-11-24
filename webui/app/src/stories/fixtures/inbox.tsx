@@ -49,7 +49,7 @@ export const STORY_INBOX_ITEMS: InboxItem[] = [
     priority: 'normal',
     effectivePriority: 'normal',
     position: 2,
-    explanation: 'Feedback requested · 40 min ago',
+    explanation: 'Normal priority · agent still working',
     enteredAt: minutesAgo(40),
   },
 ];
@@ -74,7 +74,7 @@ export function storyInboxItems(count: number): InboxItem[] {
       priority: 'normal',
       effectivePriority: 'normal',
       position: index + 1,
-      explanation: `Feedback requested · ${index * 5} min ago`,
+      explanation: 'Normal priority · agent still working',
       enteredAt: minutesAgo(index * 5),
     } satisfies InboxItem;
   });

@@ -15,7 +15,7 @@ import { CacheBar } from './CacheBar';
 export function TrafficFooter(props: { totals: TrafficTotals; line: string }): JSX.Element {
   return (
     <div
-      class="flex h-6 flex-none items-center gap-2 border-t border-bdr-subtle px-2 font-mono text-[11px] text-muted"
+      class="flex h-7 flex-none items-center gap-2 border-t border-bdr-subtle px-2 font-mono text-xs tabular-nums text-secondary"
       data-shown={props.totals.shown}
       title="Totals of the visible exchanges; cost, cache share and savings are computed (savings: the same calls priced without the prompt cache)"
     >
