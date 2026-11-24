@@ -2863,6 +2863,7 @@
     "serviceaccount",
     "serviceaccounts",
     "sess",
+    "SESSEND",
     "setattr",
     "setattrlist",
     "setattrs",

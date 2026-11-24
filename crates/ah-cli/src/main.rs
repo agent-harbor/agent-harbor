@@ -145,6 +145,11 @@ fn key_notification_store_file(
     }
 }
 
+/// The longest `ah` waits at exit for blocking-pool work still running once
+/// its command returned (SESSEND-AREQ1). Every step that is told to stop does
+/// so within one Git command (30 s); this leaves room for that.
+const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
 /// This replaces `#[tokio::main]`, which runs `block_on` on the process main
@@ -265,8 +270,22 @@ fn main() -> Result<()> {
         let result = runtime.block_on(async_main());
         // Join normal runtime shutdown before exposing a private workload's full
         // Windows exit status. Stable ExitCode accepts only u8; truncating a crash
-        // code would misreport the workload. No shutdown_timeout or leaked runtime.
-        drop(runtime);
+        // code would misreport the workload. No leaked runtime.
+        //
+        // The shutdown is bounded (`specs/CLI/session.md` SESSEND-AREQ1): it
+        // waits for every task still on the blocking pool, and one stuck in a
+        // child process without a deadline (a badge attribution Git read)
+        // would otherwise hold the process's exit forever. Work that stops
+        // when told stops well within the bound.
+        let started = std::time::Instant::now();
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+        if started.elapsed() >= RUNTIME_SHUTDOWN_BOUND {
+            tracing::warn!(
+                bound_ms = RUNTIME_SHUTDOWN_BOUND.as_millis() as u64,
+                "blocking work was still running when the runtime's shutdown bound ran out; \
+                 exiting without it"
+            );
+        }
         result
     })
     .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?;
