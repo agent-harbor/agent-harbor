@@ -1730,7 +1730,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Agent-Memory.md= (`§Expertise`), =ah-lib/roles/README.md= (`§Who maintains the spec files`)
 
 *** Deliverables
-    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19).
+    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker).
     - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`.
     - [ ] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias).
     - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
