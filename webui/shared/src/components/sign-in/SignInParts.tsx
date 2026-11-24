@@ -189,32 +189,18 @@ export function KeepSignedInCheckbox(props: KeepSignedInCheckboxProps): JSX.Elem
   const hint = `${id}-hint`;
   return (
     <div class="flex items-start gap-2.5">
-      {/* A native checkbox drawn on the app's tokens: the browser's own is a
-          white square on the dark theme. */}
-      <span class="relative mt-0.5 flex h-4 w-4 shrink-0">
-        <input
-          id={id}
-          type="checkbox"
-          name="keepSignedIn"
-          checked={props.checked}
-          disabled={props.disabled}
-          aria-describedby={hint}
-          onChange={event => props.onChange(event.currentTarget.checked)}
-          class="peer h-4 w-4 cursor-pointer appearance-none rounded border border-text-muted bg-surface-hover checked:border-brand checked:bg-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card disabled:cursor-not-allowed disabled:opacity-60"
-        />
-        <svg
-          class="pointer-events-none absolute inset-0 hidden h-4 w-4 text-text-inverse peer-checked:block"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2.2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M4 8.5l2.5 2.5L12 5.5" />
-        </svg>
-      </span>
+      {/* The app's one checkbox (app.css: native checkboxes are drawn on the
+          tokens). */}
+      <input
+        id={id}
+        type="checkbox"
+        name="keepSignedIn"
+        checked={props.checked}
+        disabled={props.disabled}
+        aria-describedby={hint}
+        onChange={event => props.onChange(event.currentTarget.checked)}
+        class="mt-0.5"
+      />
       <div class="text-sm leading-5">
         <label for={id} class="cursor-pointer text-text-primary">
           Keep me signed in on this device
