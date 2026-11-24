@@ -167,9 +167,11 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
-      // Last (active) item uses breadcrumb-dropdown test ID
+      // Last (active) item uses breadcrumb-dropdown test ID; it is the page's
+      // title in the one title-slot style (heading colour, not a brand link).
       const session2 = screen.getByTestId('breadcrumb-dropdown-session-2');
-      expect(session2.className).toContain('text-cyan-300');
+      expect(session2.className).toContain('text-heading');
+      expect(session2.className).toContain('font-semibold');
     });
 
     it('does not apply active styling to inactive sessions', () => {
