@@ -136,9 +136,11 @@ def test_honest_export_is_valid_and_passes():
 
 def test_cli_exit_codes(tmp_path):
     """0 PASS, 2 valid FAIL, 1 invalid; through main() on files, with the
-    pre-registration commits verified by git against HEAD."""
+    pre-registration commits verified by git: Part A against HEAD, Part B
+    against run 3's own commit, since talker_prompts.py has changed since
+    (its run-3 version is the frozen copy, which that commit must match)."""
     e, run2 = make_export()
-    e["meta"]["prereg_commits"] = {"part_a": "HEAD", "part_b": "HEAD"}
+    e["meta"]["prereg_commits"] = {"part_a": "HEAD", "part_b": "44b369e673a"}
 
     def run(export):
         path = tmp_path / "x.json"

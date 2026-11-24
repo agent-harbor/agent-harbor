@@ -671,6 +671,8 @@ def markdown_rerun(export: dict) -> str:
     b = s["part_b"]
     m = export["meta"]
     lines = [
+        "<!-- cspell:ignore partb -->",  # the export's own file name, in the "Check:" line
+        "",
         f"# vuc_c9_delegation_rerun, {m['date']}",
         "",
         f"Pre-registered in `{m['prereg_commit']}` (`preregistration/c9_delegation_rerun.md`; the 18 questions of "
