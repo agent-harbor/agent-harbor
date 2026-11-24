@@ -296,7 +296,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   \"I want to use the executive summary UI if the screen size is smaller than
   X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
   get a section here when they are built; today the default style is saved
-  from the feed's `[GUI [E]]` control (ETS-AREQ3) and nothing else is
+  from the feed's `[[E] GUI]` control (ETS-AREQ3) and nothing else is
   configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
