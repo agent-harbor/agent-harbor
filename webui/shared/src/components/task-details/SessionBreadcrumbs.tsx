@@ -239,15 +239,17 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[min(700px,calc(100vw-1rem))] popup-surface overflow-hidden"
                       data-testid="session-navigator"
                     >
-                      <SessionGraph
-                        sessions={props.sessions!}
-                        currentSessionId={props.currentSessionId ?? ''}
-                        onNavigate={id => {
-                          props.onNavigate(id);
-                          setIsDropdownOpen(false);
-                        }}
-                        onClose={() => setIsDropdownOpen(false)}
-                      />
+                      <div class="popup-scroll max-h-[70vh]">
+                        <SessionGraph
+                          sessions={props.sessions!}
+                          currentSessionId={props.currentSessionId ?? ''}
+                          onNavigate={id => {
+                            props.onNavigate(id);
+                            setIsDropdownOpen(false);
+                          }}
+                          onClose={() => setIsDropdownOpen(false)}
+                        />
+                      </div>
                     </div>
                   </Show>
                 </div>

@@ -319,9 +319,9 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
   const isParallel = () => parallel() !== null;
 
   return (
-    <div class="popup-scroll relative" style={{ 'max-height': '70vh' }} data-testid="session-graph">
-      {/* Header */}
-      {/* The popups' group label (11 px uppercase), on the popup fill. */}
+    <div class="relative" data-testid="session-graph">
+      {/* Header: the popups' group label (11 px uppercase), on the popup
+          fill; the popup that holds the graph scrolls it. */}
       <div class="sticky top-0 z-10 flex items-center justify-between border-b border-bdr-subtle bg-surface-popup pr-1.5">
         <span class="popup-section-label pb-2">
           Sessions <span class="tabular-nums">{props.sessions.length}</span>

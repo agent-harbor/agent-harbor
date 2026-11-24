@@ -121,7 +121,9 @@ function BranchCopy(props: {
         {onCopy => (
           <button
             type="button"
-            class="flex h-5 flex-none cursor-pointer items-center rounded px-1 text-[10px] text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+            class={`flex h-6 flex-none cursor-pointer items-center rounded px-1.5 text-[11px] transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
+              props.state === 'failed' ? 'font-medium text-status-error-text' : 'text-muted'
+            }`}
             onClick={() => onCopy()()}
             aria-label={`Copy branch ${props.branch}`}
             title={
@@ -190,7 +192,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
   });
 
   const content = () => (
-    <div class="flex-1 overflow-y-auto">
+    <div class="popup-scroll flex-1">
       <Show when={viewMode() === 'milestones'}>
         <div class="p-4">
           <MilestoneTracker
@@ -221,7 +223,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
       data-testid="task-progress-viewer"
       data-anchored=""
     >
-      <div class="flex flex-none items-center gap-3 border-b border-bdr px-3 py-2">
+      <div class="flex flex-none items-center gap-3 border-b border-bdr-subtle px-3 py-2">
         <ViewToggle mode={viewMode()} onMode={setViewMode} />
         <Show
           when={props.branch}
