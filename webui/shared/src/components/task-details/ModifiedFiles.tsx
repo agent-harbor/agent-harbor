@@ -71,7 +71,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     data-testid="modified-files-panel"
   >
     <Show when={props.heading !== ''}>
-      <h3 class="mb-3 flex-shrink-0 text-sm font-semibold text-heading">
+      <h3 class="mb-2 flex-shrink-0 text-[11px] font-semibold uppercase tracking-wide text-secondary">
         {props.heading ?? 'Modified Files'}
       </h3>
     </Show>

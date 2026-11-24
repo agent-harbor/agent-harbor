@@ -41,6 +41,13 @@ type FileDiffProps = {
   preview?: FilePreviewState;
 };
 
+/** 416 B, 12.4 KB, 3.1 MB. */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const FileDiff = (props: FileDiffProps) => {
   let root: HTMLDivElement | undefined;
   let requestedDiffPath: string | undefined;
@@ -252,21 +259,33 @@ export const FileDiff = (props: FileDiffProps) => {
               <Present when={!state().error && state().metadata}>
                 {metadata => (
                   <>
-                    <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
-                      <span data-testid="file-preview-content-type">
+                    {/* "Full file · text/typescript · 416 B · text": labelled, one muted line. */}
+                    <div class="mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted">
+                      <span class="font-semibold uppercase tracking-wide text-secondary">
+                        Full file
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span class="font-mono" data-testid="file-preview-content-type">
                         {metadata().contentType ?? 'application/octet-stream'}
                       </span>
-                      <span data-testid="file-preview-size">{metadata().sizeBytes ?? 0} bytes</span>
+                      <span aria-hidden="true">·</span>
+                      <span data-testid="file-preview-size">
+                        {formatBytes(metadata().sizeBytes ?? 0)}
+                      </span>
+                      <span aria-hidden="true">·</span>
                       <span data-testid="file-preview-kind">
                         {metadata().binary ? 'binary' : 'text'}
                       </span>
                       <Show when={state().contentRange}>
-                        <span data-testid="file-preview-range">{state().contentRange}</span>
+                        <span aria-hidden="true">·</span>
+                        <span class="font-mono" data-testid="file-preview-range">
+                          {state().contentRange}
+                        </span>
                       </Show>
                     </div>
                     <Show when={state().text !== undefined}>
                       <pre
-                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface-page p-2 font-mono text-xs text-heading"
+                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-bdr-subtle bg-surface-elevated p-2 font-mono text-xs text-heading"
                         data-testid="file-preview-text"
                       >
                         {state().text}
