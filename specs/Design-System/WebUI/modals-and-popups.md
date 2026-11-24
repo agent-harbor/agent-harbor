@@ -67,11 +67,11 @@ modals are where they configure something larger. Top workflows:
   `--surface-section`, the page, a card, the terminal, an image), the popup's
   edge is visible at a glance in both themes: border ≥ 3:1 against the
   surface outside **or** a fill difference ≥ 1.4:1 plus the shadow
-  (WUI-HF-5). Measured today: dark fill vs chrome 1.08:1, border 1.87:1;
-  light border on white 1.80:1 — both fail. Reference fix: dark
-  `--border-popup` ≈ #5a6f9c (≥ 3.0:1 on every chrome surface) or a
-  lighter `--surface-popup` (≈ #1c2945) with the current border; light
-  `--border-popup` ≈ #8a94a6 (3.06:1 on white) with the existing shadow.
+  (WUI-HF-5). The popup edge is also never weaker than the control edge
+  (`--border-popup` ≥ `--border-interactive` on every boundary surface, in
+  every theme; `theme-contrast.test.ts`): a popup drawn over inputs must
+  not read fainter than them. Dark: `--border-popup` #6579a7 over the
+  #5f73a0 control edge.
 - **POP-3 One radius scale.** `--radius-popup` 8 px for anchored popups and
   tooltips; `--radius-modal` 12 px for modals and the lightbox frame; inner
   rows and buttons 6 px. No other radius on a popup container.
@@ -177,9 +177,14 @@ modals are where they configure something larger. Top workflows:
   border, `--shadow-modal`), widths `sm` 448 / `md` 672 / `lg` 896 /
   `xl` 1024 px (≤ viewport − 32 px), max height 85 vh with the **body**
   scrolling and the header and footer fixed.
-- **POP-20 Backdrop.** One backdrop for every modal: black at 50 % (dark) /
-  slate-900 at 30 % (light) with at most a 4 px blur (`backdrop-blur-sm`) —
-  today 30 %, 50 %, 60 % and `blur-md` are mixed.
+- **POP-20 Backdrop.** One backdrop for every modal (`--modal-backdrop`,
+  `.modal-backdrop`): black at 60 % in the dark themes, and at 50 % of the
+  theme's own dark ink in the light ones (slate-900 in light, the base
+  colour in Solarized Light and Daylight), with at most a 4 px blur
+  (`backdrop-blur-sm`). It is strong enough that the input and card edges
+  behind a modal read clearly under the modal's own edge (at 30 % in light
+  the inputs beside the Advanced Launch dialog stayed at 2.9:1 next to its
+  3.5:1 edge).
 - **POP-21 Header.** 48–56 px: the title at 16 px 600 `--text-heading`
   (not 18 px bold), an optional one-line subtitle at 12–13 px secondary, a
   28 px close button (×, the bar icon-button states, `aria-label="Close"`)

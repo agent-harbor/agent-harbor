@@ -91,7 +91,9 @@
   --action-primary-hover: var(--brand-hover);
   --action-primary-text: var(--text-inverse);
   /* The one modal backdrop (POP-20): black at 60 % in dark, slate-900 at
-     30 % in light, a tint of its own surfaces in a theme (.modal-backdrop). */
+     50 % in light, a tint of its own surfaces in a theme (.modal-backdrop):
+     strong enough that the input edges behind a modal read well under the
+     modal's own edge (at 30 % in light they stayed at 2.9:1 beside it). */
   --modal-backdrop: rgb(0 0 0 / 0.6);
 
   /* Status: the one colour of each state a session, task, step or check
@@ -189,8 +191,9 @@
   /* The manager agent's accent (its popup header, its follow-up input):
      a purple apart from the status hues, >= 4.5:1 as text in both themes. */
   --manager-accent: #c084fc;
-  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
-  --border-popup: #5a6e9a;
+  /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5), and
+     never weaker than the control edge (--border-interactive). */
+  --border-popup: #6579a7;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
   /* Extended borders. The boundary of a control (a button, an input, a
@@ -413,7 +416,7 @@
      reads heavier than the row's other cues; 22% is GitHub's weight. */
   --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
-  --modal-backdrop: rgb(15 23 42 / 0.3);
+  --modal-backdrop: rgb(15 23 42 / 0.5);
 }
 
 /* =============================================================================
@@ -638,7 +641,7 @@
   --lane-11: #7fb6e0;
   --lane-12: #e68fae;
   --manager-accent: #c9a5c2;
-  --border-popup: #8590a8;
+  --border-popup: #8b96b0;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
   --border-interactive: #8792ab;
   --ring-track: #4c566a;
@@ -758,7 +761,7 @@
   --lane-11: #5cc2e6;
   --lane-12: #e88bb4;
   --manager-accent: #d293e5;
-  --border-popup: #7a8396;
+  --border-popup: #7f88a0;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
   --border-interactive: #7a839b;
   --ring-track: #4b5263;
@@ -1033,7 +1036,7 @@
   --action-primary: var(--brand-primary);
   --action-primary-hover: var(--brand-hover);
   --action-primary-text: var(--text-inverse);
-  --modal-backdrop: rgb(0 43 54 / 0.28);
+  --modal-backdrop: rgb(0 43 54 / 0.5);
 }
 
 /* Daylight (light): inspired by GitHub Light (Primer primitives), MIT licence, https://github.com/primer/primitives.
@@ -1153,7 +1156,7 @@
   --action-primary: #1f883d;
   --action-primary-hover: #1a7f37;
   --action-primary-text: #ffffff;
-  --modal-backdrop: rgb(31 35 40 / 0.3);
+  --modal-backdrop: rgb(31 35 40 / 0.5);
 }
 
 @theme {

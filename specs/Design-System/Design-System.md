@@ -103,13 +103,13 @@ surroundings (a filled button, a chip) is identified by that fill. So the
 3:1 edge is required on a component's identifying boundary only when nothing
 else (its fill contrast) identifies it.
 
-| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface |
-| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ----------------------- |
-| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1               |
-| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline |
-| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                   |
-| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1                   |
-| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                   |
+| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface   |
+| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ------------------------- |
+| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1                 |
+| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline   |
+| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                     |
+| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1, ≥ the control edge |
+| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                     |
 
 The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
 bg-surface-elevated`) is the one card look: session, AREQ, approval,
