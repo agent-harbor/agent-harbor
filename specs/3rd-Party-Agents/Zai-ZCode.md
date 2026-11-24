@@ -1,10 +1,12 @@
 # Z.ai ZCode — Integration Notes
 
-> **Status: DRAFT — awaiting human approval (Phase 1, M0).** Nothing in this
-> document is implemented. Facts marked _(source)_ were read from the upstream
-> repository at tag `v4.0.0` (commit `a4b4445141eb`, 2026-11-23); facts marked
-> _(measure in M1)_ are research claims that the PoC must confirm before any
-> code depends on them. Campaign tracker:
+> **Status: APPROVED (2026-11-23, operator; milestone review waived for the
+> native-adapter path).** Implementation is in progress (M5: the
+> `AgentSoftware::Zcode` adapter). Facts marked _(source)_ were read from the
+> upstream repository at tag `v4.0.0` (commit `a4b4445141eb`, 2026-11-23);
+> facts marked _(measured)_ come from the PoC in § Measured behaviour; facts
+> still marked _(measure in M1)_ are research claims that must be confirmed
+> before any code depends on them. Campaign tracker:
 > [2026-11-23-Zai-ZCode-Integration.milestones.org](../../milestones/2026-11-23-Zai-ZCode-Integration.milestones.org).
 
 ## Overview
@@ -16,9 +18,11 @@
   Coding Plan as used from _other_ agents.
 - Source/GitHub: <https://github.com/zai-org/ZCode> — Apache-2.0, published
   2026-09-20; tags `v3.14.x` … `v3.18.2`, `v4.0.0` (2026-11-23).
-- Version tested: none yet (research read `v4.0.0`; the standalone CLI package
-  `@zcode/cli` reports its own `0.1.0`/`0.16.x` numbering, which the handbook
-  warns is not a capability contract — the product tag is what we pin).
+- Version tested: tag `v4.0.0`, whose CLI bundle prints **`0.18.0`** for
+  `zcode --version` _(measured)_: the standalone CLI reports its own version
+  line, not the product tag, and the handbook warns that it is not a
+  capability contract. Pinning therefore maps CLI versions to tags
+  (`0.18.0` ↔ `v4.0.0`).
 - Short description: **ZCode is Z.ai's (Zhipu's) first-party coding agent.** It
   ships as an Electron "Agentic Development Environment" (desktop app) and,
   from the same TypeScript/Node monorepo, a standalone CLI `zcode`: no
@@ -99,12 +103,15 @@ _(source: apps/zcode-cli/docs/usage/02-cli-reference.md, 06-sessions.md)_
 - Direct prompt: `zcode --prompt "<text>"` / `-p` (non-empty). `--cwd <abs>`
   sets the working directory.
 - Interactive vs non-interactive: no arguments → TUI; `--prompt` → headless,
-  one turn, exits. An initial prompt _into the TUI_ is not documented
-  _(measure in M1 — if absent, the adapter types the prompt after launch)_.
+  one turn, exits. The TUI accepts **no initial prompt** _(source: run.ts —
+  positionals are subcommands)_; until M9's output matcher can tell when the
+  TUI is ready to have one typed, the adapter refuses an interactive launch
+  that carries a prompt.
 - Output: `--json`, or `--output-format text|json|stream-json` (overrides
-  `--json`); `stream-json` is NDJSON ending in a `type:"result"` line. The JSON
-  result carries `sessionId`, `traceId`, `response`, `eventCount`, `projection`,
-  `usage`.
+  `--json`); `stream-json` is NDJSON ending in a `type:"result"` line on
+  success and at `turn.failed` on failure. The JSON result carries
+  `sessionId`, `traceId`, `response`, `eventCount`, `projection` and `usage`
+  _(measured; § Measured behaviour)_.
 - Resume: `--resume <sessionId>` or `--continue`/`-c` (latest in cwd); mutually
   exclusive.
 - Model: **no `--model` flag** (the handbook explicitly lists `--print`,
@@ -346,6 +353,56 @@ models.dev 2026-11-23), so — unlike `kimi-code`
 | stream-json   | native        | yes             | ✓ (expected)                | -                   |
 
 All four rows: _(measure in M1)_.
+
+### Measured behaviour (PoC, 2026-11-23)
+
+Built from `v4.0.0` with Node 24.21.0 and pnpm 10.33.2 (`pnpm install`,
+`pnpm bootstrap` and `pnpm build:zcode`). The final `build:zcode` packaging
+step failed (`Missing @zcode/shared dist files. Run pnpm build:sea:prepare`),
+but the CLI bundle `apps/zcode-cli/packages/cli/dist/zcode.cjs` was complete
+and runs under `node`. Each run used a throwaway `HOME` = `USERPROFILE` =
+`ZCODE_DATA_BASE_DIR`, a clean environment and a local Anthropic Messages
+responder:
+
+- `zcode --version` prints `0.18.0`. `--help` lists the flags used below; it
+  documents `--json` but not `--output-format`, which still works.
+- A `provider_config.json` with one `api-key` provider
+  (`api.type: "anthropic-messages"`, `baseUrl: http://127.0.0.1:<port>`) and
+  `defaultModelSelection` is accepted as written. A headless `--prompt` turn
+  then starts with no onboarding and POSTs `/v1/messages` to that base URL
+  (`x-api-key`, `anthropic-version: 2023-06-01`,
+  `User-Agent: ZCode/0.18.0 ai-sdk/provider-utils/4.0.27 runtime/node.js/24`,
+  plus `x-zcode-*` tracing headers). The selection defaults to
+  `options.reasoningLevel: "max"`.
+- With `--disallowed-tools "AskUserQuestion EnterPlanMode ExitPlanMode"` the
+  request declares 42 tools: `Agent`, `Bash`, `Edit`, `Read`, `SendMessage`,
+  `Skill`, `TaskOutput`, `TaskStop`, `TodoRead`, `TodoWrite`, `WebFetch`,
+  `Write`, the session tools (`ListSessions`, `ReadSession`, `CreateSession`,
+  `ForkSession`, `SendToSession`, `WaitSessions`, `InterruptSession`,
+  `RenameSession`), `ListModels`, and bundled-plugin MCP tools
+  (`mcp__node_repl__js`, `mcp__plugin_{documents,pdf,presentations,spreadsheets}_*`).
+  The three named tools are absent.
+- Output shapes:
+  - `--output-format json` prints one **pretty-printed** (multi-line) object
+    with `sessionId`, `traceId`, `turnId`, `response`, `usage`, `eventCount`
+    and `projection`. A failed turn prints **nothing** on stdout, exits 1 and
+    writes the error to stderr.
+  - `stream-json` prints NDJSON: `session.titleUpdated`, `turn.started`,
+    `session.updated`, `model.streaming`…, then `turn.completed` and a final
+    `type: "result"` record shaped like the json result. A failed turn ends at
+    `turn.failed`, whose `payload.error` carries `code`, `message`, `detail`
+    and `underlyingErrorMessage`, with **no** `result` record (exit 1).
+  - `text` prints the reply.
+- Session ids are `sess_<uuid>`. The store and logs land in the synthetic home
+  (`.zcode/cli/db/db.sqlite`, `.zcode/cli/log/zcode-<date>.jsonl`), together
+  with `cli/memories/projects/<cwd-name>-<hash>/`, `cli/plugins/` and
+  `cli/rollout/`.
+- **Even in a synthetic home the CLI fetches its built-in catalogue from the
+  CDN at startup** (stderr: `ZCode Built-in updated revision=48 source=CDN`).
+  M17 must route or block that host, and offline tests must not depend on it.
+- The TUI takes no initial prompt: the CLI's positionals are subcommands
+  (`tui`, `login`, `app-server`, …; `run.ts` `commandName`), so a prompt for
+  an interactive session must be typed after the TUI is ready (M9).
 
 ### Known issues and quirks
 

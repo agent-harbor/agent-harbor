@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 draft written (spec + this plan); WAIT for human approval of specs/3rd-Party-Agents/Zai-ZCode.md before M1. No implementation before approval.
+  :next_steps: Spec approved 2026-11-23. M5 (AgentSoftware::Zcode + adapter) in progress, then M6 (ah zcode launcher); M1 PoC findings are recorded in the spec (§ Measured behaviour).
   :last_updated: 2026-11-23
-  :current_milestone: M0
+  :current_milestone: M6
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -87,7 +87,7 @@
 
 ** M0: Research and Agent Specification
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :END:
 
@@ -99,15 +99,15 @@
     - [X] Read source at =v4.0.0=: CLI flags, config/credential paths, hooks, MCP, sessions, ACP status
     - [X] Create =specs/3rd-Party-Agents/Zai-ZCode.md= with every template section addressed or marked "measure in M1"
     - [X] *Integration path decision*: native adapter, Native TUI path (no ACP); OpenCode mapping complementary
-    - [ ] Human approval of the spec (an agent cannot approve)
-    - [ ] Add =vendor/zcode= submodule pinned at =v4.0.0= (after approval)
+    - [X] Human approval of the spec (operator, 2026-11-23; milestone review waived for the native-adapter path)
+    - [ ] Declare the upstream source clone (=third-party/zcode=, workspace =repos/zcode.toml= in the =third-party-agents= repo-set; this workspace keeps agent sources there rather than in =vendor/= submodules) — moved to M15 with the Nix packaging
 
 *** Verification
     - Spec reviewed and approved by a human; every "measure in M1" item listed in M1
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
@@ -115,9 +115,9 @@
    =api-key= provider in =provider_config.json= pointing at the proxy.
 
 *** Deliverables
-    - [ ] Reproducible local build (pnpm bootstrap + build:zcode) on Linux and macOS
-    - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway
-    - [ ] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI)
+    - [ ] Reproducible local build (pnpm bootstrap + build:zcode) on Linux and macOS — Linux: install/bootstrap pass and the CLI bundle runs; =build:zcode= packaging fails at =build:sea:prepare= (spec § Measured behaviour); macOS not yet tried
+    - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway — a custom =anthropic-messages= provider is confirmed (=POST <baseUrl>/v1/messages=); the built-in Z.ai provider and the membership gateway need an account
+    - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
     - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
     - [ ] Capture request fixtures (=tools.json=) for =agent-requests/zcode/4.0.0/=
     - [ ] Dump the SQLite schema of a minimal session
@@ -180,23 +180,28 @@
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M3
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-agents/src/zcode.rs=, =zcode= feature, registry wiring
-    - [ ] =AgentSoftware::Zcode= + every helper arm; =AgentType::Zcode= in =ah-core=
-    - [ ] Model selection via synthetic =provider_config.json=
+    - [X] =crates/ah-agents/src/zcode.rs=, =zcode= feature, registry wiring
+    - [X] =AgentSoftware::Zcode= + every helper arm; =AgentType::Zcode= in =ah-core=
+    - [X] Model selection via synthetic =provider_config.json=
+    - Deviations (recorded, as Muse M3 did): =has_direct_launcher()= stays false and =ah review --agent zcode= is refused until M6 ships =ah zcode=; an interactive launch carrying a prompt is refused (the TUI takes no initial prompt) until M9 can type it; REST launches use the compatibility argv transport until M19.
 
 *** Verification
     - test_name: test_zcode_parse_version
       description: Version parsing for zcode --version output
-      status: pending
+      status: passing
       file: crates/ah-agents/src/zcode.rs
     - test_name: test_zcode_credential_paths
       description: Credential paths include ~/.zcode/v2/credentials.json and provider_config.json
-      status: pending
+      status: passing
+    - test_name: test_zcode_real_binary_headless_turn_in_synthetic_home
+      description: The real 0.18.0 binary (v4.0.0) runs a headless turn through the adapter against an endpoint, in a synthetic home, with no onboarding; tracked skip without a binary
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
       file: crates/ah-agents/src/zcode.rs
 
 ** M6: CLI Integration and Direct Launcher

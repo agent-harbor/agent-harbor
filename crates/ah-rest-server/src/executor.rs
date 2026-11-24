@@ -1850,7 +1850,11 @@ fn rest_provider_credential_transport(
         // stored login (specs/3rd-Party-Agents/AntiGravity.md), and its
         // launcher never read the `--llm-api-key` it was handed.
         | AgentSoftware::AntiGravity => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::Cursor
+        // ZCode reads no key variable (its endpoint and key live in
+        // `provider_config.json`, which the adapter writes); its REST launch
+        // contract arrives with the ZCode campaign's M19.
+        AgentSoftware::Zcode
+        | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex

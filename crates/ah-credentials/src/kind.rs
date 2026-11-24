@@ -133,6 +133,10 @@ impl RefreshTokenSemantics {
             // Muse (Meta login): refresh rotation is not yet ruled out
             // (specs/3rd-Party-Agents/Muse.md Q4, settled in its campaign's M10).
             | AgentSoftware::Muse
+            // ZCode (Z.ai login): whether a refresh rotates the refresh token
+            // is unmeasured (specs/3rd-Party-Agents/Zai-ZCode.md § Credentials,
+            // `rotation: unknown`).
+            | AgentSoftware::Zcode
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

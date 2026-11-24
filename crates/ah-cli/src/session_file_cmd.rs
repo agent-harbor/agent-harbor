@@ -3859,7 +3859,9 @@ impl SessionFileAgent {
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
             AgentType::Zed => Some(SessionFileAgent::Zed),
             AgentType::Muse => Some(SessionFileAgent::Muse),
-            AgentType::MockAgent | AgentType::Unknown(_) => None,
+            // `ah session import` reads no ZCode store until the ZCode
+            // campaign's M8 adds `SessionFileAgent::Zcode` with its watcher.
+            AgentType::Zcode | AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
 }
