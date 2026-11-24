@@ -7,13 +7,14 @@
 //! to ensure consistent logging behavior across all Agent Harbor components.
 
 mod file_logging;
+pub mod hub_perf;
 pub mod logging_config;
 mod redacting_writer;
 
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub use file_logging::{
     DEFAULT_MAX_LOG_FILE_SIZE_BYTES, DEFAULT_RETAINED_LOG_FILES, FileLoggingConfig,
@@ -918,7 +919,7 @@ pub fn init_to_file_with_filter(
     let dropped_lines = nonblocking.error_counter();
     let queue = nonblocking.clone();
 
-    init_with_filter_and_writer(filter, format, nonblocking)?;
+    init_with_filter_and_writer(filter, format, nonblocking, true)?;
 
     // Store the path only after all fallible initialization has succeeded.
     let canonical_path = if log_path.is_absolute() {
@@ -979,13 +980,20 @@ where
 {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
-    init_with_filter_and_writer(filter, format, writer)
+    init_with_filter_and_writer(filter, format, writer, false)
 }
 
+/// Install the subscriber: `writer` gets what `filter` enables. Beside it,
+/// every subscriber records `sqlx`'s pool acquisitions as metrics
+/// ([`hub_perf::pool_acquire_layer`]), and one whose `writer` is a file also
+/// copies the hub's performance lines to stderr when the process asks for it
+/// (`perf_to_stderr`, [`hub_perf::copy_perf_lines_to_stderr`]). The filters
+/// are per layer, so neither addition changes what `writer` receives.
 fn init_with_filter_and_writer<W>(
     filter: EnvFilter,
     format: LogFormat,
     writer: W,
+    perf_to_stderr: bool,
 ) -> anyhow::Result<()>
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
@@ -994,21 +1002,43 @@ where
     // (specs/Fleet-Observability.md FOBS-AREQ4), so error text another
     // process sent cannot leak a token whichever call site logs it.
     let writer = RedactingMakeWriter::new(writer);
+    let perf_filter = tracing_subscriber::filter::filter_fn(hub_perf::perf_to_stderr_enabled);
+    let perf_writer = RedactingMakeWriter::new(hub_perf::PerfStderr);
 
     match format {
         LogFormat::Json => {
             let layer = tracing_subscriber::fmt::layer().with_writer(writer).json();
             #[cfg(debug_assertions)]
             let layer = layer.with_file(true).with_line_number(true);
+            let perf = perf_to_stderr.then(|| {
+                tracing_subscriber::fmt::layer()
+                    .with_writer(perf_writer)
+                    .json()
+                    .with_filter(perf_filter)
+            });
 
-            tracing_subscriber::registry().with(filter).with(layer).try_init()?;
+            tracing_subscriber::registry()
+                .with(layer.with_filter(filter))
+                .with(perf)
+                .with(hub_perf::pool_acquire_layer())
+                .try_init()?;
         }
         LogFormat::Plaintext => {
             let layer = tracing_subscriber::fmt::layer().with_writer(writer);
             #[cfg(debug_assertions)]
             let layer = layer.with_file(true).with_line_number(true);
+            let perf = perf_to_stderr.then(|| {
+                tracing_subscriber::fmt::layer()
+                    .with_writer(perf_writer)
+                    .with_ansi(false)
+                    .with_filter(perf_filter)
+            });
 
-            tracing_subscriber::registry().with(filter).with(layer).try_init()?;
+            tracing_subscriber::registry()
+                .with(layer.with_filter(filter))
+                .with(perf)
+                .with(hub_perf::pool_acquire_layer())
+                .try_init()?;
         }
     }
 
