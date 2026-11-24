@@ -497,11 +497,25 @@ he changed them. They settle what the four points above left open.
     AppleEvent quit of a GUI with no live sessions are not force-quits in the
     sense of [§ Packaged Component Upgrade Stance](#packaged-component-upgrade-stance);
     a SIGKILL, or a quit of a GUI with live sessions, still is. The deploy:
-    - unpacks and verifies the new bundle, then renames it into
-      `/Applications` while the old one runs, with the old bundle renamed
-      aside (`.Agent Harbor.app.old`) in the same volume, which does not
-      disturb its running processes. The old bundle is deleted only once no
-      process has a file of it open, never under running Electron helpers;
+    - unpacks and verifies the new bundle into a staging directory outside
+      `/Applications`, on the same volume. While the GUI runs with live
+      sessions, the bundle stays staged and is not swapped in: the deploy
+      reports `pending restart` with the exact step, which is not a failure,
+      leaves `ah-background` and the standalone `ah` at the running
+      version, and the next activation tries again. Electron starts the
+      GUI's helpers from the bundle path it was launched from, so renaming
+      the bundle under a running GUI can break its next window or renderer
+      (operator decision 2026-11-24 (graceful restart), refined by
+      agent-upgrades' third review of dotfiles#8: renaming the bundle under
+      a GUI with live sessions breaks Electron helpers launched later from
+      the launch-time path);
+    - when the GUI is idle, or not running, quits it first (below), waits
+      for it to exit and only then renames the verified bundle into
+      `/Applications`, with the old bundle renamed aside
+      (`.Agent Harbor.app.old`) in the same volume, which does not disturb
+      the processes still running from it. The old bundle is deleted only
+      once no process has a file of it open, never under running Electron
+      helpers;
     - restarts `ah-background` with SIGTERM through launchd
       (`gui/<uid>/com.agent-harbor.background`) and checks that the new
       process runs the new bundle's build. It never sends SIGKILL, so it
@@ -510,14 +524,15 @@ he changed them. They settle what the four points above left open.
       using `launchctl kickstart -k`, whose stop launchd may escalate to
       SIGKILL after the job's exit timeout (launchd.plist(5) `ExitTimeOut`);
       an instance that does not exit is left running and fails the deploy
-      under item 6;
+      under item 6. The app in `/Applications` is then already the new
+      version while the standalone `ah` stays at the previous one, until an
+      activation restarts `ah-background`;
     - quits the GUI only by an AppleEvent quit by its bundle ID
       (`com.agentharbor.AgentHarbor`), and only when it has no live
       sessions: the per-user daemon is not running, or it lists none that is
       queued, provisioning, running, pausing, resuming or stopping. A GUI
-      with live sessions, or whose sessions cannot be listed, is left
-      running and reported as `pending restart` with the exact step; that is
-      not a failure;
+      with live sessions, whose sessions cannot be listed, or that does not
+      quit, is left running and the new bundle stays staged, as above;
     - moves the standalone `ah`'s `current` link only after `ah-background`
       has restarted from the new bundle, so the CLI does not move ahead of
       the app.
