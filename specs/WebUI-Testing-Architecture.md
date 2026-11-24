@@ -294,8 +294,11 @@ given its services through `useOrgChartPageServices`), Marketplace
 the list, `createScheduledTaskPageVM` for one task, over
 `stand-ins/scheduled-tasks.ts`), Session Analytics
 (`createSessionAnalyticsPageVM`, the scope tiers over
-`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`) and the
-read-only shared-session page
+`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`), the
+data-source audit (`createDataSourceAuditPageVM`, over
+`stand-ins/data-source-audit.ts`), onboarding (`createOnboardingPageVM`:
+what the platform's wizard is handed, over `stand-ins/onboarding.ts`) and
+the read-only shared-session page
 (`createSharedSessionPageVM`: the session stream and the recording boundary,
 over `stand-ins/shared-session.ts`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
