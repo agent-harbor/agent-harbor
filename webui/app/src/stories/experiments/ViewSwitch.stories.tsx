@@ -88,19 +88,22 @@ function SwitchSample(props: { boxFirst: boolean }): JSX.Element {
 }
 
 const VARIANTS = [
-  { key: 'a', label: '(a) before the border passes, box after GUI', old: true, boxFirst: false },
-  { key: 'b', label: '(b) before the border passes, box before GUI', old: true, boxFirst: true },
-  { key: 'c', label: '(c) current style, box after GUI', old: false, boxFirst: false },
-  { key: 'd', label: '(d) current design, box before GUI', old: false, boxFirst: true },
+  { key: 'a', label: 'A — before the border passes, box after GUI', old: true, boxFirst: false },
+  { key: 'b', label: 'B — before the border passes, box before GUI', old: true, boxFirst: true },
+  { key: 'c', label: 'C — current style, box after GUI', old: false, boxFirst: false },
+  { key: 'd', label: 'D — current design, box before GUI', old: false, boxFirst: true },
 ];
 
 function Panel(props: { theme: 'dark' | 'light' }): JSX.Element {
   return (
     <div
       data-theme={props.theme}
-      class={`${props.theme === 'light' ? 'light ' : ''}flex flex-1 flex-col gap-5 bg-surface-section p-6 text-primary`}
+      class={`${props.theme === 'light' ? 'light ' : ''}flex flex-1 flex-col gap-5 p-6`}
+      // The Tailwind colour utilities resolve at the root; a scoped theme
+      // reads the raw tokens.
+      style={{ background: 'var(--surface-section)', color: 'var(--text-primary)' }}
     >
-      <div class="text-sm font-semibold text-heading">
+      <div class="text-sm font-semibold" style={{ color: 'var(--text-heading)' }}>
         {props.theme === 'dark' ? 'Neon Cyan (dark)' : 'Figma Clean (light)'}
       </div>
       <For each={VARIANTS}>
@@ -109,7 +112,9 @@ function Panel(props: { theme: 'dark' | 'light' }): JSX.Element {
             class={`flex flex-col gap-2 ${variant.old ? 'vs-old' : ''} ${variant.boxFirst ? '' : 'vs-after'}`}
             data-variant={variant.key}
           >
-            <div class="text-xs text-secondary">{variant.label}</div>
+            <div class="text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {variant.label}
+            </div>
             <div class="flex items-center gap-8">
               <SwitchSample boxFirst={variant.boxFirst} />
               <div style={{ zoom: 2 }}>
