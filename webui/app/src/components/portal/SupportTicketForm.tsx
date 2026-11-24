@@ -197,7 +197,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
       {/* Support Form */}
       <Show when={!success()}>
-        <form onSubmit={handleSubmit} class="space-y-6">
+        <form onSubmit={handleSubmit} class="max-w-2xl space-y-6">
           <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
             {/* Subject */}
             <div>

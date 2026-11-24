@@ -102,7 +102,7 @@ function AnswerPane(props: {
       <div class="mb-3 flex items-center gap-2">
         <h2 class="text-sm font-semibold text-heading">{props.label}</h2>
         <Show when={props.revealed && props.revealedModel}>
-          <span class="rounded bg-surface-hover px-2 py-0.5 text-xs text-secondary">
+          <span class="rounded border border-bdr-interactive px-2 py-0.5 text-xs font-medium text-primary">
             {props.revealedModel}
           </span>
           <Show when={props.eloChange !== undefined}>

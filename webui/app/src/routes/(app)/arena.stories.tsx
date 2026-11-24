@@ -83,6 +83,12 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+/** One battle's two answers, shown while voting and after the vote. */
+const TCP_UDP_ANSWER_A =
+  'TCP (Transmission Control Protocol) is a connection-oriented protocol that ensures reliable, ordered delivery of data. It establishes a connection via a three-way handshake before transmitting data and includes mechanisms for error detection, retransmission, and flow control.\n\nUDP (User Datagram Protocol) is connectionless and provides no guarantees about delivery order or reliability. It sends datagrams without establishing a connection first.\n\nChoose TCP when you need reliability: web browsing (HTTP/HTTPS), email (SMTP), file transfers (FTP). Choose UDP when speed matters more than reliability: video streaming, online gaming, DNS queries, VoIP.';
+const TCP_UDP_ANSWER_B =
+  'TCP and UDP are both transport layer protocols but serve different purposes:\n\n**TCP** provides reliable, ordered data delivery with congestion control. Think of it like registered mail — you get confirmation of delivery. The tradeoff is higher latency due to connection setup and acknowledgment overhead.\n\n**UDP** is a fire-and-forget protocol. It is faster because it skips connection establishment and does not wait for acknowledgments. However, packets can arrive out of order, be duplicated, or get lost entirely.\n\n**When to use TCP:** Any application requiring data integrity — web pages, APIs, database connections, file downloads.\n\n**When to use UDP:** Real-time applications where a dropped packet is better than a delayed one — live video, gaming, IoT sensor data.';
+
 export const EmptyState: Story = {
   args: {
     category: 'chat',
@@ -110,10 +116,8 @@ export const BattleComplete: Story = {
     mode: 'balanced',
     prompt: 'Explain the difference between TCP and UDP, and when you would choose each one.',
     phase: 'voting',
-    responseA:
-      'TCP (Transmission Control Protocol) is a connection-oriented protocol that ensures reliable, ordered delivery of data. It establishes a connection via a three-way handshake before transmitting data and includes mechanisms for error detection, retransmission, and flow control.\n\nUDP (User Datagram Protocol) is connectionless and provides no guarantees about delivery order or reliability. It sends datagrams without establishing a connection first.\n\nChoose TCP when you need reliability: web browsing (HTTP/HTTPS), email (SMTP), file transfers (FTP). Choose UDP when speed matters more than reliability: video streaming, online gaming, DNS queries, VoIP.',
-    responseB:
-      'TCP and UDP are both transport layer protocols but serve different purposes:\n\n**TCP** provides reliable, ordered data delivery with congestion control. Think of it like registered mail — you get confirmation of delivery. The tradeoff is higher latency due to connection setup and acknowledgment overhead.\n\n**UDP** is a fire-and-forget protocol. It is faster because it skips connection establishment and does not wait for acknowledgments. However, packets can arrive out of order, be duplicated, or get lost entirely.\n\n**When to use TCP:** Any application requiring data integrity — web pages, APIs, database connections, file downloads.\n\n**When to use UDP:** Real-time applications where a dropped packet is better than a delayed one — live video, gaming, IoT sensor data.',
+    responseA: TCP_UDP_ANSWER_A,
+    responseB: TCP_UDP_ANSWER_B,
   },
 };
 
@@ -124,9 +128,8 @@ export const AfterVote: Story = {
     mode: 'balanced',
     prompt: 'Explain the difference between TCP and UDP, and when you would choose each one.',
     phase: 'revealed',
-    responseA:
-      'TCP (Transmission Control Protocol) is a connection-oriented protocol that ensures reliable, ordered delivery of data...',
-    responseB: 'TCP and UDP are both transport layer protocols but serve different purposes...',
+    responseA: TCP_UDP_ANSWER_A,
+    responseB: TCP_UDP_ANSWER_B,
     result: 'model_b',
     revealedModelA: 'GPT-5.2',
     revealedModelB: 'Claude Opus 4.6',
