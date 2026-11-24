@@ -32,11 +32,13 @@ silences as a speech/silence detector measured them, already qualified.
   A hold's decision time is `start + hold_ms / 1000`: the moment the hold
   has passed;
 - `words`: the STT's timed words (`Word(text, start, end)`, seconds of
-  audio). Words are placed by their midpoint, against the midpoints of the
-  silences, because an STT's word timestamps are coarser than a VAD's
-  silence timing (VUC-R6 found Whisper's word boundaries off by up to
-  ~0.3 s): a word belongs to the speech between the two silences whose
-  midpoints enclose its own.
+  audio). Words are placed by their end: a word follows a silence when it
+  ends more than PLACE_SECS after the silence begins. An STT's word
+  timestamps are coarser than a VAD's silence timing, and Whisper's are
+  lopsided: it gives the silence before a word to that word ("Go" from
+  1.74 to 2.96 s for speech at 2.76-3.34 s, VUC-R6 development check), while
+  a word's end stays within about 0.1 s of the speech's (and may be early
+  by up to ~0.3 s, which only keeps it on the right side).
 
 `spans_to_silences()` turns plain speech spans (start, end) into qualified
 silences for callers that have spans rather than a detector per threshold.
@@ -72,6 +74,7 @@ from typing import Callable, Iterable, Sequence
 KINDS = ("end", "go_ahead_now", "confirm_first")
 NONE = "none"
 TRAILING = ("it", "this")  # the only extra word a phrase may carry, at its end
+PLACE_SECS = 0.1  # a word ending later than this after a silence's start is after the silence
 
 # specs/Voice-Read-Back.md § Configuration (approved 2026-11-24).
 DEFAULT_END_COMMANDS = ("go", "go ahead", "done", "that's it")
@@ -170,10 +173,6 @@ class Word:
     start: float
     end: float
 
-    @property
-    def mid(self) -> float:
-        return (self.start + self.end) / 2
-
 
 @dataclass(frozen=True)
 class Silence:
@@ -182,10 +181,6 @@ class Silence:
 
     start: float
     end: float | None = None
-
-    def mid(self, open_len: float) -> float:
-        """The midpoint; an open silence counts as `open_len` long."""
-        return self.start + ((self.end - self.start) if self.end is not None else open_len) / 2
 
 
 @dataclass(frozen=True)
@@ -227,8 +222,9 @@ def spans_to_silences(spans: Iterable[tuple[float, float]], min_secs: float, str
     return out
 
 
-def _words_between(words: Sequence[Word], lo: float, hi: float) -> list[Word]:
-    return [w for w in words if lo <= w.mid < hi]
+def _after(w: Word, s: Silence) -> bool:
+    """Whether word `w` comes after silence `s` began (see PLACE_SECS)."""
+    return w.end > s.start + PLACE_SECS
 
 
 def _phrase_kind(cfg: Config, kind: str) -> str:
@@ -240,27 +236,23 @@ def match_at_hold(words: Sequence[Word], pauses: Sequence[Silence], hold: Silenc
     """Whether the hold `hold` ends the dictation: the closing words are the
     speech after a pause (or after the previous hold `after`, or the start)
     up to `hold`, and the longest phrase among them wins. None: no phrase."""
-    open_len = cfg.hold_secs
-    hi = hold.mid(open_len)  # words placed before the hold's midpoint precede it
-    floor = after.mid(open_len) if after is not None else float("-inf")
-    # Candidate starts: the start of the run (the dictation's start, or the
-    # previous hold's silence when it is also a pause) and every pause
-    # inside the run.
-    starts: list[tuple[float, float]] = []  # (word boundary, where the speech begins)
+    upto = [w for w in words if not _after(w, hold)]  # the words before the hold
+    # Candidate starts: the silence each begins after (None: the dictation's
+    # start), and where its speech begins. They are the previous hold's
+    # silence when it is also a pause, and every pause inside the run.
+    starts: list[tuple[Silence | None, float]] = []
     if after is None:
-        starts.append((float("-inf"), 0.0))
+        starts.append((None, 0.0))
     for p in pauses:
         if p.end is None or p.end > hold.start + 1e-9:
-            continue
-        overlaps_after = after is not None and p.start < (after.end if after.end is not None else 1e18) \
-            and p.end > after.start
-        if overlaps_after:
-            starts.append((floor, p.end))
-        elif p.start >= (after.end if after is not None and after.end is not None else float("-inf")) - 1e-9:
-            starts.append((p.mid(open_len), p.end))
+            continue  # not over before the hold began: the hold's own silence, or later
+        if after is not None and p.start < (after.end if after.end is not None else 1e18) and p.end > after.start:
+            starts.append((after, p.end))  # the previous hold's silence, which is also a pause
+        elif after is None or (after.end is not None and p.start >= after.end - 1e-9):
+            starts.append((p, p.end))
     best: tuple[int, float, Decision] | None = None
-    for lo, begin in starts:
-        tail = _words_between(words, lo, hi)
+    for sil, begin in starts:
+        tail = [w for w in upto if sil is None or _after(w, sil)]
         toks = [t for w in tail for t in normalize(w.text)]
         if not toks:
             continue
@@ -268,11 +260,11 @@ def match_at_hold(words: Sequence[Word], pauses: Sequence[Silence], hold: Silenc
         if m is None:
             continue
         kind, phrase, n = m
-        before = [w for w in words if w.mid < lo] if lo != float("-inf") else []
+        before = [w for w in upto if sil is not None and not _after(w, sil)]
         d = Decision(kind=_phrase_kind(cfg, kind), decision_time=hold.start + cfg.hold_secs, phrase=phrase,
                      closing_words=" ".join(toks), text=" ".join(w.text.strip() for w in before).strip(),
                      phrase_start=begin, phrase_end=hold.start)
-        key = (n, -lo if lo != float("-inf") else float("inf"))
+        key = (n, float("inf") if sil is None else -sil.start)
         if best is None or key > best[:2]:
             best = (key[0], key[1], d)
     return None if best is None else best[2]

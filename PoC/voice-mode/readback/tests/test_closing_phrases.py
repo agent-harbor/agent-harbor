@@ -294,3 +294,16 @@ def test_no_phrase_keeps_every_word(testlog):
     d = decide("rename the helper", 900, "and log the error")
     testlog(d)
     assert d.kind == C.NONE and d.text == "rename the helper and log the error" and d.decision_time is None
+
+
+def test_whisper_style_timestamps_give_the_silence_to_the_next_word(testlog):
+    # Whisper starts each word where the previous one ended, so a word after a silence
+    # spans it ("Go" 1.74-2.96 s for speech at 2.76-3.34 s); placement by the word's end
+    # still puts it after the silence.
+    words, spans = utter("restart the failed import job", 1000, "go ahead", 650, "right away")
+    lopsided = [C.Word(w.text, words[i - 1].end if i else 0.0, w.end) for i, w in enumerate(words)]
+    d = C.decide_spans(lopsided, spans, C.Config(end_command_pause_ms=200, end_command_hold_ms=500))
+    e = C.decide_spans(lopsided, spans, C.Config(end_command_pause_ms=200, end_command_hold_ms=800))
+    testlog(d, e)
+    assert d.kind == "end" and d.closing_words == "go ahead" and d.text == "restart the failed import job"
+    assert e.kind == "go_ahead_now" and e.closing_words == "go ahead right away"
