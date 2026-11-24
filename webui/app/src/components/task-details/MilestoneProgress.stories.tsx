@@ -192,9 +192,8 @@ const blockedMilestoneResponse: MilestoneProgressResponse = {
 // Progress Bar Stories
 // =============================================================================
 
-/** The card the bar and the list sit in (a session card), in the theme's tokens. */
-const CARD_FRAME = 'rounded-lg border border-bdr bg-surface-card p-4';
-const CARD = `w-96 ${CARD_FRAME}`;
+/** The one card the bar and the list sit in (a session card), in the theme's tokens. */
+const CARD = 'w-96 rounded-lg border border-bdr bg-surface-card p-4';
 
 export default {
   title: 'Components/TaskDetails/MilestoneProgressBar',
@@ -206,7 +205,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class={`w-80 ${CARD_FRAME}`}>
+      <div class={CARD}>
         <Story />
       </div>
     ),
@@ -255,46 +254,26 @@ export const BlockedMilestone: BarStory = {
 // =============================================================================
 
 export const DetailEmpty: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class={CARD}>
-      <MilestoneDetailView data={emptyResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={emptyResponse} />,
   name: 'Detail: Empty',
 };
 
 export const DetailSingleMilestone: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class={CARD}>
-      <MilestoneDetailView data={singleMilestoneResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={singleMilestoneResponse} />,
   name: 'Detail: Single Milestone',
 };
 
 export const DetailPartialProgress: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class={CARD}>
-      <MilestoneDetailView data={partialProgressResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={partialProgressResponse} />,
   name: 'Detail: Partial Progress',
 };
 
 export const DetailFullyCompleted: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class={CARD}>
-      <MilestoneDetailView data={fullyCompletedResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={fullyCompletedResponse} />,
   name: 'Detail: Fully Completed',
 };
 
 export const DetailBlockedMilestone: StoryObj<typeof MilestoneDetailView> = {
-  render: () => (
-    <div class={CARD}>
-      <MilestoneDetailView data={blockedMilestoneResponse} />
-    </div>
-  ),
+  render: () => <MilestoneDetailView data={blockedMilestoneResponse} />,
   name: 'Detail: Blocked Milestone',
 };
