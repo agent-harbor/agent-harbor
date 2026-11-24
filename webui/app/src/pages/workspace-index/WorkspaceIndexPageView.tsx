@@ -53,7 +53,7 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
-import { orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
+import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,
   ISSUE_SORTS,
@@ -67,20 +67,26 @@ import {
 import type { WorkspaceIndexPageVM } from './workspace-index-page-vm';
 
 const TONE_CLASS: Record<StatusTone, string> = {
-  active: 'bg-status-active/15 text-status-active',
-  warning: 'bg-status-warning/15 text-status-warning',
-  success: 'bg-status-success/15 text-status-success',
-  error: 'bg-status-error/15 text-status-error',
-  neutral: 'bg-status-neutral/15 text-status-neutral',
+  neutral: 'chip-neutral',
+  brand: 'chip-brand',
+  active: 'chip-active',
+  queued: 'chip-queued',
+  waiting: 'chip-waiting',
+  warning: 'chip-warning',
+  success: 'chip-success',
+  skipped: 'chip-skipped',
 };
 
 const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
 const NO_FACETS = emptyHistoryFacets();
 
+/** The status word in the shared `.chip`; `nonconforming` (a file that should not exist) is outlined. */
 function StatusPill(props: { status: WorkspaceIssueStatus | WorkspaceAreqStatus }): JSX.Element {
   return (
     <span
-      class={`inline-flex h-5 flex-none items-center whitespace-nowrap rounded px-1.5 text-[10px] font-semibold uppercase tracking-wide ${TONE_CLASS[statusTone(props.status)]}`}
+      class={`chip ${TONE_CLASS[statusTone(props.status)]} ${
+        props.status === 'nonconforming' ? 'bg-transparent ring-1 ring-current ring-inset' : ''
+      }`}
     >
       {statusLabel(props.status)}
     </span>
@@ -106,6 +112,9 @@ const CARD_CLASS = (selected: boolean) =>
 
 /** An issue file: its title and the drawer's status, area and recorded date. */
 function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: () => void }) {
+  // Org inline markup (`=verbatim=`, `~code~`) as plain text (WSI-16).
+  const title = () => orgInlineText(props.issue.title);
+  const area = () => (props.issue.area ? orgInlineText(props.issue.area) : '');
   return (
     <li
       id={cardId(props.issue.name)}
@@ -121,10 +130,12 @@ function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: 
           {props.issue.recorded ?? ''}
         </span>
       </div>
-      <div class="line-clamp-2 text-[13px] leading-snug text-heading">{props.issue.title}</div>
-      <Show when={props.issue.area}>
-        <div class="truncate font-mono text-[11px] text-muted" title={props.issue.area!}>
-          {props.issue.area}
+      <div class="line-clamp-2 text-[13px] leading-snug text-heading" title={title()}>
+        {title()}
+      </div>
+      <Show when={area()}>
+        <div class="truncate font-mono text-[11px] text-muted" title={area()}>
+          {area()}
         </div>
       </Show>
     </li>
@@ -196,7 +207,9 @@ function IssueContents(props: { issue: WorkspaceIssueDetail }): JSX.Element {
             <span class="text-xs text-muted">{props.issue.statusText}</span>
           </Show>
         </div>
-        <h2 class="text-base font-semibold leading-snug text-heading">{props.issue.title}</h2>
+        <h2 class="text-base font-semibold leading-snug text-heading">
+          {orgInlineText(props.issue.title)}
+        </h2>
         <dl class="flex flex-col gap-1">
           <Field label="File">{props.issue.path}</Field>
         </dl>
@@ -469,7 +482,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           aria-label={TAB_TITLES[vm.tab()]}
           aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
           tabindex="0"
-          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] items-start gap-2 focus:outline-none"
+          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2 focus:outline-none"
           data-testid="workspace-index-list"
           hidden={!!vm.error() || shown() === 0}
         >
