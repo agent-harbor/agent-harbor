@@ -253,6 +253,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::MinimaxCode {
+            if let Some(call) =
+                self.map_minimax_code_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -1455,6 +1462,103 @@ impl ToolProfiles {
         })
     }
 
+    /// Map a scenario tool event onto MiniMax Code's native tools.
+    ///
+    /// Names and argument keys follow the schemas MiniMax Code 0.7.6 declares
+    /// over Anthropic Messages (captured in the campaign's M1 PoC,
+    /// specs/3rd-Party-Agents/MiniMax-Code.md § Measured behaviour): `read`
+    /// and `write` take `path`, `edit` takes `file_path` / `old_string` /
+    /// `new_string` (Claude-shaped), `bash` takes `command`, and `grep` /
+    /// `glob` take `pattern` plus an optional `path`. Paths are resolved
+    /// against the scenario workspace so a relative scenario path names the
+    /// same file whatever directory `mcode` resolves from.
+    fn map_minimax_code_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let string = |value: &str| serde_yaml::Value::String(value.to_string());
+        let (name, args) = match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                (
+                    "read",
+                    HashMap::from([(
+                        "path".to_string(),
+                        string(&self.resolve_workspace_relative_path(path)),
+                    )]),
+                )
+            }
+            "writeFile" | "write_file" | "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                (
+                    "write",
+                    HashMap::from([
+                        (
+                            "path".to_string(),
+                            string(&self.resolve_workspace_relative_path(path)),
+                        ),
+                        ("content".to_string(), string(content)),
+                    ]),
+                )
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let mut args = HashMap::from([
+                    (
+                        "file_path".to_string(),
+                        string(&self.resolve_workspace_relative_path(path)),
+                    ),
+                    ("old_string".to_string(), string(old_string)),
+                    ("new_string".to_string(), string(new_string)),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replace_all".to_string(), replace_all.clone());
+                }
+                ("edit", args)
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let mut args = HashMap::from([("command".to_string(), string(command))]);
+                if let Some(description) = Self::first_string_arg(scenario_args, &["description"])
+                {
+                    args.insert("description".to_string(), string(description));
+                }
+                ("bash", args)
+            }
+            "grep" | "glob" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern"])?;
+                let mut args = HashMap::from([("pattern".to_string(), string(pattern))]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path"]) {
+                    args.insert(
+                        "path".to_string(),
+                        string(&self.resolve_workspace_relative_path(path)),
+                    );
+                }
+                if scenario_event_type == "grep" {
+                    if let Some(include) = Self::first_string_arg(scenario_args, &["include"]) {
+                        args.insert("glob".to_string(), string(include));
+                    }
+                }
+                (scenario_event_type, args)
+            }
+            // MiniMax Code's genuine question tool (ACP and TUI only; a
+            // headless `exec` turn does not declare it). The scenario supplies
+            // its `steps` verbatim (the M12 question automation builds them).
+            "ask_user" => ("ask_user", scenario_args.clone()),
+            _ => return None,
+        };
+        Some(super::ToolCall {
+            id: Self::tool_call_id(scenario_call_id),
+            name: name.to_string(),
+            args,
+        })
+    }
+
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
         self.resolve_workspace_relative_path(path)
     }
@@ -2402,6 +2506,7 @@ if not path.exists():
             .collect();
         self.tool_mappings.insert(AgentSoftware::Zcode, mappings);
         self.valid_tools.insert(AgentSoftware::Zcode, zcode_tools);
+        self.initialize_minimax_code_tools();
     }
 
     /// Muse Code's tool names: the children of its `muse` namespace tool.
@@ -2447,6 +2552,40 @@ if not path.exists():
         .map(str::to_string)
         .collect();
         self.valid_tools.insert(AgentSoftware::Muse, muse_tools);
+    }
+
+    /// Initialize MiniMax Code's valid tool set: every tool 0.7.6 declares in
+    /// an ACP session (a headless `exec` turn declares the same set minus
+    /// `ask_user` and `request_feature_enable`), from the M1 PoC capture.
+    fn initialize_minimax_code_tools(&mut self) {
+        let tools = [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "grep",
+            "glob",
+            "todowrite",
+            "skill",
+            "ask_user",
+            "request_feature_enable",
+            "web_fetch",
+            "web_search",
+            "task",
+            "task_append",
+            "task_query",
+            "task_output",
+            "task_stop",
+            "website_deploy",
+            "update_goal",
+            "get_goal",
+            "tool_search",
+            "mcp_invoke",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        self.valid_tools.insert(AgentSoftware::MinimaxCode, tools);
     }
 
     /// Initialize Grok Build CLI tool mappings.
@@ -4606,6 +4745,61 @@ mod tests {
             assert!(
                 profiles.valid_tools_for_agent_type(agent).contains(tool),
                 "{agent:?} valid-tools profile must include {tool}"
+            );
+        }
+    }
+
+    /// MiniMax Code campaign M7: scenario events map onto the tool names and
+    /// argument keys MiniMax Code 0.7.6 declares, every mapped name is in its
+    /// valid-tools profile, and its genuine question tool passes through.
+    #[test]
+    fn minimax_code_scenario_events_map_to_declared_tools() {
+        let profiles = ToolProfiles::with_workspace_root("/work");
+        let agent = AgentSoftware::MinimaxCode;
+        let map = |event: &str, args: &[(&str, &str)]| {
+            let args: HashMap<String, serde_yaml::Value> =
+                args.iter().map(|(k, v)| (k.to_string(), string_arg(v))).collect();
+            profiles
+                .map_tool_call_with_id(agent, event, &args, Some("call-1"))
+                .unwrap_or_else(|| panic!("{event} must map for MiniMax Code"))
+        };
+
+        let read = map("readFile", &[("path", "src/lib.rs")]);
+        assert_eq!(read.name, "read");
+        assert_eq!(read.args.get("path"), Some(&string_arg("/work/src/lib.rs")));
+
+        let write = map("writeFile", &[("path", "out.txt"), ("content", "hi")]);
+        assert_eq!(write.name, "write");
+        assert_eq!(write.args.get("path"), Some(&string_arg("/work/out.txt")));
+        assert_eq!(write.args.get("content"), Some(&string_arg("hi")));
+
+        let edit = map(
+            "editFile",
+            &[("path", "a.rs"), ("old_string", "x"), ("new_string", "y")],
+        );
+        assert_eq!(edit.name, "edit");
+        assert_eq!(edit.args.get("file_path"), Some(&string_arg("/work/a.rs")));
+        assert_eq!(edit.args.get("old_string"), Some(&string_arg("x")));
+        assert_eq!(edit.args.get("new_string"), Some(&string_arg("y")));
+
+        let bash = map("runCmd", &[("command", "ls")]);
+        assert_eq!(bash.name, "bash");
+        assert_eq!(bash.args.get("command"), Some(&string_arg("ls")));
+        assert_eq!(bash.id, "call-1");
+
+        let grep = map("grep", &[("pattern", "fn"), ("include", "*.rs")]);
+        assert_eq!(grep.name, "grep");
+        assert_eq!(grep.args.get("glob"), Some(&string_arg("*.rs")));
+
+        let ask = map("ask_user", &[]);
+        assert_eq!(ask.name, "ask_user", "the question tool passes through");
+
+        let valid = profiles.valid_tools_for_agent_type(agent);
+        for call in [&read, &write, &edit, &bash, &grep, &ask] {
+            assert!(
+                valid.contains(&call.name),
+                "{} must be in MiniMax Code's valid tools",
+                call.name
             );
         }
     }

@@ -639,6 +639,11 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_llm_proxy_fallthrough_total`               | counter     | `provider`                                                                                | LLM proxy |
 | `ah_llm_proxy_requests_total` (exists)         | counter     | `outcome`, `provider`, `client_status_class`                                              | LLM proxy |
 
+☐ Planned: the daemon's per-author VCS activity series (`ah_vcs_author_*`)
+are user data, not process health, and are not in this table; they use this
+section's naming and §5.1's surfaces ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md),
+proposed, VAM-M5 after FOBS-M8).
+
 ### 5.1 Where metrics are read
 
 Each process exposes its metrics through the surfaces its configuration

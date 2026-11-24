@@ -179,7 +179,7 @@ pub enum HistoryError {
 
 impl From<sqlx::Error> for HistoryError {
     fn from(error: sqlx::Error) -> Self {
-        Self::Store(ChatHistoryError::Database(error))
+        Self::Store(ChatHistoryError::from(error))
     }
 }
 

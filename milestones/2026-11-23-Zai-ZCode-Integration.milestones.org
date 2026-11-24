@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), and M2 with this change. Next: the M8 SQLite session watcher (OpenCode's message/part shape), then M9 (TUI output matcher, typing the initial prompt) with the TUI rebuilt on nixos-ci-bare-001; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), and M8 with this change. Next: M9 (TUI output matcher, typing the initial prompt into the ready TUI) with the TUI rebuilt on nixos-ci-bare-001; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-24
-  :current_milestone: M8
+  :current_milestone: M9
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -138,12 +138,12 @@
     - The two verification names below are covered by the real-binary tests that already run ZCode in a synthetic home; the TUI start is measured (spec) and gets its automated check with the native TUI harness (M12).
 
 *** Verification
-    - test_name: test_zcode_real_binary_headless_turn_in_synthetic_home
-      description: (zcode_starts_without_prompts) the real binary starts in a synthetic HOME and runs a turn with no onboarding interaction
+    - test_name: zcode_starts_without_prompts
+      description: zcode starts in a synthetic HOME and runs a turn with no onboarding interaction; covered by test_zcode_real_binary_headless_turn_in_synthetic_home (M5)
       status: passing
       file: crates/ah-agents/src/zcode.rs
-    - test_name: launcher_zcode_basic_scenario
-      description: (zcode_uses_custom_api_endpoint) zcode routes model calls to the configured proxy base URL; nothing goes elsewhere through a proxy variable
+    - test_name: zcode_uses_custom_api_endpoint
+      description: zcode routes model calls to the configured proxy base URL; covered by launcher_zcode_basic_scenario (M6)
       status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
@@ -256,18 +256,19 @@
 
 ** M8: Session Store Watcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4 M5
    :END:
 
 *** Deliverables
-    - [ ] =session_watchers/zcode.rs= with =tool_id= for event fusion
-    - [ ] =infer_agent_type_from_path()= and =get_matcher_for_agent()= wired
+    - [X] =session_watchers/zcode.rs= with =tool_id= for event fusion: the OpenCode SQLite watcher reading ZCode's store under a =SqliteStoreDialect= (ZCode events, =sequence= order, model-only reminders skipped); a tool's =tool_id= is its =callID=, the provider's =tool_use= id
+    - [X] =infer_agent_type_from_path()= wired (=.zcode/cli/db/db.sqlite=), =create_watcher_for_path=, =SessionFileAgent::Zcode= (session import and audit, read-only), the recorded-native-session ledger name
+    - Deviations: =get_matcher_for_agent()= is the TUI output matcher, which is M9's; a ZCode store holding several sessions is read as its most recently updated one by the import and audit (per-session planning comes with the M10 writer).
 
 *** Verification
     - test_name: test_zcode_session_watcher_emits_tool_ids
       description: Watcher emits message and tool events with tool_id from a recorded SQLite store
-      status: pending
+      status: passing
       file: crates/ah-agents/src/session_watchers/zcode.rs
 
 ** M9: Output Matcher (Native TUI Mode)
