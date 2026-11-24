@@ -1498,11 +1498,12 @@ mod tests {
         }
     }
 
-    /// The real `zcode`: `AH_ZCODE_BINARY` when set, otherwise `PATH`.
-    fn zcode_binary() -> Option<PathBuf> {
+    /// The real `zcode` and whether the operator pinned it: `AH_ZCODE_BINARY`
+    /// when set (pinned), otherwise the first `zcode` on `PATH`.
+    fn zcode_binary() -> Option<(PathBuf, bool)> {
         match std::env::var_os(ZCODE_BINARY_OVERRIDE_ENV) {
-            Some(pinned) if !pinned.is_empty() => Some(pinned.into()),
-            _ => which::which(ZCODE_BINARY).ok(),
+            Some(pinned) if !pinned.is_empty() => Some((pinned.into(), true)),
+            _ => which::which(ZCODE_BINARY).ok().map(|found| (found, false)),
         }
     }
 
@@ -1514,7 +1515,7 @@ mod tests {
     #[tokio::test]
     async fn test_zcode_real_binary_headless_turn_in_synthetic_home() {
         let log = TestLog::new("test_zcode_real_binary_headless_turn_in_synthetic_home");
-        let Some(binary) = zcode_binary() else {
+        let Some((binary, pinned)) = zcode_binary() else {
             ci_skip_tracker::skip_void!(
                 "`zcode` (Z.ai ZCode) is not on PATH and AH_ZCODE_BINARY is unset; it is built \
                  from source until milestones/2026-11-23-Zai-ZCode-Integration.milestones.org \
@@ -1524,7 +1525,18 @@ mod tests {
         let agent = ZcodeAgent::with_binary(binary.to_string_lossy());
         match agent.detect_version().await {
             Ok(version) => log.record("version", &version.version),
-            Err(e) => log.fail(&format!("{binary:?} is not ZCode: {e}")),
+            // A pinned binary is the operator's word that it is the CLI.
+            Err(e) if pinned => log.fail(&format!("{binary:?} is not ZCode: {e}")),
+            // A `zcode` found only on PATH may be another program under the
+            // same name: the ZCode desktop app's Electron launcher (whose
+            // `--version` starts Electron and dies without a display) or
+            // the community `zcode-app-cli` (spec § "Identifying the first-party agent"). That is
+            // no ZCode CLI to test, so the turn is skipped, tracked.
+            Err(e) => ci_skip_tracker::skip_void!(&format!(
+                "the `zcode` on PATH ({}) is not the ZCode CLI ({e}); set AH_ZCODE_BINARY \
+                 to a CLI built from source",
+                binary.display()
+            )),
         }
         let responder = AnthropicSseResponder::start();
         let home = TempDir::new().unwrap();

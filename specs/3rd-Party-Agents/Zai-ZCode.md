@@ -42,6 +42,15 @@
 | CodeGeeX                                            | Zhipu's older IDE-extension assistant                                                                   | No — editor extension, not a CLI agent                            |
 | `glm-acp-agent` (community)                         | Third-party ACP agent over the Coding Plan                                                              | No                                                                |
 
+The desktop app's own launcher is also named `zcode` (the Nix `zcode` package,
+desktop `3.17.2` on the fleet hosts in November 2026, is an Electron wrapper),
+and its `--version` starts Electron, which exits with a Zygote failure on a
+host with no display. A `zcode` found on `PATH` is therefore not assumed to be
+the CLI: the real-binary adapter test skips (tracked) when a PATH-found `zcode`
+does not answer with a ZCode CLI version line and fails only when
+`AH_ZCODE_BINARY` pins a binary that does not, and the M15 health probe
+checks provenance the same way.
+
 ### Vendor / packaging status
 
 There is **no npm package, Homebrew formula or hosted CLI installer**; the
