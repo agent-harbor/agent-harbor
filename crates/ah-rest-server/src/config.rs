@@ -839,6 +839,12 @@ pub struct ServerConfig {
     /// long-lived ACP host when the agent has an ACP command.
     pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
 
+    /// How long the Manager's sessions live: `manager.event-forking-ttl`,
+    /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy` and
+    /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
+    /// FM-AREQ27). The default is one fresh fork per event.
+    pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1594,6 +1600,7 @@ impl Default for ServerConfig {
             manager_account: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
+            manager_event_forks: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

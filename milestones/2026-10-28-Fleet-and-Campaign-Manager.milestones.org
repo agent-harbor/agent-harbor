@@ -1673,7 +1673,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM14: Event-Fork Lifetime Knobs (manager-event-forking-ttl, manager-max-tokens-in-fork, manager-busy-fork-policy)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M12, 2026-10-14-Inbox-Prioritization.milestones.org#M15
    :complexity: medium
@@ -1686,31 +1686,45 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Configuration.md= (`§[manager] Section`: `event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy`)
 
 *** Deliverables
-    - [ ] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
-    - [ ] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
-    - [ ] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
+    - [X] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
+    - [X] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
+    - [X] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
     - [ ] The A/B comparison of `new-fork` and `queue` (event latency, cache hits, cost), whose result the operator uses to choose the default.
-    - [ ] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
+    - [X] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
     - [ ] Per-agent measurement rows (cost per event, cache-read share, latency) at TTL 0 and at two trial TTLs, under each busy-fork policy, added to § How a Manager Session Is Made.
 
 *** Verification
     - test_name: manager_event_fork_ttl_zero_is_one_fork_per_event
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: With TTL 0, three events produce three forks, each seeded from the then-latest journal, while an operator back-and-forth within the stickiness window stays in one conversation session; after the window the next message gets a fresh fork from the latest journal.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: With TTL 10m the same three events go to one fork.
     - test_name: manager_event_fork_retires_at_token_limit_and_ttl
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: A fork past max-tokens-in-fork, and a fork older than the TTL counted from its creation, take no further event; the next event gets a fresh fork; an event arriving while the live fork is busy gets a fresh fork under `new-fork` and waits for it under `queue`.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       vacuity_guard: The second fork's first request is asserted to start from the seed, not the first fork's history.
     - test_name: manager_event_fork_retires_when_journal_moves_on
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: After another fork appends a journal entry, the live fork takes no further event and the next event gets a fresh fork whose seed holds the entry; no prompt carries a journal delta.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: manager_conversation_stays_in_its_session_over_rest
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: Two messages posted to `/api/v1/manager/conversations` within `conversation-stickiness-secs` are answered by the same session, the second given only the new message, and the conversation's `currentSessionId` names it; after the window a fresh session answers from the kick-off.
+      status: passing
+      allowed_mocks: the Manager's sessions are scripted behind the ManagerSessionHost seam (justified in the file header); the server, its REST routes and the conversation store are real
+
+*** Implementation Details
+    - =crates/ah-rest-server/src/manager_session.rs=: =SessionSpawnManagerLlm= keeps sessions in slots: the live event fork, and one per Manager conversation. TTL 0 keeps the 2026-11-13 path (one session per event, ended with it). A kept session takes a further turn through =ManagerSessionHost::continue_turn= (a defaulted trait method; =FreshSpawnHost= delivers it with =deliver_to_session= as the Manager, =ProxyFedBaselineHost= through its launcher; a host that cannot refuses, and the turn goes to a fresh fork). A keeper task renews each kept session's inbox hold and ends it at its TTL (event fork, from creation) or stickiness window (conversation, from its last turn). The context size is the last main request's usage, or an estimate when no usage was reported.
+    - Whose journal entries are whose: =ManagerSpawn.entries= lists the entries a seed holds. After a turn, new entries are the session's own unless another Manager turn ran at the same time, in which case they count as the journal moving on (conservative: it can only make the design behave more like TTL 0).
+    - =ManagerLlm::converse= (=ah-manager-agent=) returns =ConversationReply { text, session }=; =manager_conversation_reply.rs= gives a live session only the developer's new turns (=follow_up=) and records the answering session as the turn's =forkSessionId=; the conversation summary's =currentSessionId= is the session of the latest Manager turn.
+    - Settings: =crates/ah-cli/src/manager_session_agent.rs= =resolve_event_forks= reads the three keys (flags on =ah server start=, ENV, files) and =[fleet_manager] conversation-stickiness-secs=; a malformed value is logged and its default applies. =max-tokens-in-fork= may be a TOML number (=LayeredSetting::effective_count=). The deprecated =ah daemon serve= takes no =--manager-*= flags; ENV and files still apply.
+    - Deviation: the milestone names the LLM API Proxy scenario mock as the only mock; the tests script the sessions behind the =ManagerSessionHost= seam instead, as =evaluation_scheduler_rest.rs= does (see the test file's header).
+    - Not done: the A/B comparison of =new-fork= and =queue= and the per-agent measurement rows need live runs with the decided mechanisms (Inbox-Prioritization M12, M15).
+
 
 ** FM15: The AREQ Ledger
    :PROPERTIES:

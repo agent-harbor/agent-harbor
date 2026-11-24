@@ -2509,6 +2509,10 @@ pub struct AccessPointArgs {
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
 
+    /// How long the Manager's event forks live (`[manager]` Section).
+    #[command(flatten)]
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
+
     /// The signer of enrolled executors' recording-upload tokens, resolved
     /// once ([`Self::recording_upload_tokens`]) and shared by this process's
     /// fleet gateway (which issues them) and REST stack (which verifies them).
@@ -3108,6 +3112,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3232,6 +3237,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -9087,6 +9093,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9146,6 +9153,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
