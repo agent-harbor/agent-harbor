@@ -239,7 +239,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Create Key Form Modal */}
       <Show when={showCreateForm()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-md rounded-xl bg-surface-overlay border border-bdr p-6 shadow-xl">
+          <div class="popup-surface w-full max-w-md rounded-xl p-6">
             <h3 class="text-lg font-medium text-heading">Create New API Key</h3>
 
             <form onSubmit={handleCreateKey} class="mt-4 space-y-4">
@@ -296,7 +296,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* New Key Display Modal */}
       <Show when={newKey()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-lg rounded-xl bg-surface-overlay border border-bdr p-6 shadow-xl">
+          <div class="popup-surface w-full max-w-lg rounded-xl p-6">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-green-900/30">
                 <svg
@@ -417,7 +417,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Revoke Confirmation Modal */}
       <Show when={keyToRevoke()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-md rounded-xl bg-surface-overlay border border-bdr p-6 shadow-xl">
+          <div class="popup-surface w-full max-w-md rounded-xl p-6">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-red-900/30">
                 <svg

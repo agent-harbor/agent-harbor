@@ -137,6 +137,7 @@ impl ServersArgs {
                     api_key_file: api_key_file.map(absolutize_key_file),
                     user_id: user,
                     enabled: !disabled,
+                    ca_cert_file: None,
                 };
                 refuse_pinned_server_write(&config.provenance, &name, "add")?;
                 let reload = daemon_reload_base_url(config);
@@ -517,6 +518,51 @@ pub(crate) fn store_api_key_file(config_path: &Path, name: &str, key: &str) -> R
     Ok(key_file)
 }
 
+/// Store the CA certificate a hub pinned at first contact in
+/// `<dir of config_path>/certs/<name>.crt` and return its path, which the
+/// entry references as `ca_cert_file`. The directory rules are the key
+/// store's ([`api_key_file_path`]): the link's directory, never a symlinked
+/// one, and a server name that is a plain file name.
+pub(crate) fn store_ca_cert_file(config_path: &Path, name: &str, pem: &str) -> Result<PathBuf> {
+    // The key path validates the name and the directory; the certificate sits
+    // beside `keys/`.
+    let key_path = api_key_file_path(config_path, name)?;
+    let config_dir = key_path
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let certs_dir = config_dir.join("certs");
+    if !certs_dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&certs_dir)
+            .with_context(|| format!("failed to create '{}'", certs_dir.display()))?;
+    }
+    let cert_file = certs_dir.join(format!("{name}.crt"));
+    config_core::writer::write_text_atomically_with(
+        &cert_file,
+        pem,
+        &config_core::writer::AtomicWriteOptions {
+            new_file_mode: Some(0o600),
+            private: true,
+        },
+    )
+    .with_context(|| {
+        format!(
+            "failed to store the CA certificate in '{}'",
+            cert_file.display()
+        )
+    })?;
+    Ok(cert_file)
+}
+
 /// What one [`migrate_inline_api_keys`] pass did. The notices name servers
 /// and files, never key material.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -781,6 +827,7 @@ fn read_key_file(path: &Path) -> Result<Option<String>, String> {
         api_key_file: Some(path.to_path_buf()),
         user_id: None,
         enabled: true,
+        ca_cert_file: None,
     }
     .resolve_api_key()
 }
@@ -840,7 +887,23 @@ pub fn load_catalog(config_path: &Path) -> Result<std::collections::BTreeMap<Str
     }
     let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config '{}'", config_path.display()))?;
-    parse_servers_catalog(&content).map_err(|err| anyhow!(err))
+    let catalog = parse_servers_catalog(&content).map_err(|err| anyhow!(err))?;
+    // Every later REST client for a server that pinned its own CA
+    // (`ca_cert_file`, written by `ah login --bootstrap-token`) must trust
+    // it; the catalog is where the CLI learns that.
+    trust_catalog_cas(&catalog);
+    Ok(catalog)
+}
+
+/// Register each entry's `ca_cert_file` with the REST client's per-server
+/// trust registry ([`ah_rest_client::trust`]).
+pub(crate) fn trust_catalog_cas(catalog: &std::collections::BTreeMap<String, ServerEntry>) {
+    for entry in catalog.values() {
+        ah_rest_client::trust::sync_catalog_entry(
+            &entry.addresses().collect::<Vec<_>>(),
+            entry.resolved_ca_cert_file().as_deref(),
+        );
+    }
 }
 
 /// How a read of the user's server catalog treats an inline `api_key` it
@@ -1002,6 +1065,9 @@ fn write_server_entry(path: &Path, name: &str, entry: &ServerEntry) -> Result<()
         // has moved it into the key store and set `api_key_file`.
         if let Some(api_key_file) = &entry.api_key_file {
             table["api_key_file"] = value(api_key_file.to_string_lossy().as_ref());
+        }
+        if let Some(ca_cert_file) = &entry.ca_cert_file {
+            table["ca_cert_file"] = value(ca_cert_file.to_string_lossy().as_ref());
         }
         if let Some(user_id) = &entry.user_id {
             table["user_id"] = value(user_id.as_str());
@@ -1275,6 +1341,7 @@ mod tests {
             api_key_file: None,
             user_id: Some("alice".to_string()),
             enabled: true,
+            ca_cert_file: None,
         }
     }
 
@@ -1470,6 +1537,7 @@ mod tests {
                 api_key_file: None,
                 user_id: Some("alice".to_string()),
                 enabled: true,
+                ca_cert_file: None,
             },
             None,
         )
@@ -1591,6 +1659,7 @@ mod tests {
             api_key_file: Some(key_file.to_path_buf()),
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         }
     }
 
@@ -1889,6 +1958,7 @@ mod tests {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         run_add(&path, "h", header, None).await.unwrap();
         assert_eq!(mode_of(&path), 0o644);
@@ -2151,5 +2221,52 @@ mod tests {
             Some("sk-inline-dev")
         );
         assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-inline"));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_pinned_ca_is_stored_beside_the_keys_and_the_entry_references_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let stored = store_ca_cert_file(&config, "10.0.0.5-8443", pem).unwrap();
+        assert_eq!(stored, dir.path().join("certs/10.0.0.5-8443.crt"));
+        assert_eq!(std::fs::read_to_string(&stored).unwrap(), pem);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&stored), 0o600);
+            assert_eq!(mode_of(&dir.path().join("certs")), 0o700);
+        }
+        // A server name that is not a plain file name never reaches the path.
+        assert!(store_ca_cert_file(&config, "../escape", pem).is_err());
+        assert!(!dir.path().join("escape.crt").exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn ca_cert_file_survives_the_catalog_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let mut entry = api_key_entry("https://10.0.0.5:8443", "sk-hub");
+        entry.ca_cert_file = Some(dir.path().join("certs/hub.crt"));
+        run_add(&config, "hub", entry, None).await.unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("ca_cert_file"), "{text}");
+        let loaded = load_catalog(&config).unwrap();
+        assert_eq!(
+            loaded["hub"].ca_cert_file.as_deref(),
+            Some(dir.path().join("certs/hub.crt").as_path())
+        );
+        // An entry without one writes no key.
+        run_add(
+            &config,
+            "plain",
+            api_key_entry("https://h.example", "sk-plain"),
+            None,
+        )
+        .await
+        .unwrap();
+        let plain = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(plain.matches("ca_cert_file").count(), 1, "{plain}");
     }
 }

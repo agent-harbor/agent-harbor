@@ -1989,3 +1989,368 @@ fn an_unreadable_state_is_an_exit_only_when_the_pid_is_gone() {
     assert!(live(8, false).exited(own, 7), "a reused PID is an exit");
     assert!(live(7, true).exited(own, 7), "a zombie is an exit");
 }
+
+/// The members `remember` / `remember_tree` proved, as a sorted PID list
+/// (only those still the live process they were proven as).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn survivors_sorted(guard: &Guard) -> Vec<i32> {
+    let mut survivors = guard.survivors();
+    survivors.sort_unstable();
+    survivors
+}
+
+/// `remember_tree` proves exactly what a complete table listing proves —
+/// nested children, a `setsid()` leader and its child — and makes no listing
+/// of the process table (`specs/Agent-Anti-Halting.md` § "Membership refresh
+/// cost"). Exclusive: the listing counter is process-wide. On macOS, which has
+/// no `setsid` command, `python3` makes the session leader.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial_test::serial(process_state)]
+fn remember_tree_proves_what_the_table_walk_proves_without_listing_it() {
+    logged(
+        "remember_tree_proves_what_the_table_walk_proves_without_listing_it",
+        |log| {
+            let tree = Tree::spawn(if cfg!(target_os = "linux") {
+                "sleep 600 & sh -c 'sleep 600 & wait' & setsid sh -c 'sleep 600 & wait' & wait"
+            } else {
+                "sleep 600 & sh -c 'sleep 600 & wait' & python3 -c 'import os; os.setsid(); \
+                 os.execvp(\"sh\", [\"sh\", \"-c\", \"sleep 600 & wait\"])' & wait"
+            })?;
+            // sleep, sh, its sleep, the setsid sh, its sleep.
+            let listed = tree.descendants(5)?;
+            let mut by_table = armed(&tree)?;
+            let remembered_by_table = Walker::with_capacity(64).remember(&mut by_table);
+            let mut by_tree = armed(&tree)?;
+            let mut walker = Walker::with_capacity(64);
+            let listings_before = process_table_listings();
+            let remembered_by_tree = walker.remember_tree(&mut by_tree);
+            let listings = process_table_listings() - listings_before;
+            let table = survivors_sorted(&by_table);
+            let targeted = survivors_sorted(&by_tree);
+            log.line(format!(
+                "listed {listed:?}; table {remembered_by_table} {table:?}; tree \
+                 {remembered_by_tree:?} {targeted:?}; {listings} listings"
+            ));
+            // The `setsid` leader left the tree's process group, which is
+            // all `Tree`'s drop signals: end every member by identity.
+            for entry in &listed {
+                clean_up(entry);
+            }
+            ensure!(
+                log,
+                remembered_by_table == 5,
+                "the table walk proved {table:?}"
+            );
+            ensure!(
+                log,
+                remembered_by_tree == Some(5),
+                "remember_tree proved {remembered_by_tree:?}: {targeted:?}"
+            );
+            ensure!(
+                log,
+                table == targeted,
+                "table {table:?} != tree {targeted:?}"
+            );
+            ensure!(
+                log,
+                by_tree.members_complete(),
+                "a readable tree is remembered completely"
+            );
+            ensure!(
+                log,
+                listings == 0,
+                "remember_tree listed the table {listings} times"
+            );
+            Ok(())
+        },
+    );
+}
+
+/// A child forked by a thread other than the main one is listed in *that*
+/// thread's `children` file; `remember_tree` reads every thread's.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(process_state)]
+fn remember_tree_finds_a_child_forked_by_a_non_main_thread() {
+    logged(
+        "remember_tree_finds_a_child_forked_by_a_non_main_thread",
+        |log| {
+            // A thread that spawns `sleep` and stays alive (a thread's exit
+            // hands its children to another thread of the group).
+            let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let spawner = std::thread::spawn(move || {
+                let child = std::process::Command::new("sleep").arg("600").spawn();
+                let _ = spawned_tx.send(child);
+                let _ = release_rx.recv();
+            });
+            let mut child =
+                spawned_rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            let pid = i32::try_from(child.id()).map_err(|e| e.to_string())?;
+            let listed_by_main =
+                std::fs::read_to_string(format!("/proc/self/task/{}/children", own_pid()))
+                    .unwrap_or_default();
+            let me = own_pid();
+            let result = (|| {
+                let mut guard =
+                    Guard::new(me, start_time(me).ok_or("no own start time")?).ok_or("no guard")?;
+                let proven = Walker::with_capacity(64).remember_tree(&mut guard);
+                let found = guard.survivors().contains(&pid);
+                log.line(format!(
+                    "child {pid}; the main thread's children file {listed_by_main:?}; proven \
+                     {proven:?}; found {found}"
+                ));
+                ensure!(log, proven.is_some(), "this kernel lists children");
+                ensure!(
+                    log,
+                    found,
+                    "the child {pid} of a non-main thread was not proven"
+                );
+                Ok(())
+            })();
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = release_tx.send(());
+            let _ = spawner.join();
+            result
+        },
+    );
+}
+
+/// A member proven while attached stays one after its parent exits and it is
+/// reparented away from the anchor (the remembered set, not the children
+/// files, is what still reaches it), and a member that exits is no survivor.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(process_state)]
+fn remember_tree_keeps_a_reparented_member_and_drops_an_exited_one() {
+    logged(
+        "remember_tree_keeps_a_reparented_member_and_drops_an_exited_one",
+        |log| {
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let marker = scratch.path().join("grandchild");
+            let script = format!(
+                "sh -c 'sleep 600 & echo $! > \"{}\"; wait' & wait",
+                marker.display()
+            );
+            let tree = Tree::spawn(&script)?;
+            let grandchild = read_pid(&marker)?;
+            let members = tree.descendants(2)?;
+            let middle = *members
+                .iter()
+                .find(|entry| entry.pid != grandchild.pid)
+                .ok_or("no intermediate shell")?;
+            let mut guard = armed(&tree)?;
+            let mut walker = Walker::with_capacity(64);
+            let first = walker.remember_tree(&mut guard);
+            // The intermediate shell exits: the grandchild is orphaned and
+            // reparented, out of reach of the anchor's children files.
+            let killed = guard.send(&middle, libc::SIGKILL);
+            let middle_dead = wait_dead(&middle);
+            let reparented = read_stat(grandchild.pid).is_some_and(|stat| stat.ppid != middle.pid);
+            let second = walker.remember_tree(&mut guard);
+            let survivors = survivors_sorted(&guard);
+            log.line(format!(
+                "first {first:?}; middle {killed:?} dead {middle_dead}; grandchild reparented \
+                 {reparented}; second {second:?}; survivors {survivors:?}"
+            ));
+            clean_up(&grandchild);
+            ensure!(log, first == Some(2), "first observation proved {first:?}");
+            ensure!(log, killed.is_ok() && middle_dead, "middle: {killed:?}");
+            ensure!(log, reparented, "the grandchild was not reparented");
+            ensure!(
+                log,
+                survivors == vec![grandchild.pid],
+                "survivors {survivors:?}: the reparented grandchild {} must stay, the exited \
+                 middle {} must not",
+                grandchild.pid,
+                middle.pid
+            );
+            Ok(())
+        },
+    );
+}
+
+/// PID reuse, at both places `remember_tree` meets a PID it did not just
+/// read: the anchor's PID naming a different process than the one the guard
+/// was armed for (simulated by the guard expecting another start time), and
+/// a remembered member's PID naming another process. Nothing below a
+/// recycled anchor is admitted although its PID has children, and a recycled
+/// member is no survivor.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(process_state)]
+fn remember_tree_never_takes_a_recycled_pid_for_a_member() {
+    logged(
+        "remember_tree_never_takes_a_recycled_pid_for_a_member",
+        |log| {
+            let tree = Tree::spawn("sleep 600 & sleep 600 & wait")?;
+            let children = tree.descendants(2)?;
+            let mut guard = armed(&tree)?;
+            // The anchor exited and its PID was recycled onto `tree`'s shell:
+            // what the guard was armed for started at another time.
+            guard.anchor_start = guard.anchor_start.saturating_sub(1);
+            let proven_below_recycled_anchor = Walker::with_capacity(64).remember_tree(&mut guard);
+            let survivors_below_recycled_anchor = guard.survivors();
+
+            let other = Tree::spawn("sleep 600 & wait")?;
+            let _ = other.descendants(1)?;
+            let stranger = Tree::spawn("sleep 600")?;
+            let stranger_start = stranger.start()?;
+            let mut guard = armed(&other)?;
+            // A member proven at this PID exited and the PID was recycled onto
+            // `stranger`.
+            guard.record(stranger.pid, stranger_start.saturating_sub(1));
+            let proven = Walker::with_capacity(64).remember_tree(&mut guard);
+            let survivors = survivors_sorted(&guard);
+            log.line(format!(
+                "children of the recycled anchor {children:?}: proven \
+             {proven_below_recycled_anchor:?}, survivors {survivors_below_recycled_anchor:?}; \
+             stranger {} (start {stranger_start}): proven {proven:?}, survivors {survivors:?}",
+                stranger.pid
+            ));
+            ensure!(
+                log,
+                proven_below_recycled_anchor == Some(0)
+                    && survivors_below_recycled_anchor.is_empty(),
+                "the children of a recycled anchor were admitted"
+            );
+            ensure!(log, proven == Some(1), "proved {proven:?}");
+            ensure!(
+                log,
+                !survivors.contains(&stranger.pid),
+                "a recycled PID was reported as a member"
+            );
+            Ok(())
+        },
+    );
+}
+
+/// A process whose threads come and go (a JVM, node, a Tokio runtime) stays
+/// observable without a table listing: a thread that exits between the task
+/// listing and its `children` file is skipped, not taken for a kernel without
+/// children files. Exclusive: it churns this process's threads and reads the
+/// process-wide listing counter.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial(process_state)]
+fn remember_tree_observes_a_process_whose_threads_churn() {
+    logged(
+        "remember_tree_observes_a_process_whose_threads_churn",
+        |log| {
+            let mut child = std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let pid = i32::try_from(child.id()).map_err(|e| e.to_string())?;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let churners: Vec<_> = (0..4)
+                .map(|_| {
+                    let stop = std::sync::Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            // Threads that live long enough that dozens exist at
+                            // any moment, and exit constantly.
+                            let short: Vec<_> = (0..8)
+                                .map(|_| {
+                                    std::thread::spawn(|| {
+                                        std::thread::sleep(Duration::from_micros(500));
+                                    })
+                                })
+                                .collect();
+                            for thread in short {
+                                let _ = thread.join();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let me = own_pid();
+            let result = (|| {
+                let mut walker = Walker::with_capacity(64);
+                let listings_before = process_table_listings();
+                let (mut fell_back, mut missed, mut incomplete) = (0usize, 0usize, 0usize);
+                for _ in 0..400 {
+                    let mut guard = Guard::new(me, start_time(me).ok_or("no own start time")?)
+                        .ok_or("no guard")?;
+                    match walker.remember_tree(&mut guard) {
+                        None => fell_back += 1,
+                        Some(_) if !guard.survivors().contains(&pid) => missed += 1,
+                        // A vanished thread is not a member whose children could
+                        // not be read: the set stays complete.
+                        Some(_) if !guard.members_complete() => incomplete += 1,
+                        Some(_) => {}
+                    }
+                }
+                let listings = process_table_listings() - listings_before;
+                log.line(format!(
+                    "400 observations: {fell_back} fell back to the table, {missed} missed the \
+                 child {pid}, {incomplete} were incomplete, {listings} listings"
+                ));
+                ensure!(
+                    log,
+                    fell_back == 0,
+                    "{fell_back} observations fell back to the table"
+                );
+                ensure!(log, missed == 0, "{missed} observations missed the child");
+                ensure!(
+                    log,
+                    incomplete == 0,
+                    "{incomplete} observations were incomplete"
+                );
+                ensure!(log, listings == 0, "{listings} table listings");
+                Ok(())
+            })();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for churner in churners {
+                let _ = churner.join();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            result
+        },
+    );
+}
+
+/// A process forked after the first observation is proven by the next one:
+/// an observer that runs every tick keeps up with a growing tree.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(process_state)]
+fn remember_tree_proves_a_child_forked_after_the_first_observation() {
+    logged(
+        "remember_tree_proves_a_child_forked_after_the_first_observation",
+        |log| {
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let go = scratch.path().join("go");
+            let marker = scratch.path().join("late");
+            let script = format!(
+                "while [ ! -e \"{}\" ]; do sleep 0.05; done; sleep 600 & echo $! > \"{}\"; wait",
+                go.display(),
+                marker.display()
+            );
+            let tree = Tree::spawn(&script)?;
+            let mut guard = armed(&tree)?;
+            let mut walker = Walker::with_capacity(64);
+            let _ = walker.remember_tree(&mut guard);
+            let before = guard.survivors();
+            std::fs::write(&go, b"").map_err(|e| e.to_string())?;
+            let late = read_pid(&marker)?;
+            let _ = walker.remember_tree(&mut guard);
+            let after = guard.survivors();
+            log.line(format!(
+                "before {before:?}; late {}; after {after:?}",
+                late.pid
+            ));
+            clean_up(&late);
+            ensure!(log, !before.contains(&late.pid), "proven before it existed");
+            ensure!(
+                log,
+                after.contains(&late.pid),
+                "the late child was not proven"
+            );
+            Ok(())
+        },
+    );
+}

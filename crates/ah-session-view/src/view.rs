@@ -34,6 +34,9 @@ use serde_json::Value;
 
 use crate::SessionViewError;
 use crate::abort_points::{STAGE_CLONED, STAGE_PARKED, STAGE_VERIFIED, abort_point};
+use crate::focus::{
+    ViewPathFocus, apply_focus, check_focus, focus_parking_dir, refuse_enforced, verify_focus,
+};
 use crate::isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 use crate::layout::{RepositoryLayout, TenantClonesCache, canonical, classify_repository};
 use crate::provider::CowProvider;
@@ -68,6 +71,30 @@ pub struct BaselineRecord {
     pub provider: Option<String>,
     /// The provider's image handle, if captured.
     pub image: Option<Value>,
+}
+
+/// A workspace whose layouts and commits were checked and whose recipe ran
+/// ([`SessionViewStore::build_baseline`]), not yet captured or recorded.
+#[derive(Debug)]
+pub struct BuiltBaseline {
+    id: String,
+    cache_key: String,
+    tenant: String,
+    root: PathBuf,
+    repositories: Vec<ViewRepository>,
+    layouts: BTreeMap<String, RepositoryLayout>,
+}
+
+impl BuiltBaseline {
+    /// The baseline id it will be recorded under.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The built workspace root (canonical).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// Where an instance is in its life.
@@ -125,6 +152,11 @@ pub struct InstanceRecord {
     pub preparation_path: PreparationPath,
     /// The sandbox's hidden paths for this session.
     pub hidden_paths: Vec<PathBuf>,
+    /// The path subset of one selected repository the view holds (a sparse
+    /// working tree, focus-only); absent when every selected repository is
+    /// whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<ViewPathFocus>,
 }
 
 /// Materializes only a selected closure into a fresh directory (the fallback
@@ -157,6 +189,10 @@ pub struct SessionViewRequest<'a> {
     pub host_os: String,
     /// The closure materializer for the fallback path.
     pub fallback: Option<&'a dyn ClosureMaterializer>,
+    /// A path subset of one selected repository: its working tree becomes a
+    /// sparse checkout of these directories (focus-only; refused for a
+    /// session that needs `enforced` isolation).
+    pub focus: Option<ViewPathFocus>,
 }
 
 /// A published session view: the only way to a session's first sandboxed
@@ -244,6 +280,10 @@ pub struct SessionViewStore {
     state_dir: PathBuf,
     provider: Option<Arc<dyn CowProvider>>,
     tenant_cache: Option<TenantClonesCache>,
+    /// Executor directories that may hold excluded repositories or what
+    /// derives from them (a preparer's state, a materializer's cache):
+    /// hidden from every `enforced` session.
+    private_paths: Vec<PathBuf>,
 }
 
 impl SessionViewStore {
@@ -263,7 +303,27 @@ impl SessionViewStore {
             state_dir,
             provider,
             tenant_cache: None,
+            private_paths: Vec::new(),
         })
+    }
+
+    /// Hide `paths` from every `enforced` (hosted) session as well: executor
+    /// directories beside the baselines that may hold an excluded
+    /// repository or content derived from it, such as a named starting
+    /// point preparer's state and its materializer's cache
+    /// (`specs/Workspace-Repositories.md` § "What a narrowed selection
+    /// guarantees"). A relative path is taken against the current
+    /// directory. Each is resolved when a session is prepared (a directory
+    /// created later is covered; one that does not exist then holds nothing
+    /// to hide). A session's own root below one of them stays reachable.
+    pub fn with_private_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if !self.private_paths.contains(&path) {
+                self.private_paths.push(path);
+            }
+        }
+        self
     }
 
     /// Restrict alternates to the tenant's directory of `cache` (hosted
@@ -286,6 +346,22 @@ impl SessionViewStore {
         descriptor: &WorkspaceStartingPointDescriptor,
         root: &Path,
     ) -> Result<BaselineRecord, SessionViewError> {
+        let built = self.build_baseline(id, descriptor, root)?;
+        self.publish_built_baseline(built)
+    }
+
+    /// The first half of [`Self::publish_baseline`]: check every closure
+    /// repository's layout and commit and run the descriptor's build recipe
+    /// in `root`. Nothing is captured or recorded; the result is the only way
+    /// to [`Self::publish_built_baseline`], so a baseline is never captured
+    /// from a workspace whose recipe did not finish. The preparation of a
+    /// named starting point (NSP3) runs its cache backend between the halves.
+    pub fn build_baseline(
+        &self,
+        id: &str,
+        descriptor: &WorkspaceStartingPointDescriptor,
+        root: &Path,
+    ) -> Result<BuiltBaseline, SessionViewError> {
         check_id(id)?;
         let root = canonical(root)?;
         let tenant_cache = match &self.tenant_cache {
@@ -313,25 +389,74 @@ impl SessionViewStore {
         repositories.sort_by(|a, b| a.id.cmp(&b.id));
         verify_heads(&root, repositories.iter())?;
         run_recipe(&root, descriptor)?;
-        let (provider, image) = match &self.provider {
-            Some(provider) => (
-                Some(provider.name().to_string()),
-                Some(provider.capture_baseline(id, &root)?),
-            ),
-            None => (None, None),
-        };
-        let record = BaselineRecord {
+        Ok(BuiltBaseline {
             id: id.to_string(),
             cache_key: descriptor.cache_key(),
             tenant: descriptor.tenant.clone(),
             root,
             repositories,
             layouts,
+        })
+    }
+
+    /// The second half of [`Self::publish_baseline`]: capture the built
+    /// workspace with the provider and record it as a baseline. The record is
+    /// written last, atomically, so a crash before it leaves no baseline.
+    pub fn publish_built_baseline(
+        &self,
+        built: BuiltBaseline,
+    ) -> Result<BaselineRecord, SessionViewError> {
+        let BuiltBaseline {
+            id,
+            cache_key,
+            tenant,
+            root,
+            repositories,
+            layouts,
+        } = built;
+        let (provider, image) = match &self.provider {
+            Some(provider) => (
+                Some(provider.name().to_string()),
+                Some(provider.capture_baseline(&id, &root)?),
+            ),
+            None => (None, None),
+        };
+        let record = BaselineRecord {
+            id: id.clone(),
+            cache_key,
+            tenant,
+            root,
+            repositories,
+            layouts,
             provider,
             image,
         };
-        write_atomically(&self.baseline_path(id), &record)?;
+        write_atomically(&self.baseline_path(&id), &record)?;
         Ok(record)
+    }
+
+    /// Whether a baseline record `id` exists.
+    pub fn has_baseline(&self, id: &str) -> Result<bool, SessionViewError> {
+        check_id(id)?;
+        Ok(self.baseline_path(id).is_file())
+    }
+
+    /// Every baseline record.
+    pub fn baselines(&self) -> Result<Vec<BaselineRecord>, SessionViewError> {
+        let mut records = Vec::new();
+        let dir = self.state_dir.join("baselines");
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|error| SessionViewError::io("list baselines", error))?;
+        for entry in entries {
+            let path = entry.map_err(|error| SessionViewError::io("list baselines", error))?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                if let Some(record) = read_json(&path)? {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|a: &BaselineRecord, b| a.id.cmp(&b.id));
+        Ok(records)
     }
 
     /// The baseline `id`.
@@ -359,6 +484,21 @@ impl SessionViewStore {
             decide_selection_isolation(request.placement, request.backend, &request.host_os)?;
         let baseline = self.baseline(&request.baseline_id)?;
         let (selected, excluded) = split_selection(&baseline, &request.selection)?;
+        let focused = match &request.focus {
+            None => None,
+            Some(focus) => {
+                refuse_enforced(focus, isolation)?;
+                check_focus(focus)?;
+                let repository =
+                    selected.iter().find(|repo| repo.id == focus.repository).ok_or_else(|| {
+                        SessionViewError::InvalidRequest(format!(
+                            "the path focus is on {}, which the selection does not hold",
+                            focus.repository
+                        ))
+                    })?;
+                Some((focus.clone(), repository.path.clone()))
+            }
+        };
 
         let instance_id = format!("{}-{}", sanitize(&request.session_id), unique_suffix());
         let lock = self.lock_instance(&instance_id)?;
@@ -378,6 +518,7 @@ impl SessionViewStore {
                 reason: String::new(),
             },
             hidden_paths: Vec::new(),
+            focus: None,
         };
 
         match (&self.provider, &baseline.image) {
@@ -428,7 +569,16 @@ impl SessionViewStore {
             }
         }
 
+        if let Some((focus, path)) = &focused {
+            // Before verification and publication, like parking: no command
+            // of the session can start in the unfocused tree.
+            apply_focus(&record.root, &record.root.join(path), focus)?;
+            record.focus = Some(focus.clone());
+        }
         verify_instance(&record.root, &selected, &excluded, &record.preparation_path)?;
+        if let Some((focus, path)) = &focused {
+            verify_focus(&record.root.join(path), focus)?;
+        }
         record.hidden_paths = self.hidden_paths(&baseline, &record, &selected, &excluded)?;
         abort_point(STAGE_VERIFIED);
         record.phase = InstancePhase::Published;
@@ -556,8 +706,10 @@ impl SessionViewStore {
 
     /// The hidden paths of a session: the parking directory always; on a
     /// hosted executor (`enforced`) also the baseline, the provider's private
-    /// copies, this store's fallback instances and the shared Git stores of
-    /// every excluded repository that no selected repository also reads.
+    /// copies (the rest of the instance's own clone included), this store's
+    /// fallback instances, the executor's registered private paths
+    /// ([`Self::with_private_paths`]) and the shared Git stores of every
+    /// excluded repository that no selected repository also reads.
     fn hidden_paths(
         &self,
         baseline: &BaselineRecord,
@@ -569,12 +721,21 @@ impl SessionViewStore {
         if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
             hidden.insert(parking_dir(&record.root));
         }
+        if record.focus.is_some() {
+            hidden.insert(focus_parking_dir(&record.root));
+        }
         if record.selection_isolation == SelectionIsolation::Enforced {
             hidden.insert(baseline.root.clone());
             if let (Some(provider), Some(image)) = (&self.provider, &baseline.image) {
                 hidden.extend(provider.private_copy_paths(image));
+                if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
+                    hidden.extend(provider.instance_private_paths(image, &record.root));
+                }
             }
             hidden.insert(self.state_dir.join("fallback"));
+            // Resolved now: a private directory may have been created (or
+            // reached through a symbolic link) after the store was.
+            hidden.extend(self.private_paths.iter().filter_map(|path| canonical(path).ok()));
             let stores = |repos: &[&ViewRepository]| -> BTreeSet<PathBuf> {
                 repos
                     .iter()
@@ -822,6 +983,106 @@ fn remove_file_if_present(path: &Path) -> Result<(), SessionViewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider whose instances live inside a larger clone, as a ZFS
+    /// clone of a whole dataset does. `allowed_mocks`: it answers only the
+    /// path queries `hidden_paths` makes; no clone is created. The real ZFS
+    /// provider cannot place its clones outside the session sandbox's
+    /// private `/tmp` (the daemon mounts them below `/tmp/ah-zfs-clones`),
+    /// so the end-to-end tests cannot observe this hiding (NSP4 mutation
+    /// m4); this test pins it independently of where clones are mounted.
+    struct NestedCloneProvider(PathBuf);
+
+    impl CowProvider for NestedCloneProvider {
+        fn name(&self) -> &str {
+            "nested"
+        }
+        fn capture_baseline(&self, _: &str, _: &Path) -> Result<Value, SessionViewError> {
+            unreachable!()
+        }
+        fn planned_instance_handle(&self, _: &Value, _: &str) -> Result<Value, SessionViewError> {
+            unreachable!()
+        }
+        fn clone_instance(
+            &self,
+            _: &Value,
+            _: &str,
+        ) -> Result<crate::ClonedInstance, SessionViewError> {
+            unreachable!()
+        }
+        fn destroy_instance(&self, _: &Value) -> Result<(), SessionViewError> {
+            unreachable!()
+        }
+        fn release_baseline(&self, _: &Value) -> Result<(), SessionViewError> {
+            unreachable!()
+        }
+        fn private_copy_paths(&self, _: &Value) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn instance_private_paths(&self, _: &Value, _: &Path) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+    }
+
+    /// NSP4: an enforced view hides the rest of its instance's clone and the
+    /// store's registered private paths; a focus view hides neither; the
+    /// session root below them stays reachable (it is not hidden itself).
+    #[test]
+    fn enforced_views_hide_the_rest_of_the_clone_and_private_paths() {
+        let base = tempfile::TempDir::new().unwrap();
+        let clone_root = base.path().join("clone");
+        let root = clone_root.join("state/roots/b1");
+        std::fs::create_dir_all(&root).unwrap();
+        let private = base.path().join("preparer-state");
+        std::fs::create_dir_all(&private).unwrap();
+        let provider = Arc::new(NestedCloneProvider(clone_root.clone()));
+        let store = SessionViewStore::new(base.path().join("views"), Some(provider))
+            .unwrap()
+            .with_private_paths([private.clone()]);
+        let baseline = BaselineRecord {
+            id: "b1".into(),
+            cache_key: "k".into(),
+            tenant: "t".into(),
+            root: base.path().join("baseline"),
+            repositories: Vec::new(),
+            layouts: BTreeMap::new(),
+            provider: Some("nested".into()),
+            image: Some(Value::Null),
+        };
+        let record = |isolation| InstanceRecord {
+            id: "i".into(),
+            session_id: "s".into(),
+            baseline_id: "b1".into(),
+            phase: InstancePhase::Preparing,
+            root: root.clone(),
+            handle: None,
+            selected: Vec::new(),
+            parked: Vec::new(),
+            selection_isolation: isolation,
+            preparation_path: PreparationPath::Clone {
+                provider: "nested".into(),
+            },
+            hidden_paths: Vec::new(),
+            focus: None,
+        };
+        let enforced = store
+            .hidden_paths(&baseline, &record(SelectionIsolation::Enforced), &[], &[])
+            .unwrap();
+        assert!(enforced.contains(&clone_root), "{enforced:?}");
+        assert!(
+            enforced.contains(&private.canonicalize().unwrap()),
+            "{enforced:?}"
+        );
+        assert!(!enforced.contains(&root), "{enforced:?}");
+        let focus = store
+            .hidden_paths(&baseline, &record(SelectionIsolation::Focus), &[], &[])
+            .unwrap();
+        assert!(!focus.contains(&clone_root), "{focus:?}");
+        assert!(
+            !focus.contains(&private.canonicalize().unwrap()),
+            "{focus:?}"
+        );
+    }
 
     #[test]
     fn ids_are_single_safe_components() {

@@ -24,7 +24,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM0`: Specification & Prompt Alignment (`FM-AREQ1`..`FM-AREQ31`, Three-Part Manager Context, Fork-to-Distill, Executive Reviews, Competitive Matrix)
 - `FM1`: Workspace Index, Org-Mode Manager Journal Linter & Config (`FM-AREQ12`, `FM-AREQ15`)
 - `FM2`: File-Group Delta Watchers, `--seed-from` Cross-Agent Context Cloning & Notification Routing (`FM-AREQ8`, `FM-AREQ12`)
-- `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ30`, `FM-AREQ31`)
+- `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ27`, `FM-AREQ31`)
 - `FM4`: Fork-from-Main-Manager Execution (`--loop smart`), Gate-Then-Nudge Journal Exit Contract & Pre-Teardown Experience Preservation (`FM-AREQ12`, `FM-AREQ13`)
 - `FM5`: `Fork-to-Distill` Operator Statement Capture & Post-Hoc Review Sidebar (`FM-AREQ7`, `FM-AREQ11`, `FM-AREQ12`, `FM-AREQ13`)
 - `FM6`: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline (`--auto-draft`, `--time-to-answer`) & Post-Reboot Session Resumption (`FM-AREQ14`, `FM-AREQ22`, `FM-AREQ29`)
@@ -35,8 +35,16 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
 - `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
 - `FM13`: The Manager visualizer: every active spawned Manager session as a tab, tmux-style (`FM-AREQ4`, `FM-AREQ25`)
+- `FM14`: Event-fork lifetime knobs (`FM-AREQ25`)
+- `FM15`: The AREQ ledger (`FM-AREQ39`..`FM-AREQ44`)
+- `FM16`: The changes sidebar: Requirements tab, scopes, edit, approve and comment (`RS-AREQ9`..`RS-AREQ14`)
+- `FM17`: Manager conversations: start, settle, hide, summarize (`FM-AREQ45`..`FM-AREQ49`)
+- `FM18`: WebUI home: conversation page, tree sidebar, maximize gesture, `/dashboard` page, router (`WHOME-AREQ1`..`WHOME-AREQ6`, `TDP-AREQ17`, `CKR-AREQ1`..`CKR-AREQ3`)
+- `FM19`: TUI home parity
 
 The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
+
+The operator's message of 2026-11-18 adds FM14..FM19: it generalizes =FM-AREQ25= (an event fork may take further events until =manager-event-forking-ttl= expires or it reaches =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event), and adds the AREQ ledger (=FM-AREQ39=..=FM-AREQ44=), Manager conversations (=FM-AREQ45=..=FM-AREQ49=), the changes sidebar's AREQs category and scopes (=specs/Task-Details-Review-Sidebar.md= =RS-AREQ9=..=RS-AREQ14=), the conversation home of the WebUI (=specs/WebUI-PRD.md= =WHOME-AREQ1=..=WHOME-AREQ6=) and the TUI, and the conversation-kind router (=specs/External-Conversation-Routing.md= =CKR-AREQ1=..=CKR-AREQ3=). The operator's answers of 2026-11-19 settle their open questions (=FM-AREQ50=, the approval policy, is added; "initiative" gives way to the active branch; the sidebar, routes, history and TUI layout follow the design agreed in the ux-home session). They extend this plan because FM5 (the review sidebar), FM10 (the tree) and FM13 (the fork visualizer) are already here. Open questions are recorded in each spec as ☐ Open.
 
 Execution follows the operator's schedule below. The =:depends_on:= properties are authoritative for admission to each milestone. =fm-mgr= assigns executors after checking fleet capacity; the schedule makes no host allocations.
 
@@ -50,6 +58,21 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 6 | `FM10` | Observed session trees and multiplexer views after `FM8` and `FM9`. |
 | Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
 | Wave 8 | `FM13` | The Manager visualizer, after the spawn model works (Inbox Prioritization `M6`, which carries the Manager's evaluation path). |
+| Wave 9 | `FM14` ∥ `FM15` | Event-fork knobs (after Inbox Prioritization `M12` and `M15`), the AREQ ledger (after `FM1`). |
+| Wave 10 | `FM16` ∥ `FM17` | The changes sidebar (after `FM15`, review-sidebar `RS2`, Inbox Prioritization `M16`, the persisted =session_wait_state=, in flight on =nixos-ci-bare-002:inbox-empty2=); Manager conversations (after `FM14`, Inbox Prioritization `M6` and `M15`, the Manager session hosts, in flight on =nixos-ci-bare-003:inbox7=). Neither `M15` nor `M16` is on =agents= yet. |
+| Wave 11 | `FM18` | The WebUI home and the router, after `FM10`, `FM16` and `FM17`. |
+| Wave 12 | `FM19` | TUI parity, after `FM18`. |
+
+Suggested executors for FM14..FM19 (2026-11-18, manager-ux-spec; a suggestion only: =fm-mgr= assigns the executors after checking capacity, operator, 2026-11-19; nothing is launched):
+
+| Milestone | Suggested host | Why | Depends on | Verification |
+|-----------+----------------+-----+------------+--------------|
+| `FM14` | =nixos-ci-bare-003= | carries the Manager session hosts (Inbox Prioritization `M15`, in flight on inbox7) | Inbox `M12`, `M15` (in flight) | =crates/ah-rest-server/tests/manager_event_fork_lifetime.rs=; per-agent rows at TTL 0 and two trial TTLs |
+| `FM15` | =nixos-ci-bare-001= | oq and the journal schemas (`FM1`) | `FM1` | =crates/ah-areq-ledger/tests/= (rebuild equals incremental; lifecycle); =crates/ah-cli/tests/agent_areq.rs= |
+| `FM16` | =nixos-ci-bare-002= | the review-sidebar session's host (RS1..RS4), where inbox-empty2 adds `M16` | `FM15`, `RS2`, Inbox `M16` (in flight) | Playwright =review-sidebar-areqs.spec.ts=; =review_record_scopes.rs= |
+| `FM17` | =nixos-ci-bare-003= | beside the Manager hosts and `FM14` | `FM14`, Inbox `M6`, `M15` (in flight) | =crates/ah-rest-server/tests/manager_conversations.rs= |
+| `FM18` | =nixos-ci-bare-004= | WebUI page work and the router | `FM10`, `FM16`, `FM17` | Playwright =home-conversation.spec.ts=; =conversation_router.rs=; Storybook page story |
+| `FM19` | =nixos-ci-bare-004= | follows `FM18`'s layout | `FM16`, `FM17`, `FM18` | =crates/ah-tui/tests/home_conversation_layout.rs= snapshots |
 
 Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
 
@@ -70,6 +93,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
 - [ ] FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
 - [ ] FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
+- [ ] FM14: Event-Fork Lifetime Knobs (manager-event-forking-ttl, manager-max-tokens-in-fork)
+- [ ] FM15: The AREQ Ledger
+- [ ] FM16: The Changes Sidebar: AREQs Category, Scopes, Approve and Reword
+- [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
+- [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
+- [ ] FM19: TUI Home Parity
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -95,7 +124,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       sections: Top-level layout (ah-lib/)
       summary: Registers ah-lib/agents/manager/ (the Manager situation prompts, naming Distill-Operator-Message.md and Executive-Trajectory-Review.md) and ah-lib/roles/ (role prompts and the default autonomy guide, default-autonomy.md) in the ah-lib/ tree. FM0 planned this registration but never made it; the operator decided on 2026-11-17 (relayed by fm-mgr) to make it now, as a new amendment needing its own approval.
       commits: fcab71988a4
-      approval: pending
+      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
     - spec: specs/Spec-Index-Agent.md
       summary: The Spec Index artifact is unified into the Workspace Index (`.ah/workspace-index.md`) held in the Manager Agent's cached prefix (`FM-AREQ22`) and kept live through `ah agent monitor`, so Manager decisions need no separate `@spec-index` oracle session; the maintainer and index artifact are kept.
       commits: 5a40a92b80e
@@ -244,7 +273,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: 117be4b6fe2 3f8fcf48b90 986c1988661
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: ah-lib/specs/Milestones-Files.md
-      sections: Review Record; per-entry specification approval gate
+      sections: Review Record; What the gates enforce; Closing a Milestone: `ah milestone complete`
       summary: Completion requires every Spec Changes entry of the target milestone to be approved or editorial under the default required policy (advisory reports pending entries); approval dates are strict ASCII YYYY-MM-DD calendar dates, and the obsolete M0/FM0 checkbox gate is retired.
       commits: 0d90ad801ef
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
@@ -329,10 +358,40 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: 93a7818fac5
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
-      sections: Package Components (the oq paragraph); Portable Tarballs; macOS App Bundle Structure; Nix-Built macOS App (Contents/Resources/cli/ row); Windows installer layout and activation store; Windows implementation files
-      summary: Every package builds oq from the Cargo.lock oq-core pin and installs it beside ah (cli/ in app bundles and installers, bin/ elsewhere): Nix through nix/packages.nix (oq; oq-portable, static musl, for the native Linux packages, portable tarballs and the Electron Linux payload), the cargo-built Electron payloads through scripts/build-oq-from-cargo-lock.py, which reads the pin from Cargo.lock; ah names it in AH_OQ_BIN, so it need not be on PATH, and no package adds an oq launcher to /usr/bin. The layouts list bin/oq, cli/oq and cli/oq.exe, and the Windows implementation table lists the build script.
-      commits: 93a7818fac5
-      approval: pending
+      sections: Package Components (the oq paragraphs)
+      summary: Every package installs the bundled oq in the directory of ah (cli/ in app bundles and installers, bin/ elsewhere) and ah names it in AH_OQ_BIN, so ah never depends on an oq on PATH. The Nix packages also put it on PATH as bin/oq, and the agent-harbor and agent-harbor-cli nFPM packages (.deb, .rpm, .pkg.tar.zst, .apk) install /usr/bin/oq as the same stable launcher as /usr/bin/ah, which runs bin/oq of the activated payload, else of the newest versioned package source. This replaces the text of 93a7818fac5, under which no package added an oq launcher to /usr/bin (operator decisions 2026-11-15 and 2026-11-17).
+      commits: 93a7818fac5 e3cd5fe392b
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
+    - spec: specs/Packaging.md
+      sections: Package Components (the oq paragraph); Portable Tarballs; macOS App Bundle Structure; Nix-Built macOS App (Contents/Resources/cli/ row); Installer Payload (Windows Packaging: the installer layout and the activation store); Key Source Files (Windows Packaging: the implementation files)
+      summary: How the bundled oq is built, as 93a7818fac5 wrote it and not covered by the operator decisions above: Nix builds it in nix/packages.nix (oq; oq-portable, static musl, for the native Linux packages, portable tarballs and the Electron Linux payload) and the cargo-built Electron payloads through scripts/build-oq-from-cargo-lock.py, which reads the pin from Cargo.lock and installs the oq binary of org-query-cli. The layouts list bin/oq, cli/oq and cli/oq.exe, and the Windows implementation table lists the build script.
+      commits: 93a7818fac5 e3cd5fe392b
+      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
+    - spec: specs/Packaging.md
+      sections: Package Components (the oq paragraph); Nix-Built macOS App (Contents/Resources/cli/ row); Key Source Files (Windows Packaging: the implementation files)
+      summary: Names oq's Cargo packages as the operator decided: org-query, the library ah links, and org-query-cli, whose binary stays oq; every package builds oq from the revision Cargo.lock pins for org-query (before: oq-core).
+      commits: e3cd5fe392b
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
+    - spec: specs/Packaging.md
+      sections: Package Components (the oq paragraphs)
+      summary: The org-query library keeps the crate name oq_core, so Rust code still imports oq_core. /usr/bin/oq is also the path of an unrelated oq (Blacksmoke16's jq wrapper for YAML and XML), shipped on 2026-11-17 by Alpine community (v3.21 to edge), the AUR, Homebrew and nixpkgs, and by no Debian or Ubuntu package (file search) and no Fedora or official Arch package named oq (name lookup). Agent Harbor keeps /usr/bin/oq: the .apk and Arch packages of agent-harbor and agent-harbor-cli declare a conflict with the package oq (Arch through nFPM's conflicts:, the .apk as the negated dependency !oq, because nFPM writes no conflicts: into an .apk), the .deb and .rpm declare none and the package manager's file-ownership check refuses the second package, a Nix profile holding both reports a bin/oq collision, and ah is unaffected because it runs the oq beside it through AH_OQ_BIN (before: the nFPM packages declared no conflicts: at all).
+      commits: e3cd5fe392b d456b672338
+      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
+    - spec: ah-lib/specs/Milestones-Files.md
+      sections: Declarative Org-Document Schema & oq (the oq repository; oq consumption; how TypeScript locates oq; oq in every packaged ah runtime)
+      summary: Names oq's packages as the operator decided: Rust links the org-query crate, the oq CLI is the org-query-cli package, and the dev shell and every packaged runtime build oq from the revision Cargo.lock pins for org-query (before: oq-core).
+      commits: e3cd5fe392b
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
+    - spec: ah-lib/specs/Milestones-Files.md
+      sections: Declarative Org-Document Schema & oq (the oq repository; oq consumption)
+      summary: The org-query library keeps the crate name oq_core, so Agent Harbor's Rust code imports it as oq_core (the operator decided the package names only).
+      commits: e3cd5fe392b
+      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart (Manager Journal validation)
+      summary: Names oq's library crate org-query, as the operator decided (before: oq-core).
+      commits: e3cd5fe392b
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Agent-Notification-Channel.md
       sections: Active Proxy delivery (`proxy-inject`) (the paragraphs "No event twice, between the note and the monitor" and "Logging")
       summary: Reinstates, verbatim, the two rules FM0's 5a40a92b80e removed by an accidental stale-hunk revert (fm-mgr's git blame, 2026-11-17): a delivery record the monitor cannot confirm writes nothing and is retried, given up with an error only once the session has ended and 30 seconds of retries failed, and only a monitor no route can ever record for streams on the note's position alone (from abbdb9fd5ad); and a run of unconfirmed records is warn at its first record and at most once a minute while it lasts, other retries debug, a record confirmed again info (from a26a630748d). The code from those commits was never changed. The operator approved the reinstatement, not new wording; the issue that recorded the removal (issues/2026-11-16-fm0-spec-commit-deleted-the-monitor-delivery-record-rules-the-code-still-implements.org) is closed by deleting it in the same commit.
@@ -343,6 +402,21 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Reinstates the Future Work bullet on distributed multi-machine execution (Reprobuild distributed builds, live session migration), with its links to Multi-OS-Testing.md, Session-Leadership-Migration.md and Native-Session-Migration.md, removed by the same accidental revert in 5a40a92b80e.
       commits: 3a4b9fd3673
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
+    - spec: specs/Packaging.md
+      sections: Package Components (the oq paragraphs)
+      summary: The two Nix builds of the bundled oq (oq, and oq-musl behind oq-portable) are ordinary workspace Rust packages under the shared Cargo registry policy, with no exemption: each runs cargo build --package org-query-cli --bin oq on the workspace source (less the WebUI bundle) with the workspace Cargo.lock, and tests/cargo_registry_contract.py inventories both; the workspace member ah-bundled-oq keeps org-query-cli in Cargo.lock at the revision of org-query (before: oq vendored its own repository's Cargo.lock through cargoHash, outside the policy).
+      commits: 8f31695996d
+      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
+    - spec: specs/Repository-Layout.md
+      sections: Crate inventory (1. CLI & front-end)
+      summary: Lists the new workspace member ah-bundled-oq, which has no code and keeps org-query-cli in Cargo.lock.
+      commits: 8f31695996d
+      approval: editorial
+    - spec: specs/Packaging.md
+      sections: Package Components (the oq paragraphs)
+      summary: The Nix-bundler .deb and .rpm link oq beside the bundler's own ah link, at /bin/oq, pointing into the bundled store path, as they link their other extra CLIs; the .rpm, which got no extra links before, is now repacked to carry them (operator decision of 2026-11-17 that the native Linux packages ship oq on PATH, which fm-mgr confirmed on 2026-11-19 covers the Nix-bundler packages). Superseded by BPP-M2n (milestones/2026-11-02-Background-Process-Packaging.milestones.org; operator decision 2026-11-18): the Nix-bundler agent-harbor .deb and .rpm are no longer produced, so this link reaches no package. BPP-M2n keeps the shared link helpers and the .rpm repack for the agent-harbor-fs bundles, adapted tests/bundle_linux_package_test.py to them, and rewrote this Packaging.md sentence: the native packages put oq on PATH through agent-harbor-cli (d1630d75334).
+      commits: 96db9e80e5e
+      approval: approved 2026-11-17 by operator (relayed by fm-mgr on 2026-11-19)
 
 *** Deliverables
     - [X] Add configuration structs in `crates/ah-config-types/src/lib.rs` and wire them into `crates/config-core/src/schema.rs` (and `crates/ah-cli/src/config.rs`) matching `specs/Manager-Agent.md` §Configuration:
@@ -351,7 +425,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       - `[fleet_manager]`: `enabled = false`, `workspaces = ["*"]`, `context-token-budget = 200000`, `manager-journal-window-tokens = 40000`, `conversation-stickiness-secs = 1800`, `agent = "claude"`, `model = "opus"`.
       - `[manager_agent.campaign]`: `context-token-budget = 150000`, `manager-journal-window-tokens = 30000`, `conversation-stickiness-secs = 1800`.
       - `[manager_agent.distillation]`: `mode = "both"` (`"fork" | "inline" | "both" | "off"`), `approval = "post-hoc-review"` (`"post-hoc-review" | "require-approval"`).
-    - [ ] Develop **`oq`** and **`oq-core`** in the standalone public repository **`github.com/agent-harbor/oq`** (`oq-core` Rust crate + `oq` CLI binary), consume it in `agent-harbor` (Rust links `oq-core`; TypeScript runs the `oq` CLI as a subprocess and reads its JSON output; Agent Harbor consumes no WASM/TS bindings — operator decision 2026-11-08), and author Agent Harbor's two declarative Org schemas in `ah-lib/specs/milestones-file.schema.toml` (new) and `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable via `--ah-lib-overlay`):
+    - [X] Develop **`oq`** and **`oq-core`** in the standalone public repository **`github.com/agent-harbor/oq`** (`oq-core` Rust crate + `oq` CLI binary), consume it in `agent-harbor` (Rust links `oq-core`; TypeScript runs the `oq` CLI as a subprocess and reads its JSON output; Agent Harbor consumes no WASM/TS bindings — operator decision 2026-11-08), and author Agent Harbor's two declarative Org schemas in `ah-lib/specs/milestones-file.schema.toml` (new) and `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable via `--ah-lib-overlay`): Done: every item below is ticked, and the packages were renamed to =org-query= and =org-query-cli= (binary =oq=, library crate name =oq_core=; operator decision 2026-11-17), landed on =agents= as =670c7e96820=.
       - [X] `agent-harbor/oq` core capabilities (FM1P, verified at `fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc`; consumed since 2026-11-15 at `7f255222e6d39d8c2fc1aa130dac297829dae97d` and then `4a2b979480ea1bf1c2ef28133762b5e0006dabd8`; which adds the description-tag separator fix the TypeScript parser needs and per-schema rule compilation): `oq query <expr> <file.org>` (selecting sections, `:PROPERTIES:` drawers, checkboxes, Org tables, and YAML-like description list items), `oq set -i <expr> <file.org>` (lossless in-place edits preserving surrounding formatting), and `oq validate --schema <schema.toml> <file.org>`.
       - [X] `ah-lib/specs/milestones-file.schema.toml`: declaratively specifies document modes (inline `.milestones.org`, indexed wiki root, split detail page, refinement ledger), title suffixes, required/allowed top-level sections, `* Document` and `* Introduction` `:PROPERTIES:` keys, milestone `:status:` enum, required subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, etc.), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-item schemas (`*** Verification` and `*** Spec Changes`). Refactor `crates/ah-cli/src/lint/rules.rs` (`check_title`, `check_required_sections`, `check_document_properties`, `check_introduction_properties`, `check_milestones`, `check_no_prohibited_sections`) and `js-libs/milestones-file/src/parser.ts` to delegate structural validation and parsing to `oq-core` + `milestones-file.schema.toml` instead of maintaining duplicate custom Org parsers and hardcoded rule arrays inside Agent Harbor.
         - [X] Rust: `oq-core` git dependency at the pinned revision; the schema declares the modes, title suffixes, sections, `* Document`/`* Introduction` keys (including the optional `:manager:` alias), the `:status:` enum, required subsections, allowed prefixes and prohibited sections; the six `rules.rs` functions are replaced by it with legacy-identical diagnostics (FM1-b1).
@@ -654,8 +728,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed 2026-11-17
     - test_name: python3 tests/build_oq_from_cargo_lock_test.py
       file: tests/build_oq_from_cargo_lock_test.py
-      description: FM1-f. The Windows and cargo-built payloads' oq builder reads the URL and revision from the real Cargo.lock oq-core entry (equal to its git+ source line) and refuses no entry, a registry entry, a branch pin, a query parameter beside rev, mismatched requested/resolved revisions, a short revision, two git entries and invalid TOML; the cargo install command line is exact; an installed oq.exe is placed in <target>/<triple>/release; a failing cargo and a cargo that produces nothing are errors and place nothing (nine tests).
-      negative_control: Accepting extra query parameters (comparing only rev) fails the extra-query-parameter case (observed 2026-11-17 in review, restored).
+      description: FM1-f, FM1-g. The Windows and cargo-built payloads' oq builder reads the URL and revision from the real Cargo.lock org-query entry (equal to its git+ source line) and refuses no entry, an entry under the former name oq-core, a registry entry, a branch pin, a query parameter beside rev, mismatched requested/resolved revisions, a short revision, two git entries and invalid TOML; the cargo install command line is exact and installs the oq binary of org-query-cli; an installed oq.exe is placed in <target>/<triple>/release; a failing cargo and a cargo that produces nothing are errors and place nothing (nine tests). The two real-Cargo.lock cases need the pin moved to a published org-query revision.
+      negative_control: Accepting extra query parameters (comparing only rev) fails the extra-query-parameter case (observed 2026-11-17 in review, restored). A lock holding only a well-formed oq-core pin is refused (the "only the former oq-core name" case).
+      status: passed 2026-11-18
+    - test_name: e2e_native_linux_nfpm_packages_put_oq_on_path
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
+      description: FM1-g. packaging/nfpm/agent-harbor.yaml and agent-harbor-cli.yaml each declare /usr/bin/oq exactly once as the stable launcher beside ${BINDIR}/oq at /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq; the real agent-harbor-launcher run as oq over a real package-source tree execs bin/oq (not the ah beside it) with its arguments.
+      negative_control: Each manifest with its /usr/bin/oq entry removed fails the launcher check, and the launcher named oq with only an ah payload staged exits 127 naming oq without running ah (both in the test).
       status: passed 2026-11-17
     - test_name: python3 tests/stage_windows_cli_test.py
       file: tests/stage_windows_cli_test.py
@@ -712,6 +791,26 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       10. Pre-commit hooks: =prek run --show-diff-on-failure --files <the 101 files FM1's commits touched, this plan and the issues filed here>=. 30 hooks passed, including clippy (touched packages and their dependents), the milestone and plan lint, the Markdown spec lint, cspell and prettier, and 23 had no files to check. =cargo fmt= reformatted one assertion in the APFS test fix, and the formatted file is the one committed. Each commit made here then ran the full commit hooks.
       Independent review: each ticked FM1 deliverable was checked against its code and passing tests. Configuration: =crates/ah-config-types/src/manager.rs= defaults, =test_manager_config_sections_deserialization_and_defaults=, =test_manager_configuration_layered_loading_and_cli=. =manager-journal-entry=: =LintKind::ManagerJournal= in =crates/ah-cli/src/lint.rs=, =test_ah_lint_validates_manager_journal_entries=. Per-entry gate: =crates/ah-cli/src/milestone.rs=, =test_milestone_per_entry_spec_approval_real_cli=. The Rust and TypeScript oq consumers and both journal wrappers: the tests in items 1 and 5. Bootstrap-index: =SpecCommand::BootstrapIndex= in =crates/ah-cli/src/spec.rs=, =ah-lib/workflows/spec.ts= routing to =ah-lib/loops/subcommands/spec-bootstrap-index.ts=, and the 22 bootstrap-index tests. The Manager Journal schema deliverable and the bootstrap-index deliverable are ticked because their parts are implemented, their Spec Changes records are approved and their gates passed. The parent oq deliverable and the milestones-file schema deliverable stay open, waiting for the list-entry schema records that fm-mgr is updating. The review found one FM1 test defect, now fixed: =issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org=. Two =spec::bootstrap_index= tests could not run on APFS. The non-UTF-8 name arm is now skipped only on =EILSEQ=, and =Readme.md= now lives in a repository of its own, so a case-insensitive file system no longer folds it into =README.md=. Both tests pass on Linux. They have not been re-run on macOS.
       The gates Outstanding Task stays open because =ah milestone check= does not pass yet (item 9). Once the FM0 change lands, re-run =ah milestone check milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= and tick the task if it passes.
+    - oq package names and =/usr/bin/oq= (FM1-g, 2026-11-17, operator decisions 4 and 7 of 2026-11-17, relayed by fm-mgr; independently reviewed 2026-11-18; oq commit =e6c2c57710ef913763614c1070a932de73ea91ab=). Names: oq's library package is =org-query= (crate name kept as =oq_core=, so no =use= path changes in oq, its tests or Agent Harbor; the operator decided package names only), the CLI package is =org-query-cli= with an explicit =[[bin]] name = "oq"= (its library target stays =oq= for =src/main.rs=), and the npm package is =org-query=; the three names were free on crates.io and npm at 2026-11-17 (re-checked, HTTP 404). In oq the manifests, both Cargo.lock files, =package.json=/=package-lock.json=, =-p= arguments (=Justfile=, =flake.nix=, release and test scripts), the prebuilt archive name (=org-query-<version>.tgz=), documentation and the generated =llms.txt=/=llms-full.txt= are renamed; the historical archive fixture and the legacy-archive counterfactual keep =@agent-harbor/oq=. =llms.txt= would exceed its 2,500-byte budget by one byte with the longer install command, so its tagline says "via" instead of "through". In Agent Harbor the workspace dependency is =org-query= (=Cargo.toml=, =crates/ah-cli=, =crates/ah-domain-types=, the dev-profile override), =nix/packages.nix= reads the =org-query= lock entry and =gitDeps= key and builds =-p org-query-cli=, and =scripts/build-oq-from-cargo-lock.py= reads =org-query= and runs =cargo install … --bin oq org-query-cli=. Launcher: =packaging/nfpm/agent-harbor.yaml= and =agent-harbor-cli.yaml= install =/usr/bin/oq= as =agent-harbor-launcher=, which resolves =bin/oq= in the activated payload or the package source like =/usr/bin/ah=. Distribution check (2026-11-17, read-only): Alpine =community= ships Blacksmoke16's unrelated =oq= at =/usr/bin/oq= (v3.21 to edge), so installing ours beside it is refused by =apk=; the AUR (=oq=, =oq-bin=), Homebrew and nixpkgs also package it; Debian bookworm to sid, Ubuntu jammy/noble/questing (file searches, with =jq= as the positive control), Fedora 43 and rawhide and Arch's official repositories (package-name lookups) have none. No nFPM package declares =conflicts:=, so the risk is stated in Packaging.md (pending record) rather than declared. On 2026-11-18 the Agent Harbor pin moved to that commit, whose tree is byte-identical to the scratch-validated =b5cba614= (both =1657d12f9e46bfaba211e8f736444f9c83ecbb9e=): =Cargo.toml=, =Cargo.lock= (=cargo update -p oq-core=, which replaced the =oq-core= entry with =org-query= and changed nothing else; =-p org-query= cannot name a package the lock does not hold yet) and =gitDeps= =org-query-0.1.0= (source hash =sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8==, confirmed with =nix flake prefetch=). The Nix-bundler =.deb= and =.rpm= (=scripts/bundle-linux-package.sh=, NixOS/bundlers =toDEB=/=toRPM=) do not put =oq= on =PATH=: the bundlers link only the package's =mainProgram= (=ah=), the =.deb= post-processing adds only =ADDITIONAL_CLI_BINARIES= (=ah-fs-snapshots-daemon=, =codex=, =codex-acp=, =claude-code-acp=), and the =.rpm= adds none; decision 7 names the nFPM packages only, so this is unchanged.
+      Validation (2026-11-17, every heavy step under the host lock): in oq, =just lint=, =just build= and =just test= (native, schema consumer, bindings, prebuilt package consumer, build provenance, source packages, dist) passed, as did =just test-halt-mutation=, oq's own =nix build= (=-p org-query-cli=, installs =bin/oq=), the versioning test and =cargo publish --dry-run --allow-dirty --locked= for =-p org-query= and for =-p org-query -p org-query-cli= together. Agent Harbor was validated against a scratch commit of exactly the reviewed oq working tree (=b5cba614=, never pushed), served by a local =git daemon= and pinned in =Cargo.toml=, =Cargo.lock= and =gitDeps= for the run; those three pin edits were then removed again, keeping only the new =cargoHash=. Under that pin: =python3 tests/build_oq_from_cargo_lock_test.py= 8 of 9 passed (the ninth asserts the GitHub URL, which the local pin does not have); =scripts/build-oq-from-cargo-lock.py --target x86_64-unknown-linux-gnu= ran =cargo install … --bin oq org-query-cli= and the result printed =oq 0.1.0=; =nix build .#oq .#oq-portable= built (the new =cargoHash= is =sha256-JsXkoTBZZtbwLUQp/gBBprz7mG9NCO01dndXLn5XfQw==; the =gitDeps= source hash of that exact tree is =sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8==, valid for the pushed commit only if its tree is byte-identical); nFPM built =agent-harbor= and =agent-harbor-cli= as deb, rpm, apk and pkg.tar.zst from the real configs (real =oq-portable=, stub =ah= and other payloads), every package holds =usr/bin/oq= and =usr/lib/agent-harbor/pkg/<version>/bin/oq=, and the unpacked deb and rpm =/usr/bin/oq= is byte-identical to the launcher and prints =oq 0.1.0=; =just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix -E 'test(/nfpm/)'= 4 passed, =ah-cli --test bundled_oq_export= 4 passed, =ah-domain-types --lib -E 'test(/manager_journal/)'= 3 passed; =cargo clippy -p ah-activation-store --test m5_platform_package_matrix -- -D warnings= clean; =ah lint= on this file 0 errors (32 =spec-changes.record= warnings, all FM2 to FM13), =--check-tests= 23 errors, all FM2 to FM13 missing test files; markdownlint, prettier, nixfmt, taplo and cspell hooks passed.
+      Validation at the pushed pin (2026-11-18, every heavy step under the host lock, after the merge of origin/agents =be86c196dd5=): in oq, =just lint=, =just test=, =just build= and =cargo publish --dry-run --locked= for =-p org-query= and for the workspace (=org-query= and =org-query-cli=) passed on the committed tree. In Agent Harbor: =nix build .#ah= installs =bin/oq= (=oq 0.1.0=) beside =ah=; =python3 tests/build_oq_from_cargo_lock_test.py= 9 of 9 passed against the real =Cargo.lock= (GitHub URL, =e6c2c577=); =tests/stage_windows_cli_test.py= (7), =tests/linux_background_package_test.py= (19), =scripts/test_check_macos_background_process.py= and =tests/electron_linux_release_channels.py= passed; the m5 =nfpm= tests (4), =bundled_oq_export= (4), the =bundled_oq::= unit tests (8) and the =manager_journal= tests (3) passed; =cargo clippy -D warnings= was clean for =ah-activation-store= (=m5_platform_package_matrix=), =ah-domain-types= (all targets) and =ah-cli= (lib and bins); a freshly built =ah lint= on this file reports 0 errors (32 =spec-changes.record= warnings, all FM2 to FM13).
+    - Final gates and independent review (2026-11-18, at =origin/agents= =b55d1279c2e= plus the commits named here; nothing pushed). Every heavy command ran as =flock /home/zahary/.promote-heavy.lock env -u LD_PRELOAD PATH=$HOME/.nix-profile/bin:$PATH CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 nix develop --max-jobs 1 --cores 4 -c …=. Since the 2026-11-17 gates =agents= gained the FM1-e approvals, FM0's Repository-Layout registration (=fcab71988a4=, record pending), the restored monitor rules (=3a4b9fd3673=), the =AH_OQ_BIN= approval, the oq rename to =org-query=/=org-query-cli= (oq =e6c2c577=), the =/usr/bin/oq= nFPM launcher, the platform pin =3623950=, and other campaigns' merges, among them the =deliverables.addressed= schema rule and gate 2 change (=d85ec062dfe=, =b298727def8=) and the =ah-mcp-connector= packaging (=d019841cbf9=).
+      1. Rust, FM1 tests: =just test-rust-package-focused ah-cli --lib --test manager_configuration --test manager_journal_lint --test milestone_spec_approval --test spec_bootstrap_and_journal_lint --test bundled_oq_export --test milestone_parser_conformance --test milestone_addressed --test workflow_engine --test-threads 4 -E '<those binaries, workflow_engine & test(/spec_router/), and the lib modules lint::, milestone::, spec::, bundled_oq::, config::, review::milestone>'=: 260 run, 259 passed. This covers every FM1 Rust Verification entry, the new gate-1 test below and the =milestone_addressed= suite the =deliverables.addressed= merge added. The one failure, =milestone_parser_conformance_specs_public=, is a plan defect from another campaign: =milestones/Webui-Predictive-Local-Echo.milestones.org= M2 has the free-text =:status: wiring reviewed and fixed; on agents=, which Rust keeps whole and TypeScript cuts to its first word. It is the defect of =issues/2026-11-18-the-webui-predictive-local-echo-plan-fails-ah-lint-on-agents-with-a-free-text-m2-status-and-a-suffixed-verification-heading.org=, which now also records this failure. The same run before the gate-1 fix: 251 run, 250 passed, the same failure.
+      2. =just test-rust-package-focused ah-domain-types -p ah-config-types -p config-core --test-threads 4=: 870 run, 869 passed. The one failure is =model_defaults::tests::default_model_ids_have_one_source_of_truth=, unchanged from 2026-11-17 (the same 13 literals in the account-limits plan-worth code, =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=).
+      3. =just test-rust-package-focused ah-sandbox-windows-e2e-tests --test windows_packaging_contract_tests=: 17 passed. =ah-activation-store --test m5_platform_package_matrix -E 'test(/nfpm/)'= (including =e2e_native_linux_nfpm_packages_put_oq_on_path=): 4 passed.
+      4. =cargo clippy -p ah-cli -p ah-domain-types -p ah-config-types -p config-core -p ah-activation-store -p ah-sandbox-windows-e2e-tests --all-targets -- -D warnings=: clean (with the gate-1 fix in the tree).
+      5. TypeScript: =just build-loop-driver=; =oq= on the dev-shell =PATH= is the pinned =oq 0.1.0= (=org-query-cli= at =e6c2c577=); =just test-milestones-file= 70 passed (=oq-schema.test.ts= 11, =campaign-plans.test.ts= over every plan in =milestones/=); =just test-workflow-sdk= 198 passed (=manager-journal.test.ts= 4) and its =tsc -p tsconfig.eslint.json= typecheck passed; =just test-ah-lib= 352 passed; =yarn workspace @agent-harbor/milestones-file run typecheck=, =yarn workspace @agent-harbor/workflow-sdk run typecheck= and =tsc --noEmit= in =ah-lib= are clean.
+      6. Python and Nix: =python3 tests/build_oq_from_cargo_lock_test.py= 9 passed; =tests/stage_windows_cli_test.py= 7 passed; =tests/nix_gc_roots_test.py= passed (the two macOS cases skip on Linux); =tests/linux_background_package_test.py= 19 passed; =nix build --max-jobs 1 --cores 4 .#checks.x86_64-linux.macos-app-darwin-eval= passed. =tests/cargo_registry_contract.py= fails with "static builder count changed": =ah-mcp-connector-musl= (=d019841cbf9=) is an eighth static builder the contract has not reviewed (recorded in =issues/2026-11-18-ah-mcp-connector-musl-is-a-static-rust-builder-the-cargo-registry-contract-has-not-reviewed.org=). The review also found that FM1 is not clean against this contract: FM1-f (=93a7818fac5=) moved =oq= and =oq-musl= behind a =mkOq= helper whose =rustPlatform.buildRustPackage (= call the contract's builder patterns do not match, so both oq builds, which vendor through =cargoHash= rather than =workspaceCargoLock=, are no longer counted at all; the native count is back to 17 only because of that. =issues/2026-11-16-the-oq-cli-package-builds-outside-the-workspace-cargo-lock-policy-so-the-cargo-registry-contract-fails.org= records this update and still waits for the owner's decision (bring oq under the policy, or review it in as a documented exemption); it is now an FM1 Outstanding Task.
+      7. =ah lint= (a fresh debug =ah=, =cargo build -p ah-cli --bin ah=, with the gate-1 fix) over the 246 tracked =*.milestones.org=, =*.plan.org= and =*.status.org=: 2 errors, 281 warnings (117 =spec-changes.record=, 154 =milestone.recommended=, 10 =title.suffix=). The 2026-11-17 baseline was 0 errors and 273 warnings in 245 files. Both errors are in =milestones/Webui-Predictive-Local-Echo.milestones.org= (M2's free-text =:status:= and its suffixed =*** Verification (…)= heading), added by =760331d27ac= after the baseline and already recorded in the issue named in item 1; FM1 adds none.
+      8. =ah lint --check-tests= on this file: 22 errors, all in FM2 to FM13 Verification entries whose =file:= names a test file those milestones have not written yet (23 on 2026-11-17); FM1 has none. Its 32 warnings are all =spec-changes.record= in FM2 to FM13; none is FM0's or FM1's.
+      9. =ah milestone check= on this file: gates 1 to 3 pass. Gate 4 fails on one record: "milestone FM0 Spec Changes entry 3 (specs/Repository-Layout.md): approval pending" (=fcab71988a4=). A scratch copy with FM1 marked =completed= also passes gates 1 to 3 and fails gate 4 on that record and on FM1's three pending records: entry 20 (=specs/Packaging.md=, how the bundled oq is built), entry 22 (=specs/Packaging.md=, the =oq_core= crate name and the =/usr/bin/oq= conflict statement) and entry 24 (=ah-lib/specs/Milestones-Files.md=, the =oq_core= crate name).
+      10. Commit hooks: each commit made here (=94d27651104=, =d1b86201b71=, =582aa20cbaf= and the commit of this entry) ran the full pre-commit hooks inside =nix develop= under the host lock and passed; for =94d27651104= that includes clippy over the touched packages and their dependents. =582aa20cbaf= records the two Cargo registry contract findings of item 6 and the conformance failure of item 1 in =issues/=.
+      Independent review. Deliverables: every ticked FM1 deliverable matches landed code and a passing test. Configuration: =crates/ah-config-types/src/manager.rs= (the defaults of deliverable 1), =test_manager_config_sections_deserialization_and_defaults=, =test_manager_configuration_layered_loading_and_cli=. oq consumption: =org-query= at =e6c2c57710ef913763614c1070a932de73ea91ab= in =Cargo.toml=, =Cargo.lock=, =crates/ah-cli/Cargo.toml= and =crates/ah-domain-types/Cargo.toml=; =js-libs/milestones-file/src/oq.ts=. Schemas: =ah-lib/specs/milestones-file.schema.toml= (including =verification.entry= and =spec-changes.record=) and =ah-lib/specs/manager-journal.schema.toml=, with =crates/ah-domain-types/src/manager_journal.rs= and =packages/workflow-sdk/src/manager-journal.ts=. =manager-journal-entry=: =LintKind::ManagerJournal= in =crates/ah-cli/src/lint.rs=. Per-entry gate: =crates/ah-cli/src/milestone.rs=. Bootstrap-index: =SpecCommand::BootstrapIndex= in =crates/ah-cli/src/spec.rs=, =ah-lib/workflows/spec.ts=, =ah-lib/loops/subcommands/spec-bootstrap-index.ts=, =crates/ah-cli/src/spec/bootstrap_index.rs=. Ticked Outstanding Tasks agree with the tree (the rename and launcher items with =670c7e96820=, the platform pin with =3623950=). Spec Changes: all 27 FM1 records name commits that exist, are on =agents= and change the named spec file; the 24 approved records use the =approved <date> by <who> (relayed by <relay>)= form with real dates, and 3 are =pending=. Three =sections:= values named a section that is not a heading, and now name the headings the commits change (=d1b86201b71=): the 2026-11-04 Milestones-Files.md record ("per-entry specification approval gate", now Review Record; What the gates enforce; Closing a Milestone: =ah milestone complete=), and the two Packaging.md records that said "Windows installer layout and activation store" and "Windows implementation files" (now Installer Payload and Key Source Files, both under Windows Packaging). Regressions from the merges: the =deliverables.addressed= change rewrote gate 2 and the Spec Changes record reader in =milestone.rs=; =test_spec_changes_schema_rule_agrees_with_the_approval_gate=, =test_spec_changes_schema_rule_agrees_with_the_gate_on_edge_layouts= and the real-CLI approval tests still pass, so the reader and the schema rule still agree. One FM1 defect was found and fixed (=94d27651104=): gate 1 of =ah milestone check=, =ah milestone complete= and =ah review milestone= linted with the default ah-lib, ignoring =--ah-lib-overlay=, =--ah-lib= and the configured ah-lib, although they run =ah lint= (Milestones-Files.md "Closing a Milestone"). They now lint through the invocation's ah-lib and configured journal directories, as =ah lint= does; =test_milestone_gates_lint_with_the_invocations_ah_lib_overlay= covers all three commands, and reverting the gate to =lint::run= fails it (observed). The issue that recorded the defect is deleted in that commit. The fix needs no spec amendment: both specs already say the gate runs =ah lint=.
+      The gates Outstanding Task stays open: gate 4 of =ah milestone check= fails while FM0 entry 3 is pending, and =ah milestone complete FM1= would also refuse FM1 entries 20, 22 and 24. Other open FM1 Outstanding Tasks: the Windows dev environment's =oq= (=repro.nim=), the oq release (blocked on the operator's =release= environment and secrets), the packaged-runtime =oq= on macOS and Windows (entry 20 and builds this host cannot make), and the oq Cargo registry policy decision (item 6).
+    - Operator decisions of 2026-11-19 (FM1-h, relayed by fm-mgr). (1) FM0 Spec Changes entry 3 and FM1 entries 20, 22 and 24 are approved. (2) =/usr/bin/oq= stays; the =.apk= and Arch packages conflict with the unrelated =oq= (Blacksmoke16's jq wrapper), and the =.deb= and =.rpm= are unchanged. (3) oq's two Nix builds come under the workspace Cargo registry policy, with no exemption. fm-mgr also settled two open questions from earlier decisions: the release publishes =org-query-cli= to crates.io (2026-11-16), and the Nix-bundler packages put =oq= on =PATH= (2026-11-17). Every heavy step ran under the host lock, one =flock= per step.
+      Commits: =642c4502d26= catches =tests/cargo_registry_contract.py= up with three earlier =agents= changes it had not reviewed (=ah-mcp-connector-musl=, the 8th static builder; =inherit releaseCodegenUnits;= in both platform injections; the =org-query-0.1.0= git hash) and deletes the =ah-mcp-connector-musl= issue. =d456b672338= adds the conflict to the =agent-harbor= and =agent-harbor-cli= nFPM configs: Arch through =conflicts: [oq]=, and the =.apk= as the negated dependency =!oq=, because nFPM 2.46.3 writes no =conflicts:= into an =.apk= (checked: its =.PKGINFO= had no line for it). =96db9e80e5e= links =oq= in the Nix-bundler =.deb= and =.rpm=; the =.rpm= previously got no extra links at all, and is now repacked (rpm2cpio, cpio, fpm with its own name, version, release and architecture). =8f31695996d= rebuilds =oq= and =oq-musl= as ordinary workspace builders (=cargo build --package org-query-cli --bin oq=, =cargoLock = workspaceCargoLock;=) on the workspace source less the WebUI bundle; the new member =crates/ah-bundled-oq= keeps =org-query-cli= in =Cargo.lock=; the contract counts 18 native and 9 static builders and refuses =cargoHash=; the 2026-11-16 issue is deleted. In oq, =e76492a= (on oq =agents=) makes =scripts/publish.mjs= publish =org-query= and =org-query-cli=.
+      Validation: =just test-nfpm-oq-conflict= (2 tests: the four formats from the real configs carry exactly the expected conflict, the apk's other dependencies equal the .deb's, the negative control has none); =just test-bundle-linux-package= (3 tests, failing against the previous script); the source part of =tests/cargo_registry_contract.py= with 11 hostile mutants (the pre-change =nix/packages.nix= fails it on the builder count); =nix build= of the =oq= and =oq-portable= derivations (no =webui-csr= in the closure) printing =oq 0.1.0=, =oq-portable= static-pie; =nix eval .#checks.x86_64-linux.macos-app-darwin-eval= with its =oqPinned= assertion; in oq, =cargo publish --dry-run --locked -p org-query -p org-query-cli= packaged and verified both. Each Agent Harbor commit ran the full pre-commit hooks; =8f31695996d= changes the root =Cargo.toml=, so its clippy hook linted the whole workspace and passed. The =96db9e80e5e= part (the Nix-bundler =oq= link and its test) is superseded by BPP-M2n (milestones/2026-11-02-Background-Process-Packaging.milestones.org, operator decision 2026-11-18), which stopped producing the Nix-bundler =agent-harbor= =.deb= and =.rpm= and adapted the test to the =agent-harbor-fs= bundles (=d1630d75334=). Not run: the Nix-fetching half of the registry contract (its minimal-project FOD and offline builds exercise =nix/workspace-rust-platform.nix=, which this change does not touch).
+      Found: =specs/Repository-Layout.md= says the workspace has 199 crates under =crates/=, and =Cargo.toml= lists 245 (=issues/2026-11-19-repository-layout-crate-inventory-says-199-crates-cargo-toml-lists-245.org=); the new crate's entry was added and the count left alone.
     - Windows: =repro.nim= cannot provide =oq= today. Its =uses:= entries resolve only packages declared in the reprobuild stdlib or the =reprobuild-packages= catalog, neither has an =oq= interface, the default =tarball= provisioning needs a published release archive and oq has no release yet, and the Windows source corpus has no Rust toolchain. On Windows the TypeScript consumers therefore need =AH_OQ_BIN= or an =oq= on =PATH= until a package exists. TypeScript CI runs on Linux in the Nix dev shell, so CI is not affected.
     - Retained 2026-11-03 integration drafts (not current-tree acceptance): Rust and npm consumed public oq at =a50a4e323e97a338772e04d0eb63171bc915baae=; the draft adds both declarative Org schemas, the native Manager Journal wrapper and official-WASM workflow helpers, and retires the TypeScript general Org driver (kept only as a frozen test oracle). The 31 deferred draft paths remain in retained stash =2e7420b3d0c761ce022876e5be4b50071522092a=.
 
@@ -726,8 +825,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] Put =oq= on =PATH= in the Agent Harbor dev shell, built from the same pin as =oq-core= (=nix/packages.nix= =oq=, =nix/devshell.nix=).
     - [X] oq: a list item whose first line contains =::= without surrounding whitespace (=TargetEndpoint::DirectRemote=) is read as a description-list tag, so =text=, =text_plain= and =fields= lose everything before it (orgize 0.10.0-alpha.10 =ListItem::tag=, taken as-is in =oq-core/src/document.rs=). Org's tag separator is =" :: "=. Record the defect against oq, fix it there (or upstream in orgize), publish, move the pin (Cargo.lock, =gitDeps= hash, the =oq= =cargoHash=), re-run the parser parity, then tick the =parser.ts= deliverable. Done: oq =dc73dc3=, pin =7f25522=, parity re-run with no text loss (Implementation Details).
     - [ ] Provide =oq= to the Windows dev environment (=repro.nim=): needs a published oq release with a Windows binary and an =oq= package interface and realization in =reprobuild-packages=. Until then Windows users set =AH_OQ_BIN=.
-    - [ ] Publish the oq release (operator decision 2026-11-16: full release, GitHub release with Linux/macOS/Windows archives plus crates.io and npm; promote oq =agents= to =dev= to =stable=, then tag =v<version>=). Blocked on the operator: the =release= environment in =agent-harbor/oq= with the secrets =RELEASE_GPG_PRIVATE_KEY=, =RELEASE_GPG_PASSPHRASE=, =CARGO_REGISTRY_TOKEN=, =NPM_TOKEN= and the variable =RELEASE_GPG_FINGERPRINT= (optionally =MCL_S3_ARTIFACTS_*= for the evidence mirror), and a decision on the crate name: =oq-core= on crates.io belongs to an unrelated project (openquanter, v0.0.1), so =cargo publish -p oq-core= cannot succeed as configured.
-    - [ ] Ship =oq= with the packaged =ah= runtime (Nix wrapper, macOS app, Windows installer) so ah-lib loops that read plans find it outside the dev shell. Implemented in FM1-f (Implementation Details). Verified on Linux: the bundled_oq unit and =ah exec= integration tests, =oq-portable= built and run, the macOS app evaluation check, the Windows staging/packaging tests and the Nix GC roots suite; independently reviewed 2026-11-17. Still open: operator approval of the two pending Spec Changes records (Milestones-Files.md and Packaging.md, FM1-f); a macOS build of the Nix app and the DMG/Homebrew tarball, and a Windows build of the installer with =oq.exe= (not buildable on this host); the native Linux nfpm packages, portable tarballs and Electron Linux packages were not built here.
+    - [ ] Publish the oq release (operator decision 2026-11-16: full release, GitHub release with Linux/macOS/Windows archives plus crates.io and npm; promote oq =agents= to =dev= to =stable=, then tag =v<version>=). Package names (operator decision 2026-11-17): the library is =org-query= on crates.io (crate name =oq_core=), the CLI is =org-query-cli= (binary =oq=), and the npm package is =org-query=; all three names were free on crates.io and npm on 2026-11-17. The rename is in oq =e6c2c577= (independently reviewed 2026-11-18; =scripts/publish.mjs= runs =cargo publish -p org-query=). Blocked on the operator: the =release= environment in =agent-harbor/oq= with the secrets =RELEASE_GPG_PRIVATE_KEY=, =RELEASE_GPG_PASSPHRASE=, =CARGO_REGISTRY_TOKEN=, =NPM_TOKEN= and the variable =RELEASE_GPG_FINGERPRINT= (optionally =MCL_S3_ARTIFACTS_*= for the evidence mirror). The release also publishes =org-query-cli= to crates.io (the 2026-11-16 full-release decision includes it, fm-mgr confirmed on 2026-11-19); =scripts/publish.mjs= publishes both packages since oq =e76492a43f4= (on oq =agents=).
+    - [X] Land the oq package rename (operator decision 2026-11-17: =org-query=, =org-query-cli= with binary =oq=, npm =org-query=) and move the Agent Harbor pin to it. Independently reviewed 2026-11-18 (FM1-g, Implementation Details): oq =e6c2c577= is pushed to oq =agents=, and the Agent Harbor pin (=Cargo.toml=, =Cargo.lock=, =gitDeps= =org-query-0.1.0=) and =platform/Cargo.lock= in the platform repository are moved to it, committed, and landed on =agents= as =670c7e96820= (2026-11-18), with the platform pin at =3623950= (the org-query lock refresh alone; platform's later =fa3ea5f= fails clippy and was left out).
+    - [X] Put =oq= on =PATH= in the native Linux packages: =/usr/bin/oq= launcher in the =agent-harbor= and =agent-harbor-cli= nFPM packages (operator decision 2026-11-17), with its Packaging.md conflict-risk statement pending approval. Independently reviewed 2026-11-18 (FM1-g); landed on =agents= as =670c7e96820= (2026-11-18). Operator decision 2026-11-19 (relayed by fm-mgr): keep =/usr/bin/oq=, and the =.apk= and Arch packages declare a conflict with the unrelated =oq= (=d456b672338=); the record is approved. The Nix-bundler =.deb= and =.rpm= link =oq= too (=96db9e80e5e=; the 2026-11-17 decision, confirmed by fm-mgr on 2026-11-19 to cover them); superseded by BPP-M2n (milestones/2026-11-02-Background-Process-Packaging.milestones.org, operator decision 2026-11-18), which stopped producing those packages, so =oq= reaches =PATH= through the nFPM =agent-harbor-cli= package.
+    - [X] Ship =oq= with the packaged =ah= runtime (Nix wrapper, macOS app, Windows installer) so ah-lib loops that read plans find it outside the dev shell. Implemented in FM1-f (Implementation Details). Verified on Linux: the bundled_oq unit and =ah exec= integration tests, =oq-portable= built and run, the macOS app evaluation check, the Windows staging/packaging tests and the Nix GC roots suite; independently reviewed 2026-11-17. The Packaging.md record on how the bundled oq is built was approved 2026-11-19, and its Nix builds now follow the workspace Cargo registry policy (=8f31695996d=). Windows verified 2026-11-20 by fm-mgr on eli-pc at =ce0291266ff= (FM1-PKG-WIN rerun 2; report =%USERPROFILE%\ah\fm1-pkg-verify\REPORT-rerun2.md= on eli-pc). =just build-electron-windows-nsis= built the NSIS installer (425,401,015 bytes), and its =resources\cli\= holds =oq.exe= and =onnxruntime.dll=. With =oq= off PATH, the installed =ah.exe= exports =AH_OQ_BIN= as the bundled =oq.exe=: no =\\?\= prefix, also through a symlink, and an =oq= beside the link wins. That =oq.exe= validated this milestones file against ah-lib's schema, and =windows_packaging_contract_tests= passed 17/17. Reaching that took two fixes: =81b30c37563= (=ah-cli= did not compile for Windows) and =f51ccca19ac= (ONNX Runtime now comes from NuGet, because the microsoft/onnxruntime GitHub repository is gone). macOS was first checked by fm-mgr on m1 at =2e4a700ea55=. The Homebrew tarball passed. The Nix app did not build, because =ah-cloud-bootstrap= embeds files outside the Nix Rust source. The DMG's =ah exec= workflows could not load =@agent-harbor/workflow-sdk=. Fixes: =365751ddb4c= (with agent-upgrades' =rootFiles= entry =cfc3f347f25=) and =b97991c9bda=, which ships ah-lib's workflow runtime in every Electron bundle. The m1 rerun at =29f79dc6980= passed all three artifacts (report =~/ah/fm1-pkg-verify/REPORT-rerun.md= on m1). Each carries =oq= beside =ah=: =oq --version= prints =oq 0.1.0= from the =Cargo.lock= pin =e6c2c577=, and =otool -L= shows no =/nix/store= references. Plan check, the same in each case: =oq= off PATH, =env -i HOME=<tmp> PATH=/opt/homebrew/bin:/usr/bin:/bin <ah> exec --no-daemon implement --file milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org --milestones FM1 --agent claude --dry-run=, which printed FM1's plan, rc 0. Nix app: =nix build .#agent-harbor-macos-app= (=/nix/store/559d73q87a17gzlid4g55w0yv6w8p8z3-agent-harbor-macos-app-0.6.17=, 807M; =cli/oq= 2,971,440 bytes). Its plan check ran from a checkout, because the Nix app ships no =ah-lib/dist= (=issues/2026-11-20-the-nix-macos-app-ships-no-compiled-ah-lib-workflows.org=). Homebrew tarball: =just build-cli-darwin-current-arch= and =just package-macos-cli-tarball= (=ah-macos-arm64.tar.gz=, 104,017,212 bytes; =oq= 2,836,640 bytes). The same =ah= with no =oq= beside it fails with =The oq CLI was not found=. DMG: =just build-electron-macos-dmg= (=Agent Harbor-0.6.17-arm64.dmg=, 405,558,001 bytes; =cli/oq= 2,837,792 bytes). Its plan check ran from an empty directory with the DMG's own ah-lib (=Contents/Resources/ah-lib/dist/loops/rigid/implement.js=). With =AH_OQ_BIN=/nonexistent/oq=, the same command fails.Not built: the native Linux nfpm packages, portable tarballs and Electron Linux packages.
     - [X] Before journal acceptance, reconcile the retained 12-line/warn-above-6 journal draft with the governing 2–6 body-line contract and route discovery through custom journal paths.
     - [X] Resume the AH Markdown-example exemption over oq keyword data and fix the closing-fence suppression bug with positive/rejection twins; never add Markdown masking or altered heading semantics to oq.
     - [X] oq: compile each schema program once per =Schema= instead of on every =validate= call; publish and move the AH pin. Done in oq =7f25522=, pin moved 2026-11-15; a 25-line plan read went from about 110 ms to 62-71 ms and the two PlanningStrategy tests are back on the default timeout (Implementation Details, Performance).
@@ -738,7 +839,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] Approval of the pending =specs/CLI/ai-workflow.md= Spec Changes entry. Approved 2026-11-15 by the operator (relayed by fm-mgr).
     - [X] Operator approval of the FM1-d reviewer's =specs/Spec-Index-Agent.md= Spec Changes entry (line-break refusal in the coordinate, non-regular ignore files). Approved 2026-11-16 by the operator (relayed by fm-mgr), who also decided that for a =.git= symlink =$GIT_DIR/info/exclude= is still read through the symlink, as Git does, while the marker is never followed for discovery; the spec says so (=31c7de4fc47=).
     - [X] Retired: the reusable Windows Rust WASM standard-library prerequisite. Under the 2026-11-08 operator decision Agent Harbor consumes no oq WASM, and FM1-b2 confirmed no WASM consumer remains (no =@agent-harbor/oq=, =oq.wasm= or wasm32 toolchain reference in the tree; the TypeScript consumers run the native CLI).
-    - [ ] Run the remaining FM1 package, CLI, parser, typecheck, lint and hook gates for the oq/journal/bootstrap work, then review independently before marking those deliverables complete.
+    - [X] Bring the =oq= Nix builds under the workspace Cargo registry policy, or have them reviewed into =tests/cargo_registry_contract.py= as a documented exemption (=issues/2026-11-16-the-oq-cli-package-builds-outside-the-workspace-cargo-lock-policy-so-the-cargo-registry-contract-fails.org=). Decided 2026-11-19 (operator, relayed by fm-mgr): under the policy, with no exemption. Done in =8f31695996d= (Implementation Details, FM1-h): =oq= and =oq-musl= build =org-query-cli= from the workspace lock with =cargoLock = workspaceCargoLock;=, the contract counts both and refuses =cargoHash=, and the issue is deleted. =642c4502d26= first caught the contract up with three earlier changes on =agents= (=ah-mcp-connector-musl=, =releaseCodegenUnits=, the =org-query-0.1.0= hash).
+    - [X] Run the remaining FM1 package, CLI, parser, typecheck, lint and hook gates for the oq/journal/bootstrap work, then review independently before marking those deliverables complete. Re-run and reviewed 2026-11-18 (Implementation Details, "Final gates and independent review (2026-11-18 …)"): every FM1 test, clippy and typecheck passes and FM1 adds no lint error, but =ah milestone check= gate 4 still fails on FM0 Spec Changes entry 3 (pending), and FM1 entries 20, 22 and 24 are pending, so this task stays open until those approvals land and the check passes. On 2026-11-19, after the operator approved those four records (FM1-h), a fresh debug =ah= (=cargo build -p ah-cli --bin ah=) passes all four gates of =ah milestone check= on this file, and on a scratch copy with FM1 marked =completed=; =ah lint= on this file reports 0 errors (32 warnings, all =spec-changes.record= in FM2 to FM13).
 
 *** Modules to Study & Entry Points
     - =crates/ah-config-types/src/lib.rs= & =crates/config-core/src/schema.rs= — Configuration types and schema validation
@@ -788,7 +890,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
 
    Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
 
@@ -865,15 +967,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the fleet and campaign managers are no long-lived sessions; each event spawns one from the journal, and what holds a role, its alias and its registry entry is open (=specs/Manager-Agent.md= § Manager Roles). Re-plan against the spawn model before starting./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the fleet and campaign managers are no long-lived sessions; each event spawns one from the journal, and what holds a role, its alias and its registry entry is open (=specs/Manager-Agent.md= § Manager Roles). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
 
    On the operator's ruling of 2026-11-17 (=specs/Manager-Agent.md= § Manager Roles: a role belongs to the configured Manager and its journal, its alias resolves to the spawned session handling the role's event), =ah manager assign=, =list= and =retire= (=FM-AREQ5=, =FM-AREQ19=) are no longer blocked on the role-holder question.
 
 
-   Implement the Two-Tier Persistent Manager hierarchy (`@fleet-manager` and `@<plan-slug>`), the 4-stage Initiative Pipeline (`Specify -> Approve -> Plan -> Assign`, `FM-AREQ1`), cross-campaign conflict/duplication detection (`FM-AREQ2`), proactive fleet operational problem solving (`FM-AREQ3`), milestone-bounded campaign autonomy and completion gates (`FM-AREQ4`), dynamic management reorganization (`ah manager assign|list|retire` and self-organization, `FM-AREQ5`, `FM-AREQ19`), sticky conversations (`FM-AREQ30`), and provenance-logged cross-session steering (`FM-AREQ31`). Supersedes `2026-10-06-Enabled-Practices.milestones.org#EP12`.
+   Implement the Two-Tier Persistent Manager hierarchy (`@fleet-manager` and `@<plan-slug>`), the 4-stage Initiative Pipeline (`Specify -> Approve -> Plan -> Assign`, `FM-AREQ1`), cross-campaign conflict/duplication detection (`FM-AREQ2`), proactive fleet operational problem solving (`FM-AREQ3`), milestone-bounded campaign autonomy and completion gates (`FM-AREQ4`), dynamic management reorganization (`ah manager assign|list|retire` and self-organization, `FM-AREQ5`, `FM-AREQ19`), sticky conversations (`FM-AREQ27`), and provenance-logged cross-session steering (`FM-AREQ31`). Supersedes `2026-10-06-Enabled-Practices.milestones.org#EP12`.
 
 *** Spec Changes
-    - =specs/Manager-Agent.md= (`FM-AREQ1`..`FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ30`, `FM-AREQ31`, `§Two-Tier Hierarchy`, `§Zero-Compaction Windowed Rollover`)
+    - =specs/Manager-Agent.md= (`FM-AREQ1`..`FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ27`, `FM-AREQ31`, `§Two-Tier Hierarchy`, `§Zero-Compaction Windowed Rollover`)
     - =specs/CLI/manager.md= (`ah manager assign`, `ah manager list`, `ah manager retire`)
     - spec: specs/Manager-Agent.md
       sections: Manager Roles (the operator's ruling; A role belongs to the configured Manager; the role table; the manager registry)
@@ -885,7 +987,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] Implement the persistent Manager session lifecycle and zero-compaction rollover controller in `crates/ah-manager-agent/src/session_lifecycle.rs` (new) and `crates/ah-manager-agent/src/decision/context.rs` + `prompt.rs` (wired into `crates/ah-rest-server/src/session_delivery.rs`):
       - Assemble the cached prefix from `.ah/workspace-index.md`, `manager-behavior-paths`, `.ah/autonomy.md` (falling back to `ah-lib/roles/default-autonomy.md`), and the chronologically ordered tail of `.ah/manager-journal/` within `manager-journal-window-tokens` (`40000` for `[fleet_manager]`, `30000` for `[manager_agent.campaign]`).
       - Populate `manager_journal_dir`, `operator_response_latency`, and `concurrent_user_sessions` in `DecisionContext` and substitute them across `ah-lib/agents/manager/Heartbeat-Decision.md`, `Answer-Implementer-Question.md`, and `Feedback-Recommendation.md`.
-      - Enforce zero-compaction rollover: when a canonical Manager session exceeds `context-token-budget` (`200000` for `@fleet-manager`, `150000` for `@<plan-slug>`), run one final handoff turn that updates `.ah/manager-journal/standing-state.org` and writes a rollover entry before starting a fresh session with the re-windowed prefix.
+      - /Superseded (2026-11-13; =FM-AREQ24=, =FM-AREQ25= as generalized 2026-11-18): there is no canonical session to roll over; the rolling restart moves the seed's journal baseline, and a fork retires at =manager-max-tokens-in-fork=. Kept for the record:/ Enforce zero-compaction rollover: when a canonical Manager session exceeds `context-token-budget` (`200000` for `@fleet-manager`, `150000` for `@<plan-slug>`), run one final handoff turn that updates `.ah/manager-journal/standing-state.org` and writes a rollover entry before starting a fresh session with the re-windowed prefix.
     - [ ] Implement the 4-stage Initiative Pipeline (`FM-AREQ1`) and Milestone-Bounded Campaign Autonomy (`FM-AREQ4`) in `crates/ah-manager-agent/src/initiative.rs` (new) and `crates/ah-rest-server/src/handlers/milestones.rs`:
       - Stage 1 (`Specify`): launch a spec session on a feature branch to author/update specs and `AREQs`.
       - Stage 2 (`Approve`): surface the spec diff for operator approval before planning begins.
@@ -896,13 +998,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       - Subscribe `@fleet-manager` to the workspace feed (`crates/ah-rest-server/src/workspace_feed.rs`); detect overlapping modified file paths or conflicting spec edits across concurrent campaigns and send a deduplicated (`(event, recipient)`) steering message via `ah agent command message` citing both sessions/commits.
       - When `@fleet-manager` receives a `CapacityAlert` (disk pressure), account exhaustion/logout event, or repeated worker stall, autonomously spawn a scoped disk-cleanup task (`Task-Resource-Management.md`), notify affected `@<plan-slug>` managers of account cooldowns, and escalate interactive login/credential steps to the operator.
       - Record every cross-session steering message with `sender_session_id`, `sender_alias`, `reason`, and cited `:REFS:` in the target session's timeline and in a Manager Journal entry (`FM-AREQ31`).
-    - [ ] Implement Dynamic Management Reorganization (`FM-AREQ5`, `FM-AREQ19`) and Conversation Stickiness (`FM-AREQ30`) in `crates/ah-cli/src/manager.rs`:
+    - [ ] Implement Dynamic Management Reorganization (`FM-AREQ5`, `FM-AREQ19`) and Conversation Stickiness (`FM-AREQ27`) in `crates/ah-cli/src/manager.rs`:
       - Implement the exact CLI commands from `specs/CLI/manager.md`:
         - `ah manager assign <SESSION_ID|@ALIAS> --role <fleet|campaign> [--plan <FILE>...] [--alias <NAME>] [--workspace <ID>...]` (supporting assigning one or multiple `.milestones.org` plans to merge sibling campaigns, or promoting an existing session ID to manager).
         - `ah manager list [--tree] [--json]`.
         - `ah manager retire <SESSION_ID|@ALIAS> [--handover <SESSION_ID|@ALIAS>]` (flushing final state to `.ah/manager-journal/` and handing governed plans to `<handover>` or `@fleet-manager`).
       - Support self-organization (`FM-AREQ19`): when a campaign exceeds ~4 concurrent tasks or spans multiple repos, `@fleet-manager` can spawn and assign a dedicated `@<plan-slug>` manager or ad-hoc domain oracle (`Persistent-Agents.md`) and retire it on completion.
-      - Keep operator/channel conversations sticky to the active Manager fork for `conversation-stickiness-secs` (default `1800`s) before folding conclusions back via a Manager Journal entry (`FM-AREQ30`).
+      - Keep operator/channel conversations sticky to the active Manager fork for `conversation-stickiness-secs` (default `1800`s) before folding conclusions back via a Manager Journal entry (`FM-AREQ27`).
 
 *** Verification
     - test_name: test_manager_context_windowing_and_zero_compaction_rollover
@@ -927,7 +1029,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
     - test_name: e2e_two_tier_manager_campaign_supervision_and_sticky_conversation
       file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_two_tier_supervision.rs
-      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` verifying `@fleet-manager` and `@<plan-slug>` coordinate a campaign, keep a multi-turn operator conversation sticky within `conversation-stickiness-secs` (`FM-AREQ30`), and log provenance on cross-session steering (`FM-AREQ31`).
+      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` verifying `@fleet-manager` and `@<plan-slug>` coordinate a campaign, keep a multi-turn operator conversation sticky within `conversation-stickiness-secs` (`FM-AREQ27`), and log provenance on cross-session steering (`FM-AREQ31`).
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
@@ -959,7 +1061,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
 
    Implement the Fork-from-Main-Manager execution model for `--loop smart` across both the native loop driver (`packages/loop-driver/src/strategies/smart-loop.ts`) and the `ah-lib` loop (`ah-lib/loops/implement.ts`), enforce the mandatory Manager Journal exit contract with Gate-Then-Nudge verification (`FM-AREQ12`), and implement pre-teardown experience preservation before any worker or sub-agent session is archived or deleted (`FM-AREQ13`).
 
@@ -970,7 +1072,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Deliverables
     - [ ] Update `packages/loop-driver/src/strategies/smart-loop.ts`, `packages/loop-driver/src/strategies/planning.ts`, `packages/loop-driver/src/manager-heartbeat.ts`, and `ah-lib/loops/implement.ts` (and unify `crates/ah-cli/src/implement.rs` routing) so that under `--loop smart`:
-      - Instead of spawning stateless `ah claude --non-interactive` subprocesses per heartbeat, every wake evaluation, implementer question, milestone review, and conflict resolution spawns a short-lived fork (`--seed-from @<plan-slug>`) of the canonical Campaign Manager session.
+      - /Superseded (2026-11-13; =FM-AREQ25= as generalized 2026-11-18): each decision point is an event processed by an event fork seeded from the journal, not a fork of a canonical =@<plan-slug>= session. Kept for the record:/ Instead of spawning stateless `ah claude --non-interactive` subprocesses per heartbeat, every wake evaluation, implementer question, milestone review, and conflict resolution spawns a short-lived fork (`--seed-from @<plan-slug>`) of the canonical Campaign Manager session.
       - The fork inherits 100% of `@<plan-slug>`'s warm prompt cache (Workspace Index + Behavior Files + Manager Journal) and performs all ground-truth reading (`specs/`, diffs, test logs) inside the disposable fork so the canonical Manager's context stays clean.
     - [ ] Enforce the **Gate-Then-Nudge** Manager Fork Exit Contract in `crates/ah-manager-agent/src/fork_runner.rs` (new):
       - When a state-changing Manager fork ends its turn without writing a lint-valid `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` entry, the orchestrator sends a follow-up nudge into the fork session instructing it to write the journal entry (up to the retry budget) before falling back to a substrate-synthesized entry (`:CONFIDENCE: substrate-synthesized`).
@@ -1020,7 +1122,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the distillation step spawns a Manager session from the journal (`Spawn-to-Distill`) instead of forking the Manager's session; the review sidebar is unaffected. Re-plan against the spawn model before starting./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the distillation step spawns a Manager session from the journal (`Spawn-to-Distill`) instead of forking the Manager's session; the review sidebar is unaffected. Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
 
 
    Wire the `Fork-to-Distill` workflow (`ah-lib/agents/manager/Distill-Operator-Message.md`) into `ManagerSituation` and inbound operator message handling to capture durable operator statements into Project `AREQs`, Manager Behavior Files, or Host Memory (`FM-AREQ12`, `FM-AREQ13`), and build the Post-Hoc Review Sidebar (`ReviewRecord`, `Spec Changes` with 1-click Undo / Request Changes via index-free Git plumbing, `Wide-Blast-Radius Changes`, `Deliverables & Verification`, and `Reopen Milestone`) in REST and WebUI (`FM-AREQ7`, `FM-AREQ11`).
@@ -1495,7 +1597,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
 
    Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
 
@@ -1551,6 +1653,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
    A view that shows every currently active spawned Manager session of a workspace's Manager at once, one tab per session, with the real third-party TUI output of each as the session viewer shows it and a tab strip at the bottom like tmux (operator, 2026-11-13). Spec only for now: it is built after the spawn model works, by another session, and may be built on Agent Harbor's own multiplexer, =ah-mux-ah=.
 
+   /One fork-visualization UI (operator, 2026-11-18: "in both plans I've tried to describe the same fork visualization UI")./ This milestone and Inbox Prioritization =M14= (forked sub-agents in the session viewers) describe the same UI, owned by =specs/Manager-Agent.md= § The Manager visualizer: =M14= marks a Manager's event forks as forked sub-agents of the Manager session in the REST view, the task-details page, the TUI and the tree; FM13 draws those same forks as tabs with their real TUIs and a tmux-like strip. With =manager-event-forking-ttl= above 0 a tab lives as long as its fork, across events (=FM14=). FM13 builds on =M14='s data and adds nothing that contradicts it.
+
 *** Spec Changes
     - =specs/Manager-Agent.md= (`§The Manager visualizer`, `FM-AREQ4`, `FM-AREQ25`)
 
@@ -1566,3 +1670,219 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: A non-Manager session started meanwhile gets no tab
+
+** FM14: Event-Fork Lifetime Knobs (manager-event-forking-ttl, manager-max-tokens-in-fork, manager-busy-fork-policy)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M12, 2026-10-14-Inbox-Prioritization.milestones.org#M15
+   :complexity: medium
+   :END:
+
+   The operator's generalization of 2026-11-18, with the details decided on 2026-11-19 (=specs/Manager-Agent.md= =FM-AREQ25=, § Event forks and their lifetime): a fork may take further events until =manager-event-forking-ttl= (counted from its creation) expires, it reaches =manager-max-tokens-in-fork= (60000), or its journal moves on; TTL 0 is exactly one fresh fork per event; =manager-busy-fork-policy= (=new-fork= or =queue=) is compared by A/B. Built into the =ManagerSessionHost= seam (=crates/ah-rest-server/src/manager_session.rs=) for every decided mechanism, then measured.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ25`, `§Event forks and their lifetime`, `§Configuration`)
+    - =specs/Configuration.md= (`§[manager] Section`: `event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy`)
+
+*** Deliverables
+    - [ ] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
+    - [ ] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
+    - [ ] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
+    - [ ] The A/B comparison of `new-fork` and `queue` (event latency, cache hits, cost), whose result the operator uses to choose the default.
+    - [ ] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
+    - [ ] Per-agent measurement rows (cost per event, cache-read share, latency) at TTL 0 and at two trial TTLs, under each busy-fork policy, added to § How a Manager Session Is Made.
+
+*** Verification
+    - test_name: manager_event_fork_ttl_zero_is_one_fork_per_event
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: With TTL 0, three events produce three forks, each seeded from the then-latest journal, while an operator back-and-forth within the stickiness window stays in one conversation session; after the window the next message gets a fresh fork from the latest journal.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: With TTL 10m the same three events go to one fork.
+    - test_name: manager_event_fork_retires_at_token_limit_and_ttl
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: A fork past max-tokens-in-fork, and a fork older than the TTL counted from its creation, take no further event; the next event gets a fresh fork; an event arriving while the live fork is busy gets a fresh fork under `new-fork` and waits for it under `queue`.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      vacuity_guard: The second fork's first request is asserted to start from the seed, not the first fork's history.
+    - test_name: manager_event_fork_retires_when_journal_moves_on
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: After another fork appends a journal entry, the live fork takes no further event and the next event gets a fresh fork whose seed holds the entry; no prompt carries a journal delta.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+** FM15: The AREQ Ledger
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM1
+   :complexity: large
+   :END:
+
+   A level-triggered ledger of every AREQ in the workspace, from proposal to release (=specs/Manager-Agent.md= =FM-AREQ39=..=FM-AREQ44=, =FM-AREQ50=, § The AREQ Ledger): proposed AREQs live in their spec files as =[status:proposed]= cards (no record store, operator, 2026-11-19), with the approval policy, its REST surface and the Manager's =ah agent areq= tool and prompt instructions.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`, `§The AREQ Ledger`)
+    - =specs/CLI/manager.md= (`§ah agent areq`)
+    - =specs/Configuration.md= (`§[areq-ledger] Section`)
+    - =specs/REST-Service/API.md= (`§AREQ Ledger`, `§Active branches`)
+    - =specs/Glossary.md= (`Active branch`), =ah-lib/specs/Milestones-Files.md= (`:landing_branch:`)
+    - =specs/Agent-Memory.md= (`§Expertise`), =ah-lib/roles/README.md= (`§Who maintains the spec files`)
+
+*** Deliverables
+    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19).
+    - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`.
+    - [ ] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias).
+    - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
+    - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two.
+    - [ ] `GET /api/v1/areqs` (filters by stage, repo, branch, conversation; `undelivered`, `stuck`, `approvedByPolicy`), `POST /api/v1/areqs/{key}/approve|reject`, `PATCH /api/v1/areqs/{key}` (edit), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its in-place status flip lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit.
+    - [ ] `ah agent areq propose|track|withdraw|list|show`.
+    - [ ] Prompt guidance for the spec-maintaining roles only (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`, `ah-lib/roles/reviewer/`): propose under the approval policy reading `.ah/memory/expertise.md`, record approvers and overrides, track, withdraw, raise a stuck AREQ. The implementation, planning, research, auditor and supervisor prompts gain nothing.
+
+*** Verification
+    - test_name: areq_ledger_rebuild_equals_incremental
+      file: crates/ah-areq-ledger/tests/level_triggered.rs
+      description: A fixture workspace of two repositories (one with `latest`, one with `agents`), an active branch declared by two milestones files, milestones and tags; the ledger kept current through events equals a from-scratch rebuild, and dropping every event still converges at the periodic recomputation.
+      status: pending
+      falsifying_mutation: Updating a stage only from the push event, without recomputation, fails the dropped-event case.
+    - test_name: areq_ledger_lifecycle_stages
+      file: crates/ah-areq-ledger/tests/lifecycle.rs
+      description: One AREQ walks proposed, approved, planned, implemented, reviewed, merged into agents, landed on mainline and shipped as the fixture's files, review records, branches and tags change; rejected, superseded and withdrawn are terminal.
+      status: pending
+    - test_name: ah_agent_areq_propose_appears_globally
+      file: crates/ah-cli/tests/agent_areq.rs
+      description: `ah agent areq propose` in a Manager fork writes a `[status:proposed]` card into the spec file on the agentic mainline and, once pushed, it is in `GET /api/v1/areqs?stage=proposed` and another session's review record; under `manual`, `--status approved` is refused; outside a Manager session the command is refused with exit 2.
+      status: pending
+      negative_control: `ah agent areq list` outside a Manager session succeeds read-only.
+
+** FM16: The Changes Sidebar: Requirements Tab, Scopes, Edit, Approve and Comment
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM15
+   :external_prereqs: Task-Details-Review-Sidebar.milestones.org#RS2, 2026-10-14-Inbox-Prioritization.milestones.org#M16
+   :complexity: large
+   :END:
+
+   The changes sidebar of =specs/Task-Details-Review-Sidebar.md= =RS-AREQ9=..=RS-AREQ14=, as agreed with the operator in the ux-home session (2026-11-19): the Requirements tab first (then Specs, Implementation Details, Tests, Code) with its approval, scope and undelivered blocks, the scopes (Manager conversation by branch; another conversation by its own branches with a switch to all; branch session by milestone or commit), inline edit, one-click approve, reject and Comment, and the Questions rows in the centre column fed by the persisted wait state. Extends the review-sidebar session's RS3/RS4; ux-changes and ux-home build it.
+
+*** Spec Changes
+    - =specs/Task-Details-Review-Sidebar.md= (`RS-AREQ9`..`RS-AREQ14`)
+    - =specs/WebUI-PRD.md= (`§Review Sidebar`, cross-link only)
+
+*** Deliverables
+    - [ ] The review record gains the Requirements tab and the scope grouping (branch, milestone, commit); `GET /api/v1/manager/changes` lists all the active branches the workspace's Manager created through any of its conversations, sessions and campaigns, and `?conversation=<id>` gives a non-main conversation's default scope.
+    - [ ] `ReviewSidebar.tsx`: five tabs, the three Requirements blocks, the grouping in the filter's advanced panel, inline edit, Approve, Reject and Comment; the Questions rows at the top of the centre column.
+    - [ ] The TUI changes pane printing the same record with the keys of TUI-Keyboard-Shortcuts.md.
+
+*** Verification
+    - test_name: review sidebar areq approve and reword
+      file: webui/e2e-tests/tests/review-sidebar-areqs.spec.ts
+      description: A proposed AREQ appears in the Requirements tab of an unrelated session's page; an inline edit then one click on Approve records the approval at once (the card and the ledger show `approved` and the AREQ moves to the Undelivered block) and queues the in-place flip to `[status:approved] [origin:developer]`, as edited, for the landing queue (or a pull request to `latest`); the spec file on the target branch is unchanged until that edit lands.
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: review_record_scopes_by_branch_milestone_commit
+      file: crates/ah-rest-server/tests/review_record_scopes.rs
+      description: The main Manager conversation's record groups changes by every active branch the Manager created through any conversation, session or campaign (two conversations' branches both appear by default); another conversation's record shows only its own branches until switched to all; a branch session's record groups by milestone and by commit.
+      status: pending
+    - test_name: questions_rows_read_the_wait_state
+      file: crates/ah-rest-server/tests/review_record_scopes.rs
+      description: The centre column's Questions rows equal the inbox's items for the scope, from the persisted wait state only; neither sidebar lists them.
+      status: pending
+      falsifying_mutation: Rows fed from their own query diverge after a wait-state change.
+
+** FM17: Manager Conversations: Start, Settle, Hide, Summarize
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM14
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6, 2026-10-14-Inbox-Prioritization.milestones.org#M15
+   :complexity: medium
+   :END:
+
+   =specs/Manager-Agent.md= =FM-AREQ45=..=FM-AREQ49=, § Manager Conversations: the conversation registry, `ah agent conversation`, the kick-off prompt that names the conversation and its history, settling and auto-hiding, and the optional summary on expiry.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ27`, `FM-AREQ45`..`FM-AREQ49`, `§Manager Conversations`)
+    - =specs/Manager-Agent-Invocations.md= (`Conversation kick-off`, `Conversation summary`)
+    - =specs/CLI/manager.md= (`§ah agent conversation`)
+    - =specs/Configuration.md= (`§[manager] Section`: conversation keys)
+
+*** Deliverables
+    - [ ] The registry (`GET /api/v1/manager/conversations`, state, origin, split-from, turns with their forks) in the server's database.
+    - [ ] `ah agent conversation start|reply|settle|reopen|list|history|current`.
+    - [ ] `manager/Conversation-Kickoff.md` and `manager/Summarize-Conversation.md`, and the shared prompt's instructions on starting, splitting and settling.
+    - [ ] Hide after `manager.conversation-hide-settled-after` (3 days); hiding only, still searchable and reopenable; summary on expiry when `manager.conversation-summarize-on-expiry` (default off); settle and unsettle from the conversation's menu.
+
+*** Verification
+    - test_name: manager_conversation_kickoff_names_conversation_and_history
+      file: crates/ah-rest-server/tests/manager_conversations.rs
+      description: A message in a conversation whose fork has retired starts a fresh fork from the latest journal whose kick-off prompt names the conversation, its last turns and the history command.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: manager_conversation_settle_sinks_hides_and_reopens
+      file: crates/ah-rest-server/tests/manager_conversations.rs
+      description: Settling sorts a conversation below the active ones; after the hide delay it leaves the list but not the history; a new message reopens it; settle is refused while a proposed AREQ belongs to it.
+      status: pending
+    - test_name: manager_conversation_summary_on_expiry_knob
+      file: crates/ah-rest-server/tests/manager_conversations.rs
+      description: With the knob on, hiding writes a summary and a journal entry pointing to it; with it off, nothing is written.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+** FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM10, FM16, FM17
+   :complexity: large
+   :END:
+
+   =specs/WebUI-PRD.md= =WHOME-AREQ1=..=WHOME-AREQ6=, =specs/WebUI-Task-Details-Page.md= =TDP-AREQ17=, and the conversation-kind router of =specs/External-Conversation-Routing.md= =CKR-AREQ1=..=CKR-AREQ3=.
+
+*** Spec Changes
+    - =specs/WebUI-PRD.md= (`§Home: the Conversation Page`)
+    - =specs/WebUI-Task-Details-Page.md= (`TDP-AREQ17`)
+    - =specs/External-Conversation-Routing.md= (`§The conversation-kind router`)
+    - =specs/Design-System/WebUI-Design-Brief.md= (`§Home`)
+
+*** Deliverables
+    - [ ] The new-conversation page (at `/home` until the operator switches `/`); `/c/<id>` for a conversation; `/dashboard` a page of its own from the hamburger menu, old links kept, and a setting to start there.
+    - [ ] The tree sidebar: New Conversation and the conversations (active, settled), the Active Branches with every live session under its branch, expandable to sub-sessions, forks and observed sub-agents; rows of pie, title and count; History at the bottom.
+    - [ ] The sidebar toggles' hidden / normal / maximized states, and the card-grid reflow of the widened left sidebar.
+    - [ ] The input with no model or repository; the settings icon opening the Advanced Launch Task dialog with **Send to**.
+    - [ ] The router (`POST /api/v1/conversations/route`) with its trigger words, timeout and Manager fallback; "Send to … instead".
+    - [ ] Storybook page story and view model for the home page, per WebUI-Testing-Architecture.md.
+
+*** Verification
+    - test_name: home page opens on new conversation
+      file: webui/e2e-tests/tests/home-conversation.spec.ts
+      description: The new-conversation page shows the tree, an empty conversation with the input focused and no model or repository chip, and the changes sidebar; a double click on the left toggle maximizes the sidebar into cards with the URL unchanged; the hamburger menu opens `/dashboard`.
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: conversation_router_trigger_words_and_fallback
+      file: crates/ah-rest-server/tests/conversation_router.rs
+      description: Trigger words force their mode without a model call; an unsure answer, a timeout and an error go to a Manager conversation; the router's answer never changes the workspace or account.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: `@claude` in the middle of a message does not force web chat.
+
+** FM19: TUI Home Parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM16, FM17, FM18
+   :complexity: medium
+   :END:
+
+   =specs/TUI-PRD.md= § Home: the Conversation Layout, =specs/TUI-Dashboard-MVP.md= R13, =specs/Task-Entry-TUI-PRD.md= §2.6, =specs/Agent-Activity-TUI-PRD.md= § Changes pane, and the keys of =specs/TUI-Keyboard-Shortcuts.md=.
+
+*** Spec Changes
+    - =specs/TUI-PRD.md=, =specs/TUI-Dashboard-MVP.md=, =specs/Task-Entry-TUI-PRD.md=, =specs/Agent-Activity-TUI-PRD.md=, =specs/TUI-Keyboard-Shortcuts.md=
+
+*** Deliverables
+    - [ ] `ah tui` opens on the conversation layout; maximizing the tree pane reflows it into cards; the dashboard is its own screen (`keys:open-dashboard`, key ☐ Open).
+    - [ ] Tree order of R13; the changes pane with the WebUI's tab names; the conversation input with **Send to**; the keys, including the inline edit and Comment.
+
+*** Verification
+    - test_name: tui_home_conversation_layout_snapshot
+      file: crates/ah-tui/tests/home_conversation_layout.rs
+      description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed AREQ approves it through the REST mock.
+      status: pending
+      allowed_mocks: REST mock server of the TUI test harness

@@ -1,0 +1,19 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-outbound-address"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Agent Harbor's outbound address policy: which network destinations a fetch of a URL someone else supplied may reach (global-address classification, the operator allow-list, vetted host resolution)"
+
+# Std and `url` only: the REST server (GitLab install flow, workspace feed)
+# and the repository state fetcher share it without depending on each other.
+[dependencies]
+url = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }

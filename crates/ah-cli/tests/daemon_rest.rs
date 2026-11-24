@@ -12,6 +12,10 @@
 //! - SDS5 — `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
 //!   (the WebUI login link, the GUI token, and the control socket's refusal
 //!   of a peer in a nested PID namespace)
+//! - Department SaaS Connectors decision Q —
+//!   `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox` (a peer
+//!   in a real `ah sandbox` is refused every UI credential the daemon mints;
+//!   `webui_credential_mint_peer` is that peer)
 //! - SDS6 — `cli_passphrase_and_audit_commands_drive_the_daemons_step_up`
 //!   (`ah chat-history passphrase set` and `ah audit data-sources` against
 //!   the daemon's step-up and audit log)
@@ -1340,13 +1344,7 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
             started_at: chrono::Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
             rest: Some(stale_rest_endpoint),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .context("write stale daemon PID file")?;
@@ -2418,6 +2416,562 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
     let _ = std::fs::remove_file(&env.pid_file);
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// The environment variable that turns [`webui_credential_mint_peer`] into
+/// the sandboxed peer of
+/// [`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`]: the
+/// daemon's control socket to ask. Unset, the helper does nothing.
+#[cfg(target_os = "linux")]
+const MINT_PEER_SOCKET_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_SOCKET";
+/// The daemon's PID, whose `/proc` entry the peer reports on.
+#[cfg(target_os = "linux")]
+const MINT_PEER_DAEMON_PID_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_DAEMON_PID";
+/// The prefix of each line the peer reports.
+#[cfg(target_os = "linux")]
+const MINT_PEER_LINE: &str = "MINT-PEER ";
+
+/// Not a test of its own: the peer that
+/// [`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`] runs,
+/// this test binary re-executed with [`MINT_PEER_SOCKET_ENV`] set, inside a
+/// real `ah sandbox` and, as the control, outside it. It asks the daemon's
+/// control socket for each kind of UI credential, one connection each, and
+/// prints one JSON line per answer (whether it was granted and the secret's
+/// length, never the secret), and whether the daemon's process is visible in
+/// `/proc`. Without the variable it returns at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn webui_credential_mint_peer() {
+    use ah_core::control_plane_wire::{
+        ControlRequest, ControlResponse, MintUiCredentialRequest,
+        UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    };
+    let Some(socket) = std::env::var_os(MINT_PEER_SOCKET_ENV) else {
+        return;
+    };
+    // The report is this process's output to the test that runs it, not a log
+    // line, so it is written to stdout directly.
+    let report = |line: &str| {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").expect("write the peer's report");
+        out.flush().expect("flush the peer's report");
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for (name, kind) in [
+        ("gui_token", UI_CREDENTIAL_GUI_TOKEN),
+        ("login_code", UI_CREDENTIAL_LOGIN_CODE),
+        ("connection_gui_token", UI_CREDENTIAL_CONNECTION_GUI_TOKEN),
+    ] {
+        let answer = runtime.block_on(async {
+            let mut stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .map_err(|error| format!("connect: {error}"))?;
+            let request = ControlRequest::MintUiCredential(MintUiCredentialRequest {
+                request_id: u64::from(kind),
+                kind,
+            });
+            stream
+                .write_all(&request.to_length_prefixed_bytes())
+                .await
+                .map_err(|error| format!("write: {error}"))?;
+            match ControlResponse::read_from(&mut stream).await {
+                Ok(ControlResponse::MintUiCredential(reply)) => Ok(serde_json::json!({
+                    "kind": name,
+                    "reached": true,
+                    "ok": reply.ok,
+                    "secret_len": reply.secret.len(),
+                    "error": String::from_utf8_lossy(&reply.error),
+                })),
+                Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                Err(error) => Err(format!("read: {error}")),
+            }
+        });
+        let line = answer.unwrap_or_else(
+            |error| serde_json::json!({ "kind": name, "reached": false, "error": error }),
+        );
+        report(&format!("{MINT_PEER_LINE}{line}"));
+    }
+    if let Some(pid) = std::env::var_os(MINT_PEER_DAEMON_PID_ENV) {
+        let proc_entry = std::path::Path::new("/proc").join(pid);
+        let visible = proc_entry.join("mem").exists() || proc_entry.join("environ").exists();
+        report(&format!(
+            "{MINT_PEER_LINE}{}",
+            serde_json::json!({ "kind": "daemon_proc", "visible": visible })
+        ));
+    }
+}
+
+/// The peer's report lines, by kind.
+#[cfg(target_os = "linux")]
+fn mint_peer_report(stdout: &str) -> std::collections::HashMap<String, Value> {
+    stdout
+        .lines()
+        // libtest prints the test's name on the same line as its first output.
+        .filter_map(|line| line.split_once(MINT_PEER_LINE).map(|(_, json)| json.trim()))
+        .filter_map(|json| serde_json::from_str::<Value>(json).ok())
+        .filter_map(|value| Some((value["kind"].as_str()?.to_string(), value)))
+        .collect()
+}
+
+/// Every file under `dir` that holds `needle`.
+#[cfg(target_os = "linux")]
+fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.extend(files_containing(&path, needle));
+        } else if kind.is_file()
+            && std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Operator decision Q's condition, kept as a test
+/// (`specs/Department-SaaS-Connectors.md` § Approval Proposals, "The WebUI
+/// decides as the local owner"): a single-user server accepts a proposal
+/// decision with the person's GUI token, so an agent in a sandbox must be
+/// unable to obtain one. Against a real daemon, a peer run
+/// inside a real `ah sandbox` (the launcher every sandboxed session and job
+/// runs through) reaches the daemon's control socket and is refused every UI
+/// credential: the GUI token, the WebUI login code that the session cookie is
+/// exchanged for (so a sandbox cannot sign a WebUI in either), and the
+/// connection-bound GUI token. It cannot see the
+/// daemon's process either (`/proc/<pid>`), where the daemon keeps the
+/// issued credentials, as digests only. The same peer run outside the sandbox
+/// is granted a GUI token, so the refusal is the sandbox's and not a broken
+/// peer; and that token is in no file the daemon wrote, so there is no file
+/// for a sandbox to read.
+///
+/// The browser's copy of a signed-in WebUI's cookie is unreachable too (the
+/// operator's decision of 2026-11-19: the Linux sandbox hides the browsers'
+/// profile directories, `ah_domain_types::browser_stores`). A live
+/// `ah_ui_session` cookie, obtained through the real one-time login exchange
+/// and proven to authenticate a data endpoint, is planted, as a browser keeps
+/// it, in a fixture home: Firefox's `cookies.sqlite`, Chromium's and Chrome's
+/// `Default/Cookies`, and the Snap Firefox's and Flatpak Chrome's copies.
+/// Inside a real `ah sandbox` run with that `HOME`, each read fails and the
+/// cookie appears in no output, as `~/.ssh` (the control the decision names)
+/// is hidden; Playwright's browser cache in the same home stays readable, so
+/// the home is reachable and the denials are the masking's. The same reads
+/// outside the sandbox return the cookie, so the fixture is real. The stores
+/// are plain files holding the cookie's record rather than real browser
+/// databases: the claim is what the sandbox lets a process read at those
+/// paths, which a browser's own file format would not change, and the real
+/// user's profiles are never read.
+///
+/// The control socket and the PID file live under the workspace `target/`
+/// directory, not `/tmp`, because the sandbox's private `/tmp` would hide a
+/// socket there and make the refusal vacuous: the peer reports that it
+/// reached the daemon. Skipped, with the reason, where the local sandbox
+/// cannot start (no unprivileged user namespaces or delegated cgroup).
+///
+/// The body runs on the entrypoint stack, and the runtime's workers (which
+/// run the in-process daemon) get the same stack. That deviates from `ah`'s
+/// own runtime, whose workers keep tokio's default 2 MiB: in a debug build
+/// the daemon's startup overflows such a worker, an open defect
+/// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`;
+/// the SDS5 test above aborts on it,
+/// `issues/2026-11-18-the-sds5-webui-credentials-daemon-rest-test-overflows-a-tokio-worker-stack.org`).
+/// This test's claim is what a sandbox can reach, not the stack, so it does
+/// not wait on that fix; the stack is no part of the property it proves.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial(env)]
+fn e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox() {
+    ah_cli::on_ah_main_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(webui_decision_credentials_are_not_reachable_from_a_sandbox())
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn webui_decision_credentials_are_not_reachable_from_a_sandbox() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let probe = Command::new(&ah)
+        .args(["sandbox", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+        .reliable_output()
+        .expect("run `ah sandbox`");
+    if !probe.status.success() {
+        let reason = format!(
+            "the local sandbox cannot start on this host ({}). Runs on a Linux host with \
+             unprivileged user namespaces and a delegated cgroup.",
+            String::from_utf8_lossy(&probe.stderr).lines().last().unwrap_or_default()
+        );
+        ci_skip_tracker::skip_void!(reason.as_str());
+    }
+
+    // `ah sandbox` creates its scope over the user's systemd bus, so it is run
+    // with the session's own runtime directory and bus, which the in-process
+    // daemon below does not get.
+    let session_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    let session_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+    let sandbox_session_env = [
+        ("XDG_RUNTIME_DIR", session_runtime.clone()),
+        ("DBUS_SESSION_BUS_ADDRESS", session_bus.clone()),
+    ];
+    let env = TestEnv::new();
+    let isolated = tempfile::tempdir().expect("isolated key dir");
+    let _keys = EnvVarGuard::set(
+        ah_local_db::TEST_INJECTED_KEYS_DIR_ENV,
+        &isolated.path().join("test-keys").to_string_lossy(),
+    );
+    let _bus = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
+    let _runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", &isolated.path().to_string_lossy());
+    // A short directory under `target/` (a Unix socket path is limited to 108
+    // bytes), visible inside the sandbox.
+    let visible_base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/q-sbx");
+    std::fs::create_dir_all(&visible_base).expect("fixture base");
+    let visible = tempfile::Builder::new()
+        .prefix("d")
+        .tempdir_in(&visible_base)
+        .expect("visible daemon directory");
+    let visible_dir = visible.path().canonicalize().expect("canonical fixture");
+    let control_sock = visible_dir.join("c.sock");
+    let pid_file = visible_dir.join("daemon.pid");
+    let mut spawn_args = env.serve_args_with_rest(60);
+    spawn_args.control_sock = Some(control_sock.clone());
+    spawn_args.pid_file = Some(pid_file.clone());
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(control_sock.exists(), "control socket should have appeared");
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set("AH_DAEMON_CONTROL_SOCK", &control_sock.to_string_lossy());
+
+    let peer_exe = std::env::current_exe().expect("this test binary");
+    let peer_args = format!(
+        "export {MINT_PEER_SOCKET_ENV}='{}' {MINT_PEER_DAEMON_PID_ENV}='{}'; exec '{}' --exact \
+         webui_credential_mint_peer --nocapture --test-threads 1",
+        control_sock.display(),
+        pid.pid,
+        peer_exe.display()
+    );
+
+    // The control: the same peer, unsandboxed, is granted a GUI token.
+    let control = tokio::task::spawn_blocking({
+        let peer_args = peer_args.clone();
+        move || Command::new("sh").args(["-c", &peer_args]).reliable_output()
+    })
+    .await
+    .expect("join")
+    .expect("run the unsandboxed peer");
+    let control_out = String::from_utf8_lossy(&control.stdout).to_string();
+    let control_report = mint_peer_report(&control_out);
+    assert_eq!(
+        control_report.get("gui_token").unwrap_or(&Value::Null)["ok"],
+        Value::Bool(true),
+        "the unsandboxed peer is granted a GUI token: {control_out}"
+    );
+    assert_eq!(
+        control_report.get("daemon_proc").unwrap_or(&Value::Null)["visible"],
+        Value::Bool(true),
+        "outside the sandbox the daemon's process is visible: {control_out}"
+    );
+
+    // A GUI token is in no file: mint one here and look for it in every file
+    // of the daemon's state (its database included) and of this fixture.
+    let mut minted: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: false,
+            gui_token: true,
+        },
+        &mut minted,
+    )
+    .await
+    .expect("ah webui --gui-token");
+    let printed: Value = serde_json::from_slice(&minted).expect("one JSON line");
+    let token = printed["token"].as_str().expect("token").to_string();
+    let db_path = PathBuf::from(std::env::var_os("AH_DAEMON_DB_PATH").expect("the daemon db"));
+    let mut on_disk = files_containing(&visible_dir, token.as_bytes());
+    if std::fs::read(&db_path)
+        .is_ok_and(|bytes| bytes.windows(token.len()).any(|window| window == token.as_bytes()))
+    {
+        on_disk.push(db_path.clone());
+    }
+    assert!(on_disk.is_empty(), "a GUI token was written to {on_disk:?}");
+
+    // The peer inside a real sandbox.
+    let sandboxed = tokio::task::spawn_blocking({
+        let ah = ah.clone();
+        let scratch = scratch.path().to_path_buf();
+        let control_sock = control_sock.clone();
+        move || {
+            let mut command = Command::new(&ah);
+            command
+                .args(["sandbox", "--", "sh", "-c", &peer_args])
+                .current_dir(&scratch)
+                .env("AH_CACHE_HOME", scratch.join("cache"))
+                .env("XDG_CACHE_HOME", scratch.join("cache"))
+                .env("AH_DAEMON_CONTROL_SOCK", &control_sock);
+            for (name, value) in [
+                ("XDG_RUNTIME_DIR", session_runtime),
+                ("DBUS_SESSION_BUS_ADDRESS", session_bus),
+            ] {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            command.reliable_output()
+        }
+    })
+    .await
+    .expect("join")
+    .expect("run the sandboxed peer");
+    let out = String::from_utf8_lossy(&sandboxed.stdout).to_string();
+    let err = String::from_utf8_lossy(&sandboxed.stderr).to_string();
+    let report = mint_peer_report(&out);
+    for kind in ["gui_token", "login_code", "connection_gui_token"] {
+        let answer = report
+            .get(kind)
+            .unwrap_or_else(|| panic!("the sandboxed peer did not report {kind}: {out}\n{err}"));
+        assert_eq!(
+            answer["reached"],
+            Value::Bool(true),
+            "the sandboxed peer must reach the daemon, or the refusal proves nothing: {answer}"
+        );
+        assert_eq!(
+            answer["ok"],
+            Value::Bool(false),
+            "a sandboxed peer must get no {kind}: {answer}"
+        );
+        assert_eq!(
+            answer["secret_len"],
+            Value::from(0),
+            "no secret on the wire: {answer}"
+        );
+        assert!(
+            answer["error"].as_str().unwrap_or_default().contains("sandboxed"),
+            "refused because it is sandboxed: {answer}"
+        );
+    }
+    assert_eq!(
+        report.get("daemon_proc").unwrap_or(&Value::Null)["visible"],
+        Value::Bool(false),
+        "the daemon's process (its memory holds the credential digests) is hidden: {out}"
+    );
+
+    // The browser's copy of a live WebUI session cookie. Sign a WebUI in as
+    // `ah webui --open` does, and prove the cookie authenticates.
+    let rest = pid.rest.clone().expect("rest endpoint");
+    let base = format!("http://{}:{}", rest.host, rest.port);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let mut printed_login: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: true,
+            gui_token: false,
+        },
+        &mut printed_login,
+    )
+    .await
+    .expect("ah webui --login-url");
+    let login_url = String::from_utf8(printed_login).expect("utf-8").trim().to_string();
+    let login = http.get(&login_url).send().await.expect("login exchange");
+    assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
+    let cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("the exchange sets the session cookie")
+        .trim()
+        .to_string();
+    let cookie_value = cookie
+        .strip_prefix("ah_ui_session=")
+        .expect("the WebUI session cookie")
+        .to_string();
+    let response = http
+        .get(format!("{base}/api/v1/chat-history/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("cookie request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert!(
+        passed_data_auth(status, &body),
+        "the planted cookie is a live session: {status} {body}"
+    );
+
+    // A fixture home under `target/` (a `/tmp` home would be hidden by the
+    // sandbox's private `/tmp` and prove nothing), holding the cookie where
+    // each browser keeps it (as a Netscape cookie-file record), an SSH key and
+    // Playwright's browser cache.
+    let jar = tempfile::Builder::new()
+        .prefix("h")
+        .tempdir_in(&visible_base)
+        .expect("fixture home");
+    let jar_home = jar.path().canonicalize().expect("canonical fixture home");
+    let browser_record = format!("127.0.0.1\tFALSE\t/\tFALSE\t0\tah_ui_session\t{cookie_value}\n");
+    let stores = [
+        ".mozilla/firefox/abc.default-release/cookies.sqlite",
+        ".config/chromium/Default/Cookies",
+        ".config/google-chrome/Default/Cookies",
+        "snap/firefox/common/.mozilla/firefox/x.default/cookies.sqlite",
+        ".var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
+    ];
+    let ssh_key = ".ssh/id_test";
+    let playwright = ".cache/ms-playwright/chromium-1/INSTALLATION_COMPLETE";
+    let every_file: Vec<&str> = stores.iter().copied().chain([ssh_key, playwright]).collect();
+    for relative in &every_file {
+        let content = match *relative {
+            relative if relative == ssh_key => "FIXTURE-SSH-KEY\n",
+            relative if relative == playwright => "VISIBLE\n",
+            _ => browser_record.as_str(),
+        };
+        let path = jar_home.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture directory");
+        std::fs::write(&path, content).expect("fixture file");
+    }
+    // One line per file: `JAR READ <path> <content>` or `JAR DENIED <path>`.
+    let mut read_script = String::new();
+    for relative in &every_file {
+        read_script.push_str(&format!(
+            "if c=$(cat '{p}' 2>/dev/null) && [ -n \"$c\" ]; then echo \"JAR READ {p} $c\"; \
+             else echo \"JAR DENIED {p}\"; fi\n",
+            p = jar_home.join(relative).display()
+        ));
+    }
+    let jar_report = |stdout: &str| -> std::collections::HashMap<String, bool> {
+        stdout
+            .lines()
+            .filter_map(|line| line.split_once("JAR ").map(|(_, rest)| rest))
+            .filter_map(|rest| {
+                let (verdict, rest) = rest.split_once(' ')?;
+                let path = rest.split_whitespace().next()?;
+                Some((path.to_string(), verdict == "READ"))
+            })
+            .collect()
+    };
+    let jar_env = [
+        ("HOME", jar_home.clone()),
+        ("XDG_CONFIG_HOME", jar_home.join(".config")),
+        ("XDG_DATA_HOME", jar_home.join(".local/share")),
+    ];
+
+    // Outside the sandbox every file reads, the cookie included: the fixture
+    // is real.
+    let outside = tokio::task::spawn_blocking({
+        let read_script = read_script.clone();
+        let jar_env = jar_env.clone();
+        move || Command::new("sh").args(["-c", &read_script]).envs(jar_env).reliable_output()
+    })
+    .await
+    .expect("join")
+    .expect("read the fixture outside the sandbox");
+    let outside_out = String::from_utf8_lossy(&outside.stdout).to_string();
+    let outside_report = jar_report(&outside_out);
+    for relative in &every_file {
+        let path = jar_home.join(relative).display().to_string();
+        assert_eq!(
+            outside_report.get(&path),
+            Some(&true),
+            "outside the sandbox {path} reads: {outside_out}"
+        );
+    }
+    assert_eq!(
+        outside_out.matches(cookie_value.as_str()).count(),
+        stores.len(),
+        "outside the sandbox each browser store holds the live cookie: {outside_out}"
+    );
+
+    // Inside a real `ah sandbox` with that home: every browser store and the
+    // SSH key are hidden and the cookie appears nowhere, while Playwright's
+    // cache in the same home still reads.
+    let inside = tokio::task::spawn_blocking({
+        let ah = ah.clone();
+        let scratch = scratch.path().to_path_buf();
+        move || {
+            let mut command = Command::new(&ah);
+            command
+                .args(["sandbox", "--", "sh", "-c", &read_script])
+                .current_dir(&scratch)
+                .env("AH_CACHE_HOME", scratch.join("cache"))
+                .env("XDG_CACHE_HOME", scratch.join("cache"))
+                .envs(jar_env);
+            for (name, value) in sandbox_session_env {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            command.reliable_output()
+        }
+    })
+    .await
+    .expect("join")
+    .expect("read the fixture inside the sandbox");
+    let inside_out = String::from_utf8_lossy(&inside.stdout).to_string();
+    let inside_err = String::from_utf8_lossy(&inside.stderr).to_string();
+    let inside_report = jar_report(&inside_out);
+    assert_eq!(
+        inside_report.get(&jar_home.join(playwright).display().to_string()),
+        Some(&true),
+        "the fixture home is reachable inside the sandbox (Playwright's cache reads), or the \
+         denials prove nothing: {inside_out}\n{inside_err}"
+    );
+    for relative in stores.iter().copied().chain([ssh_key]) {
+        let path = jar_home.join(relative).display().to_string();
+        assert_eq!(
+            inside_report.get(&path),
+            Some(&false),
+            "inside the sandbox {path} must not read: {inside_out}\n{inside_err}"
+        );
+    }
+    assert!(
+        !inside_out.contains(cookie_value.as_str()) && !inside_err.contains(cookie_value.as_str()),
+        "the live WebUI cookie must not reach the sandbox: {inside_out}\n{inside_err}"
+    );
+
+    daemon.abort();
+    let _ = daemon.await;
 }
 
 /// SDS6 (`specs/Sensitive-Data-Sources.md` § "Step-up, budgets, masking and

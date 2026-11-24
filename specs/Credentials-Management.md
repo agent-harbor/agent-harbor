@@ -1385,6 +1385,57 @@ It complements
 [CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
 (one holder per rotating lineage).
 
+#### VAR-AREQ3: An account's pool of credentials decides which accounts are admissible
+
+_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ✓ Approved 2026-11-16 by Zahary Karadjov, on the terms of the decisions Q120-Q126 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)). Partly implemented (2026-11-19): membership, the reserve-to-consume claim with its single owner, and the admission hook (milestones M27.1 to M27.4); HA failover (M27.5) is not started._
+
+An account can hold several non-reusable credentials at once, each a rotation
+family of its own, on its own holder. Today an account whose tried credential
+is exhausted or limited is not admissible for new work, even when another of
+its credentials could serve. The pool makes that account admissible again when
+a currently unused, usable member exists. It changes which accounts reach the
+existing selection order; it does not change how that order dispatches
+([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+
+- _Non-negotiable constraint:_ interchangeable tokens, but rotation families are
+  not shared. A member's refresh token never becomes another member's copy, and
+  no two members share a family. A token moves only by a handover (VAR-AREQ1,
+  Q92), and a member is added only by a sign-in (Q85), as
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) states.
+- _Non-negotiable constraint:_ a credential keeps exactly one holder at a time
+  (CRED-AREQ6, Q84).
+- _Non-negotiable constraint:_ limits stay per account (Q86).
+- _Non-negotiable constraint:_ central assignment. A single authority assigns
+  pool members, through the reserve-to-consume claim path of
+  [MAS-INV24](#mas-reset-invariants) and gap G1, so one credential is never
+  assigned to two computers that use it at the same time. A device never assigns
+  a member on its own. Members are interchangeable and selection is account-level
+  only: which usable member a host gets does not matter, so no member ordering is
+  configured.
+- _Non-negotiable constraint:_ no transparent fallback to a reusable credential.
+  A reusable credential (an API key or a setup token) is used only when a
+  capability or scope it uniquely provides is explicitly requested. With an empty
+  rotatable pool and no such scope, the account defers or is unavailable until a
+  new member is minted.
+- _Non-negotiable constraint:_ in a redundant hub or proxy configuration, the
+  central account state is synchronized through the persistent HA database, in
+  the team-sharded active-active lease layer of
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md), so a
+  failover of the owning replica keeps every assignment.
+- _Rationale:_ today a device that finds its tried credential exhausted cannot
+  use another of the account's credentials, so admissible capacity is lost even
+  when it exists. Admission is the one place where that capacity is counted, so
+  the pool belongs there.
+- _Observed (target):_ an account whose tried credential is exhausted becomes
+  admissible while an unused member exists on another holder. Two computers that
+  request at once receive different members, or one waits; neither receives the
+  same member. In an HA configuration, failover of the owning replica keeps the
+  assignment.
+
+It refines VAR-AREQ2, which named one credential in use at a time, and keeps
+CRED-AREQ6. The decisions Q120-Q124 and the open questions are in
+[Vault-Account-Credentials.md § Pooled credentials, admission and central assignment (VAR-AREQ3)](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3).
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)
@@ -3651,20 +3702,19 @@ observation is no older than `telemetry-max-age` (default 15 min), and the candi
 estimator level (any rung; rung 4 is always present once the agent is known). Otherwise
 (`Unavailable`) the per-account cap applies, bounded by the shipped cap of 2: the smaller of
 `max-concurrent-per-account` and 2, so a larger configured cap is never reached without
-admission (`MAS-INV4`, `OD-10`; manager decision 2026-11-15). The one exception is an account
-with **no binding window** (`Unavailable { NoBindingWindow }`): it reports a weekly (non-binding)
-window whose newest usable reading is no older than `telemetry-max-age`, and no window of 24
-hours or less, such as an account with no 5-hour limit (`AL48-SEL`). There is no window for the
-shipped cap to protect, so the configured `max-concurrent-per-account` applies to it, the same cap
-as a 5-hour-limited account (`OD-40`, decided by the operator on 2026-11-17). Weekly-window
-admission (`MAS-AREQ9`) is what will gate such an account on its weekly window, within that cap.
-An account with no window of 24 hours or less whose weekly reading is older than
-`telemetry-max-age` is `StaleReading`, and one with no reading of any window is `NoReading`:
-neither is known to be read now, so both keep the shipped cap. An account whose 5-hour limit is
-`present` has a binding window even when no `rolling_5h` row is stored; that window is unread, so
-the account is `NoReading` and keeps the shipped cap whatever its weekly reading. Every reason other than
-`NoBindingWindow` (no capacity, a missing or stale reading, unusable input, no estimator level, an
-invalid setting) keeps the smaller of the configured cap and 2. When the gate is available the
+admission (`MAS-INV4`, `OD-10`; manager decision 2026-11-15). No reason widens it. An account whose
+5-hour limit is not `present` and that reports no window of 24 hours or less, read or not (`absent`, or
+`unknown` with no `rolling_5h` row but a weekly reading) is not left to the configured cap untested: the weekly gate of
+[Weekly-window admission](#mas-weekly-admission) decides it (`MAS-AREQ9`), within the configured cap
+while it decides and at the smaller of the configured cap and 2 while it is `Unavailable` (a weekly
+reading older than `telemetry-max-age`, no weekly reading, no estimator level; `OD-40`, `OD-41`). The
+interim rule of `OD-40` gave such an account the configured cap with no test; the weekly gate is the
+same case with the test, so it is never looser. A stale reading never takes the configured cap. An
+account whose 5-hour limit is `present` has a binding window even when no `rolling_5h` row is stored;
+that window is unread, so the account is `NoReading` and keeps the shipped cap whatever its weekly
+reading (it is never handed to the weekly gate). Every unavailable reason (no capacity, a missing or
+stale reading, unusable input, no estimator level, an invalid setting) keeps the smaller of the
+configured cap and 2. When the gate is available the
 configured `max-concurrent-per-account` is the only fixed bound: a very conservative fail-safe
 against a wrong estimate, never below the shipped cap (`OD-10`).
 
@@ -4496,7 +4546,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
 | `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
-| `MAS-INV31` | **Which window gates an account is derived from its readings.** For each decision the admission window of a candidate is the 5-hour window when its 5-hour limit state is `present`, the weekly window when it is `absent`, and as before AL48 when it is `unknown`. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                                                                                                                                                                                               | AREQ9, INV29, INV4, AL48-SEL            |
+| `MAS-INV31` | **Which window gates an account is derived from its readings.** For each decision the admission window of a candidate is the 5-hour window when its 5-hour limit state is `present`, the weekly window when it is `absent`, and as before AL48 when it is `unknown`, except that an `absent` or `unknown` account that reports no window of 24 hours or less (read or not; an `unknown` one with a weekly reading) is gated on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                  | AREQ9, INV29, INV4, AL48-SEL            |
 | `MAS-INV32` | **Weekly admission only admits or refuses inside stage 2.** It never adds a candidate that an earlier stage excluded (`MAS-INV2`), never lifts a refusal of a later stage, is never overridden by the expiry boost (`MAS-INV28`), and applies the outcome of `OD-25` when it refuses every candidate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | AREQ9, INV2, INV28, CON3                |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
@@ -4543,11 +4593,31 @@ account without stalling it"; for an account with no 5-hour limit the window tha
 weekly one, and the same question is asked of it, with a horizon of days instead of hours.
 
 - **Which window gates, derived.** For each candidate and at each decision the gating window is read
-  from its readings: the 5-hour window when `five_hour_limit_state` is `present`, the weekly window
-  when it is `absent`, and as before AL48 when it is `unknown` (the 5-hour window is read as present;
-  with no usable reading the gate is `Unavailable` and the shipped cap of 2 applies, `MAS-INV4`).
-  There is no stored "verified" flag and no operator list of such accounts: the choice is a function
-  of the telemetry the proxy and the hub already hold (`MAS-INV31`, `MAS-INV29`).
+  from its readings. `present`: the 5-hour window, exactly as before; a `present` account with no
+  `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
+  5-hour gate is `Unavailable { NoReading }` and the shipped cap of 2 applies). `absent` or `unknown`
+  that reports a window of 24 hours or less, read or not (for `absent`, one other than the superseded
+  `rolling_5h` row; the telemetry carries none today): that window, by the 5-hour gate of
+  [Five-hour admission](#mas-admission) (`OD-5`; as before AL48 for `unknown`); a reported window
+  that is unread makes that gate `Unavailable`, at the shipped cap, as the interim rule held it.
+  `absent` with no such window, and `unknown` with no such window (no `rolling_5h` row) but a weekly
+  reading: the weekly window, by the
+  weekly gate (a stale weekly reading makes it `Unavailable`, at the shipped cap). `unknown` with no
+  reading of any window: the 5-hour gate, `Unavailable { NoReading }`, at the shipped cap. The `absent` state needs a 5-hour
+  marker, which only a usage body passing the proxy writes; an account seen only through response
+  headers that report no 5-hour window derives `unknown`, so in practice a verified account is often
+  `unknown` with a fresh weekly reading. The interim rule (`OD-40`) let such an account, with no
+  window of 24 hours or less and a fresh weekly reading, take the configured cap, and held every other
+  account at the shipped cap; the weekly gate decides exactly those accounts, with the test
+  `MAS-AREQ9` asks for, and keeps the shipped cap whenever it is `Unavailable`, so it is never looser
+  than the interim rule and needs no stored mark. An
+  `unknown` account whose 5-hour window is merely unreported is held by the weekly test plus the cap of
+  25 the interim rule already gave it. There is no stored "verified" flag and no operator list of such
+  accounts: the choice is a function of the telemetry the proxy and the hub already hold, recomputed at
+  every decision (`MAS-INV31`, `MAS-INV29`). In the library the account's 5-hour state travels with its
+  gate input and `gating_window` derives the window from the two; a decision records the window that
+  gated it (`five_hour` or `weekly`) and the derived 5-hour state beside it, so a reader can tell an
+  `absent` account from an `unknown` one.
 - **The rule.** Let `Ĉ_w` be the weekly capacity in the unit of the weekly row (a percent-only row
   has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve at
   this moment (`OD-37`: `R = R(T_r)`, which tapers to 0 before the reset), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
@@ -4558,12 +4628,36 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   expected to use before they end or before the reset, whichever is first, must be there now. A
   session that outlives the reset sees a fresh window, so consumption after the reset is not counted.
   This makes the rule generous near the reset (the quota would be lost: `MAS-AREQ7`) and strict early
-  in the week.
+  in the week. `Ĉ_w · rf` is the observed remainder of the newest usable weekly reading after the
+  reading hygiene of [Five-hour admission](#mas-admission); unlike the 5-hour gate's `R_eff` no live
+  burn is subtracted for the reading's age, which the staleness bound of `OD-41` keeps small against
+  a weekly window. A weekly window whose reset has passed reads as a fresh window
+  (`Ĉ_w` less the units served since the reset, `T_r` the window's length). Comparisons carry the
+  relative tolerance of `10^-9` in favor of admission, and a budget `Ĉ_w · rf - R` of 0 or less
+  refuses. The gate's load is the projected consumption over that budget. The rule has no
+  hysteresis: it neither reads nor writes the 5-hour gate's closed state. A candidate the weekly gate
+  refuses waits, as a scheduled launch, until the first minute at which the rule would admit it if
+  the live sessions kept their burn until their expected end (the reset bounds the wait), with cause
+  `weekly_admission`.
+
+  _Worked case_ (invented account `acct-w`, percent-only weekly row, so `Ĉ_w = 100`): 66% used, so
+  `Ĉ_w · rf = 34`; 27 hours to the reset, so `taper = (27 - 6) / (48 - 6) = 0.5`; three live sessions
+  `(b_i, d_i)` = `(1.0/h, 4 h)`, `(0.5/h, 10 h)`, `(0.25/h, 26 h)`, so `F = 1.75` and
+  `R = 0.5 · max(10, 1.75) = 5`; they count `4 + 5 + 6.5 = 15.5`. The candidate burns `0.5/h` and is
+  expected to run 48 hours, past the reset, so it counts `0.5 · 27 = 13.5`, not 24. Projected
+  `15.5 + 13.5 = 29` against a budget of `34 - 5 = 29`: admitted at equality. At 67% used the budget
+  is 28: refused, load `29/28`. A row that reports counts (1 000 units, 340 left, every burn ten times
+  larger) decides the same at the same load. With the same 34 points left and no live session, such
+  candidates are admitted one at 72 hours to the reset (`24/24`), two at 27 hours, five at 12 hours
+  and 22 at 3 hours: the nearer the reset, the more the same quota admits.
+
 - **The cap is a fail-safe.** `[credentials.selection] max-concurrent-per-account` still bounds
   an account, an `absent` one as any other: the operator decided on 2026-11-17 (`OD-40`) that it gets
   the same cap as the rest, 25 on the fleet, which `X15` may revisit. The weekly gate, not the cap,
   limits it while the gate is available, and the shipped cap of 2 applies while it is `Unavailable`
-  (weekly reading older than the staleness of `OD-41`, or no estimator level). This takes up row 3
+  (weekly reading older than the staleness of `OD-41`, no weekly reading, no capacity for it, an
+  unusable quantity or setting, or no estimator level): the smaller of the configured cap and 2. A
+  weekly decision, admitted or refused, takes the configured cap, as a 5-hour one does. This takes up row 3
   of the [AL48-SEL decisions](#al48-sel-decisions): its trigger, a measurement of how many
   concurrent sessions a verified account's weekly share sustains, is `X15`.
 - **Composition.** The weekly gate is stage 2 of `MAS-INV1` for an `absent` candidate; the stages
@@ -4576,7 +4670,18 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   duration, so it needs the same per-session rate plus a duration. The duration is the part the
   ladder lacks today (`OD-39`): candidates are the recorded durations of finished sessions by
   agent and project, the planner's campaign length where the launch is a campaign slot, and a
-  default.
+  default. The default is **2 hours** (`DEFAULT_SESSION_DURATION_MS`, replaceable, tuned by `X15`):
+  no per-session durations are recorded in the fixtures, but the EWS2 export of the proxy's series
+  (2026-11-02 onward) has every account's live-session count at 5-minute steps, 25 700
+  session-hours against 16 622 net session starts, so by Little's law the mean session lasts at most
+  1.55 hours (net starts undercount starts); 2 hours is above that bound and at the top of the
+  simulator's range of mean session lengths, and a longer duration errs strict. It stands in for the
+  `p80` of `OD-39` until the estimator supplies one. A live session whose remaining duration is
+  unknown counts the default too, and one refined from its launch forecast keeps the forecast's
+  whole duration (its age is not subtracted, which errs strict). Until a measured rung exists the
+  burn is the rung-4 default of [the estimator](#mas-burn) computed over the weekly window,
+  `b_def = (1 - μ) Ĉ_w / (W_w · n_cap)` in the weekly row's units (`n_cap` sessions running the whole
+  week spend `1 - μ` of it), as the 5-hour gate's is over the 5-hour window.
 - **Observation.** The WebUI and `ah credentials status` print the gating window and the headroom
   used; the exporter counts admissions and refusals by `window="five_hour"|"weekly"` and
   interrupted sessions at a weekly limit.
@@ -4598,7 +4703,12 @@ measure numbers are proposals; `OD-37` and `OD-40` are decided (rows below).
 | OD-40 | The fail-safe cap for an `absent` account         | **Decided by the operator on 2026-11-17: 25, the same as the cap of a 5-hour-limited account of the same agent** (`max-concurrent-per-account`, 25 on the fleet). Revisited only if `X15` shows a reason.                                                                                                                                                                                                      | The operator had said these accounts should have a higher cap "if anything" and chose 25 on 2026-11-17; the weekly gate, not the cap, is meant to limit them.                                                                                                        |
 | OD-41 | Staleness of the weekly reading for the gate      | The `telemetry-max-age` of the 5-hour gate (15 minutes): an older weekly reading makes the gate `Unavailable` for that decision and the cap of 2 applies; the reading refreshes when the account serves                                                                                                                                                                                                        | The proxy refreshes a reading only with served responses; the weekly window moves slowly, so a longer age is the first candidate for `X15`                                                                                                                           |
 
-**The weekly reserve tapers (`OD-37`, decided by the operator on 2026-11-17).** The reserve `R` in the weekly rule is not constant: `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity, `taper` = 1 above 48 h to the reset, linear down to 0 at 6 h before the reset, and 0 from then on; the floor of one hour of observed live burn applies only while `R(T_r) > 0`, so it tapers too. Why: the quota still unspent at the weekly reset is lost (`MAS-AREQ7`), and removing that loss is what this campaign is for, so the margin must not itself become a reason to leave quota unspent near the reset. Near the reset each session's counted horizon `min(d_i, T_r)` also shrinks by itself, so the burn the test adds up falls with it. What is not guaranteed: the taper removes the reserve as a reason for unspent quota; it cannot guarantee that the weekly limit is spent, which depends on demand and on the expected-burn test, and a session cut off by the weekly limit within the last 6 h loses at most those hours. The numbers 48 h and 6 h are proposals, replaceable, tuned by `X15` (`SEL-T-131`); the test is `SEL-T-134`, its falsifying mutation `MUT-114`.
+**The weekly reserve tapers (`OD-37`, decided by the operator on 2026-11-17).** The reserve `R` in the weekly rule is not constant: `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity, `taper` = 1 above 48 h to the reset, linear down to 0 at 6 h before the reset, and 0 from then on; the floor of one hour of observed live burn applies only while `R(T_r) > 0`, so it tapers too. Exactly:
+`R(T_r) = taper(T_r) · max(R0, F)`, with `F = Σ_live b_i · 1 h` over the live sessions whose expected
+remaining duration is above 0, `taper(T_r) = 1` for `T_r ≥ 48 h`, `(T_r - 6 h) / (48 h - 6 h)` between,
+and `0` for `T_r ≤ 6 h`. It is `R0` far from the reset while the live burn is below `R0` per hour,
+continuous and never increasing as the reset nears, and 0 within 6 hours of it whatever the live
+burn. The 10%, 48 h, 6 h and 1 h are named settings (`WeeklyAdmissionConfig`), replaceable. Why: the quota still unspent at the weekly reset is lost (`MAS-AREQ7`), and removing that loss is what this campaign is for, so the margin must not itself become a reason to leave quota unspent near the reset. Near the reset each session's counted horizon `min(d_i, T_r)` also shrinks by itself, so the burn the test adds up falls with it. What is not guaranteed: the taper removes the reserve as a reason for unspent quota; it cannot guarantee that the weekly limit is spent, which depends on demand and on the expected-burn test, and a session cut off by the weekly limit within the last 6 h loses at most those hours. The numbers 48 h and 6 h are proposals, replaceable, tuned by `X15` (`SEL-T-131`); the test is `SEL-T-134`, its falsifying mutation `MUT-114`.
 
 <a id="mas-experiments"></a>
 

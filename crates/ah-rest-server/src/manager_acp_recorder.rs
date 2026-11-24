@@ -130,6 +130,8 @@ impl StoreRecorder {
                 // (`FreshSpawnHost::tenant`).
                 org_id: Some(ah_local_db::DEFAULT_TENANT_ID.to_string()),
                 project_id: None,
+                // A session the manager has just spawned has no usage yet.
+                cost: None,
                 task: TaskInfo {
                     prompt,
                     attachments: HashMap::new(),

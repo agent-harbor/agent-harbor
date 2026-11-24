@@ -36,6 +36,30 @@ pub const APPROVAL_CATEGORIES: [RequestCategory; 3] = [
     RequestCategory::LegalApprove,
 ];
 
+/// The category of a [`ApprovalStepKind::SitePack`] request: `org.change`.
+///
+/// Approving a pack version admits code into what runs under the
+/// organization's logins, the same authority that changes the organization's
+/// own set of packs in `.ah/org/` (`specs/Extensions.md` § "Site packs",
+/// SITE-AREQ1 and SITE-AREQ3). It is deliberately not `publication.approve`,
+/// which SITE-AREQ2 reserves for publishing a pack outward (milestone SP2), so
+/// the grant that publishes a pack does not also let its code run, nor the
+/// reverse. Only a request Agent Harbor's own trust gate raises has this
+/// category: `POST /api/v1/approval-requests` still accepts only
+/// [`APPROVAL_CATEGORIES`] and refuses a `site_pack` step.
+pub const SITE_PACK_APPROVAL_CATEGORY: RequestCategory = RequestCategory::OrgChange;
+
+/// The category of a [`ApprovalStepKind::SitePackPromotion`] request:
+/// `org.change`, the authority over the organization's own set in
+/// `.ah/org/` (`specs/Extensions.md` § "Promotion and publication",
+/// SITE-AREQ2).
+pub const SITE_PACK_PROMOTION_CATEGORY: RequestCategory = RequestCategory::OrgChange;
+
+/// The category of a [`ApprovalStepKind::SitePackPublication`] request:
+/// `publication.approve`, which SITE-AREQ2 reserves for publishing a pack
+/// outward. Only that grant decides it; `org.change` alone does not.
+pub const SITE_PACK_PUBLICATION_CATEGORY: RequestCategory = RequestCategory::PublicationApprove;
+
 /// What the step does outside Agent Harbor (APR-AREQ1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -53,6 +77,54 @@ pub enum ApprovalStepKind {
     Contract,
     /// Solving a site's captcha through a solver service.
     Captcha,
+    /// Running an exact version of a site pack that is not signed in a
+    /// credentialed browser profile (`specs/Extensions.md` § "Site packs",
+    /// SITE-AREQ3). The step's `details` carry the pack (`pack`), the
+    /// Extension version (`extension`), the pack's content hash (`packHash`),
+    /// its domains and scripts; an approval covers that hash only. Its
+    /// category is [`SITE_PACK_APPROVAL_CATEGORY`] (`org.change`), and only
+    /// Agent Harbor's trust gate raises one: an agent cannot through
+    /// `POST /api/v1/approval-requests`. No session capability covers it, so
+    /// a person always decides.
+    SitePack,
+    /// Adding an exact version of a site pack (and the Extension version
+    /// that carries it) to the organization's set in `.ah/org/extras`
+    /// (`specs/Extensions.md` § "Promotion and publication", SITE-AREQ2).
+    /// The `details` carry the pack, its content hash (`packHash`), the
+    /// Extension version identity (`extension`) and the set (`orgSet`); an
+    /// approval covers that hash and that Extension version only. Its
+    /// category is [`SITE_PACK_PROMOTION_CATEGORY`] (`org.change`); only
+    /// Agent Harbor's promotion gate raises one, and no session capability
+    /// covers it.
+    SitePackPromotion,
+    /// Publishing an exact version of a site pack outward, to a Marketplace
+    /// target (`specs/Extensions.md` § "Promotion and publication",
+    /// SITE-AREQ2). The `details` carry the pack, `packHash`, `extension`
+    /// and the target (`target`); an approval covers that hash, that
+    /// Extension version and that target only. Its category is
+    /// [`SITE_PACK_PUBLICATION_CATEGORY`] (`publication.approve`); only Agent
+    /// Harbor's publication gate raises one, and no session capability covers
+    /// it.
+    SitePackPublication,
+}
+
+impl ApprovalStepKind {
+    /// The kinds only Agent Harbor's own site-pack gates raise, each decided
+    /// under exactly one category: `POST /api/v1/approval-requests` refuses
+    /// them, so no caller words a card for a pack hash it chose.
+    pub fn gate_raised_category(self) -> Option<RequestCategory> {
+        match self {
+            ApprovalStepKind::SitePack => Some(SITE_PACK_APPROVAL_CATEGORY),
+            ApprovalStepKind::SitePackPromotion => Some(SITE_PACK_PROMOTION_CATEGORY),
+            ApprovalStepKind::SitePackPublication => Some(SITE_PACK_PUBLICATION_CATEGORY),
+            ApprovalStepKind::Message
+            | ApprovalStepKind::Offer
+            | ApprovalStepKind::Transfer
+            | ApprovalStepKind::Payment
+            | ApprovalStepKind::Contract
+            | ApprovalStepKind::Captcha => None,
+        }
+    }
 }
 
 /// One labelled fact the person needs to judge the step: a term of an offer,
@@ -810,6 +882,10 @@ impl Capability {
             ApprovalStepKind::Payment => &[Capability::Pay],
             ApprovalStepKind::Contract => &[Capability::Sign],
             ApprovalStepKind::Captcha => &[Capability::SolveCaptcha],
+            // Trusting a pack's code is a person's review (SITE-AREQ3).
+            ApprovalStepKind::SitePack
+            | ApprovalStepKind::SitePackPromotion
+            | ApprovalStepKind::SitePackPublication => &[],
         }
     }
 }

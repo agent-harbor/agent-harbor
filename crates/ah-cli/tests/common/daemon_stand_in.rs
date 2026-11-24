@@ -71,14 +71,8 @@ pub async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathB
             version: env!("CARGO_PKG_VERSION").into(),
             started_at: chrono::Utc::now().to_rfc3339(),
             control_sock: control.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .unwrap();

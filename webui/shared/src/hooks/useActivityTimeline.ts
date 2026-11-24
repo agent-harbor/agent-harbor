@@ -45,7 +45,13 @@ import {
   type DelegationEvent,
   type OrchestrationEvent,
   type SessionAgentQuestionEvent,
+  type WireThoughtEvent,
+  type WireToolUseEvent,
+  type WireToolResultEvent,
   isThinkingEvent,
+  isWireThoughtEvent,
+  isWireToolUseEvent,
+  isWireToolResultEvent,
   isToolExecutionEvent,
   isFileEditEvent,
   isFileReadEvent,
@@ -65,6 +71,7 @@ import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-tim
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
 import { SPAN_ACTIVITY } from '../lib/hit-test.js';
 import { normalizeLinkSpans } from '../lib/linkify.js';
+import { cleanCallOutput } from '../lib/activity-presentation.js';
 
 // =============================================================================
 // Types
@@ -420,7 +427,18 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
       ...(event.exit_code !== undefined ? { exitCode: event.exit_code } : {}),
       duration: 0, // Duration not provided in SSE events; could be calculated from timestamps
       // Extended properties from M0.3 event types
-      pipelineStages: event.pipeline_stages,
+      // The wire's snake_case stages, as RanCard reads them: each stage's
+      // command coloured by its own exit, the bytes on each pipe.
+      ...(event.pipeline_stages
+        ? {
+            pipelineStages: event.pipeline_stages.map(stage => ({
+              command: stage.command,
+              exitCode: stage.exit_code,
+              outputBytes: stage.output_bytes,
+              skipped: stage.skipped,
+            })),
+          }
+        : {}),
       outputMetrics: event.output_metrics,
     },
   };
@@ -429,7 +447,9 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
 /**
  * Builds a human-readable command description from tool execution event.
  */
-function buildCommandDescription(event: ToolExecutionEvent): string {
+function buildCommandDescription(
+  event: Pick<ToolExecutionEvent, 'tool_name' | 'tool_args'>,
+): string {
   const toolName = event.tool_name;
   const args = event.tool_args;
 
@@ -444,7 +464,8 @@ function buildCommandDescription(event: ToolExecutionEvent): string {
     lowerToolName === 'shell' ||
     lowerToolName === 'execute' ||
     lowerToolName === 'terminal' ||
-    lowerToolName === 'run_command'
+    lowerToolName === 'run_command' ||
+    lowerToolName === 'exec_command'
   ) {
     const cmd = args['command'] || args['cmd'] || '';
     return typeof cmd === 'string' ? cmd : JSON.stringify(cmd);
@@ -474,6 +495,14 @@ function buildCommandDescription(event: ToolExecutionEvent): string {
  * Converts a FileEditEvent to ActivityCard content.
  */
 function convertFileEditEvent(event: FileEditEvent): ActivityCard {
+  if (isWholeFileRemoval(event)) {
+    return {
+      id: generateCardId(event),
+      type: 'deleted',
+      timestamp: eventDate(event),
+      content: { files: [{ path: event.file_path }] },
+    };
+  }
   return {
     id: generateCardId(event),
     type: 'edited',
@@ -488,6 +517,183 @@ function convertFileEditEvent(event: FileEditEvent): ActivityCard {
       ],
     },
   };
+}
+
+/**
+ * Whether a file edit removes the whole file: its git diff says `deleted file
+ * mode` or has `/dev/null` as its new side. Removing every line but keeping
+ * the file is an edit.
+ */
+function isWholeFileRemoval(event: FileEditEvent): boolean {
+  return /^deleted file mode |^\+\+\+ \/dev\/null$/m.test(event.diff_preview ?? '');
+}
+
+// -----------------------------------------------------------------------------
+// The server's wire events (`GET /api/v1/sessions/{id}/events`)
+// -----------------------------------------------------------------------------
+
+/** `u32::MAX`: the agent reported no exit code. */
+const NO_EXIT_CODE = 4294967295;
+
+/** The card id shared by a `tool_use` and its `tool_result`, so they pair into one card. */
+function toolCallCardId(toolExecutionId: string): string {
+  return `tool-${toolExecutionId}`;
+}
+
+/** Whether a card is a tool call that a later `tool_result` completes. */
+export function isToolCallCard(card: ActivityCard): boolean {
+  return card.id.startsWith('tool-');
+}
+
+function workspaceRelative(path: string): string {
+  // Wire paths are absolute inside the agent's workspace (`/workspace/<name>/…`);
+  // the feed, like the changes sidebar, names files relative to it.
+  const match = /^\/workspace\/[^/]+\/(.+)$/.exec(path);
+  return match ? match[1]! : path;
+}
+
+function lineCount(text: unknown): number {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  const lines = text.split('\n');
+  return text.endsWith('\n') ? lines.length - 1 : lines.length;
+}
+
+function toolArgPath(args: Record<string, unknown>): string {
+  const path = args['file_path'] ?? args['path'] ?? '';
+  return typeof path === 'string' ? workspaceRelative(path) : '';
+}
+
+function convertWireThoughtEvent(event: WireThoughtEvent): ActivityCard {
+  return {
+    id: generateCardId(event),
+    type: 'thought',
+    timestamp: eventDate(event),
+    content: { text: event.thought },
+  };
+}
+
+/**
+ * A started tool call: a `read` card for a file read, an `edited` card for a
+ * write or edit, and otherwise a running `ran` card (no exit code yet).
+ */
+function convertWireToolUseEvent(event: WireToolUseEvent): ActivityCard {
+  const id = toolCallCardId(event.tool_execution_id);
+  const timestamp = eventDate(event);
+  const name = event.tool_name.toLowerCase();
+  const args = event.tool_args ?? {};
+  if (name === 'read') {
+    return { id, type: 'read', timestamp, content: { files: [{ path: toolArgPath(args) }] } };
+  }
+  if (name === 'write' || name === 'edit' || name === 'multiedit') {
+    const additions = name === 'write' ? lineCount(args['content']) : lineCount(args['new_string']);
+    const deletions = name === 'write' ? 0 : lineCount(args['old_string']);
+    return {
+      id,
+      type: 'edited',
+      timestamp,
+      content: { files: [{ path: toolArgPath(args), additions, deletions }] },
+    };
+  }
+  return {
+    id,
+    type: 'ran',
+    timestamp,
+    content: {
+      command: buildCommandDescription({ tool_name: event.tool_name, tool_args: args }),
+      output: '',
+      duration: 0,
+    },
+  };
+}
+
+/**
+ * The exit code of a finished tool call: the reported one, else the one a
+ * shell tool printed (`Process exited with code N`), else 0 for `completed`
+ * and 1 for `failed`.
+ */
+function toolResultExitCode(event: WireToolResultEvent): number {
+  const reported = event.exit_code;
+  if (typeof reported === 'number' && reported !== NO_EXIT_CODE && reported >= 0) {
+    return reported;
+  }
+  const printed = /Process exited with code (\d+)/.exec(event.tool_output ?? '');
+  if (printed) return Number(printed[1]);
+  return event.status === 'failed' ? 1 : 0;
+}
+
+/**
+ * A finished tool call on its own: a `ran` card named after the tool. The feed
+ * pairs it with the call's `tool_use` card ({@link pairToolCallCards}).
+ */
+function convertWireToolResultEvent(event: WireToolResultEvent): ActivityCard {
+  return {
+    id: toolCallCardId(event.tool_execution_id),
+    type: 'ran',
+    timestamp: eventDate(event),
+    content: {
+      command: event.tool_name,
+      // Without the agent's wrapper (Codex's chunk header, `<tool_use_error>`).
+      output: cleanCallOutput(event.tool_output ?? ''),
+      exitCode: toolResultExitCode(event),
+      duration: 0,
+    },
+  };
+}
+
+/**
+ * Pairs a tool call's started card with its result card into one card, as a
+ * `tool_execution` event is one card: the call's command (or file) with the
+ * result's output and exit code. A file read or edit stays a `read` /
+ * `edited` card when it succeeds; when it fails it becomes a failed `ran`
+ * card so the error shows.
+ */
+export function pairToolCallCards(started: ActivityCard, result: ActivityCard): ActivityCard {
+  if (result.type !== 'ran') return started;
+  const resultContent = result.content as Record<string, unknown>;
+  const exitCode = resultContent['exitCode'];
+  if (started.type === 'ran') {
+    const startedContent = started.content as Record<string, unknown>;
+    // A started card that already has an exit code is a result itself.
+    if (startedContent['exitCode'] !== undefined) return started;
+    return {
+      ...started,
+      content: {
+        ...startedContent,
+        output: resultContent['output'] ?? '',
+        exitCode,
+        duration: Math.max(0, result.timestamp.getTime() - started.timestamp.getTime()),
+      },
+    };
+  }
+  if (exitCode === 0) return started;
+  const files = ((started.content as Record<string, unknown>)['files'] ?? []) as Array<{
+    path: string;
+  }>;
+  const verb = started.type === 'read' ? 'Read' : 'Edit';
+  return {
+    ...started,
+    type: 'ran',
+    content: {
+      command: `${verb} ${files[0]?.path ?? ''}`.trim(),
+      output: resultContent['output'] ?? '',
+      exitCode,
+      duration: Math.max(0, result.timestamp.getTime() - started.timestamp.getTime()),
+    },
+  };
+}
+
+/**
+ * Completes a tool call's card already in the timeline with its result card
+ * (same id). Returns whether the card changed.
+ */
+export function pairIntoExistingCard(timeline: ActivityTimelineVM, card: ActivityCard): boolean {
+  if (!isToolCallCard(card)) return false;
+  const existing = timeline.getCard(card.id);
+  if (!existing) return false;
+  const paired = pairToolCallCards(existing, card);
+  if (paired === existing) return false;
+  timeline.updateCard(paired);
+  return true;
 }
 
 /**
@@ -635,6 +841,16 @@ function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCa
  * Returns null for events that don't map to activity cards (e.g., status, log, progress).
  */
 export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
+  const card = convertSessionEventToCardContent(event);
+  // The model that produced the event, when it names one: the row's sender.
+  const model = (event as { model?: unknown }).model;
+  if (card && typeof model === 'string' && model.trim() && card.model === undefined) {
+    return { ...card, model: model.trim() };
+  }
+  return card;
+}
+
+function convertSessionEventToCardContent(event: SessionEvent): ActivityCard | null {
   if (isAgentQuestionEvent(event)) {
     return convertAgentQuestionEvent(event);
   }
@@ -645,6 +861,18 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
 
   if (isThinkingEvent(event)) {
     return convertThinkingEvent(event);
+  }
+
+  if (isWireThoughtEvent(event)) {
+    return convertWireThoughtEvent(event);
+  }
+
+  if (isWireToolUseEvent(event)) {
+    return convertWireToolUseEvent(event);
+  }
+
+  if (isWireToolResultEvent(event)) {
+    return convertWireToolResultEvent(event);
   }
 
   if (isToolExecutionEvent(event)) {
@@ -680,7 +908,10 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
   }
 
   // Plan events, diff events, status events, and progress events are not
-  // converted to activity cards directly.
+  // converted to activity cards directly. Neither are the wire's `llm_usage`
+  // (its tokens reach the spend popup; the `llm_request` card already shows
+  // the call) and `session_activity_observation` (monitoring state, not
+  // agent activity).
   return null;
 }
 
@@ -884,6 +1115,13 @@ export function buildCardsWithLinkSpans(events: SessionEvent[]): ActivityCard[] 
     }
     const card = convertSessionEventToCard(event);
     if (!card) continue;
+    if (isToolCallCard(card)) {
+      const startedIndex = cards.findIndex(existing => existing.id === card.id);
+      if (startedIndex >= 0) {
+        cards[startedIndex] = pairToolCallCards(cards[startedIndex]!, card);
+        continue;
+      }
+    }
     cards.push(card);
     if (isActivityTextCard(card)) {
       lastActivityIndex = cards.length - 1;
@@ -1041,7 +1279,7 @@ export function useActivityTimeline(
       lastLiveActivityCardId = card.id;
     }
     const key = activityCardDedupKey(card, sessionId());
-    if (renderedCardKeys.has(key)) return false;
+    if (renderedCardKeys.has(key)) return pairIntoExistingCard(timelineVM, card);
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
     return true;

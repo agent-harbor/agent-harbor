@@ -145,7 +145,7 @@ pub(crate) async fn exchange_api_key_for_session(
         .join("/api/v1/auth/api-key/session")
         .context("build the API-key session URL")?;
 
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(server)
         .timeout(Duration::from_secs(30))
         .build()
         .context("build the API-key login HTTP client")?;

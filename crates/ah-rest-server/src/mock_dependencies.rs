@@ -366,7 +366,9 @@ impl MockServerDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
@@ -839,6 +841,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let session = Session {
+                    cost: None,
                     id: session_id.clone(),
                     org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
@@ -1835,12 +1838,27 @@ impl AcpBridgeSessionStore {
             self.inner.working_dir.clone()
         };
 
+        // The session's workspace is set before the agent starts, so the
+        // store records its Git launch baseline (`session_git::record_session`)
+        // from the workspace as provisioned. Set after the spawn, the baseline
+        // could be taken once the agent had already edited the worktree (or,
+        // by an earlier status update, from the source repository), and the
+        // agent's changes were missing from the session's files and diff.
+        if let Ok(Some(mut session)) = self.inner.store.get_session(session_id).await {
+            session.session.workspace.mount_path = working_dir.to_string_lossy().to_string();
+            if let Err(error) = self.inner.store.update_session(session_id, &session).await {
+                tracing::warn!(session_id = %session_id, "could not record the session's workspace before its agent starts: {error:#}");
+            }
+        }
+
         let config = AcpAgentSpawnConfig {
             launch_command: launch_command.clone(),
             working_dir: working_dir.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
+            // The mock ACP bridge admits no session obligation.
+            supervision: None,
         };
 
         self.inner.bridge.spawn_agent(config).await?;
@@ -2298,7 +2316,9 @@ impl RealAgentDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),

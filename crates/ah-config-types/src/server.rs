@@ -90,6 +90,19 @@ pub struct ServerEntry {
     /// Whether the daemon should connect to this server. Defaults to `true`.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// PEM file holding the CA certificate this server's HTTPS endpoint is
+    /// verified against, in addition to the system trust store (supports `~`
+    /// expansion). `ah login --bootstrap-token` writes it for a hub using an
+    /// internal CA (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md
+    /// § Automatic TLS Provisioning), pinning the root the token's `_fp_`
+    /// fingerprint vouched for, so every later `ah` and daemon REST connection
+    /// verifies the hub's certificate without disabling verification.
+    #[serde(
+        default,
+        alias = "ca-cert-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ca_cert_file: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -137,6 +150,14 @@ impl ServerEntry {
             }
         }
         Ok(())
+    }
+
+    /// The path of [`Self::ca_cert_file`] with `~` expanded, or `None` when
+    /// the entry names no CA certificate (or names an empty path).
+    pub fn resolved_ca_cert_file(&self) -> Option<PathBuf> {
+        let path = self.ca_cert_file.as_deref().filter(|path| !path.as_os_str().is_empty())?;
+        let text = path.to_string_lossy();
+        Some(PathBuf::from(shellexpand::tilde(&text).as_ref()))
     }
 
     /// Resolve the API key this entry authenticates with.
@@ -518,6 +539,7 @@ mod api_key_resolution_tests {
             api_key_file: Some(key_file.clone()),
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         assert_eq!(parsed.resolve_api_key().unwrap().as_deref(), Some("inline"));
         parsed.api_key = None;
@@ -539,6 +561,7 @@ mod api_key_resolution_tests {
             api_key_file: Some(PathBuf::from("/nonexistent/ah-test/dev.apikey")),
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         let err = parsed.resolve_api_key().unwrap_err();
         assert!(err.contains("/nonexistent/ah-test/dev.apikey"), "{err}");
@@ -572,6 +595,7 @@ mod api_key_resolution_tests {
             api_key_file: Some(PathBuf::from("/nonexistent/key")),
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         assert_eq!(parsed.resolve_api_key().unwrap(), None);
     }
@@ -590,6 +614,7 @@ mod address_fallback_tests {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         }
     }
 
@@ -850,6 +875,7 @@ mod user_login_entry_tests {
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("inline".to_string()),
             api_key_file: None,
+            ca_cert_file: None,
             user_id: None,
             enabled: true,
         };

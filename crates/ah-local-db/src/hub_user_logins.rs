@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! User logins of an OSS single-user hub (`specs/Hub-User-Login.md`
-//! HUL-AREQ3, HUL-AREQ4; migration `20261118000100_hub_user_logins`).
+//! HUL-AREQ3, HUL-AREQ4; migration `20261121000200_hub_user_logins`).
 //!
 //! Three stores:
 //!
@@ -569,7 +569,7 @@ impl HubUserLogins {
 }
 
 /// Which device key enrolled which executor on a hub
-/// (`hub_executor_devices`, migration `20261120000100_hub_user_login_links`):
+/// (`hub_executor_devices`, migration `20261121000300_hub_user_login_links`):
 /// revoking the executor revokes the user logins granted to that device
 /// (`specs/Hub-User-Login.md` HUL-AREQ4).
 pub struct HubExecutorDevices;

@@ -204,6 +204,58 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         Ok(assignments)
     }
 
+    /// The sessions, of every organization, whose hard deadline
+    /// ([`hosted_session_deadline`]: placed plus `max_lifetime_secs`) is at or
+    /// before `now` (database time, ISO-8601) and whose `EndSession` has not
+    /// been enqueued yet (Batch K2c-2, D5 and D8: the reaper ends them, with or
+    /// without a `session_instance` lease). A placement whose `assigned_at`
+    /// does not parse is skipped, never ended on a guess.
+    pub async fn list_past_deadline(
+        &self,
+        now: &str,
+        max_lifetime_secs: u64,
+    ) -> Result<Vec<HostedExecutorAssignment>> {
+        if self.database.is_some() {
+            return Err(Error::generic(
+                "the cross-org deadline sweep is unavailable to request-scoped stores",
+            ));
+        }
+        let now = chrono::DateTime::parse_from_rfc3339(now)
+            .map_err(|error| Error::generic(format!("database time '{now}': {error}")))?
+            .with_timezone(&chrono::Utc);
+        let mut tx = self.begin_operation().await?;
+        // A session whose end is already enqueued is done with: the command id
+        // is one per session ([`end_session_command_id`]).
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            SELECT h.session_id, h.org_id, h.team_id, h.executor_id, h.executor_session_id,
+                   h.command_id, h.request_payload, h.status, h.assigned_at, h.updated_at
+              FROM hosted_executor_assignments h
+             WHERE NOT EXISTS (
+                     SELECT 1 FROM commands c
+                      WHERE c.command_id = 'end-session:' || h.session_id
+                   )
+             ORDER BY h.assigned_at, h.session_id
+            "#,
+        );
+        let assignments = sqlx::query(&sql)
+            .fetch_all(tx.as_mut())
+            .await
+            .map_err(Error::Database)?
+            .iter()
+            .map(row_to_assignment)
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit().await.map_err(Error::Database)?;
+        Ok(assignments
+            .into_iter()
+            .filter(|assignment| {
+                hosted_session_deadline(&assignment.assigned_at, max_lifetime_secs)
+                    .is_some_and(|deadline| deadline <= now)
+            })
+            .collect())
+    }
+
     /// Set the placement's status.
     ///
     /// A terminal status (`succeeded`, `failed`, `cancelled`) says the
@@ -308,6 +360,30 @@ async fn placement_on(
         executor_id: row.try_get("executor_id").map_err(Error::Database)?,
         executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
     }))
+}
+
+/// A hosted session's hard deadline (D5, `specs/Executor-Enrollment.md`
+/// §3.1.1, Batch K2c-2): when it was placed (`assigned_at`) plus the
+/// maximum session lifetime. The server sends it to the executor in
+/// `ExecuteAgent.session_deadline_unix` (a guest-mode host never lets the
+/// session's guest outlive it), and the reaper ends the session once it
+/// passes (`HostedExecutorAssignmentStore::list_past_deadline`), with or
+/// without a `session_instance` lease. `None` when `assigned_at` does not
+/// parse.
+pub fn hosted_session_deadline(
+    assigned_at: &str,
+    max_lifetime_secs: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    // Bounded as `session_instance_deadline` bounds it: a century is no
+    // deadline anyone means, and `chrono::Duration::seconds` panics on more.
+    const CENTURY_SECS: i64 = 100 * 365 * 24 * 60 * 60;
+    let lifetime = chrono::Duration::seconds(
+        i64::try_from(max_lifetime_secs).unwrap_or(CENTURY_SECS).min(CENTURY_SECS),
+    );
+    chrono::DateTime::parse_from_rfc3339(assigned_at)
+        .ok()
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .and_then(|placed| placed.checked_add_signed(lifetime))
 }
 
 /// How long an `EndSession` waits for its executor to connect before it

@@ -20,7 +20,11 @@
 //!   a path it does not serve (a hub answering `404`);
 //! - the agent CLI's version as the launch recorded it (the value the
 //!   launcher's probe hands the recorder), and the model of the last main
-//!   request from a usage record fed as the recorder feeds them.
+//!   request from a usage record fed as the recorder feeds them;
+//! - in the `.ahr` replay viewer, the agent and the model from a recording
+//!   the recorder's writer produced (its `session_metadata` event and a
+//!   usage record), replayed by `replay.rs` into the viewer
+//!   (`tests/support/replay_fixture.rs`).
 //!
 //! # The one mock, and why
 //!
@@ -39,6 +43,9 @@
 
 #[path = "support/version_daemon.rs"]
 mod version_daemon;
+
+#[path = "support/replay_fixture.rs"]
+mod replay_fixture;
 
 use std::cell::RefCell;
 use std::io::{self, Write as _};
@@ -200,6 +207,7 @@ fn sources(pid_file: PathBuf) -> VersionSources {
         daemon_pid_file: Some(pid_file),
         agent_software: Some(ah_domain_types::AgentSoftware::Claude),
         agent_version: Some(AGENT_VERSION.to_string()),
+        ..VersionSources::default()
     }
 }
 
@@ -352,10 +360,12 @@ impl SilentListener {
     }
 
     fn unix(path: &std::path::Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind");
+        // The daemon's control endpoint: a Unix socket, a named pipe on
+        // Windows (`ah_ipc`).
+        let mut listener = ah_ipc::IpcListener::bind(path).expect("bind");
         let task = tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = listener.accept().await {
                 held.push(stream);
             }
         });
@@ -659,4 +669,168 @@ async fn no_local_version_reads_unknown() {
     let rows = content(&mut session);
     assert_eq!(rows[1], figure("This machine", "unknown"));
     assert_eq!(rows[2], "Hubs");
+}
+
+// ---------------------------------------------------------------------------
+// In a replay
+// ---------------------------------------------------------------------------
+
+/// The replay viewer's popup content rows as the screen draws them, trimmed
+/// at the end; the popup's title is checked first.
+fn replay_content(viewer: &mut ah_tui::ReplayViewer) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("terminal");
+    terminal.draw(|frame| viewer.render(frame)).expect("draw");
+    let buffer = terminal.backend().buffer().clone();
+    let layout = viewer.status_popup().and_then(|p| p.layout()).expect("the popup is drawn");
+    let r = layout.rect;
+    let title: String = (r.x + 1..r.x + 11).map(|x| buffer[(x, r.y)].symbol()).collect();
+    assert_eq!(title, " Versions ", "the popup's title");
+    assert_eq!(
+        layout.shown_rows, layout.total_rows,
+        "the screen shows the whole content"
+    );
+    let body = layout.body.expect("a content box");
+    (body.y..body.y + layout.shown_rows as u16)
+        .map(|y| {
+            (body.x..body.x + body.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect()
+}
+
+/// A replay viewer over a recording of `launch` with `events`, its popup
+/// opened by the leader then `v`, the hubs those of the daemon of `pid_file`.
+async fn replay_popup(
+    path: &std::path::Path,
+    launch: Option<&ah_tui::record::RecordArgs>,
+    events: &[SessionEvent],
+    pid_file: PathBuf,
+) -> ah_tui::ReplayViewer {
+    replay_fixture::write_recording(
+        path,
+        &replay_fixture::Recording {
+            lines: 3,
+            launch,
+            events,
+        },
+    );
+    let (mut viewer, _config) =
+        replay_fixture::replay_viewer(path, &Settings::default(), Some(DEV_LINE), pid_file).await;
+    replay_fixture::close_startup_overlay(&mut viewer);
+    for key in [
+        KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+    ] {
+        viewer.handle_key(key);
+    }
+    assert!(
+        viewer.context().version_popup_open(),
+        "leader v opened the version popup"
+    );
+    viewer
+}
+
+/// In a replay the popup opens with the note saying where its values come
+/// from, then lists the version handed in `ReplayArgs::ah_version`, the hubs
+/// of a real daemon, the agent and version the recording's
+/// `session_metadata` event names, and the model of its last main request.
+/// Negative controls: a recording whose event carries the `latest`
+/// stand-in, one without the event, one without usage records, and the live
+/// recorder's popup, which has no note.
+///
+/// The body runs on the stack `ah` gives its entrypoint
+/// (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`), not on the 2 MiB
+/// test thread `#[tokio::test]` would `block_on` it on, which its future
+/// overflows in a debug build on Windows (the overflow is on that thread, not
+/// on a worker). The runtime's workers keep tokio's default stack, as `ah`'s
+/// own do.
+#[test]
+fn the_replay_popup_reads_the_recorded_agent_version() {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("replay-popup-test", || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(replay_popup_reads_the_recorded_agent_version())
+    })
+    .expect("spawn the thread the test runs on");
+}
+
+async fn replay_popup_reads_the_recorded_agent_version() {
+    let mut log = TestLog::new("the_replay_popup_reads_the_recorded_agent_version");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let answer: serde_json::Value = reqwest::get(format!("{}/api/v1/version", hub.rest_url))
+        .await
+        .expect("the hub answers")
+        .json()
+        .await
+        .expect("a JSON answer");
+    let hub_version = answer["version"].as_str().expect("a string version").to_string();
+    let daemon = TestDaemon::start(&[("alpha", &hub.rest_url)]);
+
+    let launch = replay_fixture::record_args("claude", Some(AGENT_VERSION));
+    let mut viewer = replay_popup(
+        &dir.path().join("recorded.ahr"),
+        Some(&launch),
+        &[main_request("req-1", MODEL)],
+        daemon.pid_file.clone(),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rows = loop {
+        let rows = replay_content(&mut viewer);
+        if settled(&rows) || Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    log.line(format!("{rows:#?}"));
+    assert!(settled(&rows), "an answer never arrived: {rows:#?}");
+    assert_eq!(
+        rows[0],
+        "Agent and model: as recorded. Agent Harbor and hubs: now."
+    );
+    assert!(is_note(&rows[6], &hub.rest_url, None), "{rows:#?}");
+    let hubs = vec![figure("alpha", &hub_version), rows[6].clone()];
+    let mut want = vec![ah_tui::view_model::version_popup::REPLAY_NOTE.to_string()];
+    want.extend(expected(&hubs, AGENT_VERSION, MODEL));
+    assert_eq!(rows, want);
+    hub.shutdown();
+
+    let absent = || dir.path().join("absent.pid");
+    let agentic = |rows: &[String]| rows[rows.len() - 2..].to_vec();
+    // The `latest` stand-in the recorder writes when the probe found none.
+    let stand_in = replay_fixture::record_args("claude", None);
+    let mut viewer = replay_popup(
+        &dir.path().join("stand-in.ahr"),
+        Some(&stand_in),
+        &[main_request("req-1", MODEL)],
+        absent(),
+    )
+    .await;
+    let rows = replay_content(&mut viewer);
+    log.line(format!("stand-in: {rows:#?}"));
+    assert_eq!(
+        agentic(&rows),
+        vec![figure("Claude Code", "unknown"), figure("Model", MODEL)]
+    );
+    // No `session_metadata` event, and no usage records.
+    let mut viewer = replay_popup(&dir.path().join("bare.ahr"), None, &[], absent()).await;
+    let rows = replay_content(&mut viewer);
+    log.line(format!("no event, no usage: {rows:#?}"));
+    assert_eq!(rows[0], ah_tui::view_model::version_popup::REPLAY_NOTE);
+    assert_eq!(
+        agentic(&rows),
+        vec![figure("Agent", "unknown"), figure("Model", "unknown")]
+    );
+    // The live recorder's popup has no note.
+    let mut session = live_session(sources(absent()));
+    open(&mut session);
+    let live = content(&mut session);
+    assert_eq!(live[0], "Agent Harbor", "{live:#?}");
 }

@@ -117,8 +117,8 @@ DESCRIPTION
   vault objects. Runs the M2 provider login adapter (Codex, Grok, Gemini, Copilot, Cursor) over a
   CDP-driven tab: it types into the sign-in pages as a person would, follows the redirects, and
   reads the pages and cookies the adapter's contract names. The browser is launched with the login
-  posture (AutomationControlled off, no --enable-automation, a user agent without HeadlessChrome /
-  Electron tokens, login hosts outside any proxy). Only your own accounts, on this workstation, with
+  posture (AutomationControlled off, no --enable-automation, a user agent and client hints of a
+  regular browser, login hosts outside any proxy). Only your own accounts, on this workstation, with
   you present. Behaviour: [Credential-Automation.md § Product Path](../Credential-Automation.md#product-path-ah-credentials-login-m2).
 
   The page contracts are those of the hermetic vendor fixtures: a real vendor whose pages differ
@@ -599,7 +599,9 @@ DESCRIPTION
   credential's secret, and, beside it, the refresh token, expiry, OAuth client, token endpoint and
   egress hosts. The refresh token is only ever used by the broker, which refreshes the access token
   itself and re-seals the rotated set; the agent sandbox is given the placeholder
-  `ah_broker_ref:<service>:<name>`, never a token. A bundle obtained elsewhere is imported as JSON
+  `ah_broker_ref:<service>:<name>`, never a token. `<service>` is the `service` the connector
+  Extension declares for the credential (operator decision H), so a connector's credential must be
+  sealed under exactly that `--service` and `--credential`. A bundle obtained elsewhere is imported as JSON
   (`--secret` or `--secret-file`); a bare token for one of these services is refused.
 
   There is no built-in OAuth client: register an application with the provider and pass its
@@ -662,7 +664,7 @@ DESCRIPTION
   `asserted` or `unknown`; never the hash), `plan`, `limits`, `in_vault`,
   `identity_shared_with` and `credentials[]` (`id`, `label`, `kind`, `credential_kind`,
   `state`, `minted_at`, `minted_by`, `holder`, `holder_state`, `secret_here`,
-  `active_here`, `local_copy`, `in_vault`, `conflict`)
+  `active_here`, `local_copy`, `in_vault`, `conflict`, `pool_member`)
   ([Vault-Account-Credentials-Operations.md § CLI presentation](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
   A login this device stores that the vault has not recorded is listed as a credential
   `not yet in the vault`.

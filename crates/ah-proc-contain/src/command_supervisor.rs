@@ -10,19 +10,315 @@
 //! members before signalling their parents. It has no subreaper: a process
 //! that double-forks between observations can escape discovery. This is the
 //! documented snapshot-containment limitation, not evidence of full isolation.
+//!
+//! ## Stop requests
+//!
+//! The supervisor shares the command's process group, so a tool's `kill 0`
+//! (or `trap 'kill 0' EXIT`) reaches it as well as the tree. Such a signal
+//! must not retire the tree: only the supervisor's parent (the recorder)
+//! decides that, or the terminal's hangup. Two ways tell them apart:
+//!
+//! - **The stop channel** ([`StopChannel`]): the parent makes a private FIFO,
+//!   names it to the supervisor in [`STOP_CHANNEL_ENV`], and writes each
+//!   request (the signal number, one byte) to it before it sends the signal.
+//!   The supervisor acts on what the channel says; a `SIGTERM`, `SIGHUP` or
+//!   `SIGUSR1` only wakes it to read the channel, whoever sent it. The
+//!   variable is removed from the command's environment and the descriptor
+//!   is close-on-exec, so nothing in the tree is handed the channel; once
+//!   open, the supervisor removes the FIFO and its directory, so a parent
+//!   that dies leaves nothing in the temporary directory. This is what the
+//!   recorder does.
+//! - **The sender** (`si_pid`), without a channel: a `kill(2)` from the
+//!   parent is a request. Linux reports each pending signal's own sender,
+//!   but drops a second copy of a signal already pending, sender and all.
+//!   Darwin reports the sender of the last signal posted to the process, so
+//!   a parent's stop that waited while the supervisor's signals were blocked
+//!   can read as another process's and be dropped
+//!   ([`DeferredSignals::wait_from`]).
+//!
+//! Either way a terminal hangup (`SIGHUP` from the kernel) retires the tree.
 
 use crate::deferral::DeferredSignals;
 use crate::retirement::{Retirement, RetirementState, Subreaper};
 use crate::walk::{Guard, Walker, start_time};
-use std::{ffi::OsString, io, os::unix::process::CommandExt, process::Command, time::Duration};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::{
+    ffi::OsString,
+    io,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 /// Private re-exec mode, handled before the application's runtime starts.
 pub const ARGUMENT: &str = "__ah-supervise-command-tree";
 
-/// How long members get to act on the graceful signal, and how long the
-/// kernel then gets to finish them after `SIGKILL`.
-const GRACE: Duration = Duration::from_secs(2);
+/// How long the members of a retired tree get to act on the graceful signal
+/// before `SIGKILL` (`specs/CLI/server.md` § "Signals and exit status").
+///
+/// It must cover what a tree is specified to do after a stop: the agent's own
+/// clean-up, then the forwarding launch's settlement of its session row,
+/// which records the session's Git end (several `git` processes) before the
+/// row is written, and its exit with the agent's status. With 2 s, a
+/// recorder-wrapped `ah agent start` on a loaded macOS host (load 50 on 16
+/// cores) was still running those `git` processes when the `SIGKILL` came:
+/// the Git end was lost and the recorder reported 137 instead of the agent's
+/// own code. A tree that ends sooner is not held back by it.
+pub const GRACE: Duration = Duration::from_secs(5);
+/// How long the kernel then gets to finish the members after `SIGKILL`.
 const KILL_BUDGET: Duration = Duration::from_secs(2);
+
+/// The environment variable through which a parent names its
+/// [`StopChannel`] to the supervisor it starts (a FIFO's path). The
+/// supervisor removes it from the command's environment.
+pub const STOP_CHANNEL_ENV: &str = "AH_COMMAND_SUPERVISOR_STOP_CHANNEL";
+
+/// The requests a [`StopChannel`] carries, as the signals that would ask for
+/// them: `SIGTERM` and `SIGHUP` retire the tree with that signal, `SIGUSR1`
+/// cuts the retirement's grace short.
+const REQUESTS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1];
+
+/// The prefix of a [`StopChannel`]'s private directory, and the FIFO's name
+/// in it: the supervisor removes only a directory so named.
+const CHANNEL_DIRECTORY_PREFIX: &str = "ah-supervisor-stop-";
+const CHANNEL_FIFO_NAME: &str = "stop";
+
+/// The parent's end of the channel through which it asks the command
+/// supervisor it starts to stop (see the [module](self) documentation): a
+/// FIFO in a private (0700) temporary directory. The supervisor removes the
+/// directory as soon as it has opened its end (the open descriptors keep the
+/// FIFO working), so a parent that dies without dropping this leaves nothing
+/// behind once its supervisor has started; dropping this removes it
+/// otherwise.
+///
+/// Hand [`Self::env`] to the supervisor, then for each request call
+/// [`Self::request`] and send the supervisor the same signal: on Linux the
+/// signal is what wakes it, on Darwin the channel does too.
+///
+/// The channel tells the parent's requests from stray signals, not from a
+/// hostile process: a process of the same user that finds the path (it is
+/// in the supervisor's environment) could write a request, which grants it
+/// nothing it lacks — it could signal the tree's processes directly.
+#[derive(Debug)]
+pub struct StopChannel {
+    /// Owns the directory; removing it removes the FIFO (unless the
+    /// supervisor already has).
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    /// Opened for reading and writing, so a request written before the
+    /// supervisor opens its end waits in the FIFO instead of failing.
+    fd: OwnedFd,
+}
+
+impl StopChannel {
+    /// Make the FIFO and open the parent's end (non-blocking, close-on-exec).
+    pub fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new().prefix(CHANNEL_DIRECTORY_PREFIX).tempdir()?;
+        let path = directory.path().join(CHANNEL_FIFO_NAME);
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp path"))?;
+        // SAFETY: a valid NUL-terminated path.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = open_fifo(&path)?;
+        Ok(Self {
+            _directory: directory,
+            path,
+            fd,
+        })
+    }
+
+    /// The variable and value that name this channel to the supervisor.
+    pub fn env(&self) -> (&'static str, &Path) {
+        (STOP_CHANNEL_ENV, &self.path)
+    }
+
+    /// Ask for `signal`'s stop (`SIGTERM`, `SIGHUP` or `SIGUSR1`). Then send
+    /// the supervisor the signal itself.
+    pub fn request(&self, signal: libc::c_int) -> io::Result<()> {
+        let byte =
+            u8::try_from(signal)
+                .ok()
+                .filter(|_| REQUESTS.contains(&signal))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("signal {signal} is not a supervisor stop request"),
+                    )
+                })?;
+        loop {
+            // SAFETY: a one-byte write from a valid buffer to our descriptor.
+            let written = unsafe { libc::write(self.fd.as_raw_fd(), [byte].as_ptr().cast(), 1) };
+            if written == 1 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Open the FIFO at `path` for reading and writing, non-blocking and
+/// close-on-exec, and check that it is one. Read-write keeps a writer on it
+/// for as long as it is open, so neither end blocks or sees end-of-file
+/// (`open(2)` of a FIFO with `O_RDWR` is supported by Linux and Darwin,
+/// though POSIX leaves it unspecified).
+fn open_fifo(path: &Path) -> io::Result<OwnedFd> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in FIFO path"))?;
+    // SAFETY: a valid NUL-terminated path; the descriptor is owned below.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if raw == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` returned a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let stat = fstat(fd.as_raw_fd())?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "supervisor stop channel is not a FIFO",
+        ));
+    }
+    Ok(fd)
+}
+
+/// `fstat(2)` of `fd`.
+fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
+    // SAFETY: plain data, filled by fstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor the caller owns and a valid output buffer.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+/// `lstat(2)` of `path`.
+fn lstat(path: &Path) -> io::Result<libc::stat> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: plain data, filled by lstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid NUL-terminated path and output buffer.
+    if unsafe { libc::lstat(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+/// The supervisor's end of a [`StopChannel`].
+#[derive(Debug)]
+struct StopRequests(OwnedFd);
+
+impl StopRequests {
+    /// Open the channel [`STOP_CHANNEL_ENV`] names, if any. A channel that
+    /// cannot be opened is not used: the supervisor then falls back to
+    /// reading the sender of each signal, which still accepts its parent's
+    /// signals in all but the case the channel exists for. It has no logger
+    /// to report the failure to (its stderr is the agent's terminal).
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os(STOP_CHANNEL_ENV)?;
+        Self::open(Path::new(&path)).ok()
+    }
+
+    /// Open the channel at `path`, then remove it from the filesystem: the
+    /// parent's descriptor and ours keep the FIFO working, and nothing is
+    /// left in the temporary directory if the parent dies without cleaning
+    /// up. Only the FIFO just opened (the same inode) and an empty directory
+    /// named as [`StopChannel::new`] names it are removed; a failure to
+    /// remove them only leaves them to the parent.
+    fn open(path: &Path) -> io::Result<Self> {
+        let fd = open_fifo(path)?;
+        let opened = fstat(fd.as_raw_fd())?;
+        let named_as_ours = path.file_name().is_some_and(|name| name == CHANNEL_FIFO_NAME)
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(CHANNEL_DIRECTORY_PREFIX));
+        if named_as_ours {
+            // Still the FIFO we opened, not something put in its place.
+            let same = lstat(path)
+                .is_ok_and(|named| (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino));
+            if same && std::fs::remove_file(path).is_ok() {
+                if let Some(directory) = path.parent() {
+                    let _ = std::fs::remove_dir(directory);
+                }
+            }
+        }
+        Ok(Self(fd))
+    }
+
+    /// Read every request waiting, and return the one to act on: `SIGUSR1`
+    /// over the others, else the first; `0` for none.
+    fn take(&self) -> io::Result<libc::c_int> {
+        let mut requested = 0;
+        let mut buffer = [0u8; 64];
+        loop {
+            // SAFETY: reads into a valid buffer from our descriptor.
+            let read =
+                unsafe { libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read > 0 {
+                for &byte in &buffer[..read as usize] {
+                    requested = strongest(requested, libc::c_int::from(byte));
+                }
+                continue;
+            }
+            if read == 0 {
+                // No writer is left: impossible while we hold one.
+                return Ok(requested);
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return Ok(requested),
+                _ => return Err(error),
+            }
+        }
+    }
+}
+
+/// Of a request already chosen and a new one, the one to act on: `SIGUSR1`
+/// (hurry) over the others, else the first. Anything that is not a request is
+/// ignored.
+fn strongest(chosen: libc::c_int, next: libc::c_int) -> libc::c_int {
+    if !REQUESTS.contains(&next) || chosen == libc::SIGUSR1 {
+        chosen
+    } else if next == libc::SIGUSR1 || chosen == 0 {
+        next
+    } else {
+        chosen
+    }
+}
+
+/// Wait up to `timeout` for the next stop request (see the [module](self)
+/// documentation): from `requests` when the parent handed one over, otherwise
+/// a signal `parent` sent. A terminal hangup counts either way. `0` when the
+/// wait ended without a request.
+fn next_request(
+    signals: &DeferredSignals,
+    timeout: Duration,
+    parent: libc::pid_t,
+    requests: Option<&StopRequests>,
+) -> io::Result<libc::c_int> {
+    let Some(requests) = requests else {
+        return signals.wait_from(timeout, Some(parent), None);
+    };
+    // Every deferred signal is a doorbell here: it ends the wait, and the
+    // channel says whether it was a request.
+    let hangup = signals.wait_from(timeout, None, Some(requests.0.as_fd()))?;
+    Ok(strongest(hangup, requests.take()?))
+}
 
 /// The dispositions the supervisor changes for itself — `SIGINT` and
 /// `SIGQUIT` ignored, `SIGCHLD` not ignored — as it inherited them, to give
@@ -167,6 +463,10 @@ pub fn supervise_command(
 ) -> io::Result<Exit> {
     let program = command.get_program().to_os_string();
     let parent = unsafe { libc::getppid() };
+    // The channel is this supervisor's alone: a supervisor the command
+    // starts in turn must not read (and so take) its requests.
+    let requests = StopRequests::from_env();
+    command.env_remove(STOP_CHANNEL_ENV);
     let inherited = Inherited::save()?;
     // An inherited SIG_IGN would auto-reap the root and lose its status; it
     // is reset before deferral, so SIGCHLD is deferred (and so wakes us).
@@ -294,12 +594,18 @@ pub fn supervise_command(
                 retirement.next_deadline().saturating_duration_since(std::time::Instant::now()),
             );
         }
-        signal = signals.wait_from(timeout, parent)?;
+        signal = next_request(&signals, timeout, parent, requests.as_ref())?;
         // Darwin has no subreaper: remember members while they are still
         // below us, before their parents exit and orphan them to launchd.
+        // By descending the tree, not by listing the host's process table:
+        // a table walk on a loaded host took seconds (13.6 s measured), and
+        // a stop request waits unread until it ends.
         #[cfg(target_os = "macos")]
-        if retirement.is_none() {
+        if retirement.is_none() && walker.remember_tree(&mut guard).is_none() {
             walker.remember(&mut guard);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

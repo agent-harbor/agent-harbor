@@ -34,6 +34,7 @@ pub mod hub_user_login;
 pub mod pkce;
 pub mod renewal;
 pub mod session;
+pub(crate) mod tls_pin;
 pub mod user_login_cmd;
 
 use std::io::IsTerminal;

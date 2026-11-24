@@ -171,6 +171,7 @@ mod tests {
     fn branch_session(workspace: &Path, software: AgentSoftware) -> Session {
         let now = chrono::Utc::now();
         Session {
+            cost: None,
             id: "child".to_string(),
             org_id: None,
             project_id: None,

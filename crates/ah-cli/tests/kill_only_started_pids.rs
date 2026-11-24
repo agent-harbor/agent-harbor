@@ -25,6 +25,9 @@
 //!   [`PrivateDaemon::stop`] never signals a PID whose environment does not
 //!   name its namespace.
 
+// PIDs and signals (`common/recorded_process.rs` signals through `libc`).
+#![cfg(unix)]
+
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]

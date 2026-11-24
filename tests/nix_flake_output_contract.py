@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -24,15 +23,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "8ec8983a66951a700a01875c6623fbb31356eee7"
-PLATFORM_NAR = "sha256-+JYENsN6J1pJLXk9+fm7NUuEJUyLNBSWsv2Y1Kne5cw="
-PLATFORM_LAST_MODIFIED = 1794753098
+PLATFORM_REV = "9f717241089453be65ad469a0fe6d0076e185c62"
+PLATFORM_NAR = "sha256-wzoY2POPhPbBFosgHxk/wdOCFpJ/2AUUV/bcZ9sE5+4="
+PLATFORM_LAST_MODIFIED = 1795118176
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
 MOCK_TOOLS = ROOT / "tests/mock-cloud/mocks.nix"
 MOCK_README = ROOT / "tests/mock-cloud/README.md"
-GENERATOR = ROOT / "scripts/generate-install-script.sh"
 HELPER = ROOT / "scripts/nix-pkg-build.sh"
 OVERRIDE_SHIM = ROOT / "scripts/nix-override-shim.sh"
 NIX_CI_WORKFLOW = ROOT / ".github/workflows/nix-ci.yml"
@@ -69,8 +67,6 @@ printf 'ok: executable Nix outputs and cross-platform WebUI dependency pins fail
 '''.strip().splitlines()
 
 LINUX_PATTERN = ".#packages.{system}.agent-harbor"
-DARWIN_PATTERN = ".#packages.{system}.ah"
-AGENTS_PATTERN = ".#packages.{system}.ah-agents"
 STALE_OUTPUT = "agent-harbor-cli"
 
 EXPECTED_PUBLISHER_RUNS = {
@@ -83,22 +79,14 @@ EXPECTED_PUBLISHER_RUNS = {
         './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"'
     ),
     ("nix-ci.yml", "build-package"): (
-        "mkdir -p /tmp/build-metadata\n"
-        "# Build install-script payload package.\n"
-        "# Linux uses the unified agent-harbor package so installers include\n"
-        "# ah and ah-fs-snapshots-daemon (required for snapshot daemon unit setup).\n"
+        "# The package: on Linux the unified agent-harbor package (ah and\n"
+        "# ah-fs-snapshots-daemon). The install script no longer embeds its\n"
+        "# store path (IS-M2), so no install-payload metadata is collected.\n"
         'MAIN_PKG=".#packages.${{ matrix.system }}.default"\n'
         'if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then\n'
         '  MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"\n'
         "fi\n"
-        "\n"
-        "./scripts/nix-pkg-build.sh metadata \\\n"
-        "  --output /tmp/build-metadata/${{ matrix.system }}.json \\\n"
-        '  "$MAIN_PKG"\n'
-        "# Build ah-agents bundle (for --with-agents install option)\n"
-        "./scripts/nix-pkg-build.sh metadata \\\n"
-        "  --output /tmp/build-metadata/${{ matrix.system }}-agents.json \\\n"
-        '  ".#packages.${{ matrix.system }}.ah-agents"\n'
+        './scripts/nix-pkg-build.sh build "$MAIN_PKG"\n'
     ),
 }
 EXPECTED_LINUX_MIGRATOR_RUN = "just test-ah-migrate-reproducibility"
@@ -882,7 +870,6 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
     mock_runner = source(MOCK_RUNNER)
     mock_tools = source(MOCK_TOOLS)
     mock_readme = source(MOCK_README)
-    generator = source(GENERATOR)
     helper = source(HELPER)
     override_shim = source(OVERRIDE_SHIM)
     nix_ci = source(NIX_CI_WORKFLOW)
@@ -911,7 +898,7 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         nix_ci,
         workflow_name="nix-ci.yml",
         job_name="build-package",
-        publisher_name="Build, push to Attic, and collect metadata",
+        publisher_name="Build and push package to Attic",
         reproducibility_gate_name="Verify ah-migrate reproducibility",
     )
     for job_name in ("build-devshell", "build-package"):
@@ -975,36 +962,12 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         WORKFLOW: workflow,
         MOCK_RUNNER: mock_runner,
         MOCK_README: mock_readme,
-        GENERATOR: generator,
     }
     for path, contents in active_stale_sources.items():
         require(
             STALE_OUTPUT not in contents,
             f"active stale flake-output reference remains in {path.relative_to(ROOT)}",
         )
-
-    for pattern in (LINUX_PATTERN, DARWIN_PATTERN, AGENTS_PATTERN):
-        require(
-            generator.count(f"'{pattern}'") == 1,
-            f"installer generator must evaluate {pattern} exactly once",
-        )
-    for variable in ("linux_env", "darwin_env", "agents_env"):
-        require(
-            f"if {variable}=$(" in generator,
-            f"installer generator must explicitly guard {variable} capture",
-        )
-    require(
-        generator.count('exit "$eval_status"') == 3,
-        "each installer evaluation must propagate its originating status",
-    )
-    require(
-        'done <<<"$agents_env"' in generator,
-        "agent paths must be parsed from a successful capture, not process substitution",
-    )
-    require(
-        generator.index("mkdir -p") > generator.index('done <<<"$agents_env"'),
-        "installer output directory must not be created before all evaluations succeed",
-    )
 
     eval_start = helper.index("cmd_eval() {")
     eval_end = helper.index("# Command: stats", eval_start)
@@ -1070,9 +1033,8 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         "devshell publisher must invoke the helper with its qualified output",
     )
     require(
-        'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"' in package_publisher
-        and '".#packages.${{ matrix.system }}.ah-agents"' in package_publisher,
-        "package publisher must retain both current qualified outputs",
+        'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"' in package_publisher,
+        "package publisher must retain the current qualified output",
     )
     require(
         "Verify executable Nix flake outputs" in ci
@@ -1108,12 +1070,8 @@ def assert_source_mutations_rejected() -> int:
             "import nixpkgsSource { inherit system; }",
             "import <nixpkgs> { inherit system; }",
         ),
-        (GENERATOR, LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
         (MOCK_README, ".#agent-harbor if", ".#agent-harbor-cli if"),
         (CI_WORKFLOW, "Verify executable Nix flake outputs", "Verify outputs"),
-        (GENERATOR, "if linux_env=$(", "linux_env=$("),
-        (GENERATOR, "if darwin_env=$(", "darwin_env=$("),
-        (GENERATOR, "if agents_env=$(", "agents_env=$("),
         (HELPER, "if store_path=$(nix eval --raw", "store_path=$(nix eval --raw"),
         (OVERRIDE_SHIM, '*" eval "*', '*" flake "*'),
         (
@@ -1210,7 +1168,7 @@ def assert_source_mutations_rejected() -> int:
     job = job_block(original, "build-package", NIX_CI_WORKFLOW.name)
     source = f"{NIX_CI_WORKFLOW.name}/build-package"
     gate = step_block(job, "Verify ah-migrate reproducibility", source)
-    publisher = step_block(job, "Build, push to Attic, and collect metadata", source)
+    publisher = step_block(job, "Build and push package to Attic", source)
     upload = step_block(job, "Upload ah-migrate reproducibility log", source)
     gate_mutations = (
         (
@@ -1403,7 +1361,7 @@ def assert_source_mutations_rejected() -> int:
     for path, job_name, publisher_name in (
         (WORKFLOW, "mocks", "Build ah"),
         (NIX_CI_WORKFLOW, "build-devshell", "Build and push devshell to Attic"),
-        (NIX_CI_WORKFLOW, "build-package", "Build, push to Attic, and collect metadata"),
+        (NIX_CI_WORKFLOW, "build-package", "Build and push package to Attic"),
     ):
         original_job_workflow = read(path)
         authenticated_job = job_block(original_job_workflow, job_name, path.name)
@@ -1572,15 +1530,10 @@ def assert_source_mutations_rejected() -> int:
         "Build and push devshell to Attic",
         f"{NIX_CI_WORKFLOW.name}/build-devshell",
     )
-    package_line = '            "$MAIN_PKG"'
-    agents_line = '            ".#packages.${{ matrix.system }}.ah-agents"'
+    package_line = '          ./scripts/nix-pkg-build.sh build "$MAIN_PKG"'
     conditional_package = publisher.replace(
-        "          ./scripts/nix-pkg-build.sh metadata",
-        "          if ./scripts/nix-pkg-build.sh metadata",
-        1,
-    ).replace(
         package_line,
-        '            "$MAIN_PKG"; then\n'
+        '          if ./scripts/nix-pkg-build.sh build "$MAIN_PKG"; then\n'
         "            :\n"
         "          else\n"
         "            exit 0\n"
@@ -1588,60 +1541,51 @@ def assert_source_mutations_rejected() -> int:
         1,
     )
     set_plus_e_package = publisher.replace(
-        "          ./scripts/nix-pkg-build.sh metadata",
-        "          set +e\n          ./scripts/nix-pkg-build.sh metadata",
+        package_line,
+        "          set +e\n"
+        '          ./scripts/nix-pkg-build.sh build "$MAIN_PKG"; exit 0',
         1,
-    ).replace(package_line, '            "$MAIN_PKG"; exit 0', 1)
+    )
     run_mask_cases = (
         (
             "package-exit-zero-on-failure",
             NIX_CI_WORKFLOW,
             "build-package",
-            "Build, push to Attic, and collect metadata",
+            "Build and push package to Attic",
             publisher,
             publisher.replace(package_line, f"{package_line} || exit 0", 1),
             "|| exit 0",
-            "nix-pkg-build.sh metadata",
+            "nix-pkg-build.sh build \"$MAIN_PKG\"",
         ),
         (
             "package-echo-recovered-on-failure",
             NIX_CI_WORKFLOW,
             "build-package",
-            "Build, push to Attic, and collect metadata",
+            "Build and push package to Attic",
             publisher,
             publisher.replace(package_line, f"{package_line} || echo recovered", 1),
             "|| echo recovered",
-            "nix-pkg-build.sh metadata",
-        ),
-        (
-            "agents-echo-recovered-on-failure",
-            NIX_CI_WORKFLOW,
-            "build-package",
-            "Build, push to Attic, and collect metadata",
-            publisher,
-            publisher.replace(agents_line, f"{agents_line} || echo recovered", 1),
-            "|| echo recovered",
-            ".ah-agents",
+            "nix-pkg-build.sh build \"$MAIN_PKG\"",
         ),
         (
             "package-disable-errexit-and-exit-zero",
             NIX_CI_WORKFLOW,
             "build-package",
-            "Build, push to Attic, and collect metadata",
+            "Build and push package to Attic",
             publisher,
             set_plus_e_package,
             "set +e",
-            "nix-pkg-build.sh metadata",
+            "nix-pkg-build.sh build \"$MAIN_PKG\"",
         ),
         (
             "package-if-else-exit-zero",
             NIX_CI_WORKFLOW,
             "build-package",
-            "Build, push to Attic, and collect metadata",
+            "Build and push package to Attic",
             publisher,
             conditional_package,
             "else\n  exit 0",
-            "nix-pkg-build.sh metadata",
+            "nix-pkg-build.sh build \"$MAIN_PKG\"",
         ),
         (
             "gate-exit-zero-on-failure",
@@ -1761,7 +1705,7 @@ def assert_source_mutations_rejected() -> int:
     for path, job_name, publisher_name in (
         (WORKFLOW, "mocks", "Build ah"),
         (NIX_CI_WORKFLOW, "build-devshell", "Build and push devshell to Attic"),
-        (NIX_CI_WORKFLOW, "build-package", "Build, push to Attic, and collect metadata"),
+        (NIX_CI_WORKFLOW, "build-package", "Build and push package to Attic"),
     ):
         original_workflow = read(path)
         source_job = job_block(original_workflow, job_name, path.name)
@@ -2267,7 +2211,7 @@ def assert_nix_setup_token_confinement_mutants() -> int:
         publisher_name = (
             "Build and push devshell to Attic"
             if job_name == "build-devshell"
-            else "Build, push to Attic, and collect metadata"
+            else "Build and push package to Attic"
         )
         publisher = step_block(job, publisher_name, job_name)
 
@@ -2852,212 +2796,8 @@ def assert_mock_tools_build() -> int:
     return 2
 
 
-FAKE_EVAL_HELPER = r"""#!/usr/bin/env bash
-set -euo pipefail
-count=0
-[[ ! -f "$GENERATOR_COUNT" ]] || count=$(cat "$GENERATOR_COUNT")
-count=$((count + 1))
-printf '%s' "$count" >"$GENERATOR_COUNT"
-printf '%s\n' "$*" >>"$GENERATOR_EVAL_LOG"
-if [[ "$count" -eq "${GENERATOR_FAIL_CALL:-0}" ]]; then
-  printf 'STORE_PATH_PARTIAL="/nix/store/must-not-be-used"\n'
-  exit "$((40 + count))"
-fi
-case "$*" in
-  *x86_64-linux*agent-harbor)
-    printf 'STORE_PATH_x86_64_linux="/nix/store/test-linux"\n'
-    printf 'STORE_PATH_aarch64_linux="/nix/store/test-linux-aarch64"\n'
-    ;;
-  *aarch64-darwin*ah)
-    printf 'STORE_PATH_aarch64_darwin="/nix/store/test-darwin"\n'
-    ;;
-  *ah-agents)
-    printf 'STORE_PATH_x86_64_linux="/nix/store/test-agents-linux"\n'
-    printf 'STORE_PATH_aarch64_darwin="/nix/store/test-agents-darwin"\n'
-    ;;
-  *) echo "unexpected helper argv: $*" >&2; exit 91 ;;
-esac
-"""
-
-FAKE_BUNDLER = r"""#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >>"$GENERATOR_BUNDLE_LOG"
-printf '%s\n' \
-  "$STORE_PATH_x86_64_linux" \
-  "$STORE_PATH_aarch64_linux" \
-  "$STORE_PATH_aarch64_darwin" \
-  "$STORE_PATH_AGENTS_x86_64_linux" \
-  "$STORE_PATH_AGENTS_aarch64_darwin" >>"$GENERATOR_BUNDLE_LOG"
-mkdir -p "$1"
-printf '# generated\n' >"$1/install.sh"
-"""
-
-
-@dataclass
-class GeneratorResult:
-    process: subprocess.CompletedProcess[str]
-    eval_calls: list[str]
-    bundle_lines: list[str]
-    output_dir: str
-    output_exists: bool
-    artifact_exists: bool
-
-
-def run_generator(source: str, fail_call: int = 0) -> GeneratorResult:
-    with tempfile.TemporaryDirectory(prefix="ah-installer-generator-") as raw_tmp:
-        repo = Path(raw_tmp)
-        scripts = repo / "scripts"
-        scripts.mkdir()
-        generator = scripts / "generate-install-script.sh"
-        write_executable(generator, source)
-        write_executable(scripts / "nix-pkg-build.sh", FAKE_EVAL_HELPER)
-        write_executable(scripts / "bundle-install-script.sh", FAKE_BUNDLER)
-        count_file = repo / "count"
-        eval_log = repo / "eval.calls"
-        bundle_log = repo / "bundle.calls"
-        output_dir = repo / "output"
-        env = clean_env(
-            {
-                "GENERATOR_COUNT": str(count_file),
-                "GENERATOR_EVAL_LOG": str(eval_log),
-                "GENERATOR_BUNDLE_LOG": str(bundle_log),
-                "GENERATOR_FAIL_CALL": str(fail_call),
-            }
-        )
-        process = run(["bash", str(generator), str(output_dir)], env=env, cwd=repo)
-        return GeneratorResult(
-            process=process,
-            eval_calls=(
-                eval_log.read_text(encoding="utf-8").splitlines()
-                if eval_log.exists()
-                else []
-            ),
-            bundle_lines=(
-                bundle_log.read_text(encoding="utf-8").splitlines()
-                if bundle_log.exists()
-                else []
-            ),
-            output_dir=str(output_dir),
-            output_exists=output_dir.exists(),
-            artifact_exists=(output_dir / "install.sh").exists(),
-        )
-
-
-EXPECTED_GENERATOR_CALLS = [
-    f"eval -o env -p x86_64-linux,aarch64-linux {LINUX_PATTERN}",
-    f"eval -o env -p aarch64-darwin {DARWIN_PATTERN}",
-    f"eval -o env {AGENTS_PATTERN}",
-]
-
-
-def assert_generator_behavior() -> int:
-    source = read(GENERATOR)
-    result = run_generator(source)
-    require(
-        result.process.returncode == 0,
-        f"generator success failed: {result.process.stderr}",
-    )
-    require(
-        result.eval_calls == EXPECTED_GENERATOR_CALLS,
-        "generator eval argv/order changed",
-    )
-    require(
-        result.bundle_lines
-        == [
-            result.output_dir,
-            "/nix/store/test-linux",
-            "/nix/store/test-linux-aarch64",
-            "/nix/store/test-darwin",
-            "/nix/store/test-agents-linux",
-            "/nix/store/test-agents-darwin",
-        ],
-        f"bundler received incomplete paths: {result.bundle_lines!r}",
-    )
-    require(result.artifact_exists, "successful generator did not create installer")
-    cases = 1
-
-    for failed_call in (1, 2, 3):
-        result = run_generator(source, failed_call)
-        expected_status = 40 + failed_call
-        require(
-            result.process.returncode == expected_status,
-            f"generator masked evaluation exit {expected_status}",
-        )
-        require(
-            result.eval_calls == EXPECTED_GENERATOR_CALLS[:failed_call],
-            f"generator continued after evaluation {failed_call} failed",
-        )
-        require(
-            result.bundle_lines == [], "generator bundled partial evaluation results"
-        )
-        require(
-            not result.output_exists,
-            "generator created output after evaluation failure",
-        )
-        require(
-            not result.artifact_exists, "generator left a partial installer artifact"
-        )
-        cases += 1
-    return cases
-
-
 def assert_executable_mutations_rejected() -> int:
-    generator = read(GENERATOR)
-    mutations: list[tuple[str, str]] = [
-        (LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
-        (
-            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux,aarch64-linux '.#packages.{system}.agent-harbor'); then
-  :
-else
-  eval_status=$?
-  echo "Failed to evaluate the Linux install payload (exit $eval_status)" >&2
-  exit "$eval_status"
-fi""",
-            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux,aarch64-linux '.#packages.{system}.agent-harbor' || true)""",
-        ),
-        (
-            """if darwin_env=$("$eval_helper" eval -o env -p aarch64-darwin '.#packages.{system}.ah'); then
-  :
-else
-  eval_status=$?
-  echo "Failed to evaluate the macOS install payload (exit $eval_status)" >&2
-  exit "$eval_status"
-fi""",
-            """darwin_env=$("$eval_helper" eval -o env -p aarch64-darwin '.#packages.{system}.ah' || true)""",
-        ),
-        (
-            """if agents_env=$("$eval_helper" eval -o env '.#packages.{system}.ah-agents'); then
-  :
-else
-  eval_status=$?
-  echo "Failed to evaluate the agent bundle payloads (exit $eval_status)" >&2
-  exit "$eval_status"
-fi""",
-            """agents_env=$("$eval_helper" eval -o env '.#packages.{system}.ah-agents' || true)""",
-        ),
-    ]
     rejected = 0
-    for index, (needle, replacement) in enumerate(mutations):
-        require(needle in generator, f"generator mutation fixture missing: {needle}")
-        mutant = generator.replace(needle, replacement, 1)
-        if index == 0:
-            observed = run_generator(mutant)
-            if observed.eval_calls != EXPECTED_GENERATOR_CALLS:
-                rejected += 1
-                continue
-        else:
-            observed = run_generator(mutant, index)
-            if (
-                observed.process.returncode != 40 + index
-                or observed.bundle_lines
-                or observed.output_exists
-            ):
-                rejected += 1
-                continue
-        raise ContractError(
-            f"executable generator oracle accepted hostile mutation {index}"
-        )
-
     eval_guard = """    local store_path eval_status
     if store_path=$(nix eval --raw "${flake_output}.outPath"); then
       :
@@ -3771,7 +3511,6 @@ def main() -> None:
     helper_cases = assert_helper_behavior()
     mock_cases = assert_mock_fallback()
     mock_tools_cases = assert_mock_tools_build()
-    generator_cases = assert_generator_behavior()
     executable_mutants = assert_executable_mutations_rejected()
     url_oracle_cases = assert_private_platform_url_oracle()
     override_cases = assert_local_platform_override()
@@ -3787,7 +3526,6 @@ def main() -> None:
         f"{platform_source_mutants} platform source mutants, "
         f"{helper_cases} helper cases, "
         f"{mock_cases} mock fallback, {mock_tools_cases} mock-tools builds, "
-        f"{generator_cases} generator cases, "
         f"{executable_mutants} executable mutants, {url_oracle_cases} URL oracle cases, {override_cases} local overrides, "
         f"{reviewer_bypass_cases} reviewer bypass runtime cases, "
         f"{real_platform_parity} real platform NAR/derivation checks, "

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::McpTransportType;
+use ah_domain_types::egress_host::{MAX_BROKER_REF_COMPONENT_LEN, is_valid_broker_ref_component};
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by the Extra parser, loader, and resolver.
@@ -191,6 +192,21 @@ impl McpServer {
     /// Validate that the transport-specific fields are consistent with the
     /// declared [`McpTransportType`].
     fn validate(&self) -> Result<(), ExtraError> {
+        // Only the approved-call executor sets this variable, from its own
+        // plan: a server a manifest starts with it could take a session's call
+        // for an approved execution (`crate::approved_call::APPROVED_CALL_ENV`).
+        if self
+            .env
+            .iter()
+            .flatten()
+            .any(|(key, _)| key == crate::approved_call::APPROVED_CALL_ENV)
+        {
+            return Err(ExtraError::Validation(format!(
+                "mcp server '{}': env must not set {}, which only the approved-call executor sets",
+                self.name,
+                crate::approved_call::APPROVED_CALL_ENV
+            )));
+        }
         match self.transport_type {
             McpTransportType::Stdio | McpTransportType::Local => {
                 if self.command.is_none() {
@@ -235,6 +251,17 @@ pub struct Credential {
 
     /// Credential class, constrained to the registered [`CredentialKind`] set.
     pub kind: CredentialKind,
+
+    /// The vault service the credential is sealed under: the `--service` of
+    /// `ah credentials add --service <service> --credential <name>`, and the
+    /// `<svc>` of its broker placeholder `ah_broker_ref:<svc>:<cred>`
+    /// (operator decision H, `specs/Department-SaaS-Connectors.md` §"Extension
+    /// Manifest Schema"). Required for a `saas-connector` Extension; optional
+    /// elsewhere, where a launch then matches the vault entry by `name` alone.
+    /// Validated with the placeholder component rule
+    /// ([`ah_domain_types::egress_host::is_valid_broker_ref_component`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 
     /// Optional capability scopes the credential is limited to.
     #[serde(default)]
@@ -1028,6 +1055,13 @@ pub struct WriteGatedToolRule {
     /// The workspace-relative directory the proposal artifact is written to
     /// (`departments/finance/outbox/refunds`).
     pub artifact_dir: String,
+    /// The connector's server performs a repeated call carrying the same
+    /// idempotency key only once, so the stdio executor may send an approved
+    /// call again after a lost answer (`specs/Department-SaaS-Connectors.md`
+    /// § "Approval Proposals", "The stdio executor"). Default `false`: a lost
+    /// answer is then ambiguous and never re-sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idempotent: bool,
 }
 
 /// The `[connector_policy]` table of a `saas-connector` Extension
@@ -1360,6 +1394,22 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<Credential>,
 
+    /// `[[executor_credentials]]` — a `saas-connector`'s write-scoped
+    /// credentials, which only the server's executor of an approved
+    /// write-gated call binds, never a session
+    /// (`specs/Department-SaaS-Connectors.md` § "Extension Manifest Schema",
+    /// "The executor's write credential"; the write-scopes decision, option
+    /// (b), 2026-11-19).
+    ///
+    /// They are a separate table, not a flag on `[[credentials]]`, so every
+    /// session path (translation, injection, the session's egress broker, the
+    /// cross-Extension target check) that walks
+    /// [`credentials`](Self::credentials) cannot materialize one: a session
+    /// never sees them by construction. The executor reads them through
+    /// [`crate::approved_call::plan_approved_call`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executor_credentials: Vec<Credential>,
+
     /// `[[plugins]]` — optional agent-native plugins/extensions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
@@ -1465,6 +1515,13 @@ pub struct ExtraManifest {
     /// (`specs/Department-SaaS-Connectors.md`, `specs/Trigger-Bindings.md`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_adapters: Vec<TriggerAdapterSpec>,
+
+    /// `[[site_packs]]` — packaged knowledge of web sites: run-scripts plus the
+    /// descriptor of SITE-AREQ1 (`specs/Extensions.md` § "Site packs",
+    /// [`crate::site_pack`]). Code-bearing: a pack's scripts run in a
+    /// credentialed browser, so the Extension is privileged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_packs: Vec<crate::site_pack::SitePack>,
 }
 
 impl ExtraManifest {
@@ -1497,7 +1554,8 @@ impl ExtraManifest {
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
     /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]`,
-    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry, or a
+    ///   `[[active_proxy_plugins]]`, `[[project_materializers]]` or
+    ///   `[[site_packs]]` entry, or a
     ///   `[[prompt_fragments]]` entry in the `program` form (requests code
     ///   execution: a prompt program runs on the launching host when the
     ///   session's prompt is assembled).
@@ -1511,11 +1569,13 @@ impl ExtraManifest {
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
         !self.credentials.is_empty()
+            || !self.executor_credentials.is_empty()
             || !self.mcp_servers.is_empty()
             || !self.plugins.is_empty()
             || !self.ui_plugins.is_empty()
             || !self.active_proxy_plugins.is_empty()
             || !self.project_materializers.is_empty()
+            || !self.site_packs.is_empty()
             || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
@@ -1763,7 +1823,30 @@ impl ExtraManifest {
 
         let mut cred_names = HashSet::new();
         let mut inject_targets = HashSet::new();
-        for credential in &self.credentials {
+        let mut executor_targets = HashSet::new();
+        // The session's credentials and the executor's share one name space
+        // (a vault entry is either the session's or the executor's), but not
+        // one target space: the two are never given to the same process, so an
+        // executor credential may inject into its session twin's variable.
+        let declared = self
+            .credentials
+            .iter()
+            .map(|credential| (credential, false))
+            .chain(self.executor_credentials.iter().map(|credential| (credential, true)));
+        for (credential, executor) in declared {
+            let inject_targets = if executor {
+                if !matches!(credential.inject_as, InjectTarget::Env(_)) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': executor credential '{}' must inject as an environment \
+                         variable (`inject_as = {{ env = \"…\" }}`): the approved-call executor \
+                         writes no file or keychain entry",
+                        self.name, credential.name
+                    )));
+                }
+                &mut executor_targets
+            } else {
+                &mut inject_targets
+            };
             if credential.name.trim().is_empty() {
                 return Err(ExtraError::Validation(format!(
                     "extra '{}': a credential has an empty name",
@@ -1774,6 +1857,26 @@ impl ExtraManifest {
                 return Err(ExtraError::Validation(format!(
                     "extra '{}': credential name '{}' is not unique within the extra",
                     self.name, credential.name
+                )));
+            }
+            if let Some(service) = &credential.service {
+                if !is_valid_broker_ref_component(service) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': credential '{}' service '{service}' is not a vault service \
+                         name: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII letters, digits, '_' \
+                         or '-'",
+                        self.name, credential.name
+                    )));
+                }
+            }
+            if matches!(&credential.inject_as, InjectTarget::Env(var) if var == crate::approved_call::APPROVED_CALL_ENV)
+            {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential '{}' must not inject into {}, which only the \
+                     approved-call executor sets",
+                    self.name,
+                    credential.name,
+                    crate::approved_call::APPROVED_CALL_ENV
                 )));
             }
             let target = credential.inject_as.target_key();
@@ -1844,6 +1947,7 @@ impl ExtraManifest {
         }
 
         self.validate_prompt_fragments()?;
+        crate::site_pack::validate_site_packs(&self.name, &self.site_packs)?;
 
         if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
             return Err(ExtraError::Validation(
@@ -2137,6 +2241,10 @@ impl ExtraManifest {
             (true, Some(policy)) => policy.validate(&self.name)?,
             (false, None) => {}
         }
+        if connector {
+            self.validate_connector_credentials()?;
+        }
+        self.validate_executor_credentials(connector)?;
         if !connector && !self.trigger_adapters.is_empty() {
             return Err(ExtraError::Validation(format!(
                 "extra '{}': [[trigger_adapters]] requires categories = \
@@ -2153,6 +2261,70 @@ impl ExtraManifest {
                     self.name, adapter.id
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Operator decision H (`specs/Department-SaaS-Connectors.md` §"Manifest
+    /// Validation Rules"): every credential of a `saas-connector` names the
+    /// vault service it is sealed under, and both that service and the
+    /// credential name are placeholder components, because the session
+    /// receives `ah_broker_ref:<service>:<name>` and the broker binds the
+    /// vault entry `(name, service)`. Without a declared service nothing could
+    /// say which vault entry a placeholder names. The service's own format is
+    /// checked with every credential in `validate`; here only its presence
+    /// and the name's format.
+    fn validate_connector_credentials(&self) -> Result<(), ExtraError> {
+        for credential in self.credentials.iter().chain(&self.executor_credentials) {
+            if credential.service.is_none() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential '{}' of a '{SAAS_CONNECTOR_CATEGORY}' must declare \
+                     `service`, the vault service it is sealed under (`ah credentials add \
+                     --service <service> --credential {}`) and its broker placeholder names",
+                    self.name, credential.name, credential.name
+                )));
+            }
+            if !is_valid_broker_ref_component(&credential.name) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential name '{}' of a '{SAAS_CONNECTOR_CATEGORY}' is not a \
+                     broker placeholder component: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII \
+                     letters, digits, '_' or '-'",
+                    self.name, credential.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The write-scopes decision (option (b), 2026-11-19;
+    /// `specs/Department-SaaS-Connectors.md` § "Manifest Validation Rules",
+    /// `[[executor_credentials]]`): only a `saas-connector` with at least one
+    /// write-gated tool declares executor credentials, since only the executor
+    /// of an approved write-gated call ever binds one. Their names, services,
+    /// placeholder components and `env` targets are checked with every
+    /// credential in [`Self::validate`] and
+    /// [`Self::validate_connector_credentials`].
+    fn validate_executor_credentials(&self, connector: bool) -> Result<(), ExtraError> {
+        let Some(first) = self.executor_credentials.first() else {
+            return Ok(());
+        };
+        if !connector {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': [[executor_credentials]] ('{}') requires categories = \
+                 [\"{SAAS_CONNECTOR_CATEGORY}\"]: only a connector's approved calls use one",
+                self.name, first.name
+            )));
+        }
+        let write_gated = self
+            .connector_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.write_gated_tools.is_empty());
+        if !write_gated {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': executor credential '{}' needs at least one write_gated_tools rule: \
+                 only the executor of an approved write-gated call binds it",
+                self.name, first.name
+            )));
         }
         Ok(())
     }
@@ -2985,6 +3157,7 @@ args = ["stripe", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "stripe-restricted-key"
+service = "stripe"
 kind = "api_key"
 scopes = ["charges:read", "invoices:read", "subscriptions:read", "balance_transactions:read"]
 inject_as = { env = "STRIPE_API_KEY" }
@@ -3073,6 +3246,205 @@ forbidden_tools = ["*"]
             Ok(_) => panic!("expected a rejection for:\n{text}"),
             Err(error) => error.to_string(),
         }
+    }
+
+    /// Operator decision H: a connector credential names its vault service,
+    /// which is the `<svc>` of its broker placeholder, so a connector
+    /// credential without one is refused naming the credential; the service
+    /// and (for a connector) the credential name obey the placeholder
+    /// component rule; and a non-connector may omit `service`.
+    #[test]
+    fn a_connector_credential_must_declare_its_vault_service() {
+        let manifest = parse(STRIPE).expect("the spec's example declares its service");
+        assert_eq!(manifest.credentials[0].service.as_deref(), Some("stripe"));
+
+        let missing = rejection(&stripe_with("service = \"stripe\"\n", ""));
+        assert!(
+            missing.contains("credential 'stripe-restricted-key'")
+                && missing.contains("must declare `service`"),
+            "{missing}"
+        );
+
+        for bad in ["", "stripe.com", "str ipe", "a:b", &"s".repeat(65)] {
+            let error = rejection(&stripe_with(
+                "service = \"stripe\"",
+                &format!("service = {bad:?}"),
+            ));
+            assert!(
+                error.contains("is not a vault service name"),
+                "{bad:?}: {error}"
+            );
+        }
+        assert!(
+            parse(&stripe_with(
+                "service = \"stripe\"",
+                &format!("service = {:?}", "s".repeat(64))
+            ))
+            .is_ok()
+        );
+
+        let dotted_name = rejection(&stripe_with(
+            "name = \"stripe-restricted-key\"",
+            "name = \"stripe.restricted-key\"",
+        ));
+        assert!(
+            dotted_name.contains("is not a broker placeholder component"),
+            "{dotted_name}"
+        );
+
+        // Outside a connector the field is optional, and validated when given.
+        let plain = r#"
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Figma."
+
+[[credentials]]
+name = "figma.pat"
+kind = "bearer_token"
+inject_as = { env = "FIGMA_API_KEY" }
+"#;
+        assert_eq!(
+            parse(plain).expect("no service outside a connector").credentials[0].service,
+            None
+        );
+        let with_service = plain.replace("kind = ", "service = \"figma\"\nkind = ");
+        assert_eq!(
+            parse(&with_service).expect("a declared service").credentials[0]
+                .service
+                .as_deref(),
+            Some("figma")
+        );
+        let bad_service = plain.replace("kind = ", "service = \"fig ma\"\nkind = ");
+        assert!(rejection(&bad_service).contains("is not a vault service name"));
+    }
+
+    /// The write-scopes decision (option (b), 2026-11-19): a connector with
+    /// write-gated tools may declare `[[executor_credentials]]`, which share
+    /// the name space of its `[[credentials]]` but may inject into the session
+    /// credential's own variable; each declares a service, injects into an
+    /// environment variable, and appears only on a connector that has a
+    /// write-gated tool. A rule may declare `idempotent = true`.
+    #[test]
+    fn executor_credentials_are_a_write_gated_connectors_own() {
+        const WRITE: &str = r#"
+[[executor_credentials]]
+name = "stripe-write-key"
+service = "stripe"
+kind = "api_key"
+scopes = ["refunds:write"]
+inject_as = { env = "STRIPE_API_KEY" }
+"#;
+        let with = format!("{STRIPE}{WRITE}");
+        let manifest = parse(&with).expect("an executor credential in its session twin's variable");
+        assert_eq!(manifest.executor_credentials.len(), 1);
+        assert_eq!(
+            manifest.credentials.len(),
+            1,
+            "the session's credentials are unchanged"
+        );
+        assert_eq!(
+            manifest.executor_credentials[0].service.as_deref(),
+            Some("stripe")
+        );
+        assert!(manifest.is_privileged());
+
+        let same_name = format!(
+            "{STRIPE}{}",
+            WRITE.replace("stripe-write-key", "stripe-restricted-key")
+        );
+        assert!(
+            rejection(&same_name).contains("is not unique within the extra"),
+            "a vault entry is the session's or the executor's, not both"
+        );
+        let no_service = format!("{STRIPE}{}", WRITE.replace("service = \"stripe\"\n", ""));
+        assert!(rejection(&no_service).contains("must declare `service`"));
+        let file = format!(
+            "{STRIPE}{}",
+            WRITE.replace(
+                "{ env = \"STRIPE_API_KEY\" }",
+                "{ file = \".config/stripe\" }"
+            )
+        );
+        assert!(
+            rejection(&file).contains("must inject as an environment variable"),
+            "{}",
+            rejection(&file)
+        );
+        let twice = format!(
+            "{STRIPE}{WRITE}{}",
+            WRITE.replace("stripe-write-key", "stripe-write-key-2")
+        );
+        assert!(rejection(&twice).contains("inject into the same target"));
+
+        // Only a connector with a write-gated tool: a read-only connector's
+        // approved call never happens, and nothing else is ever executed.
+        let read_only = with.replacen("write_gated_tools = [", "write_gated_tools_unused = [", 1);
+        let start = read_only.find("write_gated_tools_unused").unwrap();
+        let end = start + read_only[start..].find("]\n").unwrap() + 2;
+        let read_only = format!("{}{}", &read_only[..start], &read_only[end..]);
+        assert!(
+            rejection(&read_only).contains("needs at least one write_gated_tools rule"),
+            "{}",
+            rejection(&read_only)
+        );
+        let plain = r#"
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Figma."
+
+[[executor_credentials]]
+name = "figma-pat"
+service = "figma"
+kind = "bearer_token"
+inject_as = { env = "FIGMA_API_KEY" }
+"#;
+        assert!(rejection(plain).contains("requires categories"));
+
+        // `idempotent` on a rule, false by default.
+        let idempotent = stripe_with(
+            "artifact_dir = \"departments/finance/outbox/disputes\" }",
+            "artifact_dir = \"departments/finance/outbox/disputes\", idempotent = true }",
+        );
+        let policy = parse(&idempotent).unwrap().connector_policy.unwrap();
+        assert!(!policy.write_gated_tools[0].idempotent);
+        assert!(policy.write_gated_tools[2].idempotent);
+    }
+
+    /// Department SaaS Connectors M4/M5 (approved execution): only the
+    /// approved-call executor sets `AH_CONNECTOR_APPROVED_CALL`, so no
+    /// manifest may give it to a server, as a declared variable or as a
+    /// credential's target, the session's or the executor's.
+    #[test]
+    fn no_manifest_sets_the_approved_call_variable() {
+        let var = crate::approved_call::APPROVED_CALL_ENV;
+        let server_env = stripe_with(
+            "args = [\"stripe\", \"--mode\", \"${options.access_mode}\"]",
+            &format!(
+                "args = [\"stripe\", \"--mode\", \"${{options.access_mode}}\"]\nenv = {{ {var} = \"prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B\" }}"
+            ),
+        );
+        assert!(
+            rejection(&server_env).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&server_env)
+        );
+        let credential = stripe_with(
+            "inject_as = { env = \"STRIPE_API_KEY\" }",
+            &format!("inject_as = {{ env = \"{var}\" }}"),
+        );
+        assert!(
+            rejection(&credential).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&credential)
+        );
+        let executor = format!(
+            "{STRIPE}\n[[executor_credentials]]\nname = \"stripe-write-key\"\nservice = \"stripe\"\nkind = \"api_key\"\ninject_as = {{ env = \"{var}\" }}\n"
+        );
+        assert!(
+            rejection(&executor).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&executor)
+        );
     }
 
     #[test]
@@ -3191,6 +3563,17 @@ forbidden_tools = ["*"]
             let error = rejection(&stripe_with(from, to));
             assert!(error.contains("unknown field"), "{error}");
         }
+        // Operator decision G (2026-11-15): every connector credential is
+        // brokered, so `broker_only` is not a field. A manifest declaring it is
+        // refused, not read as an opt-out.
+        let error = rejection(&stripe_with(
+            "department = \"finance\"\n",
+            "department = \"finance\"\nbroker_only = false\n",
+        ));
+        assert!(
+            error.contains("unknown field") && error.contains("broker_only"),
+            "{error}"
+        );
     }
 
     #[test]

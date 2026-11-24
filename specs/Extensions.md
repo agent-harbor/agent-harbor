@@ -87,6 +87,7 @@ url  = "https://mcp.figma.com/mcp"
 
 [[credentials]]                # → vault-backed secrets, injected at launch
 name = "figma-pat"
+service = "figma"              # optional: the vault service it is sealed under
 kind = "bearer_token"          # reuses Credentials-Management auth classes
 scopes = ["file_content:read"]
 inject_as = { env = "FIGMA_API_KEY" }
@@ -108,6 +109,15 @@ sku = "extension-figma-pro"        # platform price-catalog SKU; gates install/l
   injectable `EntitlementSource`; an org that is **not entitled** to the SKU is
   **refused fail-closed** — no materialization, no credential injection —
   exactly like a revoked version. See the EX9 milestone.
+
+- **Executor credentials.** A `saas-connector` with write-gated tools may
+  also declare `[[executor_credentials]]`, entries shaped like
+  `[[credentials]]` that hold the write scopes an approved call needs. They
+  are never materialized into a session: only the server's executor of an
+  approved call receives them (§ Credential Integration;
+  [Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Extension
+  Manifest Schema"; this item approved 2026-11-21 by operator, relayed by
+  fm-mgr).
 
 - **Resolution** produces an _effective Extension set_ for a task (see
   Layering). **Translation** (per agent) emits the native artifacts.
@@ -680,6 +690,64 @@ At launch the resolved credential is materialized into the sandbox as the
 Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
+**Which vault entry** (operator decision H, approved 2026-11-19; this wording
+approved 2026-11-21 by operator, relayed by fm-mgr). The vault keys a service
+credential by
+`(name, service)`, the `--credential` and `--service` of `ah credentials add`.
+A `[[credentials]]` entry may declare `service`, 1 to 64 ASCII letters,
+digits, `_` or `-`; the launch then opens exactly the entry `(name, service)`,
+and an entry of the same name under another service is a different
+credential. Without `service` the launch opens the one entry whose sealed name
+is `name`, under whatever service, and refuses none or several. Every
+credential of a `saas-connector` must declare `service` (its name obeys the
+same rule), because the service is the `<svc>` of the placeholder
+`ah_broker_ref:<svc>:<cred>` the session is given and the binding the egress
+broker looks up; the Extension's own name is never a vault service
+([Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Extension
+Manifest Schema"). The setup hints of `ah workspace init --with`, the
+WebUI's credential status and the broker's binding use the declared service
+too.
+
+**SaaS connector credentials are always brokered** (operator decision G,
+2026-11-15; [Department-SaaS-Connectors](Department-SaaS-Connectors.md)
+§ "Credential Vault Acquisition and Egress Brokering"). For an Extension in the
+`saas-connector` category the declared `inject_as` target receives the
+placeholder `ah_broker_ref:<svc>:<cred>`, never the sealed secret; the session's
+egress broker, outside the sandbox, substitutes the secret only on requests to
+the connector's allowed hosts. There is no per-connector switch: the
+`broker_only` field once proposed for `[connector_policy]` does not exist, and
+the table refuses it as an unknown key. ✓ The brokered launch is built
+(Department SaaS Connectors M7d; this wording approved 2026-11-21 by
+operator, relayed by fm-mgr): the launch starts the session's egress broker
+with the connectors'
+credentials bound from the vault before anything is materialized (a
+credential it cannot bind refuses the launch), writes the placeholder into
+each declared target without reading the vault for it, and gives the
+connector's MCP server the broker's proxy and CA; a task the REST server
+launches hands its connectors to the launcher it spawns, which does the same.
+No connector credential is ever materialized in cleartext: a launch that
+cannot run the broker refuses a connector declaring one (and refuses a
+write-gated one in any case, decision C). A session under a third-party grant (`third_party_no_store`)
+that enables any connector declaring a credential is refused at launch on every
+path (operator decision F3), until the out-of-uid broker serves connector
+hosts.
+
+**Executor credentials are never a session's** (the write-scopes decision,
+option (b), approved 2026-11-19 by operator, relayed by fm-mgr; this wording
+approved 2026-11-21 by operator, relayed by fm-mgr). A `saas-connector`'s
+`[[credentials]]` are
+the session's, with read scopes; the write scopes of its approved calls are in
+`[[executor_credentials]]`, the same shape, following decision L's rule for a
+server-only credential. No launch path materializes an executor credential:
+its placeholder is written into no target, the session's egress broker does
+not bind it, and a session launch does not open the vault for it. Only the
+server's approved-call executor binds it, in the broker it starts for one call
+([Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Approval
+Proposals", "The stdio executor"). An executor credential declares `service`,
+is injected as an environment variable, and has a name no `[[credentials]]`
+entry of the Extension has; only a connector with write-gated tools declares
+one.
+
 ### Migrating the Figma setup off a plaintext `.mcp.json`
 
 The repo-root `.mcp.json` historically wired Figma the hand-rolled way — a
@@ -1030,8 +1098,11 @@ syntax is checked: a consumer that needs a floor (a schedule's one-minute
 precision) applies it. The schema-driven forms validate it as they validate
 `int`.
 
-☐ **`json`** (2026-11-11, operator decision recorded as
-[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2)) is the type for a
+🚧 **`json`** (2026-11-11, operator decision recorded as
+[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2); built 2026-11-17 for
+a plugin manifest's `options`, not yet for an Extension's `[[options]]`, so
+`ah extensions options --set` and the `${options.<key>}` refusal below are
+still to come) is the type for a
 structured value, such as the promotion monitor's campaign map (a table from a
 session description to its repositories). Its value is any JSON value, a TOML
 table or array in a configuration file, validated against the option's
@@ -1042,7 +1113,11 @@ no string form, so an Extension that interpolates it with `${options.<key>}`
 fails install-time validation, naming the option. The schema-driven forms edit
 it as text and validate it against `schema`.
 
-☐ **Options of UI plugins** (2026-11-11, the same decision). A
+🚧 **Options of UI plugins** (2026-11-11, the same decision; built 2026-11-17
+for a plugin installed on its own, see
+[Plugin-Framework → Plugin Options](Plugin-Framework.md#plugin-options); the
+merge into an enclosing Extension's schema under `[[ui_plugins]]` is not built
+yet). A
 [Plugin-Framework](Plugin-Framework.md) plugin declares its own options in its
 `ah-plugin.json` (`options`, with these fields and types except `secret-ref`)
 and the plugin host passes the resolved values to it
@@ -1177,6 +1252,310 @@ an installed pack, then a marketplace pack, before writing its own tool. A tool
 it writes is shaped as a site pack from the start, so promoting it later needs
 no rewrite.
 
+### The `[[site_packs]]` piece (SP1)
+
+Fixed by milestone SP1 (`milestones/2026-11-17-Site-Packs.milestones.org`);
+implemented in `crates/ah-extensions/src/site_pack.rs` (format, validation,
+hash, lookup), `crates/ah-rest-server/src/handlers/site_pack_approvals.rs`
+(the person's approval) and `crates/ah-cli/src/browser_site_pack.rs` (the
+gate `ah browser run-script --pack` runs).
+
+```toml
+# extension.toml
+[[site_packs]]
+name = "example-shop"            # lowercase letters, digits, '-'; unique in the Extension
+title = "Example Shop"           # optional display name
+class = "dealer-shop"            # a lowercase slug: dealer-shop, classifieds, hosting-console, bank-portal, ...
+domains = ["shop.example"]       # hosts the scripts may reach; each covers its subdomains
+login = "interactive"            # none | interactive | api-key
+terms_posture = "allows-reading" # allows-agents | allows-reading | forbids-agents
+terms_url = "https://shop.example/terms"   # optional
+# default_mode = "read-only"     # optional; absent = the mode terms_posture sets
+fixtures = ["fixtures/shop"]     # files or directories in the Extension; at least one
+health_check = { script = "search", url = "https://shop.example/" }
+
+[[site_packs.scripts]]
+name = "search"                  # run as `ah browser run-script --pack example-shop search`
+path = "scripts/search.js"
+description = "Search the catalog and capture the result listings."
+```
+
+**Validation on install.** `name`, `class`, `domains`, `login`,
+`terms_posture`, `fixtures`, `health_check` and `scripts` are required; a
+missing one fails the manifest parse with serde's "missing field" error naming it, and every
+other fault names the pack and the field (`site pack 'shop': domains must
+name at least one host`). Every install path runs it (`ah extensions
+add|install --from`, a Marketplace fetch, publishing, a built-in's
+discovery), and a refused pack leaves nothing in the store. `domains` are
+normalized like a profile's `siteModes` rule (no URL, port or wildcard; 1-64
+distinct hosts). `default_mode` may be stricter than the mode the terms
+posture sets (`allows-agents` → `agent`, `allows-reading` → `read-only`,
+`forbids-agents` → `operator-only`), never looser. `health_check.script`
+names one of the pack's scripts and `health_check.url` is an http(s) URL on a
+declared domain. Scripts and fixtures stay inside the Extension and are
+**payload**: captured with the manifest, so the Extension's content address
+(the complete-payload v2 framing) and its Marketplace signature cover them. A
+site pack is code-bearing, so its Extension is privileged.
+
+**The pack's version.** A person approves a **pack version**: its content
+hash, blake3 over the Extension's name and version, the pack's descriptor
+(canonical JSON, scripts list included) and the bytes of each script.
+Fixtures are test data the browser never runs, so they are left out. Any
+changed script or descriptor field, or a new Extension version, is a new hash.
+
+**Signed or approved.** `ah browser run-script --pack <pack> <script>` (or
+`--pack <extension>/<pack>`) finds the pack among the installed Extensions and, beneath them,
+the bundled ones (an unqualified name two Extensions declare is refused,
+naming both), and loads the bytes it will run through the payload capture.
+It runs the pack when the pack is **signed**:
+
+- bundled: a built-in Extension of the ah-lib chain trusted configuration
+  selects; or
+- installed from the Marketplace: its signature verified at install
+  (provenance `known-publisher`), and the bytes on disk still those that
+  verified (the recorded version identity equals the loaded one).
+
+Every other pack (a local `--from` install, which is how an organization's or
+a workspace's own pack enters the store, a hand-placed one, a Marketplace
+install whose bytes changed) runs only after a person approved its exact
+version. The approval is an approval request of
+[Interactive-Login-Requests APR-AREQ2](Interactive-Login-Requests.md), kept in
+the daemon's database: step kind `site_pack`, category `org.change`
+(below), `details` naming the pack, its hash, the Extension's version
+identity, the domains, scripts, default mode, terms posture and login
+method, and the Extension's directory as evidence. A person holding
+`org.change` decides it through
+`POST /api/v1/approval-requests/{id}/decision` or the inbox card; no agent
+can, and no session capability covers a `site_pack` step. Only the gate
+raises one: `POST /api/v1/approval-requests` refuses a `site_pack` step
+(`400`), so no caller words a card for a hash it chose. The gate raises a
+request when no request for that hash exists (or earlier ones expired, after 7
+days, or were withdrawn) and refuses the run with `SITE_PACK_UNAPPROVED`,
+naming the request; a pending request is reused, never duplicated; a rejected
+version stays refused without a new request (a changed pack is a new version
+and asks again). No session is parked on the request: the run has already
+been refused, and the agent runs the pack again once a person approved it.
+
+**Why `org.change`.** Approving a pack version admits code into what runs
+under the organization's logins. Of the
+[Organizational-Context](Organizational-Context.md) categories, that is the
+authority over the organization's own set, where its packs live (`.ah/org/`,
+SITE-AREQ1), and the organization's own pack would need the same grant to be
+changed there. It is deliberately not `publication.approve`: SITE-AREQ2
+reserves that grant for publishing a pack outward (milestone SP2), and one
+grant for both would let whoever may publish a pack also let its code run,
+and the reverse. No new category is added; the vocabulary of
+Organizational-Context stays closed. The approval-request handler accepts
+`org.change` for a `site_pack` step only, and a `site_pack` step with any
+other category is refused at decision time.
+
+**Credentialed profiles.** Every Agent Browser Profile counts as credentialed:
+profiles exist to keep a site's login, and Agent Harbor cannot tell from
+outside which cookies one holds. So the gate applies to every pack run.
+
+**Where the gate runs.** Outside every agent sandbox: in a person's
+`ah browser` at the terminal, or, for an agent session, in the daemon's
+browser host (`ah browser internal-run`), which loads the pack from the
+daemon's store and checks the daemon's database; the session only names the
+pack and the script (`BrowserRunRequest.site_pack`). A daemon that predates
+the field refuses it rather than running the pack unconfined.
+
+**Domains.** The run carries the pack's scope to the Electron automation host,
+which confines it to the declared domains in the same choke point that
+enforces the profile's site modes
+([Browser-Command.md § Site packs](Browser-Automation/Browser-Command.md#site-packs)).
+The confinement has no side channel a page opens on its own: the pack's pages
+send no WebRTC UDP, their HTTPS goes through the host's proxy for the run,
+which opens no tunnel a web request of the run did not ask for and none to a
+host outside the declared domains (so a peer connection's TURN over TCP
+reaches no host outside them), the run has the profile's browser session to
+itself (the host refuses it with `PROFILE_BUSY` while another instance is
+open on the session, and opens no instance on the session until it ends, so
+no request the pack does not decide issues a tunnel ticket), DNS prefetch is
+off, and a preconnect hint opens no socket
+([Browser-Command.md § Site modes](Browser-Automation/Browser-Command.md#site-modes),
+"Side channels").
+
+**Default mode.** Inside the pack's domains the operator's explicit site-mode
+rules hold; a declared domain the profile names no rule for gets the stricter
+of the profile's default and the pack's default mode (SITE-AREQ4). Writing
+the pack's default mode into a profile's `siteModes` when a pack is enabled is
+milestone SP4.
+
+**Audit.** Every gate decision (`run_allowed` with its basis: bundled,
+marketplace publisher, or the approving person; `run_refused` with its code)
+and every refused host (`domain_refused`) is appended to
+`<Extensions store>/site-pack-audit.jsonl` (`$AH_HOME/extensions/` when
+`AH_HOME` is set) and logged under the `ah_audit` tracing target.
+
+**Not in SP1.** Enablement of bundled packs (disabled until a person enables
+one) is SP4; promotion and publication are SP2; scheduled health checks are
+SP3.
+
+### Promotion and publication (SP2)
+
+Fixed by milestone SP2; implemented in
+`crates/ah-extensions/src/site_pack_promotion.rs` (the captured Extension,
+the organization's set and its history, the publisher interface),
+`crates/ah-rest-server/src/handlers/site_pack_approvals.rs` (the two gates,
+`promote_site_packs` and `publish_site_packs`) and
+`crates/ah-cli/src/extras/site_pack.rs` (`ah extensions site-pack`). A pack an
+agent wrote in a workspace's `tools/`, shaped as an Extension with a
+`[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
+ways, each behind a person's approval of its exact version.
+
+**The bytes approved are the bytes written.** Both gates capture the
+Extension once through the payload capture and hash each pack from that
+capture (the SP1 pack hash). A promotion's or publication's approval is bound
+to the pack (`<extension>/<pack>`), its pack hash **and** the Extension's
+version identity (`name@version+blake3:<content address>`), whose content
+address covers every captured byte, so code the Extension carries beside the
+pack (a skill, an MCP server) is covered too. The writer re-captures the
+source and refuses it when its content address differs from the captured one
+(`Registry::publish`), so a file changed after the approval check is never
+written. An Extension with several packs needs each pack's approval; one
+request per pack.
+
+**Promotion to the organization's set.** The organization's set is the
+signed, versioned registry at `<workspace>/.ah/org/extras` that
+`ah extensions install --marketplace .ah/org/extras` already reads:
+
+```text
+.ah/org/extras/
+├── publishers.toml                       # trust anchor (Registry)
+└── <extension>/
+    ├── <version>/                        # one immutable artifact per version
+    │   ├── extension.toml, scripts/…, fixtures/…
+    │   ├── publisher.toml                # scheme, publisher, version identity
+    │   └── extra.sig                     # signature, the commit marker
+    └── site-pack-history.jsonl           # one line per promoted pack version
+```
+
+Each line of `site-pack-history.jsonl` is a promoted pack version:
+
+```json
+{
+  "extension": "shop-tools",
+  "version": "1.0.0",
+  "extensionIdentity": "shop-tools@1.0.0+blake3:…",
+  "pack": "shop",
+  "packHash": "…",
+  "approvalRequest": "…",
+  "approvedBy": "person-1",
+  "promotedBy": "session:…",
+  "promotedAt": "2026-11-19T10:00:00Z"
+}
+```
+
+A version in the set never changes: a later promotion adds a version
+directory and a history line and leaves the earlier ones as they were (the
+history is appended under a lock and never rewritten; `.ah/org/` is versioned
+in git besides). The same Extension version with other bytes is refused
+(`SITE_PACK_VERSION_CONFLICT`) before any request is raised, so a changed pack
+needs a new Extension version, which is a new pack hash in any case. Promoting
+bytes the set already holds writes nothing but a missing history line.
+Promotions of one Extension are serialized by an exclusive lock on its
+history file held from the presence check to the history line, so two
+promotions of the same version racing each other write it once: the second
+finds the first one's artifact and adds no second record.
+
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+with `orgInternal`, which routes a site-pack Extension here) writes the set
+only when a person holding `org.change` approved each pack's exact version for
+that set: an approval request of step kind `site_pack_promotion`, category
+`org.change`, its `details` carrying the SP1 labels plus `orgSet` (the set's
+absolute path). Without one the gate raises it, writes nothing and refuses
+with `SITE_PACK_UNAPPROVED` naming the request; a pending request is reused, a
+rejected version stays refused, an expired or withdrawn one is raised again,
+exactly as the SP1 run gate does. Running the command again after the
+approval promotes.
+
+**Why a promotion needs its own approval, not the run approval.** The SP1 run
+approval (`site_pack`) says "let this version run in a credentialed profile",
+decided where the pack runs. A promotion puts the version in the set every
+workspace of the organization installs from, and an Extension installed from
+a signed registry counts as signed (SITE-AREQ3), so it then runs everywhere
+without a per-workspace approval. An approval covers the step the person was
+shown (APR-AREQ1), so the promotion is its own card. Both use `org.change`,
+the authority over the organization's own set (see "Why `org.change`"), so the
+person who may admit a pack's code to run is the one who may admit it to the
+set; no new category is added.
+
+**Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
+--marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+`marketplace`) sends an Extension outward only when both hold:
+
+1. each pack's exact version was **reviewed**: the set holds these bytes and
+   a person holding `org.change` approved their promotion. Otherwise it is
+   refused with `SITE_PACK_UNREVIEWED` and no request is raised: promote it
+   first. A Marketplace install counts as signed, and an organization that
+   installs from the registry it publishes to would run the pack without
+   anyone holding `org.change` having seen it, so the review stays with the
+   grant that admits code (the separation "Why `org.change`" keeps); and
+2. a person holding `publication.approve` approved each pack's exact version
+   for this **target**: step kind `site_pack_publication`, category
+   `publication.approve`, its `details` carrying the SP1 labels plus `target`
+   (`SitePackPublisher::target`; a registry directory is named by its
+   absolute, symlink-resolved path, as the set is, so a relative spelling
+   never stands for another directory). A version approved for one target is not
+   approved for another. Without the approval the gate raises the request,
+   sends nothing and refuses with `SITE_PACK_UNAPPROVED`.
+
+Only a person decides either kind, through
+`POST /api/v1/approval-requests/{id}/decision` or the inbox card, and only
+with that kind's grant: `org.change` alone does not publish and
+`publication.approve` alone does not promote; an agent's credential (an SDK
+token or a JWT with the `agent` role) is refused; no session capability covers
+either kind; and `POST /api/v1/approval-requests` refuses both, so no caller
+words a card for a hash it chose.
+
+**Why publishing requires the promotion.** SITE-AREQ2 asks for a person's
+review before a pack leaves the workspace in either direction, and for
+`publication.approve` on the outward one. The review is the `org.change`
+decision on the promotion, so a publication needs both grants' decisions, by
+the same person or by two; `publication.approve` alone stays a decision about
+where the code goes, not whether its code is fit to run (the separation "Why
+`org.change`" keeps). The review is looked up in the approval requests of the
+server that gates the publication: a version promoted on another machine and
+synced through git is promoted again here (the set already holds it, so the
+approval only adds the local decision; no second history line is written).
+
+**What the gates do not cover.** The gates are the paths Agent Harbor
+offers. `.ah/org/` is a directory in the organization's repository, so a
+commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+`org.change` edit governed by the review of that commit
+([Organizational-Context → Gated org changes](Organizational-Context.md)),
+not by these approval requests; such a version has no line in
+`site-pack-history.jsonl` naming an approval, which is how a reviewer tells
+the two apart.
+
+**The generic publish refuses site packs.** `ah extensions publish` and its
+REST form refuse an Extension that declares site packs on both targets: their
+org-internal path is ungated and their outward check trusts the requester's
+own `--as`. The REST form routes such an Extension to the gates above instead.
+
+**The publisher interface.** The outward target is the `SitePackPublisher`
+trait (`target()`, a stable label the approval names; `publish(captured)`,
+handed the captured Extension whose version identity the approvals cover).
+`RegistryPublisher` writes a signed filesystem registry (a Marketplace mirror
+directory, the same layout and signature as `ah extensions publish
+--marketplace`); the tests plug in a local recording fake and show that
+nothing is sent before the approval and that the bytes sent hash to the
+approved pack hash. No implementation contacts a network. Uploading to the
+hosted Extensions Marketplace on the AH website is a second implementation of
+the same trait, not built yet: it needs the website's upload endpoint, an
+authenticated publisher account whose key the Marketplace's trust anchor
+holds, the artifact signed under `AH/extension/publish/v2` for that account,
+the complete captured payload (manifest, payload files and
+`payload-metadata.toml`) as the request body, and the Marketplace's own
+install-time verification of that signature; its `target()` names the
+Marketplace and the account, so an approval for a mirror does not cover it.
+
+**Audit.** Each promotion and publication, refused or done, is a line of the
+site-pack audit log (`promotion_refused`, `promoted`, `publication_refused`,
+`published`, with the pack hash, the requester, the approval request and the
+approver).
+
 ## Extensions Marketplace
 
 The AH website gains an **Extensions Marketplace** to publish, browse, and
@@ -1196,7 +1575,9 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
 
 - **Publishing an Extension outward is gated by `publication.approve`**
   ([Organizational-Context](Organizational-Context.md)); org-internal
-  Extensions live in the versioned `.ah/org/` set.
+  Extensions live in the versioned `.ah/org/` set. An Extension carrying site
+  packs reaches either only through a person's approval of each pack's exact
+  version ([Promotion and publication](#promotion-and-publication-sp2)).
 - **Trust:** signed, versioned, content-addressed; the manifest's
   declared capabilities (which MCP servers, which credential scopes,
   which network egress) are the **audit surface**; third-party Extensions run
@@ -1213,8 +1594,9 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
 
 An artifact consists only of `extension.toml`, every declared skill and readme,
 the complete trees of declared UI plugins (including code, assets, and empty
-directories), and Active Proxy nested manifests plus every referenced executable,
-resource and compatibility fixture. Unrelated root files are not published. The loader, publisher,
+directories), Active Proxy nested manifests plus every referenced executable,
+resource and compatibility fixture, and every site pack's scripts and fixtures
+(a fixture directory's complete tree). Unrelated root files are not published. The loader, publisher,
 verifier, and staging path share one bounded, immutable byte snapshot; none of
 these operations executes a plugin or install hook. Inspection of a UI manifest
 checks JSON and its nonempty string `id`; runtime compatibility remains a
@@ -1233,7 +1615,7 @@ overlap detection checks bounded ancestor prefixes and an ordered descendant
 range rather than comparing every declaration with every previous declaration.
 
 Skill-only bundles retain the original v1 content-address framing. Bundles with
-a readme, UI tree or Active Proxy part use the complete-payload v2 domain and sign all captured
+a readme, UI tree, Active Proxy part or site pack use the complete-payload v2 domain and sign all captured
 bytes, UI directories, and portable executable-file markers. A strict, bounded,
 generated `payload-metadata.toml` sidecar carries the canonical executable set
 across Windows and Unix; unknown, duplicate, out-of-payload, and non-file markers

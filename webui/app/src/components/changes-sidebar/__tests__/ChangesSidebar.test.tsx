@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ChangesScope } from '../changes-api';
 
-import { createMockChangesApi } from '../changes-mock';
+import { createBranchSessionFixture, createMockChangesApi } from '../changes-mock';
 import { ChangesSidebar } from '../ChangesSidebar';
 
 const PROPOSED_A = 'proposal:operator-notified-on-stuck-plans';
@@ -34,12 +34,80 @@ function renderManager(api = createMockChangesApi()) {
 describe('ChangesSidebar', () => {
   afterEach(() => cleanup());
 
-  it('shows the five tabs in order and opens on AREQs when a proposal needs approval', async () => {
+  it('shows the five tabs in order and opens on Requirements when a proposal needs approval', async () => {
     renderManager();
     await screen.findByTestId('areq-card-' + PROPOSED_A);
     const tabs = screen.getAllByRole('tab').map(t => t.textContent?.replace(/\d+$/, '').trim());
-    expect(tabs).toEqual(['AREQs', 'Spec Changes', 'Tests', 'Implementation Details', 'Code']);
-    expect(screen.getByRole('tab', { name: /AREQs/ }).getAttribute('aria-selected')).toBe('true');
+    expect(tabs).toEqual(['Requirements', 'Specs', 'Implementation Details', 'Tests', 'Code']);
+    expect(screen.getByRole('tab', { name: /Requirements/ }).getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // No grouping dropdown in the tab bar: the tabs span its width.
+    const tablist = screen.getByRole('tablist');
+    expect(tablist.parentElement!.querySelector('select')).toBeNull();
+    expect(tablist.className).toContain('w-full');
+  });
+
+  it('filters a category from the filter box under the tab bar; grouping is in its advanced panel', async () => {
+    const api = createMockChangesApi();
+    render(() => (
+      <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
+    ));
+    await screen.findByTestId('areqs-needs-approval');
+    const sidebar = screen.getByTestId('changes-sidebar');
+    const box = screen.getByTestId('changes-filter');
+    // The tabs come first, the box under them (the operator, 2026-11-19).
+    expect(
+      screen.getByRole('tablist').compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(within(sidebar).getAllByTestId(/^areq-card-/).length).toBeGreaterThan(1);
+    fireEvent.input(screen.getByTestId('changes-filter-input'), {
+      target: { value: 'three days' },
+    });
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('areqs-needs-approval')).getAllByTestId(/^areq-card-/),
+      ).toHaveLength(1),
+    );
+    // The same language as the left sidebar's: !status is the AREQ's stage, - excludes.
+    fireEvent.input(screen.getByTestId('changes-filter-input'), {
+      target: { value: '-!proposed' },
+    });
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('areqs-needs-approval')).queryAllByTestId(/^areq-card-/),
+      ).toHaveLength(0),
+    );
+    // The advanced panel edits the same terms: its Status control writes status:.
+    fireEvent.click(screen.getByTestId('changes-filter-advanced-toggle'));
+    fireEvent.change(screen.getByTestId('changes-filter-status'), {
+      target: { value: 'proposed' },
+    });
+    expect((screen.getByTestId('changes-filter-input') as HTMLInputElement).value).toBe(
+      'status:proposed -!proposed',
+    );
+    // Clear, from the advanced panel.
+    fireEvent.click(screen.getByTestId('changes-filter-clear'));
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('areqs-needs-approval')).getAllByTestId(/^areq-card-/).length,
+      ).toBeGreaterThan(1),
+    );
+  });
+
+  it('keeps one filter per category: each tab has its own text', async () => {
+    const api = createMockChangesApi();
+    render(() => (
+      <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
+    ));
+    await screen.findByTestId('areqs-needs-approval');
+    const input = () => screen.getByTestId('changes-filter-input') as HTMLInputElement;
+    fireEvent.input(input(), { target: { value: 'three days' } });
+    await waitFor(() => expect(input().value).toBe('three days'));
+    fireEvent.click(screen.getByTestId('changes-tab-spec'));
+    await waitFor(() => expect(input().value).toBe(''));
+    fireEvent.click(screen.getByTestId('changes-tab-areqs'));
+    await waitFor(() => expect(input().value).toBe('three days'));
   });
 
   it('lists every proposed AREQ under Needs your approval, from any scope', async () => {
@@ -182,12 +250,13 @@ describe('ChangesSidebar', () => {
       <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
     ));
     await screen.findByTestId('areqs-needs-approval');
-    fireEvent.click(screen.getByRole('tab', { name: /Spec Changes/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Specs/ }));
     expect(screen.getAllByTestId(/^scope-group-/).map(g => g.getAttribute('data-testid'))).toEqual([
       'scope-group-FM16',
     ]);
     fireEvent.click(screen.getByRole('tab', { name: /^Code/ }));
     fireEvent.click(screen.getByRole('tab', { name: /^Code/ }));
+    fireEvent.click(screen.getByTestId('changes-filter-advanced-toggle'));
     fireEvent.change(screen.getByTestId('changes-grouping'), { target: { value: 'commit' } });
     await waitFor(() =>
       expect(
@@ -196,10 +265,50 @@ describe('ChangesSidebar', () => {
     );
   });
 
-  it('shows the Needs you strip with the open feedback requests', async () => {
+  it("shows no Needs you strip: the feedback requests are the centre column's", async () => {
     renderManager();
-    const strip = await screen.findByTestId('needs-you-strip');
-    expect(strip.textContent).toContain('Where should the AREQ record store live?');
+    await screen.findByTestId('areqs-needs-approval');
+    expect(screen.queryByTestId('needs-you-strip')).toBeNull();
+    expect(screen.getByTestId('changes-sidebar').textContent).not.toContain(
+      'Where should the AREQ record store live?',
+    );
+  });
+
+  it('the AREQ card\'s Comment button sends the selection as Regarding "…", else about the whole AREQ', async () => {
+    const api = renderManager();
+    const excerpt = await screen.findByTestId('areq-excerpt-' + PROPOSED_A);
+    expect(screen.queryByTestId('areq-conversation-' + PROPOSED_A)).toBeNull();
+    selectText(excerpt, 'more than three');
+    fireEvent.click(screen.getByTestId('areq-comment-' + PROPOSED_A));
+    fireEvent.input(screen.getByTestId('areq-comment-input-' + PROPOSED_A), {
+      target: { value: 'One working day is enough.' },
+    });
+    fireEvent.click(screen.getByTestId('areq-comment-send-' + PROPOSED_A));
+    await waitFor(() => expect(api.state.sentToManager).toHaveLength(1));
+    expect(api.state.sentToManager![0]).toEqual(
+      expect.objectContaining({
+        conversationId: 'conv-ledger',
+        text: 'Regarding "more than three": One working day is enough.',
+      }),
+    );
+    // With nothing selected: the whole AREQ.
+    window.getSelection()!.removeAllRanges();
+    await screen.findByTestId('areq-comment-sent-' + PROPOSED_A);
+    await waitFor(
+      () => expect(screen.queryByTestId('areq-comment-composer-' + PROPOSED_A)).toBeNull(),
+      { timeout: 3000 },
+    );
+    fireEvent.click(screen.getByTestId('areq-comment-' + PROPOSED_A));
+    fireEvent.input(screen.getByTestId('areq-comment-input-' + PROPOSED_A), {
+      target: { value: 'Split it in two.' },
+    });
+    fireEvent.click(screen.getByTestId('areq-comment-send-' + PROPOSED_A));
+    await waitFor(() => expect(api.state.sentToManager).toHaveLength(2));
+    expect(api.state.sentToManager![1]!.text).toMatch(
+      new RegExp(
+        `^Regarding AREQ ${PROPOSED_A.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(".+"\\): Split it in two\\.$`,
+      ),
+    );
   });
 
   it("the Code tab renders each file with the task page's FileDiff and diff summary", async () => {
@@ -268,5 +377,91 @@ describe('ChangesSidebar', () => {
     await base.approveAreq(PROPOSED_A);
     await new Promise(resolve => setTimeout(resolve, 150));
     expect(screen.queryByTestId('areq-card-' + PROPOSED_A)).toBeNull();
+  });
+
+  describe('the categories a branch session shows (RS-AREQ5, RS-AREQ6, RS-AREQ9)', () => {
+    function renderBranch(props: { codeView?: boolean; onOpenFile?: (path: string) => void } = {}) {
+      const api = createMockChangesApi({
+        fixture: createBranchSessionFixture({
+          sessionId: 'sess-1',
+          fileDiffs: { 'tests/auth.test.ts': '@@ -0,0 +1 @@\n+it()\n' },
+        }),
+      });
+      render(() => (
+        <ChangesSidebar
+          api={api}
+          scope={{ kind: 'branch', sessionId: 'sess-1' }}
+          pollMs={0}
+          {...(props.codeView
+            ? { renderCode: () => <div data-testid="page-code-view">diff</div> }
+            : {})}
+          {...(props.onOpenFile ? { onOpenFile: props.onOpenFile } : {})}
+        />
+      ));
+      return api;
+    }
+
+    it("Spec Changes: each spec file's summary with its AREQs, the wide-blast file marked", async () => {
+      renderBranch();
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-spec'));
+      const spec = await screen.findByTestId('spec-summary-M2-specs/OAuth2.md');
+      expect(spec.textContent).toContain('refresh tokens rotate');
+      expect(within(spec).getByTestId('spec-areq-AUTH-AREQ3').textContent).toContain('added');
+    });
+
+    it('Tests: Verification entries per milestone, failing first, the added ones marked', async () => {
+      renderBranch();
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-tests'));
+      const m2 = await screen.findByTestId('tests-milestone-M2');
+      const entries = within(m2).getAllByTestId('verification-entry');
+      expect(entries.map(e => e.getAttribute('data-status'))).toEqual([
+        'failing',
+        'pending',
+        'pending',
+        'passing',
+      ]);
+      expect(entries[0]!.textContent).toContain('added');
+      expect(screen.getByTestId('tests-counts').textContent).toContain('1 failing');
+      // The tab's count is the number of entries.
+      expect(screen.getByTestId('changes-tab-tests').textContent).toMatch(/12$/);
+    });
+
+    it('Implementation Details: the text as written and the Key Source Files, which open', async () => {
+      const opened: string[] = [];
+      renderBranch({ onOpenFile: path => opened.push(path) });
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-implementation'));
+      const m2 = await screen.findByTestId('implementation-milestone-M2');
+      expect(m2.textContent).toContain('reuse detection');
+      fireEvent.click(within(m2).getByText('src/config.ts'));
+      expect(opened).toEqual(['src/config.ts']);
+    });
+
+    it("Code: the page's own diff view when it gives one", async () => {
+      renderBranch({ codeView: true });
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-code'));
+      expect(await screen.findByTestId('page-code-view')).toBeTruthy();
+    });
+
+    it('approving a proposal changes what the next read shows (stateful stand-in)', async () => {
+      const api = renderBranch();
+      const card = await screen.findByTestId('areq-card-proposal:refresh-reuse-revokes-family');
+      fireEvent.click(within(card).getByRole('button', { name: /approve/i }));
+      await waitFor(() =>
+        expect(
+          api.state.areqs.find(a => a.key === 'proposal:refresh-reuse-revokes-family')?.stage,
+        ).toBe('approved'),
+      );
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId('areqs-needs-approval')).queryByTestId(
+            'areq-card-proposal:refresh-reuse-revokes-family',
+          ),
+        ).toBeNull(),
+      );
+    });
   });
 });

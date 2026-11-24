@@ -4,7 +4,8 @@
  *
  * Department SaaS Connectors M6 - the REST client's Department Connector
  * catalog (`GET /api/v1/extensions?category=saas-connector|department-preset`),
- * connector proposal reads (`GET /api/v1/proposals[/{id}]`) and the
+ * connector proposal reads (`GET /api/v1/proposals[/{id}]`) and decisions
+ * (`POST /api/v1/proposals/{id}/approve|reject`, operator decision Q), and the
  * per-Extension credential status
  * (`GET /api/v1/extensions/{name}/credential-status`).
  *
@@ -102,6 +103,40 @@ describe('connector_catalog_client', () => {
       const init = call[1] as RequestInit | undefined;
       expect(init?.method ?? 'GET').toBe('GET');
     }
+  });
+
+  it('decides a proposal by escaped id (decision Q)', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ id: 'prop_01' }));
+    const client = makeClient(fetchMock);
+
+    await client.approveConnectorProposal('prop_01/..');
+    await client.approveConnectorProposal('prop_02', { note: 'ok' });
+    await client.rejectConnectorProposal('prop_03', 'Refund the original card');
+
+    expect(requestedUrl(fetchMock, 0)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_01%2F../approve',
+    );
+    expect(requestedUrl(fetchMock, 1)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_02/approve',
+    );
+    expect(requestedUrl(fetchMock, 2)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_03/reject',
+    );
+    const bodies = fetchMock.mock.calls.map(call => {
+      const init = call[1] as RequestInit;
+      expect(init.method).toBe('POST');
+      // The SDS5 CSRF proof the server needs before the WebUI's cookie decides.
+      expect(new Headers(init.headers).get('x-ah-requested-with')).toBe('webui');
+      return JSON.parse(String(init.body)) as unknown;
+    });
+    expect(bodies).toEqual([{}, { note: 'ok' }, { note: 'Refund the original card' }]);
+
+    const refused = vi.fn(async () =>
+      jsonResponse({ type: 'about:blank', title: 'Forbidden', status: 403, detail: 'no' }, 403),
+    );
+    await expect(makeClient(refused).rejectConnectorProposal('prop_04', 'x')).rejects.toMatchObject(
+      { status: 403 },
+    );
   });
 
   it('reads an Extension credential status by escaped name', async () => {

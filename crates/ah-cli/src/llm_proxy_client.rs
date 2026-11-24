@@ -420,6 +420,16 @@ pub struct CaptureSessionParams {
     /// not take it refuses the request, and the launch fails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    /// The selection strategy the proxy host orders its scored choice by
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1):
+    /// `highest-limit` or `round-robin`. Never sent for the default strategy
+    /// (`balanced`, which is what a request that names none gets) or for a
+    /// named account, so a launch that asks for neither is the request a proxy
+    /// host that predates strategies accepts; a host that predates them
+    /// refuses the field as unknown, and the launch is refused naming the
+    /// strategy rather than run on another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_strategy: Option<String>,
     /// The Manager's prefix-normalization stage for this session
     /// (`specs/Manager-Agent.md` FM-AREQ37): the proxy rewrites the session's
     /// requests by the rules it names. Never sent when `None`; a proxy that

@@ -134,7 +134,11 @@ fn checks_all_runs_every_registry_entry() {
         .iter()
         .map(|check| check["id"].as_str().expect("id"))
         .collect();
-    assert_eq!(ids, ["desktop", "daemon", "proxy-trust"], "{report}");
+    assert_eq!(
+        ids,
+        ["desktop", "daemon", "proxy-trust", "inbox"],
+        "{report}"
+    );
 }
 
 /// An unknown check id is a usage error, not an empty run.

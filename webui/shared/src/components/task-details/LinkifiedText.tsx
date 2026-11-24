@@ -102,7 +102,7 @@ function FileLink(props: {
         <div
           class={`
             absolute left-0 top-full z-20 mt-1 min-w-[16rem] max-w-[24rem] overflow-hidden
-            rounded-md border border-bdr bg-surface-overlay shadow-xl
+            popup-surface
           `}
           role="menu"
           data-testid="activity-file-link-popover"

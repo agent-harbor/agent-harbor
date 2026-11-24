@@ -108,7 +108,7 @@ describe('ActivityStrip', () => {
     );
   });
 
-  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Create Branch needs a snapshot', () => {
+  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Fork here needs a snapshot', () => {
     const { onCreateBranch } = mount();
     hoverAt(0.5);
     fireEvent.click(screen.getByTestId('activity-strip-create-branch'));
@@ -237,5 +237,51 @@ describe('ActivityStrip', () => {
     mount();
     expect(screen.queryByTestId('activity-strip-viewing')).toBeNull();
     expect(screen.queryByTestId('activity-strip-live')).toBeNull();
+  });
+
+  describe('tdp_areq7 the strip scrubs the views (ui.timeline.scrub)', () => {
+    it('click mode: a click or a drag seeks; moving the pointer only shows the popup', () => {
+      const onScrub = vi.fn();
+      mount({ scrubMode: 'click', onScrub });
+      hoverAt(0.4);
+      expect(onScrub).not.toHaveBeenCalled();
+      const strip = screen.getByTestId('activity-strip');
+      fireEvent.pointerDown(strip, { clientX: 400, button: 0, buttons: 1 });
+      expect(onScrub).toHaveBeenLastCalledWith(START + 40 * MIN, 'commit');
+      // A drag keeps seeking.
+      fireEvent.pointerMove(strip, { clientX: 600, buttons: 1 });
+      expect(onScrub).toHaveBeenLastCalledWith(START + 60 * MIN, 'commit');
+      fireEvent.pointerUp(strip);
+      fireEvent.pointerMove(strip, { clientX: 700, buttons: 0 });
+      expect(onScrub).toHaveBeenCalledTimes(2);
+    });
+
+    it('hover mode: the pointer previews, a click commits, leaving restores the view', () => {
+      const onScrub = vi.fn();
+      mount({ scrubMode: 'hover', onScrub });
+      hoverAt(0.25);
+      expect(onScrub).toHaveBeenLastCalledWith(START + 25 * MIN, 'preview');
+      hoverAt(0.35);
+      expect(onScrub).toHaveBeenLastCalledWith(START + 35 * MIN, 'preview');
+      fireEvent.pointerLeave(screen.getByTestId('activity-strip'));
+      expect(onScrub).toHaveBeenLastCalledWith(undefined, 'cancel');
+      hoverAt(0.5);
+      fireEvent.pointerDown(screen.getByTestId('activity-strip'), { clientX: 500, button: 0 });
+      expect(onScrub).toHaveBeenLastCalledWith(START + 50 * MIN, 'commit');
+      // A committed seek is not cancelled by leaving.
+      fireEvent.pointerLeave(screen.getByTestId('activity-strip'));
+      expect(onScrub).toHaveBeenLastCalledWith(START + 50 * MIN, 'commit');
+    });
+
+    it('the popup offers the switch between the two modes', () => {
+      const onScrubModeChange = vi.fn();
+      mount({ scrubMode: 'click', onScrub: vi.fn(), onScrubModeChange });
+      hoverAt(0.4);
+      expect(screen.getByTestId('activity-strip-scrub-click').getAttribute('aria-pressed')).toBe(
+        'true',
+      );
+      fireEvent.click(screen.getByTestId('activity-strip-scrub-hover'));
+      expect(onScrubModeChange).toHaveBeenCalledWith('hover');
+    });
   });
 });

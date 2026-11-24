@@ -293,7 +293,7 @@ What it does, item by item:
   (terminal attachments, the noVNC and handoff views, the ACP listener) runs
   its socket until then. The ACP WebSocket listener, which authenticates its
   own callers, applies the same gate as the REST router. Migration
-  `20261120000100_hub_user_login_links`.
+  `20261121000300_hub_user_login_links`.
 - The hub answers the WebUI's approval page: `device/approve` and
   `device/deny` accept its `{"userCode"}` body, and the verification
   address is the page's path, `/auth/device`.

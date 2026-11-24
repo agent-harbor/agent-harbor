@@ -115,6 +115,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
     let tenant_key = TenantKey::new(DEFAULT_TENANT_ID.to_string(), None);
 
     let session = Session {
+        cost: None,
         id: session_id.clone(),
         org_id: Some(DEFAULT_TENANT_ID.to_string()),
         project_id: None,

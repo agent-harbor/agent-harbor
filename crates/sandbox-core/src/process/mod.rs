@@ -2573,7 +2573,11 @@ impl ProcessManager {
         self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
-        // the vault (`Sensitive-Data-Sources.md` § "Session availability").
+        // the vault (`Sensitive-Data-Sources.md` § "Session availability"),
+        // with the rest of the `sensitive-data` set: the mail and chat client
+        // stores (SDS9) and the person's browser profiles, whose cookie
+        // stores hold the signed-in WebUI's session cookie
+        // (`ah_domain_types::browser_stores`).
         self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
@@ -2983,7 +2987,11 @@ impl ProcessManager {
 
     /// Hide Agent Harbor's sensitive state
     /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
-    /// databases, the key files, `recordings/` and the credential vault.
+    /// databases, the key files, `recordings/` and the credential vault, and
+    /// the rest of the `sensitive-data` set it resolves: the mail and chat
+    /// client stores ([`ah_domain_types::client_stores`]) and the person's
+    /// browser profile directories ([`ah_domain_types::browser_stores`]),
+    /// each hidden whole.
     ///
     /// The set is resolved from the environment captured before forking (the
     /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
@@ -3062,7 +3070,7 @@ impl ProcessManager {
             }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
                 Error::Execution(format!(
-                    "failed to hide Agent Harbor state {}: {e}",
+                    "failed to hide sensitive path {}: {e}",
                     path.display()
                 ))
             })?;
@@ -3695,10 +3703,11 @@ impl ProcessManager {
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
-        let ruleset = build_egress_nft_ruleset(&self.config.egress_allowlist_ips);
+        let admitted = self.egress_admitted_ips();
+        let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
             "Installing per-host egress allowlist firewall ({} allowed IP(s))",
-            self.config.egress_allowlist_ips.len()
+            admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
 
@@ -3775,7 +3784,7 @@ impl ProcessManager {
         let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
             upstream,
             dns_filter::RESOLVER_FW_MARK,
-            &self.config.egress_allowlist_ips,
+            &self.egress_admitted_ips(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
@@ -3798,6 +3807,29 @@ impl ProcessManager {
 
         debug!("DNS-informed dynamic egress allowlist active");
         Ok(())
+    }
+
+    /// The addresses the deny-by-default egress chains (EX8 and EX8b) admit
+    /// whole: [`ProcessConfig::egress_allowlist_ips`], and [`SLIRP_HOST_ADDR`]
+    /// when the launch names host loopback ports.
+    ///
+    /// Every `output` base chain on the hook judges a packet, and an `accept`
+    /// in one does not stop another from dropping it: without the host
+    /// address here the allowlist's `policy drop` chain dropped every
+    /// connection to a named host loopback port, so the ports a launch names
+    /// (the daemon's session listener, the SDS10 endpoint brokers, a
+    /// session's connector egress broker) were unreachable from any sandbox
+    /// whose egress is restricted, which is the default posture. Admitting
+    /// the address whole here is narrowed by the host loopback chain
+    /// ([`build_host_loopback_nft_ruleset`]), which drops every other port of
+    /// it, so nothing but the named ports opens.
+    fn egress_admitted_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut ips = self.config.egress_allowlist_ips.clone();
+        let host = std::net::IpAddr::V4(SLIRP_HOST_ADDR);
+        if !self.launch_options.host_loopback_ports.is_empty() && !ips.contains(&host) {
+            ips.push(host);
+        }
+        ips
     }
 
     /// Narrow the host loopback slirp4netns kept to

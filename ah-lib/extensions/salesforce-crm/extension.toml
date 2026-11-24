@@ -18,9 +18,9 @@
 # call with a tool error and sends nothing. Each read and write function is
 # implemented and tested in process.
 #
-# Not declared yet: `broker_only` (decision G), the CDC polling adapter on
-# `OpportunityChangeEvent` (decision N), a `service` key on [[credentials]]
-# (decision H).
+# Not declared yet: the CDC polling adapter on `OpportunityChangeEvent`
+# (decision N). There is no
+# `broker_only` field: every connector credential is brokered (decision G).
 name = "salesforce-crm"
 version = "1.0.0"
 title = "Salesforce Sales Cloud Connector"
@@ -39,6 +39,7 @@ args = ["salesforce", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "sf-oauth"
+service = "salesforce"
 kind = "oauth_subscription"
 scopes = ["api", "refresh_token"]
 inject_as = { env = "SALESFORCE_ACCESS_TOKEN" }

@@ -20,7 +20,7 @@ surfaces and launch destination.
 The same Tier-1 process also owns global audio entry for the Manager Agent:
 a configurable hold-to-talk shortcut and an optional always-on leader-keyword
 mode. These audio paths are entry points into the existing
-[Voice Channel](Voice-Channel.md) / `ah task --voice-input` pipeline, not a
+[Voice Transcription](Voice-Transcription.md) / `ah task --voice-input` pipeline, not a
 separate transcription or routing implementation.
 
 ## Related Documents
@@ -118,8 +118,13 @@ draft.
 
 Audio entry is global and does not require the launcher window to be visible.
 Hold-to-talk dictates into the launcher composer; the always-on leader keyword
-routes speech to the Manager Agent directly. Both use the existing voice
-pipeline.
+sends a request to the Manager Agent, or feedback to a focused waiting session,
+after a read-back. The modes, the wake phrase, the Manager name and enrollment
+are specified in [Voice Activation](Voice-Activation.md); the speech then goes
+through [Voice Transcription](Voice-Transcription.md),
+[Voice Read-Back](Voice-Read-Back.md) and
+[Voice Dictation Intents](Voice-Dictation-Intents.md). This section specifies
+the launcher's UX for them (approved 2026-11-21 by Zahary Karadjov).
 
 ### Hold-To-Talk Shortcut
 
@@ -129,7 +134,10 @@ pipeline.
 - Hold-to-talk is dictation. Pressing it shows the launcher with an active
   capture row; on release the transcript is appended to the composer prompt,
   where it can be edited, combined with `@`/`/` mentions, and sent with Enter.
-  Nothing is sent to the Manager Agent until the user submits.
+  Nothing is sent to the Manager Agent until the user submits. The composer is
+  the read-back: the appended transcript shows each correction marked, with the
+  original on hover, and a low-confidence correction as a choice. Enter is the
+  OK.
 - Transcription uses the shared voice/task path:
   `ah task create --voice-prompt-file <wav> --print-voice-prompt` runs the same
   normalization, transcription and domain correction as
@@ -146,10 +154,13 @@ pipeline.
 
 ### Always-On Leader Keyword
 
-☐ The wake phrase, the keyword spotter and the per-workspace names below are
+Approved, not built (operator, 2026-11-18): the `NoManagerName` gate ships
+first, before the keyword spotter, so no listener runs without a Manager name;
+the audit must also find out why a default launch started the listener. The
+wake phrase, the keyword spotter and the per-workspace names below are
 planned (Manager naming decisions MN-Q1, MN-Q2 and MN-Q8, approved 2026-11-03 by
 Zahary Karadjov;
-[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment)).
+[Voice-Activation.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Activation.md#manager-name-and-voice-enrollment)).
 Today the listener waits for `<leader>, please ...` with the built-in leader
 `Harbor` and transcribes every utterance.
 
@@ -163,12 +174,16 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   leader has no configuration default and no fallback, and `Harbor` is never
   one. Until a name is chosen the listener does not run. An optional leader
   suffix (empty by default) makes the listener require a word after the name,
-  such as `Vega, please ...`. The spoken prefix is removed
-  before the remainder is sent to the Manager Agent.
+  such as `Vega, please ...`. The spoken prefix is removed, and the remainder
+  is read back in the active audio overlay (the corrected text and the
+  understood action, spoken when the launcher is hidden) before it is sent; the
+  user's OK sends it, a correction amends it, and silence or cancel sends
+  nothing ([Voice Read-Back](Voice-Read-Back.md)). Where it goes is
+  [Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening).
 - Each workspace may give its Manager its own name. The listener listens for
   every workspace's name at once and sends an utterance to the Manager of the
   workspace whose name opened it; two workspaces may not share a name
-  ([Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names)).
+  ([Voice-Activation.md → Several Manager names](Voice-Activation.md#several-manager-names)).
 - The system captures from leader-keyword detection until end-of-transmission:
   explicit silence timeout, max-duration bound, user cancellation, or transport
   failure.
@@ -186,7 +201,7 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   the naming step (Settings → Voice) instead of switching the listener on; the
   mode reports `ModeUnavailable::NoManagerName`, rendered "Name your Manager
   first" (MN-Q14, decided 2026-11-04 by Zahary Karadjov;
-  [Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  [Voice-Activation.md → Before a name is chosen](Voice-Activation.md#before-a-name-is-chosen)).
 - Detection: voice activity splits the microphone stream into utterances. An
   open-vocabulary keyword spotter (sherpa-onnx KWS, the 3.3M-parameter
   gigaspeech model, in the prototypes) checks each utterance for the names, and
@@ -226,6 +241,14 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
 - Automated rendering tests must cover non-empty output and state distinction for
   the audio overlays; visual review captures must include the active
   hold-to-talk state and the leader-keyword active state.
+
+### Incoming Calls
+
+The launcher shows incoming call requests and urgent calls
+([Voice Channel](Voice-Channel.md#urgent-calls)) as an overlay: an urgent call
+rings with its reason and "Why now" and offers Answer, Decline, Later and Text
+me instead; nothing is captured until Answer (approved 2026-11-21 by Zahary
+Karadjov).
 
 ## Shared Launcher Shell
 
@@ -361,6 +384,15 @@ the options panel, or prompt sigils, not in permanently expanded lists.
   later spec adds native monitoring.
 - On failure, the launcher stays open, preserves the prompt and selections, and
   shows a concise error with a retry path.
+- The launcher dismisses after the launch result, not before it, so a failure
+  can offer Retry (operator, 2026-11-18; amends the earlier "about 50 ms
+  dismiss" wording in Auto-Daemonization.md).
+- Every task the launcher submits declares `origin: launcher`. The control-socket
+  RPC carries an `origin` field and the daemon records it (operator, 2026-11-18).
+- Quick-launch mode: the resident-mode key `background.quick-launch-shortcuts`
+  is read at startup; off means no global shortcuts are registered. The
+  launcher stays reachable with `ah server show-launcher`, which is also the
+  GNOME-Wayland keybinding fallback (operator, 2026-11-18).
 
 ## Web Chat Mode
 
@@ -396,6 +428,9 @@ timeout, result handling), or `@service` and `/capability` sigils.
 
 ### Web Chat Launch Behavior
 
+- The launcher submits web chat through the daemon's REST API. The daemon gets
+  a chat-submit endpoint if it has none; chat adapters are never linked into the
+  resident process (operator, 2026-11-18).
 - Single-service submission maps to the current ask-expert command semantics:
   prompt, service, browser profile, timeout, and streaming option.
 - Multi-service submission fans out to all selected services where the
@@ -456,6 +491,10 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   interaction, consistent with the WebUI design system.
 - Platform hotkey diagnostics must explain registration failures, conflicts, and
   permission problems without crashing the launcher.
+- A global shortcut that cannot be registered degrades; it never ends the
+  process. The tray is installed anyway, the failed shortcut is marked disabled
+  in the menu with the reason, a diagnostic is written, and the other shortcuts
+  keep working (operator, 2026-11-18).
 
 ## Configuration and Defaults
 
@@ -466,11 +505,31 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   audio-save policy are configurable. Microphone selection uses explicit
   `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.
+  They are launcher-only keys in the local database, for both modes, seeded once
+  from the TUI's keys when the launcher has none (operator, 2026-11-18).
 - Defaults can come from repo context, Agent Harbor config, browser-profile
   config, or daemon state, but the UI must show the selected effective value.
 - Config paths and writes must respect the user's Nix-managed environment:
   source-controlled dotfiles are edited through their source repo, not by
   writing directly into read-only symlinks under `~/.config`.
+
+### Decisions of 2026-11-18
+
+The operator decided the following on the tray audit
+(`milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org`):
+
+- Tier 1 is relaunched after a crash on every platform, throttled like the
+  daemon's unit.
+- A restart announces only feedback requests it has not announced before
+  (announced request ids are remembered).
+- The residency budget is measured on a release build with the launcher hidden,
+  the tray installed, the feeds running and always-on voice off, after a settle
+  period: 50 MiB on macOS and Linux, 120 MiB on Windows. Always-on voice is a
+  separate delta. If the build is over, report it and the operator chooses.
+- Windows is in scope: Tier 1 launch submission over a named-pipe control
+  channel, and tray parity.
+- Global input has one owner. The Electron app's tray and global shortcuts are
+  retired; its shortcuts become in-app and non-global.
 
 ### Not Yet Wired
 

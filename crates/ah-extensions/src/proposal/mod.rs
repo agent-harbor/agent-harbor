@@ -205,7 +205,25 @@ pub struct ProposalDecision {
     /// The approver's note (required to reject by the CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Which proof of the local owner decided: [`OWNER_CREDENTIAL_APPROVER_TOKEN`],
+    /// [`OWNER_CREDENTIAL_GUI_TOKEN`] or [`OWNER_CREDENTIAL_WEBUI_SESSION`].
+    /// `None` for a signed-in principal (its `subject` says who) and for
+    /// decisions recorded before it existed (`specs/Department-SaaS-Connectors.md`
+    /// § Approval Proposals, "The WebUI decides as the local owner").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
+
+/// [`ProposalDecision::credential`] of a decision made with the local approver
+/// credential (`X-AH-Proposal-Approver`).
+pub const OWNER_CREDENTIAL_APPROVER_TOKEN: &str = "approver_token";
+/// [`ProposalDecision::credential`] of a decision made with the Electron GUI's
+/// token (`Authorization: AhUiToken`).
+pub const OWNER_CREDENTIAL_GUI_TOKEN: &str = "gui_token";
+/// [`ProposalDecision::credential`] of a decision made with the signed-in
+/// WebUI's `ah_ui_session` cookie from the WebUI's own page
+/// (`Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`).
+pub const OWNER_CREDENTIAL_WEBUI_SESSION: &str = "webui_session";
 
 /// One time a request over an approver's spend envelope was escalated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +957,7 @@ impl ProposalRecord {
             person: approver.person.clone(),
             at: rfc3339(now),
             note: note.map(clean_note).filter(|note| !note.is_empty()),
+            credential: None,
         });
         match verdict {
             Verdict::Approve => {

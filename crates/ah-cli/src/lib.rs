@@ -22,6 +22,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
+pub mod areq_ledger_settings;
 pub mod ask;
 pub mod ask_engine;
 pub mod attach_chrome;
@@ -43,6 +44,7 @@ pub mod browser_profiles;
 pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
+pub(crate) mod browser_site_pack;
 pub mod bundle;
 pub mod bundled_oq;
 pub mod chat_history_bundle_cmd;
@@ -61,6 +63,7 @@ pub mod connect_retry;
 pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
+pub mod dashboard_lease;
 pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
@@ -1193,6 +1196,9 @@ pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
 }
 
 pub use clap::Parser;
+
+#[cfg(test)]
+mod ca_trust_tests;
 
 #[cfg(test)]
 mod daemon_entry_point_tests {

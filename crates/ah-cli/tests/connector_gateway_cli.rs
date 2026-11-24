@@ -222,13 +222,8 @@ fn advertise_as_local_daemon(env: &Env, server: &str) {
             host: url.host_str().unwrap().to_string(),
             port: url.port().unwrap(),
         }),
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        commit: None,
-        log_file: None,
         database: Some(env.home.join("daemon.sqlite")),
-        build: None,
+        ..Default::default()
     };
     ah_server::pidfile::write_pid_file_atomic(&pid_file(env), &pid).unwrap();
 }
@@ -844,6 +839,17 @@ impl InstalledAh {
     /// `ah extensions connector-gateway --extension <extension> -- <command>`
     /// with an agent that sends nothing, the impostor first on `PATH`.
     fn gateway(&self, env: &Env, extension: &str, command: &[&str]) -> Output {
+        self.gateway_with_env(env, extension, command, &[])
+    }
+
+    /// [`Self::gateway`], with `extra` added to the gateway's own environment.
+    fn gateway_with_env(
+        &self,
+        env: &Env,
+        extension: &str,
+        command: &[&str],
+        extra: &[(&str, &str)],
+    ) -> Output {
         let path = format!(
             "{}:{}",
             self.path_dir.display(),
@@ -863,6 +869,7 @@ impl InstalledAh {
             .env("AH_DAEMON_PID_FILE", pid_file(env))
             .env("XDG_CONFIG_HOME", env.home.join(".config"))
             .env("XDG_RUNTIME_DIR", &env.home)
+            .envs(extra.iter().copied())
             .stdin(std::process::Stdio::null())
             .reliable_output()
             .expect("run ah");
@@ -933,6 +940,42 @@ fn a_builtin_connectors_server_runs_only_from_beside_ah() {
     );
 }
 
+/// Department SaaS Connectors M4/M5 (approved execution): a connector server
+/// behind the gateway never has `AH_CONNECTOR_APPROVED_CALL`, the variable
+/// only the approved-call executor starts a server with, even when the
+/// session's environment, which the gateway inherits, carries it (an operator
+/// shell that exported it, a task's environment, an agent that set it for its
+/// MCP servers). The stand-in server records the variable as it sees it.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[test]
+fn the_gateway_never_passes_the_approved_call_variable_to_the_server() {
+    let env = env("the_gateway_never_passes_the_approved_call_variable_to_the_server");
+    let installed = InstalledAh::new();
+    write_script(
+        &installed.bin.join("ah-mcp-connector"),
+        "#!/bin/sh\nprintf 'marker=%s\\n' \"${AH_CONNECTOR_APPROVED_CALL-unset}\" >> \"$SERVER_LOG\"\n",
+    );
+    let command = ["ah-mcp-connector", "mercury-brex", "--mode", "write-gated"];
+    let ran = installed.gateway_with_env(
+        &env,
+        "mercury-brex-treasury",
+        &command,
+        &[(
+            ah_extensions::approved_call::APPROVED_CALL_ENV,
+            "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+        )],
+    );
+    assert!(ran.status.success(), "{}", text(&ran));
+    assert_eq!(
+        installed.started(),
+        ["marker=unset"],
+        "the server started without the approved-call variable"
+    );
+}
+
 /// Decision S: an installed Extension's command keeps the ordinary
 /// resolution, even when it is the bare `ah-mcp-connector` and a server ships
 /// beside `ah`. The test home installs its own `stripe-finance`
@@ -959,4 +1002,215 @@ fn an_installed_connectors_command_keeps_the_ordinary_resolution() {
         ["path stripe --mode read-only"],
         "the installed Extension's bare command was found on PATH"
     );
+}
+
+/// The stdio connector the server starts for an approved call (M7e): a
+/// Python stand-in that logs every message to `$EXECUTOR_LOG` and answers
+/// `initialize` and the call (the shell stand-in above answers numeric ids
+/// only, and the executor's ids are the proposal id).
+#[cfg(target_os = "linux")]
+const EXECUTOR_STDIO_SERVER: &str = r#"
+import json, os, sys
+log = open(os.environ['EXECUTOR_LOG'], 'a')
+for line in sys.stdin:
+    log.write(line if line.endswith('\n') else line + '\n'); log.flush()
+    message = json.loads(line)
+    if 'id' not in message:
+        continue
+    if message.get('method') == 'initialize':
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'm7e-stripe', 'version': '0'}}
+    else:
+        result = {'content': [{'type': 'text', 'text': 'refund re_m7e created'}], 'isError': False}
+    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': message['id'], 'result': result}) + '\n')
+    sys.stdout.flush()
+"#;
+
+/// Department SaaS Connectors M7e, the `ah` binary end to end: a gateway
+/// holds a refund; with no integration action registered, `ah proposals
+/// approve` makes the server start the stdio connector its own store declares
+/// (through the real `ah extensions connector-call`, in a fresh sandbox), run
+/// the held call once with the proposal id as idempotency key, and append the
+/// receipt to the artifact; a replay is refused and starts nothing.
+///
+/// The fixtures live on the home filesystem: the connector's sandbox shows
+/// it, while its `/tmp` is private.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/CLI/proposals.md
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn e2e_proposals_approve_executes_against_a_stdio_connector() {
+    let base = std::env::var_os("AH_TEST_TMPDIR_BASE")
+        .or_else(|| std::env::var_os("HOME"))
+        .expect("a home filesystem for sandbox fixtures");
+    let fixtures = tempfile::Builder::new().prefix(".m7e-cli-").tempdir_in(base).unwrap();
+    let home = fixtures.path().join("h");
+    let workspace = fixtures.path().join("workspace");
+    let scripts = fixtures.path().join("scripts");
+    for dir in [&home, &workspace, &scripts] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let executor_log = scripts.join("executor-received.log");
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH");
+    let executor_server = scripts.join("stripe-executor-server");
+    std::fs::write(
+        &executor_server,
+        format!("#!{}\n{EXECUTOR_STDIO_SERVER}", python.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &executor_server,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let stub = scripts.join("stub-mcp.sh");
+    std::fs::write(&stub, STUB_STDIO_SERVER).unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // The store's connector: the stand-in as its declared stdio server.
+    let declared = "command = \"ah-mcp-connector\"\nargs = [\"stripe\"]";
+    assert!(STRIPE_FINANCE_TOML.contains(declared));
+    let manifest = STRIPE_FINANCE_TOML.replace(
+        declared,
+        &format!(
+            "command = \"{}\"\nargs = []\nenv = {{ EXECUTOR_LOG = \"{}\" }}",
+            executor_server.display(),
+            executor_log.display()
+        ),
+    );
+    let dir = home.join("extensions").join("stripe-finance");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+
+    let env = Env {
+        log: Mutex::new(FailureLog::new(
+            "connector_gateway_cli",
+            "e2e_proposals_approve_executes_against_a_stdio_connector",
+        )),
+        _home: tempfile::tempdir().unwrap(),
+        home: home.clone(),
+        workspace: tempfile::TempDir::new_in(&workspace).unwrap(),
+        stdio_log: scripts.join("received.log"),
+        gateway_stderr: scripts.join("gateway.stderr"),
+        scripts: tempfile::TempDir::new_in(&scripts).unwrap(),
+        connector: StubMcpServer::start(),
+    };
+    // The agent's gateway runs the shell stand-in from `env.scripts`.
+    std::fs::copy(&stub, env.scripts.path().join("stub-mcp.sh")).unwrap();
+    env.note(&format!(
+        "fixtures: {}\nexecutor stand-in: {}",
+        fixtures.path().display(),
+        executor_server.display()
+    ));
+
+    // The in-process server reads its store from `$AH_HOME`, starts the
+    // connector with the `ah` named by `AH_BIN`, and the sandbox that `ah`
+    // builds hides the proposal directory beside `AH_DAEMON_DB_PATH`.
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["AH_HOME", "AH_BIN", "AH_DAEMON_DB_PATH"]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect();
+    unsafe {
+        std::env::set_var("AH_HOME", &home);
+        std::env::set_var("AH_BIN", env!("CARGO_BIN_EXE_ah"));
+        std::env::set_var("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"));
+    }
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        api_key: None,
+        enable_cors: true,
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..AcpConfig::default()
+        },
+        connector_proposals_dir: Some(home.join("connector-proposals")),
+        ..ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    let server = harness.rest_url.clone();
+    advertise_as_local_daemon(&env, &server);
+    let mut session =
+        ah_local_db::SessionRecord::new("session-e2e", "running", "2026-11-20T00:00:00Z");
+    session.workspace_path = Some(env.workspace.path().to_string_lossy().into_owned());
+    ah_local_db::SessionStore::for_database(&harness.db, &ah_local_db::TenantContext::default())
+        .insert(&session)
+        .await
+        .expect("session row");
+
+    // The gateway holds the refund; the store's connector has not run.
+    let mut agent = Agent::start(&env, &server).await;
+    let held = agent
+        .call(
+            1,
+            "stripe.refunds.create",
+            json!({ "amount_usd": 64, "charge": "ch_m7e" }),
+        )
+        .await;
+    agent.finish().await;
+    let queued = &held["result"]["structuredContent"];
+    assert_eq!(queued["status"], "proposal_queued", "{held}");
+    let id = queued["proposal_id"].as_str().expect("a proposal id").to_string();
+    let artifact = env.workspace.path().join(queued["artifact_path"].as_str().unwrap());
+    assert!(!executor_log.exists(), "holding runs nothing");
+
+    let approved = ah(&env, &server, &["proposals", "approve", &id]);
+    env.note(&format!(
+        "executor stand-in received:\n{}",
+        std::fs::read_to_string(&executor_log).unwrap_or_default()
+    ));
+    assert!(approved.status.success(), "{}", text(&approved));
+    assert!(
+        String::from_utf8_lossy(&approved.stdout).contains("effect_performed"),
+        "{}",
+        text(&approved)
+    );
+    let received: Vec<Value> = std::fs::read_to_string(&executor_log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let calls: Vec<&Value> = received.iter().filter(|m| m["method"] == "tools/call").collect();
+    assert_eq!(calls.len(), 1, "{received:#?}");
+    assert_eq!(calls[0]["id"], id.as_str());
+    assert_eq!(calls[0]["params"]["name"], "stripe.refunds.create");
+    assert_eq!(
+        calls[0]["params"]["arguments"],
+        json!({ "amount_usd": 64, "charge": "ch_m7e" })
+    );
+    assert_eq!(
+        calls[0]["params"]["_meta"]["agent-harbor.com/idempotency-key"],
+        id.as_str()
+    );
+    assert!(
+        env.connector.calls().is_empty(),
+        "no integration action is registered, so nothing went over HTTP"
+    );
+    let artifact_text = std::fs::read_to_string(&artifact).unwrap();
+    assert!(
+        artifact_text.contains("## Execution receipt")
+            && artifact_text.contains("`effect_performed`"),
+        "{artifact_text}"
+    );
+
+    let again = ah(&env, &server, &["proposals", "approve", &id]);
+    assert!(!again.status.success(), "{}", text(&again));
+    let after: usize = std::fs::read_to_string(&executor_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("\"tools/call\""))
+        .count();
+    assert_eq!(after, 1, "a replay starts nothing");
+
+    harness.shutdown();
+    for (name, value) in saved {
+        match value {
+            Some(value) => unsafe { std::env::set_var(name, value) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+    }
 }

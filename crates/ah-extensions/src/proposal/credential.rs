@@ -110,6 +110,8 @@ impl ApproverCredentialDir {
                 if let Some(parent) = dir.parent() {
                     fs::create_dir_all(parent).map_err(io)?;
                 }
+                // Mutated only to set the Unix mode below.
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {

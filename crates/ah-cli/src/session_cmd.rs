@@ -433,6 +433,22 @@ pub struct SessionResumeArgs {
         conflicts_with = "resume_from"
     )]
     pub approve_budget: Option<String>,
+    /// An explicit top-up of another ceiling of the session, raised with the
+    /// tripped one (repeatable): `<level>=<delta>`, where the level is
+    /// branch, campaign, role, department or org and the delta is in the
+    /// --approve-budget grammar (`campaign=+$50`, `org=+2M-tokens`, or a new
+    /// USD ceiling, `org=$150`). When raising the tripped ceiling alone would
+    /// leave another ceiling tripping again (an ancestor's, a narrower
+    /// level's, or another window of the tripped level), the approval is
+    /// refused and names each level's minimum; one amount raises every such
+    /// ceiling of its level, and nothing is ever topped up automatically.
+    #[arg(
+        long = "top-up",
+        value_name = "LEVEL=DELTA",
+        allow_hyphen_values = true,
+        requires = "approve_budget"
+    )]
+    pub top_up: Vec<String>,
     /// The approval's note, kept in the `spend_budget_overrides` audit row.
     #[arg(long, value_name = "NOTE", requires = "approve_budget")]
     pub reason: Option<String>,
@@ -1517,12 +1533,12 @@ pub async fn handle_session_command(
             // Boxed, like the other large arms, so the approval's future does
             // not add to the size of this dispatcher's.
             if let Some(delta) = args.approve_budget.as_deref() {
+                let request = budget_approval_request(delta, &args.top_up, args.reason.clone())?;
                 return Box::pin(approve_budget_and_resume(
                     &target,
                     &args.rest,
                     &session_id,
-                    delta,
-                    args.reason.clone(),
+                    &request,
                     args.message.as_deref(),
                     json,
                 ))
@@ -2466,7 +2482,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             server = %server,
             "attached through the local daemon to a session on a connected server"
         );
-        let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+        let facts = spawn_attach_session_facts(&args.rest, None, &session_id);
         let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
@@ -2478,7 +2494,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 transport: crate::show_execution::PredictionTransport::RemoteViaDaemon,
             },
             Some(stop_on_close(&session_id)),
-            snapshots,
+            facts,
             None,
             // Through the daemon: no runner socket to find again.
             None,
@@ -2508,7 +2524,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
         AttachRoute::Local { .. } => {
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
-            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+            let facts = spawn_attach_session_facts(&args.rest, None, &session_id);
             let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
             // A viewer of the runner's own socket upgrades in place (LU-M4);
             // the other routes reach the session through a daemon or a server,
@@ -2532,7 +2548,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     transport: crate::show_execution::PredictionTransport::Local,
                 },
                 Some(stop_on_close(&session_id)),
-                snapshots,
+                facts,
                 upgrade,
                 // The runner's own socket: the viewer lives through the
                 // runner's replacement for an agent upgrade by connecting to
@@ -2564,7 +2580,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             // server that holds the session, whose scheduler holds its item.
             let _viewing =
                 attach_viewing_heartbeat(&args.rest, snapshot_client.clone(), &session_id);
-            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
+            let facts = spawn_attach_session_facts(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2595,7 +2611,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     },
                 },
                 Some(stop_on_close(&close_target)),
-                snapshots,
+                facts,
                 None,
                 // Through a server: a hand-over ends the stream, as before.
                 None,
@@ -3693,39 +3709,61 @@ async fn session_fs_snapshot_mode(
     }
 }
 
-/// How long `ah session attach` keeps asking for the snapshot mode. The
-/// answer only trims the palette, so it is never waited for: until it
-/// arrives, and when it does not, the palette lists every command.
+/// How long `ah session attach` keeps asking for the snapshot mode and for
+/// the session record. Neither answer is ever waited for: until the snapshot
+/// mode arrives, and when it does not, the palette lists every command; until
+/// the record arrives the version popup's agent row reads `checking…`, and
+/// `unknown` when it does not.
 const ATTACH_SNAPSHOT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Ask, in the background, whether the session `ah session attach` attaches to
-/// takes filesystem snapshots, and return the cell the answer lands in; the
-/// attached viewer's palette reads it when it opens
-/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+/// Ask, in the background, what `ah session attach` learns about the session
+/// it attaches to, and return the cells the answers land in
+/// ([`crate::session_attach_terminal::AttachSessionFacts`]): whether it takes
+/// filesystem snapshots, which the attached viewer's palette reads when it
+/// opens (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1), and the agent its
+/// record names, which the version popup's agent row reads (§ The version
+/// popup in the attach viewer).
 ///
 /// The server asked is `client` when the attach already holds one (a fleet
 /// server, or this machine's daemon on the daemon route), otherwise this
-/// machine's daemon if its pid file names a running one. The daemon is never
-/// started, probed or restarted for this: the local route is answered without
-/// it, and an attach must not wait for or disturb anything to trim a palette.
-/// A server that cannot say within [`ATTACH_SNAPSHOT_MODE_TIMEOUT`] leaves the
-/// cell empty, which reads as a session that takes snapshots.
-fn spawn_attach_fs_snapshot_mode(
+/// machine's daemon if its pid file names a running one ([`attach_rest_client`]).
+/// The daemon is never started, probed or restarted for this: the local route
+/// is answered without it, and an attach must not wait for or disturb
+/// anything for a palette row or a version.
+fn spawn_attach_session_facts(
     rest: &crate::rest_cli::RestTargetArgs,
     client: Option<ah_rest_client::RestClient>,
     session_id: &str,
-) -> crate::session_attach_terminal::SnapshotModeCell {
-    let cell = crate::session_attach_terminal::SnapshotModeCell::default();
-    let Some(client) = attach_rest_client(rest, client) else {
-        tracing::debug!("session attach: no server to ask for the snapshot mode");
-        return cell;
+) -> crate::session_attach_terminal::AttachSessionFacts {
+    attach_session_facts_from(attach_rest_client(rest, client), session_id)
+}
+
+/// [`spawn_attach_session_facts`] asking `client`, or nobody. Each question
+/// is asked once, at most [`ATTACH_SNAPSHOT_MODE_TIMEOUT`]; a server that
+/// cannot say in time leaves the snapshot cell empty (a session that takes
+/// snapshots) and the agent `unknown`. With no server to ask nothing is asked
+/// and the agent is `unknown` at once.
+fn attach_session_facts_from(
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> crate::session_attach_terminal::AttachSessionFacts {
+    use crate::session_attach_terminal::AttachAgentRecord;
+    let facts = crate::session_attach_terminal::AttachSessionFacts::default();
+    let Some(client) = client else {
+        tracing::debug!("session attach: no server to ask for the snapshot mode or the agent");
+        return facts;
     };
-    let answer = std::sync::Arc::clone(&cell);
-    let session_id = session_id.to_string();
+    if let Ok(mut agent) = facts.agent.lock() {
+        *agent = AttachAgentRecord::Checking;
+    }
+
+    let answer = std::sync::Arc::clone(&facts.snapshots);
+    let snapshot_client = client.clone();
+    let id = session_id.to_string();
     tokio::spawn(async move {
         match tokio::time::timeout(
             ATTACH_SNAPSHOT_MODE_TIMEOUT,
-            session_fs_snapshot_mode(&client, &session_id),
+            session_fs_snapshot_mode(&snapshot_client, &id),
         )
         .await
         {
@@ -3735,7 +3773,35 @@ fn spawn_attach_fs_snapshot_mode(
             Err(_) => tracing::debug!("session attach: the snapshot mode did not arrive in time"),
         }
     });
-    cell
+
+    let agent = std::sync::Arc::clone(&facts.agent);
+    let id = session_id.to_string();
+    tokio::spawn(async move {
+        let record = match tokio::time::timeout(
+            ATTACH_SNAPSHOT_MODE_TIMEOUT,
+            client.get_session(&id),
+        )
+        .await
+        {
+            Ok(Ok(session)) => AttachAgentRecord::Recorded {
+                software: session.agent.agent.software,
+                version: session.agent.agent.version,
+            },
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "session attach: the server did not give the session record");
+                AttachAgentRecord::Unknown
+            }
+            Err(_) => {
+                tracing::debug!("session attach: the session record did not arrive in time");
+                AttachAgentRecord::Unknown
+            }
+        };
+        match agent.lock() {
+            Ok(mut agent) => *agent = record,
+            Err(poisoned) => *poisoned.into_inner() = record,
+        }
+    });
+    facts
 }
 
 /// The server an attach asks about its session: `client` when the route
@@ -5161,27 +5227,41 @@ fn paused_by_budget_resume_refusal(session_id: &str) -> String {
     )
 }
 
-/// `ah session resume <id> --approve-budget <delta> [--reason <note>]`
-/// (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
-/// --approve-budget <delta>`"): parse the delta, ask the server to raise the
-/// tripped ceiling (`POST /api/v1/sessions/{id}/approve-budget`) and report
-/// what it resumed. When the target is this machine's daemon the local
-/// approver credential is presented, as `ah proposals approve` does, so an
-/// unauthenticated local owner can approve and a sandboxed agent cannot.
+/// The approval `--approve-budget <delta> [--top-up <level>=<delta>]...
+/// [--reason <note>]` stands for: the tripped ceiling's delta and each other
+/// level's explicit top-up, refused before a request is sent when a delta or
+/// a level does not parse or a level is topped up twice in a unit.
+fn budget_approval_request(
+    delta: &str,
+    top_ups: &[String],
+    reason: Option<String>,
+) -> Result<ah_rest_api_contract::ApproveBudgetRequest> {
+    let mut request = ah_rest_api_contract::ApproveBudgetRequest::from_delta(delta, reason)?;
+    request.top_ups = ah_rest_api_contract::BudgetAncestorTopUp::from_flags(top_ups)?;
+    Ok(request)
+}
+
+/// `ah session resume <id> --approve-budget <delta> [--top-up
+/// <level>=<delta>]... [--reason <note>]` (`specs/Spend-Circuit-Breakers.md`
+/// § "CLI: `ah session resume <id> --approve-budget <delta>`"): ask the
+/// server to raise the tripped ceiling, and each ancestor ceiling the
+/// request tops up explicitly (`POST /api/v1/sessions/{id}/approve-budget`),
+/// and report what it resumed. When the target is this machine's daemon the
+/// local approver credential is presented, as `ah proposals approve` does,
+/// so an unauthenticated local owner can approve and a sandboxed agent
+/// cannot.
 async fn approve_budget_and_resume(
     target: &RestTarget,
     rest: &RestTargetArgs,
     session_id: &str,
-    delta: &str,
-    reason: Option<String>,
+    request: &ah_rest_api_contract::ApproveBudgetRequest,
     message: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let request = ah_rest_api_contract::ApproveBudgetRequest::from_delta(delta, reason)?;
     let token = crate::proposals_cmd::approver_token_for(target, rest)?;
     let approved = target
         .rest_client()
-        .approve_session_budget(session_id, &request, token.as_deref())
+        .approve_session_budget(session_id, request, token.as_deref())
         .await
         .map_err(|error| {
             anyhow::anyhow!(
@@ -5211,20 +5291,32 @@ async fn approve_budget_and_resume(
 /// The text form of an approval: what was raised, to what, by whom, and
 /// each resumed session.
 fn budget_approval_text(approved: &ah_rest_api_contract::ApproveBudgetResponse) -> String {
-    let amount = |value: u64| match approved.unit.as_str() {
+    let amount = |unit: &str, value: u64| match unit {
         "usd" => format!("${:.2}", value as f64 / 1_000_000.0),
         unit => format!("{value} {unit}"),
     };
     let mut text = format!(
         "approved +{} on the {} {} ceiling, now {} ({} spent), by {} (override {})",
-        amount(approved.delta),
+        amount(&approved.unit, approved.delta),
         approved.scope,
         approved.window,
-        amount(approved.new_limit),
-        amount(approved.spent),
+        amount(&approved.unit, approved.new_limit),
+        amount(&approved.unit, approved.spent),
         approved.approved_by,
         approved.override_id,
     );
+    for ancestor in &approved.ancestors {
+        let unit = ancestor.unit.as_str();
+        text.push_str(&format!(
+            "\nraised the {} {} ceiling by +{}, now {} ({} spent) (override {})",
+            ancestor.scope,
+            ancestor.window,
+            amount(unit, ancestor.delta),
+            amount(unit, ancestor.new_limit),
+            amount(unit, ancestor.spent),
+            ancestor.override_id,
+        ));
+    }
     for session in &approved.resumed {
         text.push_str(&format!(
             "\nresumed {} ({})",
@@ -7178,6 +7270,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_session() -> Session {
         Session {
+            cost: None,
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),
             project_id: Some("proj-1".to_string()),
@@ -8714,6 +8807,237 @@ pub(crate) mod tests {
     }
 }
 
+/// `--top-up <level>=<delta>` on `ah session resume` (Spend Circuit-Breakers
+/// M5 round D): clap takes it repeated, only beside `--approve-budget`, and
+/// the request carries one explicit top-up per level and unit. No server is
+/// involved: what is tested is the argv the operator types and the request it
+/// becomes before anything is sent.
+#[cfg(test)]
+mod top_up_flag_tests {
+    use super::*;
+    use ah_rest_api_contract::{BudgetAncestorLevel, BudgetTopUpUnit};
+    use clap::FromArgMatches;
+
+    fn resume_args(argv: &[&str]) -> Result<SessionResumeArgs> {
+        let mut full = vec!["resume"];
+        full.extend_from_slice(argv);
+        let matches = SessionResumeArgs::augment_args(clap::Command::new("resume"))
+            .try_get_matches_from(full)?;
+        Ok(SessionResumeArgs::from_arg_matches(&matches)?)
+    }
+
+    fn request_of(argv: &[&str]) -> Result<ah_rest_api_contract::ApproveBudgetRequest> {
+        let args = resume_args(argv)?;
+        budget_approval_request(
+            args.approve_budget.as_deref().expect("--approve-budget"),
+            &args.top_up,
+            args.reason.clone(),
+        )
+    }
+
+    #[test]
+    fn every_ancestor_level_is_topped_up_explicitly() {
+        let request = request_of(&[
+            "s-1",
+            "--approve-budget",
+            "+$50",
+            "--top-up",
+            "campaign=+$50",
+            "--top-up",
+            "role=+$5",
+            "--top-up",
+            "department=+12.50usd",
+            "--top-up",
+            "org=+2M-tokens",
+        ])
+        .expect("parses");
+        assert_eq!(request.amount, 50_000_000);
+        let top_ups: Vec<_> = request
+            .top_ups
+            .iter()
+            .map(|top_up| (top_up.level, top_up.unit, top_up.amount))
+            .collect();
+        assert_eq!(
+            top_ups,
+            vec![
+                (
+                    BudgetAncestorLevel::Campaign,
+                    BudgetTopUpUnit::Usd,
+                    50_000_000
+                ),
+                (BudgetAncestorLevel::Role, BudgetTopUpUnit::Usd, 5_000_000),
+                (
+                    BudgetAncestorLevel::Department,
+                    BudgetTopUpUnit::Usd,
+                    12_500_000
+                ),
+                (BudgetAncestorLevel::Org, BudgetTopUpUnit::Tokens, 2_000_000),
+            ]
+        );
+        // Without --top-up the request carries none, as before.
+        assert!(
+            request_of(&["s-1", "--approve-budget", "+$50"])
+                .expect("parses")
+                .top_ups
+                .is_empty()
+        );
+    }
+
+    /// Round D's test, updated for round D2: `branch=+$5` (a narrower
+    /// level) and `org=$150` (an absolute ceiling) were refusals in round D
+    /// and are now valid flags (`absolute_top_ups_are_parsed_as_new_ceilings`).
+    /// The refusals below are round D's otherwise, with an absolute token
+    /// ceiling in place of `org=$150` as the refused delta.
+    #[test]
+    fn a_bad_level_a_bad_delta_or_a_duplicate_is_refused_before_sending() {
+        let refused = |argv: &[&str]| {
+            format!(
+                "{:#}",
+                request_of(argv).expect_err("refused before sending")
+            )
+        };
+        let bad_level = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "team=+$5"]);
+        assert!(
+            bad_level.contains("branch, campaign, role, department or org"),
+            "{bad_level}"
+        );
+        let no_level = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "+$5"]);
+        assert!(no_level.contains("<level>=<delta>"), "{no_level}");
+        let bad_delta = refused(&[
+            "s-1",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "org=2M-tokens",
+        ]);
+        assert!(
+            bad_delta.contains("its delta is") && bad_delta.contains("to raise a token ceiling"),
+            "{bad_delta}"
+        );
+        let bad_unit = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "org=+5eur"]);
+        assert!(
+            bad_unit.contains("its delta is") && bad_unit.contains("$150 or 150usd to set it"),
+            "{bad_unit}"
+        );
+        let duplicate = refused(&[
+            "s-1",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "org=+$5",
+            "--top-up",
+            "org=+$7",
+        ]);
+        assert!(
+            duplicate.contains("org level is topped up twice in usd"),
+            "{duplicate}"
+        );
+        // One amount per level and unit: an addition and a new ceiling of
+        // one level in one unit are two top-ups of it.
+        let mixed = refused(&[
+            "s-1",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "org=+$5",
+            "--top-up",
+            "org=$150",
+        ]);
+        assert!(
+            mixed.contains("org level is topped up twice in usd"),
+            "{mixed}"
+        );
+        // A level may be topped up once in each unit.
+        assert_eq!(
+            request_of(&[
+                "s-1",
+                "--approve-budget",
+                "+$5",
+                "--top-up",
+                "org=+$5",
+                "--top-up",
+                "org=+1M-tokens",
+            ])
+            .expect("two units")
+            .top_ups
+            .len(),
+            2
+        );
+    }
+
+    /// Round D2: `--top-up` takes `--approve-budget`'s whole grammar, so
+    /// `$X` or `Xusd` is a new USD ceiling of the level (`mode: set` in the
+    /// request), and the branch is a level. An absolute token ceiling is
+    /// refused, as `--approve-budget` refuses one.
+    #[test]
+    fn absolute_top_ups_are_parsed_as_new_ceilings() {
+        use ah_rest_api_contract::BudgetTopUpMode;
+        let request = request_of(&[
+            "s-1",
+            "--approve-budget",
+            "$150",
+            "--top-up",
+            "org=$10.05",
+            "--top-up",
+            "campaign=12.5usd",
+            "--top-up",
+            "branch=+$1",
+        ])
+        .expect("parses");
+        assert_eq!(
+            (request.mode, request.amount),
+            (BudgetTopUpMode::Set, 150_000_000)
+        );
+        let top_ups: Vec<_> = request
+            .top_ups
+            .iter()
+            .map(|top_up| (top_up.level, top_up.unit, top_up.mode, top_up.amount))
+            .collect();
+        assert_eq!(
+            top_ups,
+            vec![
+                (
+                    BudgetAncestorLevel::Org,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Set,
+                    10_050_000
+                ),
+                (
+                    BudgetAncestorLevel::Campaign,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Set,
+                    12_500_000
+                ),
+                (
+                    BudgetAncestorLevel::Branch,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Add,
+                    1_000_000
+                ),
+            ]
+        );
+        for bad in ["org=2M-tokens", "org=$0", "org=$1.0000001"] {
+            let error = request_of(&["s-1", "--approve-budget", "+$5", "--top-up", bad])
+                .expect_err("refused before sending");
+            assert!(
+                format!("{error:#}").contains("its delta is"),
+                "{bad}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_top_up_needs_an_approval() {
+        let error = resume_args(&["s-1", "--top-up", "org=+$5"])
+            .err()
+            .expect("--top-up alone is refused by clap");
+        assert!(
+            format!("{error:#}").contains("--approve-budget"),
+            "{error:#}"
+        );
+    }
+}
+
 /// `ah session resume <id> --approve-budget <delta>` against a real REST
 /// server (Spend Circuit-Breakers M5, Verification
 /// `test_ah_session_resume_approve_budget_enforces_org_envelope_and_resumes`).
@@ -9180,6 +9504,257 @@ mod approve_budget_tests {
         assert!(
             admitted(&next),
             "after the approval the next turn runs: {next:?}"
+        );
+
+        serving.abort();
+        let _ = serving.await;
+        Ok(())
+    }
+}
+
+/// The attach viewer's version popup reads its agent row from the session
+/// record (`specs/Session-Viewer-Status-Bar.md` § The version popup in the
+/// attach viewer).
+///
+/// The sessions are held by a real `ah-rest-server` on loopback, created
+/// through its real task endpoint and read back through its real session
+/// endpoint, as the attach asks it. The one mock is [`SilentListener`]: a
+/// loopback listener that accepts and never answers, the only way to observe
+/// the row while the answer is awaited (`checking…`) and the 3-second limit
+/// that turns it `unknown`. Nothing it would answer is ever shown.
+#[cfg(test)]
+mod attach_version_sources_tests {
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+        RuntimeType,
+    };
+    use ah_tui::view_model::version_popup::{VersionPopupModel, VersionRow};
+    use std::collections::HashMap;
+
+    const KEY: &str = "attach-version-key";
+    /// A version no default produces.
+    const FIXTURE_VERSION: &str = "9.8.7-fixture";
+
+    /// A task for the `claude` agent at `version`.
+    fn task_request(workspace: &std::path::Path, version: &str) -> CreateTaskRequest {
+        CreateTaskRequest {
+            execution_profile: None,
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt: "a session the attach viewer names the agent of".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: version.to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+            requires: Vec::new(),
+            origin: None,
+            sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
+        }
+    }
+
+    /// The version popup's agent row (label, value) for `facts` as known now.
+    fn agent_row(facts: &crate::session_attach_terminal::AttachSessionFacts) -> (String, String) {
+        let rows = VersionPopupModel::new(facts.version_sources())
+            .rows(&ah_tui::view_model::context_breakdown::SessionUsage::default());
+        let heading = rows
+            .iter()
+            .position(|row| *row == VersionRow::Heading("Agentic software".to_string()))
+            .expect("the agentic software group");
+        match &rows[heading + 1] {
+            VersionRow::Figure { label, value } => (label.clone(), value.clone()),
+            other => panic!("not an agent row: {other:?}"),
+        }
+    }
+
+    /// Wait until the agent row is no longer `checking…`, at most 10 s.
+    async fn settled(
+        facts: &crate::session_attach_terminal::AttachSessionFacts,
+    ) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = agent_row(facts);
+            if row.1 != "checking\u{2026}" || tokio::time::Instant::now() >= deadline {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A loopback listener that accepts and never answers (see the module
+    /// header for why it is the one mock).
+    struct SilentListener {
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for SilentListener {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn silent_listener() -> (SilentListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (SilentListener { task }, format!("http://{addr}"))
+    }
+
+    /// Run on `ah`'s own main-thread stack and a runtime whose workers have
+    /// the entrypoint's stack, as `ah` itself runs (the in-process server's
+    /// request handling overflows the default test-thread stack in a debug
+    /// build: `ah_core::async_entrypoint`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn attach_version_sources_read_the_session_record() -> anyhow::Result<()> {
+        crate::on_ah_main_stack(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(read_the_session_record()))
+        })
+    }
+
+    async fn read_the_session_record() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: temp.path().join("rest.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            api_key: Some(KEY.to_string()),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        let client = ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_api_key(KEY),
+        )?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let session_of = |created: CreateTaskResponse| {
+            created
+                .session_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))
+        };
+        let fixture =
+            session_of(client.create_task(&task_request(&workspace, FIXTURE_VERSION)).await?)?;
+        let stand_in = session_of(client.create_task(&task_request(&workspace, "latest")).await?)?;
+
+        // Vacuity guard: the server's own session endpoint holds the fixture.
+        let record = client.get_session(&fixture).await?;
+        assert_eq!(record.agent.agent.version, FIXTURE_VERSION);
+
+        let recorded = attach_session_facts_from(Some(client.clone()), &fixture);
+        assert_eq!(
+            settled(&recorded).await,
+            ("Claude Code".to_string(), FIXTURE_VERSION.to_string())
+        );
+
+        // A record carrying the `latest` stand-in names the agent but not a
+        // version.
+        let latest = attach_session_facts_from(Some(client.clone()), &stand_in);
+        assert_eq!(
+            settled(&latest).await,
+            ("Claude Code".to_string(), "unknown".to_string())
+        );
+
+        // A session the server does not hold: it answers 404.
+        let missing = attach_session_facts_from(Some(client.clone()), "no-such-session");
+        assert_eq!(
+            settled(&missing).await,
+            ("Agent".to_string(), "unknown".to_string())
+        );
+
+        // No server to ask: nothing is asked, `unknown` at once.
+        let nobody = attach_session_facts_from(None, &fixture);
+        assert_eq!(
+            agent_row(&nobody),
+            ("Agent".to_string(), "unknown".to_string())
+        );
+        assert!(nobody.snapshots.get().is_none());
+
+        // A server that holds its answer: `checking…`, then `unknown` once
+        // the 3-second limit passes.
+        let (_silent, silent_url) = silent_listener().await;
+        let silent = ah_rest_client::RestClient::from_url(
+            &silent_url,
+            ah_rest_client::AuthConfig::with_api_key(KEY),
+        )?;
+        let asked = tokio::time::Instant::now();
+        let held = attach_session_facts_from(Some(silent), &fixture);
+        assert_eq!(
+            agent_row(&held),
+            ("Agent".to_string(), "checking\u{2026}".to_string())
+        );
+        let row = settled(&held).await;
+        let elapsed = asked.elapsed();
+        assert_eq!(row, ("Agent".to_string(), "unknown".to_string()));
+        assert!(
+            elapsed >= Duration::from_millis(2_900) && elapsed < Duration::from_secs(8),
+            "the limit is 3 seconds: settled after {elapsed:?}"
         );
 
         serving.abort();

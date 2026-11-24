@@ -2186,6 +2186,9 @@ fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
 
 // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
 mod credential_transport;
+// Every REST first-launch test drives a POSIX shell `ah` stub and is gated to
+// Unix or Linux, so on Windows the module would hold only unused fixtures.
+#[cfg(unix)]
 mod managed_launch;
 
 #[test]
@@ -3696,6 +3699,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -6036,6 +6040,58 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     Ok(())
 }
 
+/// A managerFeed fork that names its own conversation F
+/// (`forkConversation`) reaches the `ah claude` launcher with `--session-id F`
+/// after `--fork-session`, and its feed spec names F too, so the launcher can
+/// check the two agree and the recorder can follow `F.jsonl`
+/// (`specs/AHR-Event-Fusion.md` rule 4, the fork exception).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_feed_fork_names_its_own_conversation() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+        "forkConversation": FORK,
+    }}))?;
+    let session_id = session_store.create_session(&request).await?.pop().unwrap();
+    let session = session_store.get_session(&session_id).await?.expect("session").session;
+
+    let mut cli_args = vec![
+        "ah".to_string(),
+        "claude".to_string(),
+        "--no-record".to_string(),
+        "the prompt".to_string(),
+    ];
+    cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+    let parsed = parse_ah_cli(cli_args)?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.extra_args,
+        [
+            "--resume",
+            ID,
+            "--fork-session",
+            "--session-id",
+            FORK,
+            "--strict-mcp-config"
+        ]
+    );
+    let spec = claude.common.manager_feed.expect("the feed spec");
+    assert_eq!(
+        spec.role,
+        ah_domain_types::manager_feed::ManagerFeedRole::Fork
+    );
+    assert_eq!(spec.fork_conversation.as_deref(), Some(FORK));
+    Ok(())
+}
+
 /// The managerFeed `resume` and `fork` launches resume the baseline with the
 /// recovery capability registry's spelling of a Claude Code resume, not one
 /// of their own (`specs/Agent-Session-Supervision.md` §6, "argument
@@ -6396,7 +6452,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
     let received = timeout(Duration::from_secs(1), msg_rx).await??;
     let _ = writeln!(log.file, "received={received:?}");
     match received {
-        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\n"),
+        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\r"),
         other => panic!("Unexpected message {:?}", other),
     }
 
@@ -6406,7 +6462,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
 /// A REST-created direct launcher is live but has no ACP prompt side
 /// connection. Delivery is liveness-agnostic, so the follow-up reaches it
 /// through the PTY that wraps its TUI: the recorder receives exactly one
-/// newline-terminated `InjectInput`, and the operation finalizes with the
+/// Enter-terminated (`\r`) `InjectInput`, and the operation finalizes with the
 /// message in durable history.
 ///
 /// The terminal transport cannot prove the agent consumed the bytes, so
@@ -6496,7 +6552,7 @@ async fn direct_noninteractive_delivery_reaches_the_recorder_terminal() -> anyho
     );
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"must have a real consumer\n");
+            assert_eq!(bytes, b"must have a real consumer\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -6647,7 +6703,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
                 other => format!("unexpected: {other:?}"),
             })
             .collect::<Vec<_>>(),
-        vec!["Use SQLite.\n".to_string()],
+        vec!["Use SQLite.\r".to_string()],
         "the answer must reach the agent's terminal exactly once"
     );
     assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
@@ -6702,7 +6758,7 @@ async fn terminal_delivery_reaches_a_passthrough_session_socket() -> anyhow::Res
 
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"reach the pty\n");
+            assert_eq!(bytes, b"reach the pty\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -8006,7 +8062,7 @@ async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::
     executor.inject_message(session_id, "secret-prompt").await?;
     assert_eq!(
         timeout(Duration::from_secs(5), recorder.recv()).await?,
-        Some(TaskManagerMessage::InjectInput(b"secret-prompt\n".to_vec())),
+        Some(TaskManagerMessage::InjectInput(b"secret-prompt\r".to_vec())),
         "the session's input must keep reaching its own recorder"
     );
 
@@ -8148,7 +8204,7 @@ async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_err
     executor.inject_resize(session_id, 100, 30).await?;
     assert_eq!(
         recorder.recv().await,
-        Some(TaskManagerMessage::InjectInput(b"steer\n".to_vec()))
+        Some(TaskManagerMessage::InjectInput(b"steer\r".to_vec()))
     );
     assert_eq!(
         recorder.recv().await,
@@ -15766,11 +15822,15 @@ async fn upsert_org_telemetry_fragment(
     Ok(())
 }
 
-/// The fake secrets of the M6 executor test.
+/// The fake secrets of the M6 executor test (Unix-only, as is
+/// [`m6_received_anywhere`]).
+#[cfg(unix)]
 const M6_ENV_SECRET: &str = "ghp_m6fakeexecutorsecret0123456789abcd";
+#[cfg(unix)]
 const M6_FILE_SECRET: &str = "m6-fake-executor-file-secret";
 
 /// Whether `needle` appears in any header value or body `receiver` got.
+#[cfg(unix)]
 fn m6_received_anywhere(receiver: &ah_otel::test_support::OtlpHttpReceiver, needle: &str) -> bool {
     let headers = receiver
         .trace_request_headers()
@@ -16494,6 +16554,7 @@ fn closure_contract() -> anyhow::Result<ah_execution_profiles::admission::Sealed
         grants: Default::default(),
         launch_slot: None,
         llm_policy: None,
+        contraction: None,
         policy_revision: ah_execution_profiles::admission::policy_revision([]),
     })
     .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))

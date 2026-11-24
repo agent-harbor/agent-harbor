@@ -840,6 +840,7 @@ fn continuation_session(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.to_string(),
             org_id: None,
             project_id: None,

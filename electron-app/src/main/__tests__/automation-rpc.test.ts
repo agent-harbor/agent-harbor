@@ -204,6 +204,12 @@ interface AutomationRpcTestState {
   sandboxOverride?: { pattern: RegExp; value: unknown; once?: boolean };
   // The events the host subscribed to on the Electron `app` mock.
   appEvents: string[];
+  // When set, `session.fromPath` answers the session it made for the same
+  // path again, as Electron does; by default every call makes a new one.
+  sharedSessionsByPath?: boolean;
+  // When set, a page script (`webContents.executeJavaScript` of a page
+  // window) matching the pattern never settles: a hung renderer.
+  hangPageScriptPattern?: RegExp;
 }
 
 declare global {
@@ -344,6 +350,13 @@ export const session = {
     setPermissionCheckHandler: () => undefined,
   }),
   fromPath: path => {
+    if (state().sharedSessionsByPath) {
+      const existing = state().sessions.find(candidate => candidate.path === path);
+      if (existing) {
+        state().fromPathCalls.push(path);
+        return existing;
+      }
+    }
     const profileSession = {
       path,
       proxyConfigs: [],
@@ -470,12 +483,16 @@ export class BrowserWindow {
       executeJavaScript: async script => {
         const source = String(script);
         state().executeJavaScriptCalls.push(source);
+        if (state().hangPageScriptPattern?.test(source)) {
+          return await new Promise(() => undefined);
+        }
         const markerMatch = source.match(/console\\.log\\("([^"]+)"\\)/);
         if (markerMatch) {
           const message = markerMatch[1];
           state().consoleMessages.push(message);
           for (const listener of [...this.consoleMessageListeners]) {
-            listener({}, 'info', message, 1, 'mock://page');
+            // Electron 35+ shape: the details are on the event object.
+            listener({ level: 'info', message, lineNumber: 1, sourceId: 'mock://page' });
           }
         }
         if (source.includes('pageText.includes')) {
@@ -517,7 +534,7 @@ export class BrowserWindow {
           toPNG: () => png,
           isEmpty: () => frame.empty ?? png.length === 0,
           getSize: () => ({ width, height }),
-          getBitmap: () => bitmap,
+          toBitmap: () => bitmap,
         };
         for (const listener of listeners) {
           listener({}, { x: 0, y: 0, width: this.options.width, height: this.options.height }, image);
@@ -2412,6 +2429,329 @@ test.describe('modern browser automation path', () => {
         expect(invalid.error).toMatchObject({ code: -32602 });
       } finally {
         fs.rmSync(file, { force: true });
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // A site pack's run has the profile's Electron session to itself: the
+  // session's tunnel tickets and egress proxy are not an instance's
+  // (`browser-automation/side-channels.ts`), so another instance's admitted
+  // requests would open tunnels for the pack's pages.
+  test("a site pack's run is refused while another instance shares the profile's session", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      state.sharedSessionsByPath = true;
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('pack-shared-session-profile');
+      const open = async (id: number): Promise<string> => {
+        const response = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            id,
+          ),
+          id,
+        );
+        expect(response.result).toEqual(expect.any(String));
+        return response.result as string;
+      };
+      try {
+        const first = await open(301);
+        const second = await open(302);
+        expect(state.sessions).toHaveLength(1);
+        const run = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: first,
+              profile: { name: 'pack-shared-session-profile', root: profilePath },
+              script: 'return "ran";',
+              options: {
+                timeoutMs: 5000,
+                sitePack: { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' },
+              },
+            },
+            303,
+          ),
+          303,
+        );
+        expect(run.result).toMatchObject({ result: null, error: { code: 'PROFILE_BUSY' } });
+        expect((run.result as { error: { message: string } }).error.message).toContain(second);
+        // Refused before anything of the run: no proxy for the session.
+        expect(state.sessions[0].proxyConfigs).toEqual([]);
+        // A run without a pack is not exclusive.
+        const plain = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: first,
+              profile: { name: 'pack-shared-session-profile', root: profilePath },
+              script: 'return "ran";',
+              options: { timeoutMs: 5000 },
+            },
+            304,
+          ),
+          304,
+        );
+        expect(plain.result).toMatchObject({ result: 'ran' });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test("no instance opens on a profile's session while a site pack's run holds it", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      state.sharedSessionsByPath = true;
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('pack-holds-session-profile');
+      const openParams = {
+        profile: profilePath,
+        options: { startUrl: 'about:blank', headless: true },
+      };
+      try {
+        const opened = rpcResponse(await invokeRpc(server, 'sessionOpen', openParams, 311), 311);
+        const instanceId = opened.result as string;
+        // The state a pack's run is in from its start to its end
+        // (`handleSessionEvalScript` sets and clears it).
+        const instances = (
+          server as unknown as {
+            browserInstances: Map<string, { sitePackPolicy?: unknown }>;
+          }
+        ).browserInstances;
+        const running = instances.get(instanceId);
+        expect(running).toBeTruthy();
+        running!.sitePackPolicy = {
+          default: 'operator-only',
+          sites: [{ site: 'shop.example', mode: 'agent' }],
+          pack: { name: 'tools/shop', domains: ['shop.example'] },
+        };
+        const refused = rpcResponse(await invokeRpc(server, 'sessionOpen', openParams, 312), 312);
+        expect(refused.error).toMatchObject({ data: { code: 'PROFILE_BUSY' } });
+        expect((refused.error as { message: string }).message).toContain('tools/shop');
+        expect(state.browserWindows).toHaveLength(1);
+        // Another profile's session is not held.
+        const other = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            {
+              profile: testProfilePath('pack-other-profile'),
+              options: { startUrl: 'about:blank', headless: true },
+            },
+            313,
+          ),
+          313,
+        );
+        expect(other.result).toEqual(expect.any(String));
+        // Once the run ends, the profile opens again.
+        running!.sitePackPolicy = undefined;
+        const after = rpcResponse(await invokeRpc(server, 'sessionOpen', openParams, 314), 314);
+        expect(after.result).toEqual(expect.any(String));
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // The hold is released in the run's `finally`, so a run that fails or
+  // times out cannot leave the profile refusing every later instance.
+  test("a site pack's run that throws or times out releases the profile's session", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      state.sharedSessionsByPath = true;
+      const server = new AutomationRpcServer();
+      let nextId = 320;
+      const call = async (method: string, params: unknown) => {
+        nextId += 1;
+        return rpcResponse(await invokeRpc(server, method, params, nextId), nextId);
+      };
+      // A pack's run of `script` on a fresh profile, then another instance
+      // opened on that profile: it opens only if the run released the session.
+      const runThenOpen = async (name: string, script: string, timeoutMs: number) => {
+        const profilePath = testProfilePath(name);
+        const openParams = {
+          profile: profilePath,
+          options: { startUrl: 'about:blank', headless: true },
+        };
+        const opened = await call('sessionOpen', openParams);
+        const run = await call('sessionEvalScript', {
+          instance_id: opened.result,
+          profile: { name, root: profilePath },
+          script,
+          options: {
+            timeoutMs,
+            sitePack: { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' },
+          },
+        });
+        return { run, after: await call('sessionOpen', openParams) };
+      };
+      try {
+        const thrown = await runThenOpen(
+          'pack-release-throw-profile',
+          'throw new Error("pack script failed");',
+          5000,
+        );
+        expect(thrown.run.result).toMatchObject({ result: null, error: expect.anything() });
+        expect(thrown.after.result).toEqual(expect.any(String));
+
+        const timedOut = await runThenOpen(
+          'pack-release-timeout-profile',
+          'await new Promise(() => {});',
+          200,
+        );
+        expect(timedOut.run.result).toMatchObject({ result: null, error: { code: 'TIMEOUT' } });
+        expect(timedOut.after.result).toEqual(expect.any(String));
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // One script runs on an instance at a time: a run's per-instance state is
+  // cleared when it ends, which would end a concurrent run's too (a site
+  // pack's confinement among it).
+  test('a second run on an instance whose run is in progress is refused PROFILE_BUSY', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('one-run-per-instance-profile');
+      const instances = (
+        server as unknown as { browserInstances: Map<string, { scriptRunActive?: boolean }> }
+      ).browserInstances;
+      const evalParams = (instanceId: string, script: string, sitePack: boolean) => ({
+        instance_id: instanceId,
+        profile: { name: 'one-run-per-instance-profile', root: profilePath },
+        script,
+        options: {
+          timeoutMs: 5000,
+          ...(sitePack
+            ? {
+                sitePack: { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' },
+              }
+            : {}),
+        },
+      });
+      try {
+        const opened = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            331,
+          ),
+          331,
+        );
+        const instanceId = opened.result as string;
+        const first = invokeRpc(
+          server,
+          'sessionEvalScript',
+          evalParams(
+            instanceId,
+            'await new Promise(resolve => setTimeout(resolve, 400)); return "first";',
+            true,
+          ),
+          332,
+        );
+        const claimedBy = Date.now() + 5000;
+        while (instances.get(instanceId)?.scriptRunActive !== true) {
+          expect(Date.now()).toBeLessThan(claimedBy);
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        // Neither a plain run nor a pack's run starts beside it.
+        for (const [id, sitePack] of [
+          [333, false],
+          [334, true],
+        ] as const) {
+          const second = rpcResponse(
+            await invokeRpc(
+              server,
+              'sessionEvalScript',
+              evalParams(instanceId, 'return "second";', sitePack),
+              id,
+            ),
+            id,
+          );
+          expect(second.result).toMatchObject({ result: null, error: { code: 'PROFILE_BUSY' } });
+          expect((second.result as { error: { message: string } }).error.message).toContain(
+            'another script is running',
+          );
+        }
+        // The refusals took nothing of the first run's: it ends normally.
+        expect(rpcResponse(await first, 332).result).toMatchObject({ result: 'first' });
+        expect(state.sandboxWindows).toHaveLength(1);
+        const after = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            evalParams(instanceId, 'return "after";', true),
+            335,
+          ),
+          335,
+        );
+        expect(after.result).toMatchObject({ result: 'after' });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // The watchdog starts with the run, so a renderer that hangs in the run's
+  // setup ends it with TIMEOUT and the hold on the profile's session goes.
+  test("a site pack's run whose setup hangs times out and releases the session", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      state.sharedSessionsByPath = true;
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('pack-setup-hangs-profile');
+      const openParams = {
+        profile: profilePath,
+        options: { startUrl: 'about:blank', headless: true },
+      };
+      const packRun = (instanceId: string, id: number) =>
+        invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: instanceId,
+            profile: { name: 'pack-setup-hangs-profile', root: profilePath },
+            script: 'return "ran";',
+            options: {
+              timeoutMs: 200,
+              sitePack: { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' },
+            },
+          },
+          id,
+        );
+      try {
+        const opened = rpcResponse(await invokeRpc(server, 'sessionOpen', openParams, 341), 341);
+        const instanceId = opened.result as string;
+        // The page event bridge the run installs before the script starts.
+        state.hangPageScriptPattern = /__ahBrowserEventsInstalled/;
+        const hung = rpcResponse(await packRun(instanceId, 342), 342);
+        expect(hung.result).toMatchObject({ result: null, error: { code: 'TIMEOUT' } });
+        // The script never started, and nothing of the run holds on.
+        expect(state.sandboxWindows).toHaveLength(0);
+        const other = rpcResponse(await invokeRpc(server, 'sessionOpen', openParams, 343), 343);
+        expect(other.result).toEqual(expect.any(String));
+        // The instance itself takes a run again.
+        state.hangPageScriptPattern = undefined;
+        const alone = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: instanceId,
+              profile: { name: 'pack-setup-hangs-profile', root: profilePath },
+              script: 'return "ran";',
+              options: { timeoutMs: 2000 },
+            },
+            345,
+          ),
+          345,
+        );
+        expect(alone.result).toMatchObject({ result: 'ran' });
+      } finally {
         await shutdownServer(server);
       }
     });

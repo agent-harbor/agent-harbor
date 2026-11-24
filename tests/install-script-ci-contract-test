@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The install-script tests run the served installer, and nothing names the
+# retired one (IS-M1, milestones/2026-11-19-Install-Script-and-Nix-Route).
+#
+# Before IS-M1, CI's only end-to-end install test (ci.yml verify-install-script)
+# ran scripts/install.sh, a second installer that install.agent-harbor.com does
+# not serve, with `sh /install.sh`; its test repositories used that script's
+# Alpine layout (packages/main) rather than production's (v3.19/main).
+#
+# Checked here:
+#   1. scripts/install.sh, scripts/verify-install-script.sh and
+#      scripts/test-install.sh are gone, and no Justfile recipe, workflow,
+#      script or test runs them (comments recording the retirement may name
+#      them).
+#   2. scripts/verify-install-script-e2e.sh, run with no --install-script,
+#      mounts the bundle of install/ and pipes it into `sh -s -- --yes`.
+#      It is run for real; only `docker` is a fake that records its
+#      arguments and keeps the mounted script (mock justification: the
+#      property is what the harness hands the container; starting real
+#      containers needs the package repositories that CI's job builds, and
+#      that job is the unmocked counterpart).
+#   3. scripts/build-test-repos.sh builds the production Alpine layout (no
+#      --repo-path) and copies no install script.
+#   4. ci.yml's install-script job runs the harness without --install-script on
+#      Debian (dash, no gnupg) and Rocky Linux too, and the fast job runs the
+#      install script's unit tests and the nFPM contracts of the packages its
+#      native route installs (the .apk's OpenRC service, IS-M6, and the oq
+#      conflict), plus IS-M9's: the Arch and apk upgrade hooks (G2), the
+#      four formats' file parity (G3), the agent-harbor/agent-harbor-cli
+#      conflicts, and the release channel of the packages' payloads (G4);
+#      and IS-M3's distro-detection, re-run (with the variant switch the
+#      conflicts need) and verification tests, which no workflow ran.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-ci-contract.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+
+# --- 1. the retired installer and its harnesses ------------------------------
+for f in scripts/install.sh scripts/verify-install-script.sh scripts/test-install.sh; do
+  if [ -e "${root}/${f}" ]; then fail "[retired] ${f} still exists"; else pass; fi
+done
+self="tests/$(basename "${BASH_SOURCE[0]}")"
+hits="$(cd "$root" && grep -nE 'scripts/(install|verify-install-script|test-install)\.sh' \
+  Justfile .github/workflows/*.yml scripts/*.sh scripts/lib/*.sh tests/*-test tests/lib/*.sh install/*.sh install/lib/*.sh 2>/dev/null |
+  grep -v "^${self}:" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+if [ -n "$hits" ]; then
+  fail "[retired] still named: $(printf '%s' "$hits" | head -n 5 | tr '\n' ';')"
+else
+  pass
+fi
+# The recipes that ran it.
+for recipe in test-install-script-dry-run verify-install-script verify-install-script-syntax \
+  verify-install-script-ubuntu verify-install-script-fedora verify-install-script-local; do
+  if grep -qE "^${recipe}( |:)" "${root}/Justfile"; then fail "[retired] Justfile recipe ${recipe} remains"; else pass; fi
+done
+
+# --- 2. the end-to-end harness hands the container the bundle ----------------
+bin="${work}/bin"
+mkdir -p "$bin"
+cat >"${bin}/docker" <<'EOF'
+#!/bin/sh
+# Records the docker arguments, and keeps the script mounted at /install.sh.
+printf '%s\n' "$@" >"${FAKE_DOCKER_ARGS:?}"
+for a in "$@"; do
+  case "$a" in
+  *:/install.sh:ro) cp "${a%:/install.sh:ro}" "${FAKE_DOCKER_SCRIPT:?}" ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "${bin}/docker"
+args_file="${work}/docker-args"
+mounted="${work}/mounted-install.sh"
+(
+  cd "$root" &&
+    PATH="${bin}:${PATH}" FAKE_DOCKER_ARGS="$args_file" FAKE_DOCKER_SCRIPT="$mounted" \
+      ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --skip-webui debian:12
+) >>"$log" 2>&1
+e2e_rc=$?
+if [ "$e2e_rc" -eq 0 ]; then pass; else fail "[e2e] the harness exited ${e2e_rc} with a docker that succeeds"; fi
+if [ -s "$mounted" ]; then
+  pass
+  if [ "$(head -n 1 "$mounted")" = "#!/bin/sh" ]; then pass; else fail "[e2e] the mounted script is not the bundle (first line: $(head -n 1 "$mounted"))"; fi
+  if grep -q '^AH_INSTALLER_BASH_BODY$' "$mounted" || grep -q "<<'AH_" "$mounted"; then pass; else fail "[e2e] the mounted script carries no bash installer body"; fi
+else
+  fail "[e2e] docker was not given a script at /install.sh"
+fi
+container_cmd="$(cat "$args_file" 2>/dev/null)"
+expect_contains "e2e container command" "$container_cmd" "sh -s -- --yes < /install.sh"
+expect_lacks "e2e container command" "$container_cmd" "sh /install.sh"
+expect_contains "e2e debian:12 is known" "$container_cmd" "APT_REPO_URL="
+
+# --- 3. the test repositories use the production layout ----------------------
+if grep -q -- '--repo-path' "${root}/scripts/build-test-repos.sh"; then
+  fail "[test repos] build-test-repos.sh still passes --repo-path (production is v3.19/main)"
+else
+  pass
+fi
+if grep -qE 'cp .*install\.sh' "${root}/scripts/build-test-repos.sh"; then
+  fail "[test repos] build-test-repos.sh still copies an install script"
+else
+  pass
+fi
+
+# --- 4. ci.yml ----------------------------------------------------------------
+ci="${root}/.github/workflows/ci.yml"
+job="$(awk '/^  verify-install-script:/{on=1; print; next} on && /^  [A-Za-z0-9_-]+:/{exit} on{print}' "$ci")"
+if [ -z "$job" ]; then
+  fail "[ci] no verify-install-script job in ci.yml"
+else
+  for distro in ubuntu:24.04 debian:12 fedora:41 rockylinux:9 archlinux:latest alpine:latest; do
+    expect_contains "ci matrix" "$job" "distro: ${distro}"
+  done
+  expect_contains "ci job" "$job" "verify-install-script-e2e.sh"
+  expect_lacks "ci job" "$job" "--install-script"
+  expect_contains "ci job name" "$job" "Verify the install script"
+fi
+for recipe in test-install-script-posix-entry test-install-script-one-dispatcher \
+  test-install-script-ci-contract test-install-script-native-routes test-install-script-nix-route \
+  test-install-script-distro-harness test-install-script-release-contract \
+  test-install-script-distro-detection test-install-script-rerun test-install-script-verify \
+  test-nfpm-openrc-service test-nfpm-oq-conflict \
+  test-nfpm-upgrade-hooks test-nfpm-format-parity test-nfpm-package-relations \
+  test-lightweight-packages-release-channel test-check-nfpm-packages \
+  test-install-script-windows-unit test-install-script-windows-served test-windows-release-publishing; do
+  expect_contains "ci fast step" "$(cat "$ci")" "just ${recipe}"
+  if grep -qE "^${recipe}( [^:]*)?:" "${root}/Justfile"; then pass; else fail "[recipes] Justfile has no ${recipe}"; fi
+done
+
+# IS-M11: the bundle serves the Windows script at /windows through a 200
+# rewrite in _redirects, which both deployments ship (they deploy the whole
+# bundle directory), and each deployment checks the served /windows.
+expect_contains "bundler" "$(cat "${root}/scripts/bundle-install-script.sh")" "/windows /install.ps1 200"
+release_yml="$(cat "${root}/.github/workflows/release.yml")"
+nix_ci_yml="$(cat "${root}/.github/workflows/nix-ci.yml")"
+expect_contains "release deploy" "$release_yml" "pages deploy dist --project-name=agent-harbor-install"
+expect_contains "release /windows gate" "$release_yml" "scripts/bundle-install-script.sh --without-windows dist"
+expect_contains "release /windows check" "$release_yml" "tests/install_script_windows_served_test.py --base-url https://install.agent-harbor.com"
+expect_contains "preview /windows check" "$nix_ci_yml" "tests/install_script_windows_served_test.py"
+expect_contains "release signing gate" "$release_yml" "scripts/windows-signing-gate.sh"
+expect_contains "release channel 3 upload" "$release_yml" "scripts/upload-windows-cloudflare.sh"
+
+# IS-M9 (G4): the nFPM package contract in ah-activation-store, which checks
+# /usr/bin/oq and its payload, is an integration-test binary; the --lib
+# shards never build it, so a step names it.
+expect_contains "ci rust step" "$(cat "$ci")" \
+  "just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix"
+
+ish_finish install-script-ci-contract "CI and the recipes run the served installer; the retired one is gone"

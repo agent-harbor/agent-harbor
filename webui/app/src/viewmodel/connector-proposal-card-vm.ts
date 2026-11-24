@@ -11,10 +11,19 @@
  * on approval, the requesting session, the required authority badge, the
  * approval route, the decision and the execution receipt.
  *
- * # Read-only
+ * # Deciding (operator decision Q)
  *
- * The cards decide nothing. The Approve and Reject actions (operator decision
- * Q) are not built yet.
+ * A pending card offers **Approve & Execute** and **Reject with Feedback**
+ * (`specs/Department-SaaS-Connectors.md` "WebUI Surface"). On a single-user
+ * server the WebUI decides as the local owner: in the Electron app with the
+ * GUI token the app adds, and in a plain browser with its session cookie,
+ * which the server accepts from the WebUI's own page (`Sec-Fetch-Site:
+ * same-origin`, which the browser adds, and `X-AH-Requested-With: webui`,
+ * which the REST client sends); see § Approval Proposals, "The WebUI decides
+ * as the local owner". A refusal (an expired session, say) is shown on the
+ * card.
+ * The decision logic is here ({@link decideProposal}, {@link feedbackError},
+ * {@link approveConfirmation}); the component only renders it.
  *
  * # The role spend envelope
  *
@@ -142,7 +151,17 @@ export interface ProposalCard {
   routeLevels: RouteLevelRow[];
   /** The role spend envelope (operator decision R). */
   spendEnvelope: SpendEnvelopeSummary;
-  decision?: { by: string; at: string; note?: string | undefined } | undefined;
+  decision?:
+    | {
+        by: string;
+        at: string;
+        note?: string | undefined;
+        /** How the local owner proved it ("the desktop app"), when recorded. */
+        credential?: string | undefined;
+      }
+    | undefined;
+  /** Whether the card offers Approve & Execute and Reject with Feedback. */
+  decidable: boolean;
   escalations: Array<{ from: string; to?: string | undefined; at: string }>;
   execution: {
     state: string;
@@ -226,6 +245,19 @@ export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary
   };
 }
 
+/** How each recorded local-owner proof is named on the card. */
+const CREDENTIAL_LABELS: Record<string, string> = {
+  approver_token: 'the approver credential (ah proposals)',
+  gui_token: 'the desktop app',
+  webui_session: 'the WebUI',
+};
+
+/** The card's name for a decision's `credential`; an unknown one is shown as sent. */
+export function credentialLabel(credential: string | undefined): string | undefined {
+  if (credential === undefined) return undefined;
+  return CREDENTIAL_LABELS[credential] ?? credential;
+}
+
 /** Build the card of one proposal. */
 export function proposalCard(proposal: ConnectorProposal): ProposalCard {
   // The arguments are shown as they will run. The amount row is marked only
@@ -264,8 +296,10 @@ export function proposalCard(proposal: ConnectorProposal): ProposalCard {
           by: proposal.decision.person ?? proposal.decision.subject,
           at: proposal.decision.at,
           note: proposal.decision.note,
+          credential: credentialLabel(proposal.decision.credential),
         }
       : undefined,
+    decidable: proposal.status === 'pending',
     escalations: (proposal.escalations ?? []).map(escalation => ({
       from: escalation.from_person ?? escalation.from_subject,
       to: escalation.to_role,
@@ -339,6 +373,110 @@ export async function loadProposalQueue(
     return {
       kind: 'error',
       message: error instanceof Error ? error.message : 'Failed to load proposals',
+    };
+  }
+}
+
+// =============================================================================
+// Decisions (operator decision Q)
+// =============================================================================
+
+/** Decides proposals: `approveConnectorProposal` / `rejectConnectorProposal`. */
+export interface DecideConnectorProposals {
+  approve: (id: string, request: { note?: string }) => Promise<ConnectorProposal>;
+  reject: (id: string, note: string) => Promise<ConnectorProposal>;
+}
+
+/** What the card asks the server for. */
+export type ProposalDecisionRequest =
+  | { verdict: 'approve'; note?: string | undefined }
+  | { verdict: 'reject'; feedback: string };
+
+/** What a decision produced. Never a rejected promise: failures are states. */
+export type ProposalDecisionOutcome =
+  /** The server's answer, rebuilt as a card. */
+  | { kind: 'decided'; card: ProposalCard }
+  /**
+   * Refused. `reload` when the queue no longer matches what the card shows
+   * (another decision came first), so the queue should be loaded again.
+   */
+  | { kind: 'refused'; status?: number | undefined; message: string; reload: boolean };
+
+/**
+ * Why the feedback cannot be sent, or `undefined` when it can. The server
+ * requires a non-blank note to reject (`400`), so the action stays disabled
+ * until there is one.
+ */
+export function feedbackError(feedback: string): string | undefined {
+  return feedback.trim() === '' ? 'Say why, for the agent that proposed it' : undefined;
+}
+
+/** The confirmation an approval asks for: the call runs as soon as it is approved. */
+export function approveConfirmation(card: ProposalCard): string {
+  const amount = card.amountUsd !== undefined ? ` for ${formatUsd(card.amountUsd)}` : '';
+  return `Approve and run ${card.tool}${amount} now? It runs once, exactly as shown.`;
+}
+
+/** The server's reason, when the error carries one beyond its status line. */
+function errorDetail(error: unknown): string | undefined {
+  if (error !== null && typeof error === 'object') {
+    // `ApiClientError.apiError`: the server's Problem+JSON body.
+    const body = (error as { apiError?: { detail?: unknown } }).apiError;
+    if (body && typeof body.detail === 'string' && body.detail !== '') {
+      return body.detail;
+    }
+  }
+  return error instanceof Error && error.message !== '' ? error.message : undefined;
+}
+
+/** What a refusal says, by status, followed by the server's reason. */
+export function refusalMessage(status: number | undefined, detail: string | undefined): string {
+  const lead = (() => {
+    switch (status) {
+      case 400:
+        return 'The server refused the request';
+      case 401:
+      case 403:
+        return 'Not allowed to decide this proposal';
+      case 404:
+        return 'This proposal is not served here';
+      case 409:
+        return 'Already decided: another decision came first';
+      case 422:
+        return 'It cannot run: no integration action is registered for the tool';
+      default:
+        return 'The decision failed';
+    }
+  })();
+  return detail ? `${lead}: ${detail}` : lead;
+}
+
+/**
+ * Send a decision. A reject with blank feedback is refused here, without a
+ * request, as the server would refuse it.
+ */
+export async function decideProposal(
+  services: DecideConnectorProposals,
+  id: string,
+  request: ProposalDecisionRequest,
+): Promise<ProposalDecisionOutcome> {
+  if (request.verdict === 'reject') {
+    const problem = feedbackError(request.feedback);
+    if (problem) return { kind: 'refused', message: problem, reload: false };
+  }
+  try {
+    const proposal =
+      request.verdict === 'approve'
+        ? await services.approve(id, request.note?.trim() ? { note: request.note.trim() } : {})
+        : await services.reject(id, request.feedback.trim());
+    return { kind: 'decided', card: proposalCard(proposal) };
+  } catch (error) {
+    const status = errorStatus(error);
+    return {
+      kind: 'refused',
+      status,
+      message: refusalMessage(status, errorDetail(error)),
+      reload: status === 409 || status === 404,
     };
   }
 }

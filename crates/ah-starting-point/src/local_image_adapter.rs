@@ -1347,6 +1347,287 @@ fn is_stale(path: &Path, stale_after: Duration) -> Result<bool> {
     Ok(SystemTime::now().duration_since(modified).unwrap_or_default() >= stale_after)
 }
 
+/// Provider name of images built as OCI image layouts on the host
+/// ([`OciLayoutImageBuilder`]).
+pub const OCI_LAYOUT_PROVIDER: &str = "oci-layout";
+
+/// Media type of an uncompressed OCI layer.
+const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
+/// Media type of an OCI image manifest.
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+/// Media type of an OCI image config.
+const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+/// The annotation naming an image in an OCI layout's index.
+const OCI_REF_NAME: &str = "org.opencontainers.image.ref.name";
+
+/// One layer of an image built by [`OciLayoutImageBuilder`]: the host
+/// directory `source`, placed at `target` (a relative path) in the image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OciLayerSource {
+    /// The directory on the host.
+    pub source: PathBuf,
+    /// Where it goes in the image: relative, without `..`.
+    pub target: PathBuf,
+}
+
+/// Builds images as [OCI image layout] directories from host directories,
+/// without a container runtime (`specs/Session-Starting-Points.md`,
+/// "Images built from directories"). Each layer is one host directory
+/// written as one uncompressed tar layer at its path in the image; the
+/// config, manifest and index are content-addressed by SHA-256; the layout
+/// is written beside its final name and published by one `rename(2)`, and a
+/// published image is never rewritten.
+///
+/// A contracted starting point's image is built with it from the remaining
+/// repositories only, one layer each (`ah_named_starting_points::contraction`),
+/// so no layer holds an excluded repository's bytes.
+///
+/// [OCI image layout]: https://github.com/opencontainers/image-spec/blob/v1.1.0/image-layout.md
+#[derive(Clone, Debug)]
+pub struct OciLayoutImageBuilder {
+    image_dir: PathBuf,
+}
+
+impl OciLayoutImageBuilder {
+    /// A builder publishing images below `image_dir` (created if missing).
+    pub fn new(image_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            image_dir: image_dir.into(),
+        }
+    }
+
+    /// The layout directory of image `name`.
+    pub fn layout_path(&self, name: &str) -> Result<PathBuf> {
+        validate_image_name(name)?;
+        Ok(self.image_dir.join(name))
+    }
+
+    /// Build image `name` from `layers`, in order (the first is the lowest).
+    /// Refused when an image of that name exists, a layer's source is not a
+    /// directory, or a target leaves the image root.
+    pub fn build(&self, name: &str, layers: &[OciLayerSource]) -> Result<LocalImageArtifact> {
+        let final_path = self.layout_path(name)?;
+        if fs::symlink_metadata(&final_path).is_ok() {
+            bail!("OCI layout image {} already exists", final_path.display());
+        }
+        if layers.is_empty() {
+            bail!("an image needs at least one layer");
+        }
+        for layer in layers {
+            if !layer.source.is_dir() {
+                bail!("layer source {} is not a directory", layer.source.display());
+            }
+            let escapes = layer.target.as_os_str().is_empty()
+                || layer.target.components().any(|c| !matches!(c, Component::Normal(_)));
+            if escapes {
+                bail!(
+                    "layer target {} must be a relative path below the image root",
+                    layer.target.display()
+                );
+            }
+        }
+        fs::create_dir_all(&self.image_dir)
+            .with_context(|| format!("create {}", self.image_dir.display()))?;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let staging =
+            self.image_dir.join(format!(".{name}.staging-{}-{nanos}", std::process::id()));
+        let result = self.write_layout(&staging, name, layers);
+        let manifest_digest = match result {
+            Ok(digest) => digest,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
+        fs::rename(&staging, &final_path).with_context(|| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("publish {}", final_path.display())
+        })?;
+        let actual = directory_size(&final_path)?;
+        Ok(LocalImageArtifact {
+            kind: StartingPointArtifactKind::OciImage,
+            provider_native_ref: ProviderNativeArtifactRef {
+                provider: OCI_LAYOUT_PROVIDER.to_string(),
+                reference: final_path.to_string_lossy().into_owned(),
+                metadata: BTreeMap::from([("manifest".to_string(), manifest_digest)]),
+            },
+            size: ImageArtifactSize::from_actual(actual),
+            created_at: Some(Utc::now()),
+            retention_class: StartingPointRetentionClass::default(),
+        })
+    }
+
+    /// Write the layout into `dir`; returns the manifest digest.
+    fn write_layout(&self, dir: &Path, name: &str, layers: &[OciLayerSource]) -> Result<String> {
+        let blobs = dir.join("blobs").join("sha256");
+        fs::create_dir_all(&blobs).with_context(|| format!("create {}", blobs.display()))?;
+        let mut layer_descriptors = Vec::new();
+        let mut diff_ids = Vec::new();
+        for (index, layer) in layers.iter().enumerate() {
+            let staged = dir.join(format!("layer-{index}.tar"));
+            {
+                let file = fs::File::create(&staged)
+                    .with_context(|| format!("create {}", staged.display()))?;
+                let mut archive = tar::Builder::new(io::BufWriter::new(file));
+                // A symbolic link is stored as a link, never followed: a
+                // link in a repository must not pull in what it points at.
+                archive.follow_symlinks(false);
+                archive.mode(tar::HeaderMode::Deterministic);
+                archive
+                    .append_dir_all(&layer.target, &layer.source)
+                    .with_context(|| format!("archive {}", layer.source.display()))?;
+                let writer = archive.into_inner().context("finish a layer")?;
+                writer
+                    .into_inner()
+                    .map_err(|error| anyhow!("flush a layer: {}", error.error()))?
+                    .sync_all()
+                    .context("sync a layer")?;
+            }
+            let (digest, size) = sha256_file(&staged)?;
+            fs::rename(&staged, blobs.join(digest_hex(&digest)?)).context("store a layer blob")?;
+            diff_ids.push(digest.clone());
+            layer_descriptors.push(serde_json::json!({
+                "mediaType": OCI_LAYER_TAR,
+                "digest": digest,
+                "size": size,
+            }));
+        }
+        let config = serde_json::json!({
+            "architecture": oci_architecture(),
+            "os": "linux",
+            "config": {},
+            "rootfs": { "type": "layers", "diff_ids": diff_ids },
+        });
+        let (config_digest, config_size) = write_blob(&blobs, &config)?;
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": { "mediaType": OCI_CONFIG, "digest": config_digest, "size": config_size },
+            "layers": layer_descriptors,
+        });
+        let (manifest_digest, manifest_size) = write_blob(&blobs, &manifest)?;
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": OCI_MANIFEST,
+                "digest": manifest_digest,
+                "size": manifest_size,
+                "annotations": { OCI_REF_NAME: name },
+            }],
+        });
+        fs::write(dir.join("index.json"), serde_json::to_vec(&index)?)
+            .context("write index.json")?;
+        fs::write(
+            dir.join("oci-layout"),
+            serde_json::to_vec(&serde_json::json!({ "imageLayoutVersion": "1.0.0" }))?,
+        )
+        .context("write oci-layout")?;
+        Ok(manifest_digest)
+    }
+
+    /// The layer blobs of the OCI layout at `layout`, lowest first, each
+    /// verified against its digest (as are the index's manifest and the
+    /// manifest's config).
+    pub fn layer_blobs(layout: &Path) -> Result<Vec<PathBuf>> {
+        let index: serde_json::Value = serde_json::from_slice(
+            &fs::read(layout.join("index.json")).context("read index.json")?,
+        )
+        .context("parse index.json")?;
+        let manifests = index["manifests"].as_array().context("index.json has no manifests")?;
+        let [manifest] = manifests.as_slice() else {
+            bail!(
+                "index.json must name exactly one manifest, not {}",
+                manifests.len()
+            );
+        };
+        let blob = |descriptor: &serde_json::Value| -> Result<PathBuf> {
+            let digest = descriptor["digest"].as_str().context("a descriptor has no digest")?;
+            let path = layout.join("blobs").join("sha256").join(digest_hex(digest)?);
+            let (actual, size) = sha256_file(&path)?;
+            if actual != digest || Some(size) != descriptor["size"].as_u64() {
+                bail!("blob {} does not match its descriptor", path.display());
+            }
+            Ok(path)
+        };
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(blob(manifest)?).context("read the manifest")?)
+                .context("parse the manifest")?;
+        blob(&manifest["config"])?;
+        manifest["layers"]
+            .as_array()
+            .context("the manifest has no layers")?
+            .iter()
+            .map(blob)
+            .collect()
+    }
+}
+
+/// An image name is one path component of `[A-Za-z0-9._-]`, not starting
+/// with `.` (staging directories do).
+fn validate_image_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        bail!("{name:?} is not a valid image name")
+    }
+}
+
+/// The hex of a `sha256:<hex>` digest.
+fn digest_hex(digest: &str) -> Result<&str> {
+    digest
+        .strip_prefix("sha256:")
+        .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow!("{digest:?} is not a sha256 digest"))
+}
+
+/// `sha256:<hex>` and the size of the file at `path`.
+fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    use sha2::Digest as _;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let size =
+        io::copy(&mut file, &mut hasher).with_context(|| format!("read {}", path.display()))?;
+    Ok((format!("sha256:{}", hex::encode(hasher.finalize())), size))
+}
+
+/// Store `value`'s JSON as a blob; its digest and size.
+fn write_blob(blobs: &Path, value: &serde_json::Value) -> Result<(String, u64)> {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(value)?;
+    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+    fs::write(blobs.join(digest_hex(&digest)?), &bytes).context("write a blob")?;
+    Ok((digest, bytes.len() as u64))
+}
+
+/// The OCI architecture name of this host
+/// (<https://github.com/opencontainers/image-spec/blob/v1.1.0/config.md>).
+fn oci_architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// The bytes of every file below `dir`.
+fn directory_size(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        total += if meta.is_dir() {
+            directory_size(&entry.path())?
+        } else {
+            meta.len()
+        };
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1803,5 +2084,94 @@ mod tests {
             parse_tart_list(raw),
             vec!["ah-vm-tart-macos-1-2", "ah-vm-tart-linux-3-4"]
         );
+    }
+
+    /// NSP4: an OCI layout built from directories has one verified blob per
+    /// layer holding exactly that directory at its target (a symbolic link
+    /// stored as a link), is published once, and a tampered blob is refused.
+    #[test]
+    fn oci_layout_builder_writes_one_verified_layer_per_directory() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let app = base.path().join("app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("src/main.txt"), b"APP-BYTES").unwrap();
+        // The symbolic link is Unix-only: creating one on Windows needs
+        // `SeCreateSymbolicLinkPrivilege` (or Developer Mode), which a test
+        // host does not have. The rest of the layer checks run everywhere.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", app.join("link")).unwrap();
+        let cache = base.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("entry"), b"CACHE-BYTES").unwrap();
+        let builder = OciLayoutImageBuilder::new(base.path().join("images"));
+        let layers = vec![
+            OciLayerSource {
+                source: app.clone(),
+                target: PathBuf::from("app"),
+            },
+            OciLayerSource {
+                source: cache,
+                target: PathBuf::from(".ah-cache"),
+            },
+        ];
+        let image = builder.build("contracted-1", &layers).expect("build");
+        assert_eq!(image.kind, StartingPointArtifactKind::OciImage);
+        assert_eq!(image.provider_native_ref.provider, OCI_LAYOUT_PROVIDER);
+        let layout = PathBuf::from(&image.provider_native_ref.reference);
+        assert_eq!(layout, builder.layout_path("contracted-1").unwrap());
+        let blobs = OciLayoutImageBuilder::layer_blobs(&layout).expect("verified blobs");
+        assert_eq!(blobs.len(), 2);
+        let entries = |blob: &Path| -> Vec<(String, tar::EntryType)> {
+            let mut archive = tar::Archive::new(fs::File::open(blob).unwrap());
+            archive
+                .entries()
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.path().unwrap().display().to_string(),
+                        e.header().entry_type(),
+                    )
+                })
+                .collect()
+        };
+        let first = entries(&blobs[0]);
+        assert!(
+            first.iter().any(|(p, _)| p == "app/src/main.txt"),
+            "{first:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            first.iter().any(|(p, t)| p == "app/link" && *t == tar::EntryType::Symlink),
+            "{first:?}"
+        );
+        assert!(first.iter().all(|(p, _)| p.starts_with("app")), "{first:?}");
+        let second = entries(&blobs[1]);
+        assert!(
+            second.iter().any(|(p, _)| p == ".ah-cache/entry"),
+            "{second:?}"
+        );
+        // Published once.
+        assert!(builder.build("contracted-1", &layers).is_err());
+        // Refused targets and sources.
+        for target in ["", "../escape", "/abs"] {
+            let bad = vec![OciLayerSource {
+                source: app.clone(),
+                target: PathBuf::from(target),
+            }];
+            assert!(builder.build("bad", &bad).is_err(), "{target:?}");
+        }
+        assert!(builder.build(".hidden", &layers).is_err());
+        // A tampered layer is refused.
+        let mut bytes = fs::read(&blobs[0]).unwrap();
+        bytes[600] ^= 1;
+        fs::write(&blobs[0], bytes).unwrap();
+        assert!(OciLayoutImageBuilder::layer_blobs(&layout).is_err());
+        // Nothing staged is left behind.
+        let names: Vec<String> = fs::read_dir(base.path().join("images"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["contracted-1".to_string()]);
     }
 }

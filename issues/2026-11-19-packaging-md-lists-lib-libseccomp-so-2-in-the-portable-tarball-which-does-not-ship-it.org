@@ -1,0 +1,36 @@
+#+TITLE: Packaging.md lists lib/libseccomp.so.2 in the portable tarball, which does not ship it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 9760b249d29 (bg-packaging, based on origin/agents); release v0.6.17 asset =agent-harbor-portable-0.6.17-x86_64-linux.tar.gz=
+  :area: =specs/Packaging.md= § "Distribution Formats", "3. Portable Tarballs"; =scripts/package-portable-linux-tarballs.sh=
+  :END:
+
+* Observed
+
+  - =specs/Packaging.md= "3. Portable Tarballs": "Patchelf'd binaries with
+    bundled =libseccomp.so.2=", and the layout lists =lib/libseccomp.so.2=.
+  - =scripts/package-portable-linux-tarballs.sh= copies one file into =lib/=,
+    =libagentharborfs_interpose_shim.so=. Nothing in it names libseccomp.
+  - The v0.6.17 portable tarball's =lib/= holds only
+    =libagentharborfs_interpose_shim.so= (=tar -tvzf=).
+  - =bin/ah=, =oq=, =ah-mcp-connector=, =llm-api-proxy= and
+    =ah-fs-snapshots-daemon= are static musl builds (=nix/packages.nix=
+    =*-portable= from =*-musl=), so "patchelf'd binaries with bundled
+    libseccomp" describes none of them; only =agentharborfs-daemon= (and
+    =agentharborfs-fuse=) is patchelf'd to the system loader.
+
+* Expected
+
+  The spec describes the tarball the release builds. Not specified beyond
+  that; proposed: drop =lib/libseccomp.so.2= and say which binaries are static
+  musl and which are patchelf'd. IS-M2's amendment of the same section
+  (2026-11-19) left the line in place and says in its verification paragraph
+  that the tarball does not ship it, so this issue tracks the correction.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-10-17-musl-static-remote-session-daemon-fails-to-link-no-libseccomp.org= (a different libseccomp gap).

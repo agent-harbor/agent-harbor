@@ -50,6 +50,10 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/history_db.rs"]
+mod history_db;
+#[path = "common/import_child_env.rs"]
+mod import_child_env;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -613,6 +617,9 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
         .env("TMPDIR", &tmpdir)
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1");
+    // On Windows the stores are found through the profile, not `HOME`: without
+    // this the import uploaded the developer's own sessions.
+    import_child_env::isolate_windows_profile(&mut command, &home, &tmpdir);
     let import_started = started.elapsed();
     let output = tokio::task::spawn_blocking(move || command.reliable_output())
         .await
@@ -671,13 +678,17 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
     // Every finalize answered after its rebuild was written (§4 "How a
     // rebuild writes"), so each session's entry is complete by now: the
     // index did the work this test measures under.
-    let indexed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chat_sessions \
-         WHERE session_kind = 'coding' AND index_source_seq >= 0",
-    )
-    .fetch_one(server.db.pool())
-    .await
-    .expect("indexed entries");
+    // The entries are in `history.sqlite` beside the server's
+    // `daemon.sqlite` (SDS3), under the key of the server's master key.
+    let indexed: i64 = history_db::open_history_with_master(&server.database_path, [0x13; 32])
+        .expect("the index is in history.sqlite")
+        .query_row(
+            "SELECT count(*) FROM chat_sessions \
+             WHERE session_kind = 'coding' AND index_source_seq >= 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("indexed entries");
     assert_eq!(
         indexed,
         SESSIONS as i64,
@@ -709,20 +720,24 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
 /// Log the session index's size: entries, blind-index rows, and the bytes of
 /// each table and index (SQLite's `dbstat`, when the build has it).
 async fn log_index_size(log: &mut FailureLog, server: &HubServer, native_bytes: usize) {
-    let pool = server.db.pool();
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_blind_index")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(-1);
-    let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(-1);
+    let history = history_db::open_history_with_master(&server.database_path, [0x13; 32]);
+    let count = |sql: &str| -> i64 {
+        history
+            .as_ref()
+            .and_then(|db| db.query_row(sql, [], |row| row.get(0)).ok())
+            .unwrap_or(-1)
+    };
+    let rows = count("SELECT count(*) FROM chat_session_tokens");
+    let entries = count("SELECT count(*) FROM chat_sessions");
     let database_bytes = std::fs::metadata(&server.database_path).map(|m| m.len()).unwrap_or(0);
+    let history_bytes = std::fs::metadata(history_db::history_path(&server.database_path))
+        .map(|m| m.len())
+        .unwrap_or(0);
     log.note(&format!(
-        "index: {entries} entries, {rows} blind-index rows; database file {database_bytes} \
-         bytes; native {native_bytes} bytes"
+        "index: {entries} entries, {rows} token rows; database file {database_bytes} bytes, \
+         history.sqlite {history_bytes} bytes; native {native_bytes} bytes"
     ));
+    let pool = server.db.pool();
     let sizes: Vec<(String, i64)> = sqlx::query_as(
         "SELECT name, CAST(sum(pgsize) AS INTEGER) FROM dbstat GROUP BY name ORDER BY 2 DESC",
     )

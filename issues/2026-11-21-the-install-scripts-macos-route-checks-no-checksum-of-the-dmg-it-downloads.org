@@ -1,0 +1,45 @@
+#+TITLE: The install script's macOS route checks no checksum of the DMG it downloads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ aebe244f32d (bg-packaging, merged with agents); found while drafting IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
+  :area: =install/install-native.sh= (=get_macos_dmg_url=, the DMG install); =scripts/upload-macos-cloudflare.sh=; =specs/Packaging.md= (macOS (DMG/App Bundle), Public Release Channels row 3)
+  :END:
+
+* Observed
+
+  On macOS the installer downloads
+  =https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg=
+  (or =macos/v<ver>/AgentHarbor-<ver>-arm64.dmg= with =--version=) with
+  =fetch_to=, mounts it with =hdiutil attach= and copies the =.app= into
+  =/Applications=. Nothing compares the file with a published checksum, and
+  nothing checks the app's code signature or notarization (=codesign
+  --verify=, =spctl --assess=) before it is installed:
+  =grep -n -i 'sha\|checksum\|codesign\|spctl' install/install-native.sh=
+  finds no such check. =scripts/upload-macos-cloudflare.sh= prints each
+  file's SHA-256 in the release log but publishes no =SHA256SUMS=.
+
+  Gatekeeper still assesses the app when it is first opened, but the
+  installer itself has copied an unverified bundle into =/Applications= by
+  then, and a latest alias that lags or a truncated download is not
+  detected.
+
+* Expected
+
+  The Windows install script, approved 2026-11-21 (=specs/Packaging.md=,
+  "Windows Install Script", step 6), verifies the SHA-256 of its download
+  against the release's =SHA256SUMS= and its signature before installing,
+  and says why: "The checksum proves the file is the one the release
+  published. The signature proves who built it." The macOS route has the
+  same exposure and no such step. The Install Script Specification's Error
+  Handling lists no checksum or signature failure for macOS. A fix is a spec
+  change for approval: a =macos/v<ver>/SHA256SUMS= and =macos/latest/SHA256SUMS=
+  published like the Windows ones, and the installer checking the DMG
+  against it and the app with =codesign --verify --deep --strict= and
+  =spctl --assess= before the copy.
+
+* Related
+
+  - IS-M11 (the Windows SHA256SUMS layout, =scripts/upload-windows-cloudflare.sh=).

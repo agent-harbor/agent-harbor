@@ -234,6 +234,53 @@ export const EXECUTED_REFUND: ConnectorProposal = {
   },
 };
 
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI rejected it
+ * with feedback (operator decision Q: the local owner, proven by the desktop
+ * app's GUI token).
+ */
+export const REJECTED_BY_WEBUI: ConnectorProposal = {
+  ...PENDING_REFUND,
+  status: 'rejected',
+  decision: {
+    subject: 'owner',
+    at: '2026-11-18T09:00:00Z',
+    note: 'Refund the original card instead',
+    credential: 'gui_token',
+  },
+};
+
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI approved it
+ * from the desktop app (its GUI token) and the connector answered 2xx.
+ */
+export const APPROVED_BY_WEBUI: ConnectorProposal = {
+  ...PENDING_REFUND,
+  status: 'approved',
+  decision: { subject: 'owner', at: '2026-11-18T09:00:00Z', credential: 'gui_token' },
+  execution: {
+    state: 'executed',
+    receipt: {
+      outcome: 'effect_performed',
+      idempotency_key: PENDING_REFUND.id,
+      status: 200,
+      response: { id: 're_2' },
+      at: '2026-11-18T09:00:01Z',
+      attempts: 1,
+    },
+  },
+};
+
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI approved it
+ * in a plain browser (operator decision Q: the local owner, proven by the
+ * WebUI's session cookie from its own page) and the connector answered 2xx.
+ */
+export const APPROVED_IN_BROWSER: ConnectorProposal = {
+  ...APPROVED_BY_WEBUI,
+  decision: { subject: 'owner', at: '2026-11-20T09:00:00Z', credential: 'webui_session' },
+};
+
 // =============================================================================
 // Credential statuses (`GET /api/v1/extensions/{name}/credential-status`)
 // =============================================================================

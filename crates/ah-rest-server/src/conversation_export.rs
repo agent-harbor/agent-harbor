@@ -405,6 +405,7 @@ mod tests {
 
     fn fixed_session() -> Session {
         Session {
+            cost: None,
             id: "session-m5-html".to_string(),
             org_id: None,
             project_id: None,

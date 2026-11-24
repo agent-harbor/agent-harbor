@@ -10,7 +10,7 @@
 
 use std::str::FromStr as _;
 
-use ah_local_db::history::migration::encrypt_sqlite_in_place;
+use ah_local_db::history::migration::{InPlaceEncryption, encrypt_sqlite_in_place};
 use ah_vault_crypto::SymmetricKey;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
@@ -37,6 +37,9 @@ async fn test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export() {
             .connect()
             .await
             .expect("create plaintext db");
+        // WAL, as every `Database::open` leaves `daemon.sqlite`: only a WAL
+        // database shows another connection as a held lock.
+        conn.execute("PRAGMA journal_mode = WAL").await.expect("enter WAL mode");
         conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
             .await
             .expect("create table");
@@ -57,7 +60,10 @@ async fn test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export() {
 
     // Encrypt in place.
     let key = SymmetricKey::from_bytes(DAEMON_KEY);
-    encrypt_sqlite_in_place(&path, &key).await.expect("encrypt in place");
+    assert_eq!(
+        encrypt_sqlite_in_place(&path, &key).await.expect("encrypt in place"),
+        InPlaceEncryption::Encrypted
+    );
 
     // The header is gone (page 1 is encrypted).
     let after = std::fs::read(&path).expect("read after");

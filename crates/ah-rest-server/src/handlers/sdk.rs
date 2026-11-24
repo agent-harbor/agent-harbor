@@ -1567,6 +1567,7 @@ async fn admit_sub_session(
         .unwrap_or_default();
 
     let session = Session {
+        cost: None,
         id: session_id.clone(),
         org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         project_id: template.and_then(|session| session.project_id.clone()),
@@ -3703,6 +3704,7 @@ async fn record_ask_session(
     }
 
     let session = Session {
+        cost: None,
         id: session_id.clone(),
         org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         project_id: template.and_then(|session| session.project_id.clone()),

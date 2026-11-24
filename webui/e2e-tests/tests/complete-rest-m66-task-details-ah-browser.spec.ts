@@ -12,6 +12,7 @@ import { expect, test } from '@playwright/test';
 import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 import {
   seedM66StartingPointMockResponses,
+  startingPointId,
   taskId,
 } from '../test-helpers/m66-task-details-starting-points';
 
@@ -132,13 +133,28 @@ await browser.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
 await browser.waitFor('[data-testid="task-details"]', { timeout: 60000 });
 await waitForHydration();
 await browser.waitFor('[data-testid="task-details-status-bar"]', { timeout: 60000 });
+await browser.waitFor('[data-testid="starting-point-event"]', { timeout: 60000 });
 // Let the page's first requests settle before reading what it asked for.
 await new Promise(resolve => setTimeout(resolve, 2000));
 
 const networkEntries = await browser.network();
 return {
   hydrated: await browser.evaluate(() => document.body.dataset.hydrated ?? null),
-  // The starting-point chips the page no longer draws (operator, 2026-11-18).
+  // The starting point is the activity timeline's first event (operator,
+  // 2026-11-18); the status-bar chips are gone.
+  startingPointEvent: await browser.evaluate(() => {
+    const event = document.querySelector('[data-testid="starting-point-event"]');
+    const first = document.querySelector(
+      '[data-testid="activity-timeline-scroll-container"] [data-testid="activity-card"]',
+    );
+    return {
+      count: document.querySelectorAll('[data-testid="starting-point-event"]').length,
+      firstCardType: first?.getAttribute('data-card-type') ?? null,
+      name: event?.querySelector('[data-testid="starting-point-name"]')?.textContent ?? null,
+      headline:
+        event?.querySelector('[data-testid="starting-point-headline"]')?.textContent ?? null,
+    };
+  }),
   startingPointChips: await browser.evaluate(
     () =>
       document.querySelectorAll(
@@ -168,7 +184,7 @@ const M66_TEST_TIMEOUT_MS = 900_000;
 const M66_RUN_AH_COMMAND_TIMEOUT_MS = 720_000;
 
 test.describe('Complete REST M66 Task Details via ah browser', () => {
-  test('e2e_complete_rest_m66_task_details_ah_browser_omits_starting_point_chips_and_status_fetches', async ({
+  test('e2e_complete_rest_m66_task_details_ah_browser_shows_the_starting_point_as_the_first_timeline_event', async ({
     browserName,
   }, testInfo) => {
     testInfo.setTimeout(M66_TEST_TIMEOUT_MS);
@@ -219,15 +235,34 @@ test.describe('Complete REST M66 Task Details via ah browser', () => {
       expect(payload, `log: ${logPath}`).toBeTruthy();
 
       expect(payload?.hydrated, `log: ${logPath}`).toBe('true');
-      // The page loads the session launched from a starting-point image, but no
-      // longer draws its starting point, branch maintenance or image GC, nor
-      // fetches the last two (operator, 2026-11-18).
+      // The page loads the session launched from a starting-point image and
+      // opens its timeline with the STARTED event; the status-bar chips are
+      // gone, and the build and image-cleanup statuses are read once each
+      // (operator, 2026-11-18: "The starting point is a timeline event").
       expect(payload?.statusBar, `log: ${logPath}`).toBe(true);
       expect(payload?.startingPointChips, `log: ${logPath}`).toBe(0);
+      const startingPointEvent = payload?.startingPointEvent as
+        | {
+            count: number;
+            firstCardType: string | null;
+            name: string | null;
+            headline: string | null;
+          }
+        | undefined;
+      expect(startingPointEvent?.count, `log: ${logPath}`).toBe(1);
+      expect(startingPointEvent?.firstCardType, `log: ${logPath}`).toBe('started');
+      expect(startingPointEvent?.name, `log: ${logPath}`).toBe(startingPointId);
+      expect(startingPointEvent?.headline, `log: ${logPath}`).toContain(
+        `Started from ${startingPointId}`,
+      );
       const startingPointApiRequests = payload?.startingPointApiRequests as
         | Array<{ url: string; method: string; status: number }>
         | undefined;
-      expect(startingPointApiRequests, `log: ${logPath}`).toEqual([]);
+      const paths = (startingPointApiRequests ?? []).map(entry => new URL(entry.url).pathname);
+      expect(paths.sort(), `log: ${logPath}`).toEqual([
+        '/api/v1/starting-points/branch-maintenance/status',
+        '/api/v1/starting-points/gc/status',
+      ]);
     } catch (error) {
       testFailure = error;
     } finally {

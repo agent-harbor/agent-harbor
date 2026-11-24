@@ -481,6 +481,8 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
 /// A `unix:` authority (an approval surface's private socket) is reached over
 /// that Unix-domain socket, with `localhost` as the request's host.
 async fn proxy_http(authority: String, path: String, query: Option<String>) -> Response {
+    // Reassigned only in the Unix-only `unix:` arm below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = reqwest::Client::builder().timeout(HTTP_PROXY_TIMEOUT);
     let host = match login_surface::unix_endpoint_path(&authority) {
         #[cfg(unix)]

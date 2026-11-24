@@ -1318,6 +1318,7 @@ fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPu
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
     }
 }

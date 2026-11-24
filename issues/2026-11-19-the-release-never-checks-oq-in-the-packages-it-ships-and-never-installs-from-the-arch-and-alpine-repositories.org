@@ -1,0 +1,177 @@
+#+TITLE: The release never checks oq in the packages it ships, and never installs from the Arch and Alpine repositories
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited steps read the same on both)
+  :area: =.github/workflows/release.yml= (=verify-linux-packages=, =build-and-upload-repos=); =scripts/verify-apt-repo.sh=, =scripts/verify-yum-repo.sh=, =scripts/verify-{deb,rpm,arch,alpine}-install.sh=
+  :END:
+
+* Observed
+
+  What the release installs and runs before it publishes the Linux packages:
+
+  - =verify-linux-packages= installs only =agent-harbor-fs= (=.deb= on
+    Ubuntu 24.04, =.rpm= on Fedora 40), "self-contained (no inter-package
+    dependencies)". That package has neither =ah= nor =oq=.
+  - =build-and-upload-repos= runs =scripts/verify-apt-repo.sh --skip-gui= and
+    =scripts/verify-yum-repo.sh --skip-gui=. Each installs =agent-harbor= from
+    the freshly built repository and checks only =ah --version= (non-empty
+    output).
+  - The Arch and Alpine repositories are built (=build-arch-repo-unsigned=,
+    =build-alpine-repo-unsigned=) and uploaded. Nothing installs from them.
+    =scripts/verify-arch-install.sh= and =verify-alpine-install.sh= exist, but
+    only =ci.yml= calls them, on the =agent-harbor-fs= package file, not on a
+    repository.
+  - =grep -cw oq= is 0 in =verify-deb-install.sh=, =verify-rpm-install.sh=,
+    =verify-arch-install.sh= and =verify-alpine-install.sh=. In
+    =verify-apt-repo.sh= and =verify-yum-repo.sh= the only version check is
+    =ah --version=.
+  - =public-channels-gate= reads each repository's index (APT =Packages=,
+    YUM =primary.xml=, Arch =.db.tar.gz=, =APKINDEX=) for the version. It
+    installs nothing.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Package Components": the
+    =agent-harbor= and =agent-harbor-cli= nFPM packages, in all four formats,
+    install =/usr/bin/oq= (operator decision 2026-11-17).
+  - PKG-AREQ1: "a user who installs through it gets that version", for every
+    channel in § "Public Release Channels", including 6 (Arch) and 7
+    (Alpine).
+  - PKG-AREQ3: "A release is not complete while a public channel lags".
+
+  The spec does not say that the release must install from each repository.
+  Not specified. Proposed: before upload, the release installs
+  =agent-harbor-cli= (and =agent-harbor=) from each of the four built
+  repositories and runs =ah --version= and =oq --version=.
+
+* Impact
+
+  - A release can publish a package without a working =oq= on PATH, or an
+    Arch or Alpine repository that pacman or apk cannot install from, and
+    still pass. This has already happened for Arch: pacman cannot sync the
+    live repository at all (see Related), and the release did not notice.
+  - On YUM, a check that =/usr/bin/oq= belongs to the nFPM package would also
+    have caught the same-name electron-builder package (see Related).
+
+* Suggested direction (test first)
+
+  - *Test first:* extend the release workflow contract
+    (=tests/release-linux-repo-packages-test=, already in =ci.yml='s =lint=
+    job) so that it requires the steps and checks below and fails on
+    today's workflow.
+  - =verify-apt-repo.sh= and =verify-yum-repo.sh=:
+    - run =oq --version= after =ah --version=;
+    - check that =/usr/bin/oq= and =/usr/bin/ah= belong to the nFPM package
+      (=dpkg -S=, =rpm -qf=).
+  - =build-and-upload-repos=: install =agent-harbor-cli= from the built Arch
+    and Alpine repositories (=verify-arch-install.sh= and
+    =verify-alpine-install.sh= pointed at the repositories, or repository
+    variants of them) and run =ah --version= and =oq --version=.
+  - Run against v0.6.17's YUM input, the new YUM check can fail because of
+    the duplicate =agent-harbor= package. That is intended.
+  - The Arch and Alpine repositories are unsigned today, so the install step
+    has to opt out of signature checks (=SigLevel = Never=,
+    =--allow-untrusted=) until signing is decided. Whether and how to sign
+    them is an open operator decision, tracked in the 2026-11-12 issue.
+
+* Fix (IS-M9 G5)
+
+  - *Correction to Observed:* repository-install scripts for Arch and
+    Alpine did exist, =scripts/verify-arch-repo.sh= and
+    =verify-alpine-repo.sh= (only the =just verify-*-repo= recipes ran them).
+    They preferred =agent-harbor= and fell back to =agent-harbor-cli=,
+    swallowed =pacman -Sy= / =apk update= errors, and checked only
+    =ah --version=. The Alpine one could not install from an unsigned
+    repository at all: it chose =--allow-untrusted= only when =/etc/apk/keys=
+    was empty, and Alpine's own keys are always there.
+  - *Test:* =tests/release-linux-repo-packages-test= section 4
+    (=just test-release-linux-repo-packages=, already in =ci.yml='s =lint=
+    job), from =tests/release-linux-repo-packages-test:339=. It runs the new
+    helper against fakes for each package manager (a correct install passes;
+    a failing or silent =oq --version=, a silent =ah --version=, a missing
+    =/usr/bin/oq=, an =oq= that PATH finds elsewhere, a file no package owns,
+    a different owner and a second owner each fail and are named), requires
+    each repository script to mount and call the helper in every container
+    it runs, runs the Arch and Alpine scripts' argument handling, and
+    requires the four install steps in =build-and-upload-repos= after their
+    repository is built and before the upload. Fail first: "release-linux-repo-packages
+    regression failed: scripts/lib/verify-installed-cli.sh is missing";
+    then, with the helper only, "verify-apt-repo.sh must mount the helper in
+    both docker runs (found 0)"; then, with the scripts only, "Arch install:
+    0 steps run './scripts/verify-arch-repo.sh --skip-gui --package
+    agent-harbor-cli dist/arch-repo'". Pass: "ok: 60 checks".
+  - *Fix:*
+    - =scripts/lib/verify-installed-cli.sh:56= (new, POSIX sh):
+      =verify_installed_cli PM PACKAGE= requires, for =ah= and =oq=, an
+      executable =/usr/bin/<cmd>= that PATH runs, a successful non-empty
+      =<cmd> --version=, and exactly PACKAGE as owner of the file
+      (=dpkg-query -S=, =rpm -qf=, =pacman -Qqo=, =apk info -q --who-owns=;
+      =_ah_owners=, line 37).
+    - =scripts/verify-apt-repo.sh:154,248,292,359= and
+      =scripts/verify-yum-repo.sh:152,258,304,386=: both containers mount the
+      helper and call =verify_installed_cli dpkg|rpm agent-harbor= in place
+      of the =ah --version= check.
+    - =scripts/verify-arch-repo.sh= and =scripts/verify-alpine-repo.sh=: one
+      container script for local and remote mode; =--package NAME= (line
+      72 / 77, default =agent-harbor-cli=) installs exactly that package and
+      fails when it is missing (no fallback, never both variants);
+      =pacman -Sy= and =apk update= failures are fatal; the repository lines
+      are the installer's; Arch upgrades with =-Syu= (a partial =-Sy= failed
+      on file conflicts on an older =archlinux:latest=); the unsigned
+      opt-outs (=verify-arch-repo.sh:217= =SigLevel = Never=,
+      =verify-alpine-repo.sh:215= =--allow-untrusted=, now chosen by whether
+      the repository publishes =keys/agent-harbor.rsa.pub=) cite the
+      2026-11-12 signing issue; the helper is called at
+      =verify-arch-repo.sh:249= and =verify-alpine-repo.sh:246=.
+    - =.github/workflows/release.yml:2571,2576=
+      (=build-and-upload-repos=): "Verify Arch Linux repository
+      installation" and "Verify Alpine APK repository installation" run the
+      two scripts with =--skip-gui --package agent-harbor-cli= on
+      =dist/arch-repo= and =dist/apk-repo=, after the YUM install and before
+      the upload; each step names the 2026-11-12 issue so IS-M4 removes the
+      opt-out. =agent-harbor-cli= is installed because it ships the same
+      =/usr/bin/ah= and =/usr/bin/oq= and also pulls =agent-harbor-fs= from
+      the repository, without =agent-harbor='s desktop dependencies.
+  - *Smoke run (docker, stand-in nFPM packages whose =ah= / =oq= print a
+    version, built into repositories by =just build-arch-repo-unsigned= /
+    =build-alpine-repo-unsigned=):* both scripts pass on =archlinux:latest=
+    and =alpine:3.19=; with an =agent-harbor-cli= that lacks =oq= both fail
+    with "oq is not installed"; a =--package= absent from the repository
+    fails. The helper on real =dpkg= (ubuntu:24.04) and =rpm= (fedora:40)
+    accepts the installed package, and refuses a different package name, a
+    removed package and an unowned =/usr/bin/ah=.
+  - Not run: the APT and YUM scripts end to end (they need the signed
+    repositories the release builds), and anything against the real release
+    packages.
+
+* Fix (IS-M9 G5): the built packages themselves
+
+  Beside the repository installs above, =build-linux= now checks the sixteen
+  nFPM package files before anything uploads them:
+  =.github/workflows/release.yml:340=, =just check-nfpm-packages dist
+  --ah-channel=release= (=scripts/check_nfpm_packages.py=). It refuses a
+  package missing in a format or present twice; formats that install other
+  paths or modes (G3); an =agent-harbor= or =agent-harbor-cli= without
+  =/usr/bin/ah= and =/usr/bin/oq= and their payloads; a /usr/bin entry with
+  no payload; an Arch or apk package whose upgrade hook is missing (G2); and
+  an =ah= whose =--version= does not report =channel release=.
+  - *Test:* =tests/check_nfpm_packages_test.py= (=just
+    test-check-nfpm-packages=, in =ci.yml='s =lint= job) builds the four
+    configs in the four formats into one directory, which must pass, then
+    puts each defect into a copy and requires its refusal ("agent-harbor apk:
+    no usr/bin/oq with its payload", "has post_install but no post_upgrade",
+    "not channel release", "expected one rpm package"). Written with the
+    script; the script did not exist before, so there was no earlier run.
+    Pass: "Ran 5 tests in 2.132s OK".
+
+* Related
+
+  - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
+  - =2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org=
+  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=
+  - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
+  - =2026-10-23-verify-linux-packages-downloads-the-whole-11-gb-artifact-to-check-three-files.org=
+    (the same job, a different defect).

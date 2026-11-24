@@ -21,7 +21,13 @@
 //!    `ah-extra-credential:<name>` env placeholder to the decrypted secret from
 //!    the vault ([`resolve_credential_placeholders`]) — secrets land only in the
 //!    in-memory launch config / child env for the session lifetime, never in the
-//!    repo tree.
+//!    repo tree. A connector's credentials are the exception: every one is
+//!    brokered (Department SaaS Connectors decision G, M7d), so its targets
+//!    receive `ah_broker_ref:<svc>:<cred>` and the vault is never opened for
+//!    them here; the session's egress broker
+//!    (`crate::agent::connector_broker_launch`) holds the secrets, and the
+//!    connector's MCP server is given its proxy and CA
+//!    ([`ConnectorBrokerAccess`]).
 //! 4. **Tears down** the materialized artifacts when the child exits, via the
 //!    RAII [`ExtrasTeardownGuard`] (mirroring the sudo-broker guard).
 //! 5. Records **effective-set provenance** (which Extras, which versions, which
@@ -553,6 +559,207 @@ pub struct MaterializedLaunch {
     pub department_shield_patterns: Vec<ShieldPattern>,
 }
 
+/// The variables that point a connector's MCP server at the session's egress
+/// broker: the proxy. Both spellings, because clients disagree on which they
+/// read (curl and Python read either, Go and Node proxy agents prefer the
+/// upper case).
+pub const CONNECTOR_PROXY_ENV_VARS: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
+
+/// The variables that make a connector's MCP server trust the broker's
+/// per-session CA (Department SaaS Connectors decision F): OpenSSL and the
+/// clients built on it, Node.js, and curl.
+pub const CONNECTOR_CA_ENV_VARS: [&str; 3] =
+    ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE"];
+
+/// How a connector's MCP server reaches the session's egress broker
+/// (Department SaaS Connectors M7d, decision F): what the launch puts into the
+/// environment of every credentialed connector's server, and of nothing else.
+#[derive(Clone)]
+pub struct ConnectorBrokerAccess {
+    /// The `HTTPS_PROXY` value: the broker's listener as the sandbox reaches
+    /// it, with the session's proxy secret as the URL's password.
+    pub proxy_url: String,
+    /// The per-session CA certificate file (PEM, no key) under the session's
+    /// isolated home.
+    pub ca_file: PathBuf,
+}
+
+impl std::fmt::Debug for ConnectorBrokerAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The proxy URL carries the proxy secret.
+        f.debug_struct("ConnectorBrokerAccess")
+            .field("ca_file", &self.ca_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnectorBrokerAccess {
+    /// The environment entries a connector's server is given.
+    pub fn server_env(&self) -> Vec<(String, String)> {
+        let ca = self.ca_file.to_string_lossy().into_owned();
+        CONNECTOR_PROXY_ENV_VARS
+            .iter()
+            .map(|name| (name.to_string(), self.proxy_url.clone()))
+            .chain(CONNECTOR_CA_ENV_VARS.iter().map(|name| (name.to_string(), ca.clone())))
+            .collect()
+    }
+}
+
+/// Whether `manifest` is a connector (`[connector_policy]`) declaring at least
+/// one credential: its credentials are brokered (decision G).
+pub fn is_credentialed_connector(manifest: &ah_extras::ExtraManifest) -> bool {
+    manifest.connector_policy.is_some() && !manifest.credentials.is_empty()
+}
+
+/// The refusals every launch of `resolved` runs before anything is started,
+/// translated, written or injected (Department SaaS Connectors): decision F3
+/// (a `third_party_no_store` session gets no connector credential), decision
+/// C (a write-gated connector's credential is refused where it would reach
+/// the sandbox in cleartext, which is everywhere without a broker), decision
+/// G (a connector credential is never materialized in cleartext: without a
+/// broker a credentialed connector does not launch) and decision B (a
+/// write-gated connector needs a session).
+///
+/// `brokered` says whether this launch runs the session's egress broker for
+/// its connectors. The launch calls this before it starts the broker, and
+/// [`materialize_and_apply`] again (with the broker it got) before it writes
+/// anything.
+pub fn refuse_connectors_before_launch(
+    resolved: &[ResolvedExtra],
+    session_id: Option<&str>,
+    brokered: bool,
+) -> Result<()> {
+    use ah_extensions::gateway_launch::ConnectorCredentialDelivery;
+    let manifests = || resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest));
+    // Operator decision F3 (2026-11-15): a `third_party_no_store` session
+    // gets no connector credential until the out-of-uid broker serves
+    // connector hosts (M8).
+    ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+        manifests(),
+        ah_config_types::session_trust::third_party_grant_presence_from_env(),
+    )?;
+    // Operator decision C (2026-11-08), as M7d leaves it: refused only where
+    // the credential would reach the sandbox in cleartext.
+    ah_extensions::gateway_launch::refuse_cleartext_write_gated_credentials(
+        manifests(),
+        if brokered {
+            ConnectorCredentialDelivery::Brokered
+        } else {
+            ConnectorCredentialDelivery::Cleartext
+        },
+    )?;
+    // Operator decision G: no connector credential in cleartext, read-only
+    // connectors included, so without a broker none launches.
+    if !brokered {
+        let unbrokered: Vec<&str> = resolved
+            .iter()
+            .filter(|item| is_credentialed_connector(&item.extra.manifest))
+            .map(|item| item.extra.name())
+            .collect();
+        if !unbrokered.is_empty() {
+            bail!(
+                "refusing to launch: connector(s) {unbrokered:?} declare credentials, and a \
+                 connector credential reaches a session only through the session's egress \
+                 broker, which this launch does not run (Department SaaS Connectors M7d). \
+                 Launch them through `ah <agent>` on the local executor, or without these \
+                 connectors"
+            );
+        }
+    }
+    // Operator decision B: a write-gated call is held only for a session the
+    // daemon knows.
+    ah_extensions::gateway_launch::require_session_for_write_gated(manifests(), session_id)?;
+    Ok(())
+}
+
+/// Give every credentialed connector's MCP server among `servers` the
+/// broker's proxy and CA ([`ConnectorBrokerAccess::server_env`]), on top of
+/// its own environment. `connectors` are the launch's connector Extensions
+/// with the names of their servers; only the servers of the credentialed
+/// ones among `resolved` change: a connector without a credential calls its
+/// API without the broker, which would refuse every host it does not bind.
+pub fn give_connector_servers_broker_access(
+    servers: &mut [ah_domain_types::McpServerConfig],
+    resolved: &[ResolvedExtra],
+    access: &ConnectorBrokerAccess,
+) {
+    let names: HashSet<&str> = resolved
+        .iter()
+        .filter(|item| is_credentialed_connector(&item.extra.manifest))
+        .flat_map(|item| item.extra.manifest.mcp_servers.iter().map(|server| server.name.as_str()))
+        .collect();
+    for server in servers.iter_mut().filter(|server| names.contains(server.name.as_str())) {
+        let env = server.env.get_or_insert_with(Default::default);
+        for (key, value) in access.server_env() {
+            env.insert(key, value);
+        }
+    }
+}
+
+/// The connectors a REST server's task launch handed to this launch
+/// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), each loaded
+/// and validated from its Extension directory. Empty when the variable is
+/// unset; an entry that does not load refuses the launch, since the server
+/// already gave the agent that connector's server.
+pub fn handed_off_connectors() -> Result<Vec<ResolvedExtra>> {
+    let Some(list) = std::env::var_os(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut handed = Vec::new();
+    for dir in std::env::split_paths(&list).filter(|dir| !dir.as_os_str().is_empty()) {
+        let extra = load_extra(&dir).with_context(|| {
+            format!(
+                "refusing to launch: the connector the task launch handed over at {} does not load",
+                dir.display()
+            )
+        })?;
+        handed.push(ResolvedExtra {
+            reference: extra.name().to_string(),
+            extra,
+            dir,
+        });
+    }
+    Ok(handed)
+}
+
+/// Apply the connectors a REST server's task launch handed over
+/// ([`handed_off_connectors`]) to this launch: the server translated and
+/// materialized them, and gave the agent their (gateway-wrapped) servers in
+/// its `--mcp-config`, which `config.mcp_servers` already holds. Here their
+/// credentials are materialized as broker placeholders in their declared
+/// targets, never the secret ([`inject_credentials_with`], no vault), and
+/// their servers are given the broker's proxy and CA. Refused, before
+/// anything is written, like a launch of this process's own connectors
+/// ([`refuse_connectors_before_launch`]).
+pub fn apply_handed_off_connectors(
+    handed: &[ResolvedExtra],
+    config: &mut AgentLaunchConfig,
+    session_id: Option<&str>,
+    broker: Option<&ConnectorBrokerAccess>,
+) -> Result<CredentialInjection> {
+    refuse_connectors_before_launch(handed, session_id, broker.is_some())?;
+    for item in handed {
+        for credential in &item.extra.manifest.credentials {
+            if let InjectTarget::Env(env_name) = &credential.inject_as {
+                config.env_vars.retain(|(key, _)| key != env_name);
+                config.env_vars.push((
+                    env_name.clone(),
+                    format!(
+                        "{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}{}",
+                        credential.name
+                    ),
+                ));
+            }
+        }
+    }
+    let injection = inject_credentials_with(handed, config, None)?;
+    if let Some(access) = broker {
+        give_connector_servers_broker_access(&mut config.mcp_servers, handed, access);
+    }
+    Ok(injection)
+}
+
 /// Translate the resolved Extras for `(agent, version)`, materialize their
 /// native artifacts under `root` (the local executor), and fold their skill /
 /// MCP / credential-placeholder contributions into `config`.
@@ -594,11 +801,15 @@ pub fn materialize_and_apply_with_options(
         config,
         option_overrides,
         None,
+        None,
     )
 }
 
 /// [`materialize_and_apply_with_options`] for the launch of `session_id`: a
-/// connector's gateway records it on every proposal it holds.
+/// connector's gateway records it on every proposal it holds. `broker` is the
+/// session's egress broker, which every credentialed connector needs
+/// ([`refuse_connectors_before_launch`]).
+#[allow(clippy::too_many_arguments)]
 fn materialize_and_apply_for_session(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
@@ -607,25 +818,16 @@ fn materialize_and_apply_for_session(
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
     session_id: Option<&str>,
+    broker: Option<&ConnectorBrokerAccess>,
 ) -> Result<MaterializedLaunch> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
-    // Department SaaS Connectors operator decision C (2026-11-08): a connector
-    // with write-gated tools whose credential this launch would inject into the
-    // sandbox in cleartext is refused before anything is translated or written,
-    // until credential brokering (M7) keeps the secret out of the sandbox.
-    ah_extensions::gateway_launch::refuse_cleartext_write_gated_credentials(
-        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
-    )?;
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows, so a launch with none is refused before anything is written.
-    ah_extensions::gateway_launch::require_session_for_write_gated(
-        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
-        session_id,
-    )?;
+    // Department SaaS Connectors decisions F3, C, G and B, before anything is
+    // translated, written or injected.
+    refuse_connectors_before_launch(resolved, session_id, broker.is_some())?;
     // Department SaaS Connectors M7f: every connector's `shield_patterns` name
     // must be in the department registry. An unknown one refuses the launch
     // here, before anything is translated or written: a pattern that silently
@@ -668,6 +870,12 @@ fn materialize_and_apply_for_session(
             // on top of the grant marker it also reads as a floor.
             ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )?;
+        // M7d (decision F): the credentialed connectors' servers reach their
+        // APIs through the session's egress broker. The gateway passes its
+        // environment to the server it starts.
+        if let Some(access) = broker {
+            give_connector_servers_broker_access(&mut outcome.mcp_servers, resolved, access);
+        }
         // The connector proposal directory and its approver credential must
         // exist before the sandbox this launch builds: a sandbox hides only the
         // state paths that exist when it starts, and the daemon (which also
@@ -1221,6 +1429,7 @@ pub fn materialize_apply_and_inject(
         config,
         &BTreeMap::new(),
         None,
+        None,
         inject,
     )
 }
@@ -1228,7 +1437,10 @@ pub fn materialize_apply_and_inject(
 /// Like [`materialize_apply_and_inject`], but threads the per-Extra **option
 /// override map** (EX12/EX13) into the translator so option values reach the
 /// materialized artifacts. `session_id` is the launch's session, recorded on
-/// each approval proposal a connector's gateway holds (`--session`).
+/// each approval proposal a connector's gateway holds (`--session`). `broker`
+/// is the session's running egress broker: without one a connector declaring
+/// a credential is refused ([`refuse_connectors_before_launch`]); with one its
+/// servers are given the broker's proxy and CA.
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_apply_and_inject_with_options(
     resolved: &[ResolvedExtra],
@@ -1238,6 +1450,7 @@ pub fn materialize_apply_and_inject_with_options(
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
     session_id: Option<&str>,
+    broker: Option<&ConnectorBrokerAccess>,
     inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
 ) -> Result<MaterializedLaunch> {
     let mut materialized = materialize_and_apply_for_session(
@@ -1248,6 +1461,7 @@ pub fn materialize_apply_and_inject_with_options(
         config,
         option_overrides,
         session_id,
+        broker,
     )?;
 
     match inject(config) {
@@ -1275,20 +1489,118 @@ pub fn materialize_apply_and_inject_with_options(
 }
 
 /// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
-/// to the real decrypted secret from the (unlocked) vault.
-///
-/// The placeholder carries the Extra credential's `name`; the vault stores
-/// service credentials keyed by `(name, service)`. Because an Extra manifest
-/// does not carry a `service`, the injector resolves the service by opening each
-/// sealed service credential and matching the payload's `name` field — exactly
-/// one match is injected, zero is a fail-closed missing-secret error, and more
-/// than one is a fail-closed ambiguity.
+/// to the real decrypted secret from the (unlocked) vault, matching each
+/// vault entry by its sealed `name` alone ([`open_declared_secret`] with no
+/// declared service). [`inject_credentials`] resolves the placeholders with
+/// the services the resolved Extensions declare instead.
 ///
 /// Returns the number of placeholders resolved. Secrets are written only into
 /// the in-memory `config.env_vars`, never to disk.
 pub fn resolve_credential_placeholders(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
+) -> Result<usize> {
+    resolve_declared_credential_placeholders(
+        config,
+        Some(vault),
+        &DeclaredServices::new(),
+        &BrokeredPlaceholders::new(),
+    )
+}
+
+/// The broker placeholder each brokered credential name is materialized as
+/// (Department SaaS Connectors decision G): every `[[credentials]]` entry of
+/// a connector, as `ah_broker_ref:<declared service>:<name>`.
+type BrokeredPlaceholders = BTreeMap<String, String>;
+
+/// Collect [`BrokeredPlaceholders`] over `resolved`. A connector credential
+/// without a service (which manifest validation refuses) has no placeholder
+/// and refuses the launch; so does a name a connector brokers and another
+/// Extension declares too, since the env placeholder carries only the name
+/// and one of the two would get the other's value.
+fn brokered_placeholders(resolved: &[ResolvedExtra]) -> Result<BrokeredPlaceholders> {
+    let mut brokered = BrokeredPlaceholders::new();
+    for item in resolved.iter().filter(|item| is_credentialed_connector(&item.extra.manifest)) {
+        for credential in &item.extra.manifest.credentials {
+            let placeholder =
+                ah_extensions::gateway_launch::connector_credential_placeholder(credential)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "refusing to launch: connector '{}' declares credential '{}' without \
+                             a vault service its broker placeholder can name",
+                            item.extra.name(),
+                            credential.name
+                        )
+                    })?;
+            brokered.insert(credential.name.clone(), placeholder);
+        }
+    }
+    for item in resolved.iter().filter(|item| !is_credentialed_connector(&item.extra.manifest)) {
+        if let Some(credential) =
+            item.extra.manifest.credentials.iter().find(|c| brokered.contains_key(&c.name))
+        {
+            bail!(
+                "refusing to launch: credential '{}' is brokered for a connector and also \
+                 declared by the Extension '{}', which would be given the connector's \
+                 placeholder or the connector its secret",
+                credential.name,
+                item.extra.name()
+            );
+        }
+    }
+    Ok(brokered)
+}
+
+/// Whether injecting `resolved`'s credentials opens the vault: some Extension
+/// that is not a credentialed connector declares a credential. A connector's
+/// credentials are materialized as placeholders and never read here.
+pub fn launch_needs_vault(resolved: &[ResolvedExtra]) -> bool {
+    resolved.iter().any(|item| {
+        !is_credentialed_connector(&item.extra.manifest)
+            && !item.extra.manifest.credentials.is_empty()
+    })
+}
+
+/// The vault service each declared credential name is sealed under, as the
+/// resolved Extensions' `[[credentials]]` declare it (operator decision H):
+/// `Some` when the manifest names a `service` (every `saas-connector`
+/// credential does), `None` when it does not.
+type DeclaredServices = BTreeMap<String, Option<String>>;
+
+/// Collect [`DeclaredServices`] over `resolved`. The env placeholder carries
+/// only the credential's name, so two Extensions that declare one name under
+/// different services could not say which entry a placeholder means: that
+/// launch is refused rather than guessed.
+fn declared_services(resolved: &[ResolvedExtra]) -> Result<DeclaredServices> {
+    let mut services = DeclaredServices::new();
+    for item in resolved {
+        for credential in &item.extra.manifest.credentials {
+            match services.get(&credential.name) {
+                Some(existing) if existing != &credential.service => bail!(
+                    "Extra credential '{}' is declared under different vault services ({} and \
+                     {}) by the Extensions of this launch; refusing to guess which one to inject",
+                    credential.name,
+                    existing.as_deref().unwrap_or("any"),
+                    credential.service.as_deref().unwrap_or("any")
+                ),
+                Some(_) => {}
+                None => {
+                    services.insert(credential.name.clone(), credential.service.clone());
+                }
+            }
+        }
+    }
+    Ok(services)
+}
+
+/// [`resolve_credential_placeholders`] with each placeholder's credential
+/// looked up under the vault service `services` declares for its name, and a
+/// brokered one replaced by its broker placeholder without the vault.
+fn resolve_declared_credential_placeholders(
+    config: &mut AgentLaunchConfig,
+    mut vault: Option<&mut Vault>,
+    services: &DeclaredServices,
+    brokered: &BrokeredPlaceholders,
 ) -> Result<usize> {
     let needed: Vec<(usize, String)> = config
         .env_vars
@@ -1306,16 +1618,67 @@ pub fn resolve_credential_placeholders(
     }
 
     for (index, name) in &needed {
-        let secret = open_service_secret_by_name(vault, name)?;
+        if let Some(placeholder) = brokered.get(name) {
+            config.env_vars[*index].1 = placeholder.clone();
+            continue;
+        }
+        let service = services.get(name).and_then(Option::as_deref);
+        let vault = vault.as_deref_mut().ok_or_else(|| no_vault_for(name))?;
+        let secret = open_declared_secret(vault, name, service)?;
         config.env_vars[*index].1 = secret;
     }
 
     Ok(needed.len())
 }
 
+/// The refusal for a credential that needs the vault on a launch that opened
+/// none ([`launch_needs_vault`] said it would not).
+fn no_vault_for(name: &str) -> anyhow::Error {
+    anyhow!(
+        "Extra credential '{name}' needs the vault, and this launch opened none \
+         (fail-closed: refusing to launch with a missing secret)"
+    )
+}
+
+/// Open the sealed secret of the declared credential `name`.
+///
+/// With a declared `service` (operator decision H) exactly the vault entry
+/// `(name, service)` is opened: an entry of the same name under another
+/// service is a different credential and is never injected in its place.
+/// Without one, the vault entries whose sealed `name` matches are searched
+/// ([`open_service_secret_by_name`]). Either way a missing entry fails closed.
+fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) -> Result<String> {
+    let Some(service) = service else {
+        return open_service_secret_by_name(vault, name);
+    };
+    let ids = vault
+        .service_credential_ids()
+        .map_err(|e| anyhow!("listing vault service credentials: {e}"))?;
+    if !ids.contains(&ah_vault::svc_object_id(name, service)) {
+        bail!(
+            "Extra credential '{name}' (service '{service}') is not present in the vault: run \
+             `ah credentials add --service {service} --credential {name}` \
+             (fail-closed: refusing to launch with a missing secret)"
+        );
+    }
+    let bytes = zeroize::Zeroizing::new(
+        vault
+            .open_service_credential(name, service)
+            .map_err(|e| anyhow!("opening vault service credential '{service}:{name}': {e}"))?,
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("parsing vault service credential '{service}:{name}': {e}"))?;
+    value
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("vault service credential '{service}:{name}' has no 'secret' field"))
+}
+
 /// Open the single vault service credential whose payload `name` matches, and
 /// return its `secret` field. Fails closed on zero (missing) or many (ambiguous)
-/// matches so a launch never proceeds with an absent or wrong secret.
+/// matches so a launch never proceeds with an absent or wrong secret. Used for
+/// a credential whose manifest declares no `service`.
 fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> {
     let ids = vault
         .service_credential_ids()
@@ -1427,8 +1790,33 @@ pub fn inject_credentials(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
 ) -> Result<CredentialInjection> {
+    inject_credentials_with(resolved, config, Some(vault))
+}
+
+/// [`inject_credentials`], with the vault opened only when some credential
+/// needs it ([`launch_needs_vault`]): a **connector's** credentials are
+/// brokered (Department SaaS Connectors decision G, M7d), so each of their
+/// targets (env, file, keychain) receives `ah_broker_ref:<svc>:<cred>`, never
+/// the sealed secret, and the vault is not read for them. The session's
+/// egress broker holds the secrets. A credential that needs the vault when
+/// `vault` is `None` fails closed.
+pub fn inject_credentials_with(
+    resolved: &[ResolvedExtra],
+    config: &mut AgentLaunchConfig,
+    mut vault: Option<&mut Vault>,
+) -> Result<CredentialInjection> {
+    // The vault service each credential is sealed under, where its manifest
+    // declares one (operator decision H).
+    let services = declared_services(resolved)?;
+    // The connectors' credentials, materialized as broker placeholders.
+    let brokered = brokered_placeholders(resolved)?;
     // Env placeholders first (in-memory only; nothing to unwind on later error).
-    let env_injected = resolve_credential_placeholders(config, vault)?;
+    let env_injected = resolve_declared_credential_placeholders(
+        config,
+        vault.as_deref_mut(),
+        &services,
+        &brokered,
+    )?;
 
     let home_dir = config.home_dir.clone();
     let keychain = SessionKeychain::for_session(&home_dir);
@@ -1443,7 +1831,12 @@ pub fn inject_credentials(
                     // Handled by resolve_credential_placeholders above.
                     InjectTarget::Env(_) => {}
                     InjectTarget::File(rel_path) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = secret_or_placeholder(
+                            vault.as_deref_mut(),
+                            &brokered,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
                             .with_context(|| {
                             format!(
@@ -1454,7 +1847,12 @@ pub fn inject_credentials(
                         secrets.push(injected);
                     }
                     InjectTarget::Keychain(entry) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = secret_or_placeholder(
+                            vault.as_deref_mut(),
+                            &brokered,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected =
                             keychain.store(entry, secret.as_bytes()).with_context(|| {
                                 format!(
@@ -1487,6 +1885,21 @@ pub fn inject_credentials(
         env_injected,
         secrets,
     })
+}
+
+/// What a `file` or `keychain` target of the credential `name` receives: its
+/// broker placeholder when a connector brokers it, else the sealed secret.
+fn secret_or_placeholder(
+    vault: Option<&mut Vault>,
+    brokered: &BrokeredPlaceholders,
+    name: &str,
+    service: Option<&str>,
+) -> Result<String> {
+    if let Some(placeholder) = brokered.get(name) {
+        return Ok(placeholder.clone());
+    }
+    let vault = vault.ok_or_else(|| no_vault_for(name))?;
+    open_declared_secret(vault, name, service)
 }
 
 /// Write a decrypted secret to a sandbox-relative `file` inject target under the
@@ -1714,6 +2127,9 @@ pub struct ExtrasTeardownGuard {
     /// The `file` / `keychain` secrets injected at launch, removed alongside the
     /// native artifacts so no secret persists past the session.
     injected_secrets: Vec<InjectedSecret>,
+    /// What else ends with the session: the session's connector egress broker
+    /// (M7d), which stops, and removes its CA file, when dropped here.
+    held: Vec<Box<dyn Send>>,
     /// Set once the artifacts have been removed (by an explicit
     /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
     /// runs at most once.
@@ -1726,8 +2142,32 @@ impl ExtrasTeardownGuard {
         Self {
             materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
             injected_secrets: materialized.injected_secrets.clone(),
+            held: Vec::new(),
             torn_down: false,
         }
+    }
+
+    /// Arm teardown for secrets injected without a materialization of this
+    /// process's own (the connectors a REST server's task launch hands over,
+    /// whose artifacts the server wrote).
+    pub fn for_injected(injected_secrets: Vec<InjectedSecret>) -> Self {
+        Self {
+            materializations: Vec::new(),
+            injected_secrets,
+            held: Vec::new(),
+            torn_down: false,
+        }
+    }
+
+    /// Add injected secrets to remove when the session ends.
+    pub fn push_injected_secrets(&mut self, secrets: Vec<InjectedSecret>) {
+        self.injected_secrets.extend(secrets);
+    }
+
+    /// Hold `resource` until the session ends, dropping it with the teardown:
+    /// the session's connector egress broker (M7d) stops then.
+    pub fn hold(&mut self, resource: Box<dyn Send>) {
+        self.held.push(resource);
     }
 
     /// Add a further `(outcome, root)` — a per-role materialization (EX14) — to be
@@ -1748,6 +2188,7 @@ impl ExtrasTeardownGuard {
         }
         self.torn_down = true;
         Self::run_teardown(&self.materializations, &self.injected_secrets);
+        self.held.clear();
     }
 
     /// Shared teardown body for the explicit and `Drop` paths.
@@ -1802,6 +2243,7 @@ impl Drop for ExtrasTeardownGuard {
         }
         self.torn_down = true;
         Self::run_teardown(&self.materializations, &self.injected_secrets);
+        self.held.clear();
     }
 }
 
@@ -2666,7 +3108,7 @@ mod tests {
         store.add(
             "stripe-finance",
             &format!(
-                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
                 ah_extensions::test_support::STRIPE_FINANCE_TOML
             ),
@@ -2687,6 +3129,7 @@ mod tests {
             &mut config,
             &BTreeMap::new(),
             Some("session-1"),
+            None,
             |_| {
                 injected.set(true);
                 Ok(CredentialInjection::default())
@@ -2739,6 +3182,7 @@ mod tests {
             &mut config,
             &BTreeMap::new(),
             None,
+            None,
             |_| Ok(CredentialInjection::default()),
         )
         .expect_err("a write-gated connector without a session is refused");
@@ -2749,6 +3193,117 @@ mod tests {
             std::fs::read_dir(&root).unwrap().count(),
             0,
             "nothing was materialized"
+        );
+    }
+
+    /// Operator decision F3 (Department SaaS Connectors M7d): under a
+    /// third-party grant (`AH_THIRD_PARTY_GRANT`, the session is
+    /// `third_party_no_store`) the CLI launch path refuses a connector that
+    /// declares a credential, here a read-only one that decision C lets
+    /// through, before anything is translated, written or injected, naming
+    /// the connector and M8. Under the same grant a connector without a
+    /// credential launches, and without the grant the credentialed one
+    /// launches. Real manifests on disk, the real resolver and materializer;
+    /// the injection step is the caller's closure, and the claim is that it
+    /// never runs on the refused launch.
+    ///
+    /// A launch that admits a connector resolves the gateway's `ah` and
+    /// creates the connector proposal directory beside the daemon database.
+    /// The fixtures declare no MCP server, so the gateway is never run: it is
+    /// pointed at an absolute path that is never executed, and the database
+    /// path at the test's own directory, so nothing outside it is touched.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_third_party_no_store_session_follows_the_decided_broker_rule() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        let keyed = format!(
+            "{}\n[[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
+            shielded_connector("ledger-keyed", &[])
+        );
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[
+                ("ledger-keyed", keyed),
+                ("ledger-open", shielded_connector("ledger-open", &[])),
+            ],
+        );
+        let only = |name: &str| -> Vec<ResolvedExtra> {
+            resolved.iter().filter(|item| item.extra.name() == name).cloned().collect()
+        };
+        // Decision G: a credentialed connector launches only with the
+        // session's egress broker. The claim here is decision F3's and the
+        // injection step's, and nothing dials the broker, so the launch is
+        // given a broker's access without a broker behind it (the running
+        // broker is `test_write_gated_connector_with_brokered_credential_is_launched`'s).
+        let access = ConnectorBrokerAccess {
+            proxy_url: "http://ah-session:unused@127.0.0.1:9".to_string(),
+            ca_file: temp.path().join("unused-ca.pem"),
+        };
+        let broker = Some(&access);
+        let launch = |set: &[ResolvedExtra], root: &Path, injected: &std::cell::Cell<bool>| {
+            std::fs::create_dir_all(root).unwrap();
+            let mut config = AgentLaunchConfig::new(root);
+            materialize_apply_and_inject_with_options(
+                set,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                root,
+                &mut config,
+                &BTreeMap::new(),
+                Some("session-1"),
+                broker,
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .map(|_| config)
+        };
+
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+        let root = temp.path().join("refused");
+        let injected = std::cell::Cell::new(false);
+        let err = launch(&only("ledger-keyed"), &root, &injected)
+            .expect_err("a credentialed connector is refused in a third_party_no_store session");
+        let message = format!("{err:#}");
+        assert!(message.contains("[\"ledger-keyed\"]"), "{message}");
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        assert!(!injected.get(), "no credential was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+
+        let injected = std::cell::Cell::new(false);
+        launch(&only("ledger-open"), &temp.path().join("open"), &injected)
+            .expect("a connector without a credential launches under the grant");
+
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let injected = std::cell::Cell::new(false);
+        let config = launch(
+            &only("ledger-keyed"),
+            &temp.path().join("trusted"),
+            &injected,
+        )
+        .expect("a credentialed connector launches in a trusted-local session");
+        assert!(
+            injected.get(),
+            "the trusted-local launch reached credential injection"
+        );
+        assert!(
+            config.env_vars.iter().any(|(key, _)| key == "LEDGER_API_KEY"),
+            "the credential's placeholder reached the launch configuration"
         );
     }
 
@@ -2879,6 +3434,7 @@ mod tests {
                     &mut config,
                     &BTreeMap::new(),
                     Some("session-1"),
+                    None,
                     |_| {
                         injected.set(true);
                         Ok(CredentialInjection::default())
@@ -3010,6 +3566,60 @@ mod tests {
             extra,
             dir,
         }
+    }
+
+    /// Operator decision H: a credential whose manifest declares `service` is
+    /// opened as exactly the vault entry `(name, service)`. A same-named entry
+    /// under another service (which the name-only match would have injected,
+    /// or refused as ambiguous) is never injected in its place; with only that
+    /// entry sealed the launch fails closed naming the declared service. Real
+    /// temporary vault, the real injector.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_declared_service_selects_the_one_vault_entry_injected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let declared = "DECLARED-SERVICE-SECRET-7731";
+        let other = "OTHER-SERVICE-SECRET-1377";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "svc-pass", "ledger-key", "other-svc", other);
+        let manifest = "name = \"ledger\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+             [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\n\
+             kind = \"bearer_token\"\ninject_as = { env = \"LEDGER_TOKEN\" }\n";
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("ledger"),
+            "ledger",
+            manifest,
+        )];
+        let launch = |vault: &mut Vault| {
+            let mut config = AgentLaunchConfig::new(temp.path().join("home"));
+            config.env_vars.push((
+                "LEDGER_TOKEN".to_string(),
+                format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}ledger-key"),
+            ));
+            inject_credentials(&resolved, &mut config, vault).map(|_| config)
+        };
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("svc-pass").unwrap();
+        let error = launch(&mut vault).expect_err("only another service's entry is sealed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("service 'ledger'") && message.contains("not present"),
+            "{message}"
+        );
+        assert!(!message.contains(other));
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": "ledger-key", "service": "ledger", "kind": "bearer_token", "secret": declared,
+        }))
+        .unwrap();
+        vault.seal_service_credential("ledger-key", "ledger", &payload).unwrap();
+        let config = launch(&mut vault).expect("the declared entry is injected");
+        let injected = &config.env_vars.iter().find(|(k, _)| k == "LEDGER_TOKEN").unwrap().1;
+        assert_eq!(
+            injected, declared,
+            "the declared service's entry, not the other one"
+        );
     }
 
     /// The real File injector: an `inject_as = { file = … }` credential writes the
@@ -3760,5 +4370,422 @@ command = "/usr/bin/tool"
             chain.contains("REVOKED") && chain.contains("compromised payload"),
             "launch refusal names the propagated revocation reason: {chain}"
         );
+    }
+
+    // ----------------------------------------------------------------------
+    // Department SaaS Connectors M7d: brokered launch materialization.
+    //
+    // Real manifests on disk, a real temporary vault and the real M7c broker
+    // started by the launch's own `start_session_connector_broker` on a
+    // loopback port. No upstream is ever called (no request is made): the
+    // broker's upstream trusts a throwaway root, because a test host's
+    // platform store may be empty and the broker refuses to start without a
+    // root. The gateway's `ah` is a path that is never executed (the stand-in
+    // server is never started; the claim is about what the launch
+    // configuration carries), and the daemon database path is the test's own,
+    // as in `a_third_party_no_store_session_follows_the_decided_broker_rule`.
+    // ----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    const M7D_PASSPHRASE: &str = "m7d-launch-vault-passphrase";
+
+    /// `stripe-finance` (write-gated tools, a stdio server) declaring one
+    /// credential per inject target, all under the vault service `stripe`.
+    #[cfg(unix)]
+    fn brokered_stripe_manifest() -> String {
+        format!(
+            "{}\n\
+             [[credentials]]\nname = \"stripe-env-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"STRIPE_API_KEY\" }}\n\n\
+             [[credentials]]\nname = \"stripe-file-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
+             inject_as = {{ file = \".config/stripe/key\" }}\n\n\
+             [[credentials]]\nname = \"stripe-keychain-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
+             inject_as = {{ keychain = \"m7d-stripe-keychain-key\" }}\n",
+            ah_extensions::test_support::STRIPE_FINANCE_TOML
+        )
+    }
+
+    /// The sealed secret of each `brokered_stripe_manifest` credential.
+    #[cfg(unix)]
+    const M7D_SECRETS: [(&str, &str); 3] = [
+        ("stripe-env-key", "sk_live_M7D_ENV_SECRET_4f1d"),
+        ("stripe-file-key", "sk_live_M7D_FILE_SECRET_9a2c"),
+        ("stripe-keychain-key", "sk_live_M7D_KEYCHAIN_SECRET_77e0"),
+    ];
+
+    /// A new vault at `dir` holding `credentials` as static keys under
+    /// `stripe`, each released to `hosts`.
+    #[cfg(unix)]
+    fn m7d_vault(dir: &Path, credentials: &[(&str, &str)], hosts: &[&str]) {
+        let mut vault = Vault::open(dir);
+        vault.create(M7D_PASSPHRASE).unwrap();
+        for (name, secret) in credentials {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "name": name,
+                "service": "stripe",
+                "kind": "api_key",
+                "secret": secret,
+                "allowed_egress_hosts": hosts,
+            }))
+            .unwrap();
+            vault.seal_service_credential(name, "stripe", &payload).unwrap();
+        }
+    }
+
+    /// The launch's broker start over the vault at `vault_dir`, listening on
+    /// `listen` (an ephemeral loopback port normally).
+    #[cfg(unix)]
+    async fn m7d_start_broker(
+        resolved: &[ResolvedExtra],
+        vault_dir: &Path,
+        ca_dir: &Path,
+        listen: std::net::SocketAddr,
+    ) -> Result<Option<crate::agent::connector_broker_launch::SessionConnectorBroker>> {
+        let config = llm_api_proxy::connector_broker::ConnectorBrokerConfig {
+            listen_addr: listen,
+            session_ca: llm_api_proxy::mitm::generate_ca("M7d per-session CA").unwrap(),
+            upstream: llm_api_proxy::connector_broker::BrokerUpstream::with_roots_pem(
+                llm_api_proxy::mitm::generate_ca("M7d unused upstream root").unwrap().cert_pem,
+            ),
+            proxy_secret: llm_api_proxy::connector_broker::ProxySecret::generate(),
+        };
+        crate::agent::connector_broker_launch::start_session_connector_broker(
+            resolved,
+            || {
+                let mut vault = Vault::open(vault_dir);
+                vault.unlock(M7D_PASSPHRASE)?;
+                Ok(vault)
+            },
+            config,
+            ca_dir,
+            None,
+        )
+        .await
+    }
+
+    /// Every file under `root`, recursively.
+    #[cfg(unix)]
+    fn m7d_files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Department SaaS Connectors M7d (decision C lifted; decisions F, G and
+    /// H): the CLI launch path launches a write-gated connector that declares
+    /// credentials once the session's broker runs. Each declared target
+    /// carries `ah_broker_ref:stripe:<cred>` (the env variable, the file under
+    /// the isolated home and the session keychain entry) and never the sealed
+    /// value, which is nowhere in the launch configuration, its MCP servers or
+    /// any file written; the connector's (gateway-wrapped) server is given the
+    /// broker's proxy URL and the per-session CA in `SSL_CERT_FILE`,
+    /// `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE`; the CA file holds a
+    /// certificate and no key. Stopping the broker removes it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn test_write_gated_connector_with_brokered_credential_is_launched() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let vault_dir = temp.path().join("vault");
+        m7d_vault(&vault_dir, &M7D_SECRETS, &["api.stripe.com"]);
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[("stripe-finance", brokered_stripe_manifest())],
+        );
+        let home = temp.path().join("home");
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let ca_dir = crate::agent::connector_broker_launch::broker_ca_dir(&home);
+
+        let broker = m7d_start_broker(
+            &resolved,
+            &vault_dir,
+            &ca_dir,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .expect("the session's broker starts")
+        .expect("a credentialed connector gets a broker");
+        let access = broker.access().clone();
+        assert!(
+            access.proxy_url.starts_with("http://ah-session:"),
+            "a proxy URL"
+        );
+        assert!(access.proxy_url.ends_with(&format!("@127.0.0.1:{}", broker.port())));
+        let ca = std::fs::read_to_string(&access.ca_file).expect("the CA file");
+        assert!(
+            ca.contains("BEGIN CERTIFICATE") && !ca.contains("PRIVATE KEY"),
+            "{ca}"
+        );
+
+        let mut config = AgentLaunchConfig::new(&home);
+        let materialized = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            Some("session-m7d"),
+            Some(&access),
+            |config| inject_credentials_with(&resolved, config, None),
+        )
+        .expect("decision C lifted: the brokered write-gated connector launches");
+
+        let placeholder = |name: &str| format!("ah_broker_ref:stripe:{name}");
+        let env =
+            |key: &str| config.env_vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(env("STRIPE_API_KEY"), Some(placeholder("stripe-env-key")));
+        let file = home.join(".config/stripe/key");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            placeholder("stripe-file-key")
+        );
+        let keychain = materialized
+            .injected_secrets
+            .iter()
+            .find(|secret| !matches!(secret, InjectedSecret::File { .. }))
+            .expect("the keychain target");
+        assert_eq!(
+            read_injected_secret_for_test(keychain),
+            placeholder("stripe-keychain-key").into_bytes()
+        );
+
+        // The connector's server, behind the gateway, reaches the broker.
+        let server = materialized
+            .outcome
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "stripe")
+            .expect("the connector's server");
+        let server_env = server.env.clone().unwrap_or_default();
+        for key in CONNECTOR_PROXY_ENV_VARS {
+            assert_eq!(server_env.get(key), Some(&access.proxy_url), "{key}");
+        }
+        for key in CONNECTOR_CA_ENV_VARS {
+            assert_eq!(
+                server_env.get(key).map(PathBuf::from),
+                Some(access.ca_file.clone()),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            server.command.as_deref(),
+            Some(temp.path().join("ah").to_str().unwrap())
+        );
+        // The agent itself is not pointed at the broker.
+        assert!(env("HTTPS_PROXY").is_none());
+
+        // No sealed value anywhere the launch put anything.
+        let launch = format!("{:?} {:?}", config.env_vars, config.mcp_servers);
+        let written: Vec<String> = m7d_files(&home)
+            .into_iter()
+            .chain(m7d_files(&root))
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect();
+        for (name, secret) in M7D_SECRETS {
+            assert!(
+                !launch.contains(secret),
+                "{name} in the launch configuration"
+            );
+            assert!(
+                written.iter().all(|text| !text.contains(secret)),
+                "{name} in a written file"
+            );
+            for injected in &materialized.injected_secrets {
+                assert_ne!(
+                    read_injected_secret_opt_for_test(injected),
+                    Some(secret_bytes(name))
+                );
+            }
+        }
+
+        // The session ends: the broker stops and its CA goes.
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        guard.hold(Box::new(broker));
+        guard.teardown_now();
+        assert!(
+            !ca_dir.exists(),
+            "the CA directory is removed with the broker"
+        );
+        assert!(!file.exists(), "the placeholder file is torn down");
+    }
+
+    /// The sealed bytes of the `brokered_stripe_manifest` credential `name`.
+    #[cfg(unix)]
+    fn secret_bytes(name: &str) -> Vec<u8> {
+        M7D_SECRETS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, secret)| secret.as_bytes().to_vec())
+            .unwrap()
+    }
+
+    /// Department SaaS Connectors M7d: a launch whose connector credential
+    /// cannot be bound to the session's broker is refused by the broker start,
+    /// which runs before anything is materialized (`AgentStartArgs`'s
+    /// `start_connector_broker` precedes `materialize_apply_and_inject_with_options`),
+    /// naming the connector and the credential: one missing from the vault,
+    /// one whose sealed hosts share none with the manifest's, and a broker
+    /// that cannot start (its port is taken). No CA file is left behind and no
+    /// secret is in any refusal.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn a_brokered_credential_that_cannot_be_bound_is_refused_at_launch() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[("stripe-finance", brokered_stripe_manifest())],
+        );
+        let ca_dir = temp.path().join("home").join(".ah").join("connector-broker");
+        let any_port: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let refusal = |error: anyhow::Error| {
+            let message = format!("{error:#}");
+            for (_, secret) in M7D_SECRETS {
+                assert!(!message.contains(secret), "{message}");
+            }
+            assert!(!ca_dir.exists(), "no CA was written: {message}");
+            message
+        };
+
+        // Missing from the vault: only two of the three are sealed.
+        let missing = temp.path().join("vault-missing");
+        m7d_vault(&missing, &M7D_SECRETS[..2], &["api.stripe.com"]);
+        let message = refusal(
+            m7d_start_broker(&resolved, &missing, &ca_dir, any_port)
+                .await
+                .expect_err("a credential missing from the vault is refused"),
+        );
+        assert!(
+            message.contains("'stripe-finance'")
+                && message.contains("'stripe-keychain-key'")
+                && message.contains("not sealed"),
+            "{message}"
+        );
+
+        // Sealed hosts that share none with the manifest's.
+        let elsewhere = temp.path().join("vault-elsewhere");
+        m7d_vault(&elsewhere, &M7D_SECRETS, &["api.elsewhere.test"]);
+        let message = refusal(
+            m7d_start_broker(&resolved, &elsewhere, &ca_dir, any_port)
+                .await
+                .expect_err("an empty host intersection is refused"),
+        );
+        assert!(
+            message.contains("'stripe-finance'") && message.contains("'stripe-env-key'"),
+            "{message}"
+        );
+
+        // A broker that cannot start: its listener's port is taken.
+        let bound = temp.path().join("vault-bound");
+        m7d_vault(&bound, &M7D_SECRETS, &["api.stripe.com"]);
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let message = refusal(
+            m7d_start_broker(&resolved, &bound, &ca_dir, taken.local_addr().unwrap())
+                .await
+                .expect_err("a broker that cannot start refuses the launch"),
+        );
+        assert!(
+            message.contains("egress broker could not start"),
+            "{message}"
+        );
+
+        // The same vault binds, and the broker starts, once the port is free.
+        drop(taken);
+        let started = m7d_start_broker(&resolved, &bound, &ca_dir, any_port)
+            .await
+            .expect("the bound credentials start a broker");
+        assert!(started.is_some());
+    }
+
+    /// Department SaaS Connectors M7d, the REST hand-over: the connectors a
+    /// server's task launch hands over (`HANDED_OFF_CONNECTORS_ENV`) are
+    /// loaded from their directories, their credentials materialized as broker
+    /// placeholders in their targets without a vault, and their servers (from
+    /// the server's `--mcp-config`) given the broker's proxy and CA; without a
+    /// broker they are refused.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn handed_off_connectors_are_brokered_by_the_launch() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[("stripe-finance", brokered_stripe_manifest())],
+        );
+        std::env::set_var(
+            ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV,
+            std::env::join_paths([&resolved[0].dir]).unwrap(),
+        );
+        let handed = handed_off_connectors().expect("the hand-over loads");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].extra.name(), "stripe-finance");
+
+        let home = temp.path().join("home");
+        let wrapped = ah_domain_types::McpServerConfig {
+            name: "stripe".to_string(),
+            transport_type: ah_domain_types::McpTransportType::Stdio,
+            command: Some("/opt/ah/bin/ah".to_string()),
+            args: Some(vec!["extensions".into(), "connector-gateway".into()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+        let access = ConnectorBrokerAccess {
+            proxy_url: "http://ah-session:s3cr3t@10.0.2.2:41000".to_string(),
+            ca_file: home.join(".ah/connector-broker/ca.pem"),
+        };
+
+        let mut config = AgentLaunchConfig::new(&home);
+        config.mcp_servers.push(wrapped.clone());
+        let refused = apply_handed_off_connectors(&handed, &mut config, Some("s"), None)
+            .expect_err("without a broker the handed-over connector is refused");
+        assert!(format!("{refused:#}").contains("egress"), "{refused:#}");
+
+        let injection = apply_handed_off_connectors(&handed, &mut config, Some("s"), Some(&access))
+            .expect("the hand-over is applied");
+        assert_eq!(
+            config
+                .env_vars
+                .iter()
+                .find(|(k, _)| k == "STRIPE_API_KEY")
+                .map(|(_, v)| v.as_str()),
+            Some("ah_broker_ref:stripe:stripe-env-key")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/stripe/key")).unwrap(),
+            "ah_broker_ref:stripe:stripe-file-key"
+        );
+        let env = config.mcp_servers[0].env.clone().unwrap_or_default();
+        assert_eq!(env.get("HTTPS_PROXY"), Some(&access.proxy_url));
+        assert_eq!(
+            env.get("SSL_CERT_FILE").map(PathBuf::from),
+            Some(access.ca_file.clone())
+        );
+        ExtrasTeardownGuard::for_injected(injection.secrets).teardown_now();
+        assert!(!home.join(".config/stripe/key").exists());
     }
 }

@@ -559,9 +559,20 @@ pub fn remove_service_credential(
 ///
 /// Unix only, like the broker: the broker process is the one place a connector
 /// secret is read back out of the vault and used.
+///
+/// It stays in `ah-cli` rather than a library of its own because the session's
+/// egress broker is not an executable of its own: operator decision F chose
+/// the launcher broker (F3), `llm_api_proxy::connector_broker`, which runs
+/// inside the `ah agent start` process, and that process is `ah-cli`, which
+/// already links both `llm-api-proxy` and the OAuth refresh client
+/// ([`super::service_oauth`]) this bridge uses. A split would be needed only
+/// if the broker became a separate executable (as the out-of-uid broker of
+/// milestone M8 will be).
 #[cfg(unix)]
 pub mod broker_bridge {
     use std::cell::RefCell;
+
+    use anyhow::Context as _;
 
     use ah_credential_broker::destination::ConnectorEgressPolicy;
     use ah_credential_broker::relay::{
@@ -577,9 +588,14 @@ pub mod broker_bridge {
     };
 
     /// One credential the broker should serve.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ConnectorBindingSpec {
-        /// The service (`quickbooks`).
+        /// The connector Extension that declares the credential, named in
+        /// every refusal to bind it (`stripe-finance`).
+        pub connector: String,
+        /// The vault service the credential is sealed under and its
+        /// placeholder names (`quickbooks`): the connector manifest's declared
+        /// `[[credentials]] service` (operator decision H).
         pub service: String,
         /// The credential name (`qbo-oauth`).
         pub credential: String,
@@ -670,6 +686,73 @@ pub mod broker_bridge {
         }
     }
 
+    /// The bindings a session's connectors need: one per `[[credentials]]`
+    /// entry of every `saas-connector` among `extensions` (an Extension with
+    /// `[connector_policy]`), keyed on the vault service the entry declares
+    /// (operator decision H), with the connector manifest's
+    /// `allowed_egress_hosts` as the list the sealed hosts are intersected
+    /// with. The service is the `<svc>` of the placeholder the session is
+    /// given, `ah_broker_ref:<service>:<name>`, so the binding the broker
+    /// looks up for a placeholder is the vault entry sealed under that
+    /// service; the Extension's own name keys nothing.
+    ///
+    /// Extensions without `[connector_policy]` are skipped: their credentials
+    /// are not brokered. A connector credential without a declared service
+    /// (which manifest validation refuses) and one `(service, name)` declared
+    /// by two connectors (the relay binds a placeholder once, and neither
+    /// manifest's host list may widen or narrow the other's) are refused.
+    pub fn connector_binding_specs<'a>(
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+    ) -> Result<Vec<ConnectorBindingSpec>> {
+        let mut specs: Vec<ConnectorBindingSpec> = Vec::new();
+        for manifest in extensions {
+            let Some(policy) = &manifest.connector_policy else {
+                continue;
+            };
+            for credential in &manifest.credentials {
+                let service = credential.service.clone().ok_or_else(|| {
+                    anyhow!(
+                        "connector {} declares credential {} without the vault service it is \
+                         sealed under",
+                        manifest.name,
+                        credential.name
+                    )
+                })?;
+                if specs
+                    .iter()
+                    .any(|spec| spec.service == service && spec.credential == credential.name)
+                {
+                    bail!(
+                        "{service}:{} is declared by more than one connector of this session; \
+                         a placeholder is bound once",
+                        credential.name
+                    );
+                }
+                specs.push(ConnectorBindingSpec {
+                    connector: manifest.name.clone(),
+                    service,
+                    credential: credential.name.clone(),
+                    manifest_hosts: Some(policy.allowed_egress_hosts.clone()),
+                });
+            }
+        }
+        Ok(specs)
+    }
+
+    /// [`load_connector_relay`] for the connectors among `extensions`
+    /// ([`connector_binding_specs`]): what the session's egress broker
+    /// (`llm_api_proxy::connector_broker::ConnectorEgressBroker::bind`) is
+    /// given. The broker moves the relay and the token service onto its one
+    /// relay-owner thread, which serialises every substitution, so a rotated
+    /// refresh token is used once and re-sealed into this vault.
+    pub fn load_connector_bindings<'a>(
+        vault: Vault,
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+    ) -> Result<(ConnectorRelay, VaultTokenService)> {
+        let specs = connector_binding_specs(extensions)?;
+        load_connector_relay(vault, &specs)
+    }
+
     /// Load `specs` out of an **unlocked** vault into a broker relay and the
     /// token service that refreshes and re-seals them.
     ///
@@ -681,74 +764,13 @@ pub mod broker_bridge {
     ) -> Result<(ConnectorRelay, VaultTokenService)> {
         let mut relay = ConnectorRelay::new();
         for spec in specs {
-            let sealed = vault
-                .open_service_credential(&spec.credential, &spec.service)
-                .map_err(|e| anyhow!("open {}:{}: {e}", spec.service, spec.credential))?;
-            let payload: Value = serde_json::from_slice(&sealed).map_err(|_| {
-                anyhow!(
-                    "{}:{} is not a service credential payload",
-                    spec.service,
-                    spec.credential
+            bind_one(&mut vault, &mut relay, spec).with_context(|| {
+                format!(
+                    "connector '{}' credential '{}' (vault service '{}') cannot be bound to the \
+                     egress broker",
+                    spec.connector, spec.credential, spec.service
                 )
             })?;
-            if payload.get("oauth").is_some() {
-                let bundle = OAuthBundle::from_payload(&payload)?;
-                let profile = profile_for(&spec.service)
-                    .ok_or_else(|| anyhow!("{} is not an OAuth connector service", spec.service))?;
-                let token_hosts: Vec<String> = url_host(profile.token_url).into_iter().collect();
-                // The one release rule the REST credential status reports too.
-                let hosts = credential_release_hosts(
-                    SealedCredentialShape::OAuthBundle,
-                    &bundle.allowed_egress_hosts,
-                    spec.manifest_hosts.as_deref(),
-                );
-                let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &token_hosts)
-                    .map_err(|e| anyhow!("{e}"))?;
-                let auth = match ClientAuth::parse(&bundle.client_auth) {
-                    Some(ClientAuth::Basic) => ClientAuthStyle::Basic,
-                    _ => ClientAuthStyle::Body,
-                };
-                let tokens = OAuthTokenSet::new(
-                    bundle.access_token.clone(),
-                    bundle.refresh_token.clone(),
-                    bundle.expires_at,
-                    bundle.client_id.clone(),
-                    bundle.client_secret.clone(),
-                    bundle.token_url.clone(),
-                    auth,
-                );
-                relay
-                    .register_oauth(&spec.credential, policy, tokens)
-                    .map_err(|e| anyhow!("{e}"))?;
-            } else {
-                let secret =
-                    payload.get("secret").and_then(Value::as_str).unwrap_or_default().to_string();
-                let sealed_hosts: Vec<String> = payload
-                    .get("allowed_egress_hosts")
-                    .and_then(Value::as_array)
-                    .map(|hosts| {
-                        hosts.iter().filter_map(Value::as_str).map(str::to_string).collect()
-                    })
-                    .unwrap_or_default();
-                if spec.manifest_hosts.is_none() && sealed_hosts.is_empty() {
-                    bail!(
-                        "{}:{} carries no allowed egress hosts and no manifest list was given; \
-                         refusing to bind a credential that could go anywhere",
-                        spec.service,
-                        spec.credential
-                    );
-                }
-                let hosts = credential_release_hosts(
-                    SealedCredentialShape::Static,
-                    &sealed_hosts,
-                    spec.manifest_hosts.as_deref(),
-                );
-                let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &[])
-                    .map_err(|e| anyhow!("{e}"))?;
-                relay
-                    .register_static(&spec.credential, policy, secret)
-                    .map_err(|e| anyhow!("{e}"))?;
-            }
         }
         Ok((
             relay,
@@ -756,6 +778,92 @@ pub mod broker_bridge {
                 vault: RefCell::new(vault),
             },
         ))
+    }
+
+    /// Load one `spec` into `relay` ([`load_connector_relay`]).
+    fn bind_one(
+        vault: &mut Vault,
+        relay: &mut ConnectorRelay,
+        spec: &ConnectorBindingSpec,
+    ) -> Result<()> {
+        let sealed_ids = vault
+            .service_credential_ids()
+            .map_err(|e| anyhow!("list the vault's service credentials: {e}"))?;
+        if !sealed_ids.contains(&ah_vault::svc_object_id(&spec.credential, &spec.service)) {
+            bail!(
+                "it is not sealed in the vault; run `ah credentials add --service {} \
+                 --credential {}`",
+                spec.service,
+                spec.credential
+            );
+        }
+        let sealed = vault
+            .open_service_credential(&spec.credential, &spec.service)
+            .map_err(|e| anyhow!("open {}:{}: {e}", spec.service, spec.credential))?;
+        let payload: Value = serde_json::from_slice(&sealed).map_err(|_| {
+            anyhow!(
+                "{}:{} is not a service credential payload",
+                spec.service,
+                spec.credential
+            )
+        })?;
+        if payload.get("oauth").is_some() {
+            let bundle = OAuthBundle::from_payload(&payload)?;
+            let profile = profile_for(&spec.service)
+                .ok_or_else(|| anyhow!("{} is not an OAuth connector service", spec.service))?;
+            let token_hosts: Vec<String> = url_host(profile.token_url).into_iter().collect();
+            // The one release rule the REST credential status reports too.
+            let hosts = credential_release_hosts(
+                SealedCredentialShape::OAuthBundle,
+                &bundle.allowed_egress_hosts,
+                spec.manifest_hosts.as_deref(),
+            );
+            let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &token_hosts)
+                .map_err(|e| anyhow!("{e}"))?;
+            let auth = match ClientAuth::parse(&bundle.client_auth) {
+                Some(ClientAuth::Basic) => ClientAuthStyle::Basic,
+                _ => ClientAuthStyle::Body,
+            };
+            let tokens = OAuthTokenSet::new(
+                bundle.access_token.clone(),
+                bundle.refresh_token.clone(),
+                bundle.expires_at,
+                bundle.client_id.clone(),
+                bundle.client_secret.clone(),
+                bundle.token_url.clone(),
+                auth,
+            );
+            relay
+                .register_oauth(&spec.credential, policy, tokens)
+                .map_err(|e| anyhow!("{e}"))?;
+        } else {
+            let secret =
+                payload.get("secret").and_then(Value::as_str).unwrap_or_default().to_string();
+            let sealed_hosts: Vec<String> = payload
+                .get("allowed_egress_hosts")
+                .and_then(Value::as_array)
+                .map(|hosts| hosts.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            if spec.manifest_hosts.is_none() && sealed_hosts.is_empty() {
+                bail!(
+                    "{}:{} carries no allowed egress hosts and no manifest list was given; \
+                     refusing to bind a credential that could go anywhere",
+                    spec.service,
+                    spec.credential
+                );
+            }
+            let hosts = credential_release_hosts(
+                SealedCredentialShape::Static,
+                &sealed_hosts,
+                spec.manifest_hosts.as_deref(),
+            );
+            let policy = ConnectorEgressPolicy::new(&spec.service, &hosts, &[])
+                .map_err(|e| anyhow!("{e}"))?;
+            relay
+                .register_static(&spec.credential, policy, secret)
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1168,6 +1276,7 @@ mod oauth_tests {
 
         // 3. The broker loads it. The SANDBOX is given the placeholder only.
         let specs = [ConnectorBindingSpec {
+            connector: "fixture-connector".into(),
             service: "quickbooks".into(),
             credential: "qbo-oauth".into(),
             manifest_hosts: Some(vec![QBO_HOST.into()]),
@@ -1334,6 +1443,7 @@ mod oauth_tests {
         .await
         .unwrap();
         let specs = [ConnectorBindingSpec {
+            connector: "fixture-connector".into(),
             service: "hubspot".into(),
             credential: "hubspot-oauth".into(),
             manifest_hosts: None,
@@ -1822,6 +1932,7 @@ mod oauth_tests {
         );
 
         let spec = |manifest: Option<Vec<&str>>| ConnectorBindingSpec {
+            connector: "fixture-connector".into(),
             service: "stripe".into(),
             credential: "stripe-restricted-key".into(),
             manifest_hosts: manifest.map(|h| h.into_iter().map(String::from).collect()),
@@ -1875,6 +1986,7 @@ mod oauth_tests {
         );
         add_service_credential(&config, bare, Some(PASSPHRASE.into()), true, "added").unwrap();
         let bare_spec = ConnectorBindingSpec {
+            connector: "fixture-connector".into(),
             service: "stripe".into(),
             credential: "bare".into(),
             manifest_hosts: None,
@@ -1882,8 +1994,10 @@ mod oauth_tests {
         assert!(load_connector_relay(unlocked(&config), &[bare_spec]).is_err());
     }
 
-    /// The CLI's copy of the placeholder-component rule and the broker's must
-    /// agree (the CLI compiles on Windows, the broker does not).
+    /// The CLI's placeholder-component rule and the broker's must agree (the
+    /// CLI compiles on Windows, the broker does not); both now delegate to
+    /// `ah_domain_types::egress_host::is_valid_broker_ref_component`, and this
+    /// pins that neither drifts away from it again.
     #[test]
     fn the_cli_and_broker_agree_on_placeholder_components() {
         let long_ok = "x".repeat(64);

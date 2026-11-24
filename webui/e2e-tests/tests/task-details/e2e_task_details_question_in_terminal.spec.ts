@@ -118,10 +118,10 @@ test('tdp_areq4_a_question_is_answered_in_the_terminal_the_page_opens_on', async
       'aria-selected',
       'true',
     );
-    // The Instructions Card gives no second place to type: hidden and inert.
+    // The Instructions Card gives no second place to type: collapsed to its bottom row.
     const card = page.locator('[data-testid="instructions-card-host"]');
-    await expect(card).toHaveAttribute('inert', '');
-    await expect(card).toHaveAttribute('aria-hidden', 'true');
+    await expect(card).toHaveAttribute('data-collapsed', '');
+    await expect(card.getByTestId('instructions-input')).toHaveCount(0);
 
     // The agent's own TUI shows the question.
     const screen = pane.locator('.xterm-rows');

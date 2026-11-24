@@ -686,6 +686,8 @@
 
     *WA3 (2026-11-13), what this milestone contributed:* The workspace session views of WA3 do not read or write =StartingPointStore=: a baseline and its instances are recorded by =ah-session-view='s own store (=baselines/=, =instances/= records with atomic replacement), because a baseline is a workspace (many repositories, a commit map) and the M7 schema stores one repository and commit. Nothing of M7's open read-path self-healing is needed by WA3, NSP3 or NSP4; it stays open.
 
+    *NSP4 (2026-11-19), what this milestone contributed:* Nothing. A contracted session's records (its instance, the contracted baseline, the contracted artifact's record) live in =ah-session-view='s store and the preparation state's artifact records, as WA3's and NSP3's do; =StartingPointStore= stays one repository and commit.
+
     Store StartingPoint metadata in the local SQLite database for persistence
     across process restarts. The database is a secondary index over the
     filesystem provider (ZFS/Btrfs/AgentHarborFS/Git) which remains the source of
@@ -800,6 +802,8 @@
     :END:
 
     *WA3 (2026-11-13), what this milestone contributed:* WA3 adds the server-side preparation under an admitted contract as a library (=ah_execution_profiles::preparation::prepare_contract_workspace=, confined preparer, contract credential release; since 2026-11-14 it materializes the contract's recorded snapshot instead of re-resolving). The executor's dispatch calls it (=ah_rest_server::contract_preparation=, 2026-11-14) for a session whose contract pins a closure, before =provision_workspace()=, whose working-copy step then starts from the prepared workspace; it does not replace =provision_workspace()= itself. Nothing else of M8 is needed by WA3.
+
+    *NSP4 (2026-11-19), what this milestone contributed:* Nothing new. The contraction record is carried by the admitted contract (=ExecutionContract.contraction=); the server's dispatch-time preparation (WA3) is unchanged, and wiring a contracted named starting point into it is NSP5's admission work.
 
     Direct migration: replace the REST server's SnapshotCache with the new
     StartingPointProvider abstraction. The existing test suite validates
@@ -1135,6 +1139,8 @@
     :END:
 
     *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: a workspace session view is selected by its baseline and selection, not by =--starting-point= (one repository). NSP1 adds named starting points and their CLI; =--starting-point= integration stays as audited.
+
+    *NSP4 (2026-11-19), what this milestone contributed:* Nothing: a contracted session is selected by its named starting point and remaining selection (=plan_contraction=), not by =--starting-point=.
 
     Allow task command to specify starting point for workspace provisioning.
 
@@ -1502,6 +1508,8 @@
     :END:
 
     *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: the cost-based auto selection chooses among single-repository starting points; a workspace baseline is reused by its descriptor's cache key (=WorkspaceStartingPointDescriptor::cache_key=). NSP3's reuse builds on that key, not on M23.
+
+    *NSP4 (2026-11-19), what this milestone contributed:* Nothing: contraction never chooses among starting points; a whole-workspace contraction reuses a contracted baseline by its descriptor's cache key, as NSP3's reuse does.
 
     Wire auto selection into task execution flow.
 
@@ -3235,6 +3243,8 @@
     :END:
 
     *WA3 (2026-11-13), what this milestone contributed:* Not needed by WA3: its end-to-end coverage drives =ah-session-view= and the confined preparer directly (=crates/ah-session-view/tests/wa3_session_views_e2e.rs=, =crates/ah-git-materializer/tests/wa5_confined_fetch_e2e.rs=). A REST task that starts from a workspace view arrives with the executor wiring that remains open in WA3.
+
+    *NSP4 (2026-11-19), what this milestone contributed:* Nothing: NSP4's end-to-end coverage drives the preparer, admission's =seal= and the database's contract store directly (=crates/ah-git-materializer/tests/nsp4_contraction_e2e.rs=). The only image-layer piece NSP4 needed, building an image from directories, was added to the local image adapter (=OciLayoutImageBuilder=), outside these milestones.
 
     End-to-end test for REST server starting point workflow.
 

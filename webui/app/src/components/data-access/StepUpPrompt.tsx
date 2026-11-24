@@ -68,7 +68,7 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
         role="dialog"
         aria-modal="true"
         aria-labelledby="step-up-title"
-        class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-5 shadow-xl"
+        class="popup-surface w-full max-w-md p-5"
       >
         <h2 id="step-up-title" class="text-base font-semibold text-primary">
           Confirm it is you to keep reading your history

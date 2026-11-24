@@ -356,6 +356,8 @@ async fn an_approved_top_up_raises_the_ceiling_and_the_transaction_guards_it() {
         ceiling: BudgetCeilingBase::Policy(700_000),
         hard_limit_percent: 100,
         tripped_at_ms: NOW_MS,
+        ancestors: Vec::new(),
+        ancestor_top_ups: Vec::new(),
         approved_by_user_id: Some("user-maria".to_string()),
         approved_by_person_id: Some("maria".to_string()),
         envelope_microdollars: envelope,
@@ -383,7 +385,8 @@ async fn an_approved_top_up_raises_the_ceiling_and_the_transaction_guards_it() {
             .expect("approval"),
         BudgetApprovalOutcome::EnvelopeExceeded {
             used_before: 0,
-            envelope: 400_000
+            envelope: 400_000,
+            charge: 500_000
         }
     ));
     assert_eq!(
@@ -437,6 +440,246 @@ async fn an_approved_top_up_raises_the_ceiling_and_the_transaction_guards_it() {
     let third = settle(&gate, "req-3").await;
     assert_eq!(third.breakers.len(), 1, "the raised ceiling trips again");
     assert_eq!(third.breakers[0].utilization.limit, 1_200_000);
+}
+
+/// Spend Circuit-Breakers M5 round D: an approval raises an ancestor ceiling
+/// only with an explicit top-up of its level, which the transaction checks
+/// against the ceiling in force. The branch's role cap ($0.70) and the
+/// organization's daily cap ($0.75) both stand below the $0.80 spent:
+///
+/// - the tripped cap alone is refused, naming the organization level and
+///   its smallest top-up ($0.050001), and writes nothing;
+/// - a top-up of a level with no ceiling (the campaign), or of one that
+///   would not trip again (the organization's tokens), is refused;
+/// - +$0.50 on the branch with +$0.10 on the organization writes two rows of
+///   one approval, raises both ceilings the gate weighs, and charges the
+///   approver's envelope the larger top-up, not the sum.
+#[tokio::test]
+async fn an_approval_raises_each_ancestor_ceiling_with_its_own_top_up() {
+    use ah_local_db::{
+        BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+        BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit,
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let org_daily = SpendLimit {
+        scope_kind: SpendScopeKind::Org,
+        scope_id: "org-gate".to_string(),
+        window: SpendWindowKind::Daily,
+        usd_microdollars: Some(750_000),
+        tokens: Some(10_000_000),
+        soft_warn_percent: 80,
+        hard_limit_percent: 100,
+    };
+    let (database, gate) = gate_in(dir.path(), role_branch_cap(700_000)).await;
+    let gate = SpendGate::new(
+        database.pool().clone(),
+        Arc::new(PriceTable::builtin().expect("the built-in price table")),
+        SpendEnforcerPolicy::default(),
+        vec![role_branch_cap(700_000), org_daily.clone()],
+        gate.scopes().clone(),
+    );
+    settle(&gate, "req-1").await;
+    settle(&gate, "req-2").await;
+
+    let store = SpendLedgerStore::new(database.pool());
+    let scopes = gate.scopes().clone();
+    let branch = scopes
+        .rollup_key(
+            SpendScopeKind::Role,
+            ROLE,
+            SpendWindowKind::PerBranch,
+            NOW_MS,
+        )
+        .expect("the branch window");
+    let org = scopes
+        .rollup_key(
+            SpendScopeKind::Org,
+            "org-gate",
+            SpendWindowKind::Daily,
+            NOW_MS,
+        )
+        .expect("the org window");
+    let ancestors = vec![
+        BudgetAncestorCeiling {
+            level: SpendScopeKind::Org,
+            key: org.clone(),
+            unit: SpendApprovalUnit::Usd,
+            policy_cap: 750_000,
+            hard_limit_percent: 100,
+        },
+        BudgetAncestorCeiling {
+            level: SpendScopeKind::Org,
+            key: org.clone(),
+            unit: SpendApprovalUnit::Tokens,
+            policy_cap: 10_000_000,
+            hard_limit_percent: 100,
+        },
+    ];
+    let approval =
+        |top_ups: Vec<BudgetAncestorTopUp>, envelope: Option<u64>, at: i64| BudgetApproval {
+            org_id: "org-gate".to_string(),
+            team_id: None,
+            key: branch.clone(),
+            unit: SpendApprovalUnit::Usd,
+            delta: 500_000,
+            ceiling: BudgetCeilingBase::Policy(700_000),
+            hard_limit_percent: 100,
+            tripped_at_ms: NOW_MS,
+            ancestors: ancestors.clone(),
+            ancestor_top_ups: top_ups,
+            approved_by_user_id: Some("user-maria".to_string()),
+            approved_by_person_id: Some("maria".to_string()),
+            envelope_microdollars: envelope,
+            month_start_ms: SpendWindowKind::Monthly.window_start_ms(NOW_MS),
+            reason: None,
+            created_at_ms: at,
+        };
+    let top_up = |level, unit, delta| BudgetAncestorTopUp { level, unit, delta };
+    // What every refusal must leave as it was: no top-up of either window.
+    let untouched = || async {
+        assert_eq!(
+            store.override_totals("org-gate", &branch).await.expect("totals"),
+            (0, 0)
+        );
+        assert_eq!(
+            store.override_totals("org-gate", &org).await.expect("totals"),
+            (0, 0)
+        );
+    };
+
+    // The tripped cap alone: the organization would trip again.
+    assert_eq!(
+        store
+            .approve_budget(&approval(Vec::new(), None, NOW_MS + 1))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::AncestorTopUpsRequired {
+            gaps: vec![BudgetAncestorGap {
+                level: SpendScopeKind::Org,
+                unit: SpendApprovalUnit::Usd,
+                minimum: Some(50_001),
+            }]
+        }
+    );
+    // One microdollar short of the minimum is refused the same way.
+    assert!(matches!(
+        store
+            .approve_budget(&approval(
+                vec![top_up(SpendScopeKind::Org, SpendApprovalUnit::Usd, 50_000)],
+                None,
+                NOW_MS + 2
+            ))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::AncestorTopUpsRequired { .. }
+    ));
+    // A level with no ceiling, and a unit that would not trip again.
+    assert_eq!(
+        store
+            .approve_budget(&approval(
+                vec![
+                    top_up(SpendScopeKind::Org, SpendApprovalUnit::Usd, 100_000),
+                    top_up(SpendScopeKind::Campaign, SpendApprovalUnit::Usd, 100_000),
+                ],
+                None,
+                NOW_MS + 3
+            ))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::TopUpNotRequired {
+            level: SpendScopeKind::Campaign,
+            unit: SpendApprovalUnit::Usd,
+            bound: false,
+        }
+    );
+    assert_eq!(
+        store
+            .approve_budget(&approval(
+                vec![
+                    top_up(SpendScopeKind::Org, SpendApprovalUnit::Usd, 100_000),
+                    top_up(SpendScopeKind::Org, SpendApprovalUnit::Tokens, 1_000),
+                ],
+                None,
+                NOW_MS + 4
+            ))
+            .await
+            .expect("approval"),
+        BudgetApprovalOutcome::TopUpNotRequired {
+            level: SpendScopeKind::Org,
+            unit: SpendApprovalUnit::Tokens,
+            bound: true,
+        }
+    );
+    untouched().await;
+
+    // +$0.50 and +$0.10 under a $0.55 envelope: the sum ($0.60) would not
+    // fit, the larger top-up does.
+    let approved = store
+        .approve_budget(&approval(
+            vec![top_up(SpendScopeKind::Org, SpendApprovalUnit::Usd, 100_000)],
+            Some(550_000),
+            NOW_MS + 5,
+        ))
+        .await
+        .expect("approval");
+    let BudgetApprovalOutcome::Approved {
+        override_id,
+        new_limit,
+        ancestors: raised,
+        envelope_charge,
+        ..
+    } = approved
+    else {
+        panic!("approved: {approved:?}");
+    };
+    assert_eq!(new_limit, 1_200_000);
+    assert_eq!(envelope_charge, 500_000);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(
+        (
+            raised[0].level,
+            raised[0].delta,
+            raised[0].new_limit,
+            raised[0].spent
+        ),
+        (SpendScopeKind::Org, 100_000, 850_000, 800_000)
+    );
+    assert_ne!(
+        raised[0].override_id, override_id,
+        "each ceiling has its own row"
+    );
+    assert_eq!(
+        store.override_totals("org-gate", &branch).await.expect("totals"),
+        (500_000, 0)
+    );
+    assert_eq!(
+        store.override_totals("org-gate", &org).await.expect("totals"),
+        (100_000, 0)
+    );
+    assert_eq!(
+        store
+            .approved_usd_microdollars_since(
+                "org-gate",
+                "maria",
+                SpendWindowKind::Monthly.window_start_ms(NOW_MS)
+            )
+            .await
+            .expect("envelope"),
+        500_000,
+        "the envelope is charged the larger top-up"
+    );
+    let limits = gate.effective_limits(NOW_MS).await.expect("limits");
+    assert_eq!(limits[0].usd_microdollars, Some(1_200_000));
+    assert_eq!(limits[1].usd_microdollars, Some(850_000));
+    assert_eq!(
+        limits[1].tokens,
+        Some(10_000_000),
+        "the token cap is not raised"
+    );
+    assert!(matches!(
+        gate.admit(&request(None), NOW_MS).await.expect("admission"),
+        TurnAdmission::Admitted { .. }
+    ));
 }
 
 /// Spend Circuit-Breakers M5 round C: `SpendLedgerStore::window_shares`

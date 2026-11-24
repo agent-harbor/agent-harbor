@@ -12,12 +12,16 @@
  *   session whose agent runs under a PTY, live or ended with a recording.
  * - A session with no terminal — an ACP launch, or an ended session whose
  *   recording held no terminal output — opens on Rich Text.
- * - A click on either tab is the viewer's choice. It is kept per browser and
+ * - A click on any tab is the viewer's choice. It is kept per browser and
  *   wins over the default on every session page afterwards, except that a
- *   session with no terminal still shows Rich Text.
+ *   session with no terminal shows Rich Text for a Terminal choice.
+ * - The third view, RAW LLM (`raw-llm`, TDP-AREQ24), is the session's LLM
+ *   traffic in the centre column; every session can show it.
  */
 
-export type CenterView = 'activity' | 'terminal';
+export type CenterView = 'activity' | 'terminal' | 'raw-llm';
+
+const CENTER_VIEWS: readonly string[] = ['activity', 'terminal', 'raw-llm'];
 
 /** The `localStorage` key of the viewer's choice. */
 export const CENTER_VIEW_STORAGE_KEY = 'ah.taskDetails.centerView';
@@ -41,7 +45,7 @@ export function readCenterViewPreference(
 ): CenterView | null {
   try {
     const value = storage?.getItem(CENTER_VIEW_STORAGE_KEY);
-    return value === 'activity' || value === 'terminal' ? value : null;
+    return value && CENTER_VIEWS.includes(value) ? (value as CenterView) : null;
   } catch {
     return null;
   }
@@ -91,6 +95,7 @@ export function centerViewFor(input: {
   preference: CenterView | null;
 }): CenterView | null {
   if (input.hasTerminal === undefined) return null;
-  if (!input.hasTerminal) return 'activity';
+  // RAW LLM needs no terminal; a session without one shows GUI in its place.
+  if (!input.hasTerminal) return input.preference === 'raw-llm' ? 'raw-llm' : 'activity';
   return input.preference ?? 'terminal';
 }

@@ -28,7 +28,7 @@ clap = { workspace = true, features = ["derive"] }
 once_cell = "1.19"
 # Manager Journal entries are validated by the oq engine against the
 # ah-lib/specs/manager-journal.schema.toml schema (`manager_journal`).
-oq-core = { workspace = true }
+org-query = { workspace = true }
 regex = "1"
 rusqlite = { workspace = true, optional = true }
 # Capability advertisement (M8.a): canonical FeatureSetHash is a 64-bit

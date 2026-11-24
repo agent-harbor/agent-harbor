@@ -35,14 +35,14 @@ After completing the above setup, test the full release pipeline:
 When a `v*` tag is pushed to the repository, the release workflow
 (`.github/workflows/release.yml`) automatically:
 
-1. **Build Linux packages** (.deb, .rpm, AppImage) for x86_64
+1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage, .deb, .rpm)
 2. **Build Docker images** for amd64 and arm64
 3. **Build macOS DMG** (signed and notarized)
 4. **Verify all packages** in containers
-5. **Build and upload APT/YUM repositories** to Cloudflare R2
+5. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
 6. **Create multi-arch Docker manifest**
 7. **Publish GitHub Release** with all artifacts
-8. **Update Homebrew formula** SHA256 hashes
+8. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the formula
 
 ## Pre-Release Checklist
 
@@ -62,9 +62,9 @@ Verify all required GitHub Secrets are configured (Settings > Secrets and variab
 
 **Nix/Build:**
 
-| Secret              | Description           | Verification           |
-| ------------------- | --------------------- | ---------------------- |
-| `CACHIX_AUTH_TOKEN` | Nix binary cache auth | Check Cachix dashboard |
+| Secret             | Description                         | Verification                   |
+| ------------------ | ----------------------------------- | ------------------------------ |
+| `ATTIC_PULL_TOKEN` | Nix binary cache (Attic) pull token | `setup-nix` steps authenticate |
 
 **macOS Code Signing:**
 
@@ -139,34 +139,43 @@ git push origin v1.0.0
 3. Monitor job progress:
 
 ```
-build-linux ─────────────────┬── verify-linux-packages ── build-and-upload-repos ──┐
-                             │                                                     │
-                             └── build-docker-amd64 ─┐                             │
-                                                     ├── create-docker-manifest ───┼── publish
-build-docker-arm64 ──────────────────────────────────┘                             │
-                                                                                   │
-build-macos ───────────────────────────────────────────────────────────────────────┘
+build-electron-linux-x64 ─┬── verify-electron-linux ────────────────────────────────────────────┐
+                          │                                                                     │
+                          └── build-linux ─┬── verify-linux-packages ── build-and-upload-repos ─┤
+                                           │                                                    │
+                                           └── build-docker-amd64 ─┐                            │
+                                                                   ├── create-docker-manifest   ├── publish
+build-docker-arm64 ────────────────────────────────────────────────┘                            │
+                                                                                                │
+build-macos ────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+`build-linux` starts only when `build-electron-linux-x64` has finished: it puts
+the Electron x64 app that job built (the `electron-linux-x64-app` artifact)
+into the unified `agent-harbor` packages instead of building it again
+(specs/Packaging.md § "WebUI embedding and verification"). A failed
+`build-electron-linux-x64` therefore also skips `build-linux`, every Linux
+package and the amd64 Docker image.
 
 **Expected job durations:**
 
-| Job                    | Typical Duration            |
-| ---------------------- | --------------------------- |
-| build-linux            | 15-25 min                   |
-| build-docker-amd64     | 5-10 min, after build-linux |
-| build-docker-arm64     | 15-20 min                   |
-| build-macos            | 20-30 min                   |
-| verify-linux-packages  | 5-10 min                    |
-| build-and-upload-repos | 5-10 min                    |
-| create-docker-manifest | 1-2 min                     |
-| publish                | 2-5 min                     |
+| Job                    | Typical Duration                          |
+| ---------------------- | ----------------------------------------- |
+| build-linux            | 15-25 min, after build-electron-linux-x64 |
+| build-docker-amd64     | 5-10 min, after build-linux               |
+| build-docker-arm64     | 15-20 min                                 |
+| build-macos            | 20-30 min                                 |
+| verify-linux-packages  | 5-10 min                                  |
+| build-and-upload-repos | 5-10 min                                  |
+| create-docker-manifest | 1-2 min                                   |
+| publish                | 2-5 min                                   |
 
 ### 3. Troubleshooting Failed Jobs
 
 **build-linux failures:**
 
 - Check Nix build logs for dependency issues
-- Verify Cachix token is valid
+- Verify the Attic pull token is valid
 - Check disk space on runner
 
 **build-macos failures:**
@@ -184,7 +193,6 @@ build-macos ──────────────────────�
 
 - Review container logs in job output
 - Package may be missing dependencies
-- AppImage may need FUSE/namespace permissions
 
 ## Post-Release Verification
 
@@ -195,7 +203,8 @@ build-macos ──────────────────────�
 - [ ] All expected artifacts attached:
   - [ ] `agent-harbor_1.0.0_amd64.deb`
   - [ ] `agent-harbor-1.0.0.x86_64.rpm`
-  - [ ] `agent-harbor-1.0.0-x86_64.AppImage`
+  - [ ] `Agent.Harbor-1.0.0.AppImage` (Electron, x64)
+  - [ ] No Nix-bundler `agent-harbor` .deb/.rpm and no Nix-bundler AppImage (none is built since BPP-M2n); `agent-harbor-fs-nix_*` is the only `-nix` asset
   - [ ] `AgentHarbor-1.0.0.dmg`
   - [ ] `ah-macos-arm64.tar.gz`
   - [ ] `ah-macos-x86_64.tar.gz` (if universal build)
@@ -204,14 +213,14 @@ build-macos ──────────────────────�
 
 ```bash
 # Verify multi-arch manifest exists
-docker manifest inspect ghcr.io/blocksense-network/agent-harbor:1.0.0
+docker manifest inspect ghcr.io/agent-harbor/agent-harbor:1.0.0
 
 # Test pulling on different architectures
-docker pull ghcr.io/blocksense-network/agent-harbor:1.0.0
-docker run --rm ghcr.io/blocksense-network/agent-harbor:1.0.0 ah --version
+docker pull ghcr.io/agent-harbor/agent-harbor:1.0.0
+docker run --rm ghcr.io/agent-harbor/agent-harbor:1.0.0 ah --version
 
 # Verify latest tag updated
-docker pull ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:latest
 ```
 
 ### APT Repository
@@ -270,12 +279,13 @@ docker run --rm -it ubuntu:24.04 bash -c '
 ### Homebrew
 
 ```bash
-# Verify formula updated (may need to wait for PR merge)
+# Verify formula updated (may need to wait for the tap's publish workflow)
 brew update
-brew info blocksense-network/tap/agent-harbor
+brew info agent-harbor/tap/agent-harbor
+brew info --cask agent-harbor/tap/agent-harbor
 
 # Test installation
-brew install blocksense-network/tap/agent-harbor
+brew install agent-harbor/tap/agent-harbor
 ah --version
 ```
 
@@ -325,9 +335,9 @@ Previous image tags remain available. Update the `:latest` tag manually:
 
 ```bash
 # Re-tag a previous version as latest
-docker pull ghcr.io/blocksense-network/agent-harbor:0.9.0
-docker tag ghcr.io/blocksense-network/agent-harbor:0.9.0 ghcr.io/blocksense-network/agent-harbor:latest
-docker push ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:0.9.0
+docker tag ghcr.io/agent-harbor/agent-harbor:0.9.0 ghcr.io/agent-harbor/agent-harbor:latest
+docker push ghcr.io/agent-harbor/agent-harbor:latest
 ```
 
 ## Dry-Run Mode

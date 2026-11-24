@@ -1,0 +1,137 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The task page over a recorded session (`stories/fixtures/recorded/`,
+ * specs/WebUI-Testing-Architecture.md WTA-AREQ13): the fixture's real wire
+ * events replayed through the stand-in event bus (GUI), its changes sidebar
+ * built from the same run's diffs so the sidebar agrees with the feed.
+ */
+
+import type { Session, SessionEvent, TaskSessionsResponse } from '@agent-harbor/rest-client';
+
+import { createRecordedBranchFixture } from '../../components/changes-sidebar/changes-mock';
+import type { CenterView } from '../../viewmodel/center-view-vm';
+import {
+  recordedAgent,
+  recordedFileDiffs,
+  recordedTerminalLines,
+  type RecordedFixture,
+} from '../fixtures/recorded';
+import { LOCAL_CAPABILITIES, type TaskDetailsFixture } from './task-details-mock-services';
+
+/** Epoch milliseconds of an event (the wire's `timestamp`). */
+function eventMs(event: SessionEvent | undefined): number {
+  const value = (event as { timestamp?: unknown } | undefined)?.timestamp;
+  return typeof value === 'number' ? value : 0;
+}
+
+/**
+ * The task page fixture of a recorded session, opening on `centerView`. The
+ * event bus replays the wire events and then the run's end (`completed`), as
+ * the server's stream of a session that has just finished. The TUI and RAW
+ * LLM views open on the run once it has ended, its terminal replayed from
+ * `/pty`, its LLM traffic read from the recording.
+ */
+export function recordedTaskDetailsFixture(
+  recorded: RecordedFixture,
+  centerView: CenterView,
+): TaskDetailsFixture {
+  return centerView !== 'activity'
+    ? endedRecordedFixture(recorded, centerView)
+    : liveRecordedFixture(recorded, centerView);
+}
+
+/**
+ * The run as a session that has ended: the page reads its events from the
+ * session record (`recent_events`) and plays its terminal from `/pty`, the
+ * recorded frames replayed at their own pace (capped).
+ */
+function endedRecordedFixture(
+  recorded: RecordedFixture,
+  centerView: CenterView,
+): TaskDetailsFixture {
+  const live = liveRecordedFixture(recorded, centerView);
+  const sessionId = recorded.meta.sessionId;
+  return {
+    ...live,
+    session: {
+      ...live.session,
+      status: 'completed',
+      // The session record names its session on each recent event.
+      recent_events: recorded.wireEvents.map(event => ({ ...event, sessionId })),
+    } as unknown as Session,
+    sessions: {
+      ...live.sessions,
+      sessions: live.sessions.sessions.map(session =>
+        session.id === sessionId ? { ...session, status: 'completed' } : session,
+      ),
+    } as TaskSessionsResponse,
+    // The server's stream of an ended session replays its history.
+    events: recorded.wireEvents,
+  };
+}
+
+/** The run as it happens: the event bus replays its wire events, then its end. */
+function liveRecordedFixture(
+  recorded: RecordedFixture,
+  centerView: CenterView,
+): TaskDetailsFixture {
+  const { meta, wireEvents } = recorded;
+  const sessionId = meta.sessionId;
+  const first = wireEvents[0];
+  const last = wireEvents[wireEvents.length - 1];
+  const prompt =
+    wireEvents.find(
+      (event): event is Extract<SessionEvent, { type: 'user_input' }> =>
+        event.type === 'user_input',
+    )?.content ?? meta.name;
+  const startedAt = new Date(eventMs(first)).toISOString();
+  const endedAt = new Date(eventMs(last)).toISOString();
+  const branch = `fixture/${meta.name}`;
+  const session = {
+    id: sessionId,
+    status: 'running',
+    prompt,
+    createdAt: startedAt,
+    updatedAt: endedAt,
+    vcs: { repo_url: `file:///workspace/${meta.name}`, branch },
+    runtime: { type: 'local' },
+    agent: recordedAgent(recorded),
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: `/workspace/${meta.name}` },
+    links: {
+      self: `/api/v1/sessions/${sessionId}`,
+      events: `/api/v1/sessions/${sessionId}/events`,
+      logs: `/api/v1/sessions/${sessionId}/logs`,
+    },
+  } as unknown as Session;
+  const fileDiffs = recordedFileDiffs(recorded);
+  const ended = {
+    type: 'status',
+    sessionId,
+    status: 'completed',
+    ts: endedAt,
+  } as unknown as SessionEvent;
+  return {
+    taskId: sessionId,
+    session,
+    sessions: {
+      task_id: sessionId,
+      total: 1,
+      sessions: [
+        { id: sessionId, role: 'implementation', status: 'running', started_at: startedAt, prompt },
+      ],
+    } as TaskSessionsResponse,
+    events: [...wireEvents, ended],
+    fileDiffs,
+    centerView,
+    capabilities: LOCAL_CAPABILITIES,
+    changes: createRecordedBranchFixture({ sessionId, branch, fileDiffs }),
+    llmTraffic: { list: recorded.trafficList, exchanges: recorded.trafficExchanges },
+    // TUI: the recorded terminal, over the live socket while the run goes on
+    // and from `/pty` once it has ended.
+    ptyFrames: recorded.ptyFrames,
+    keyframes: recorded.keyframes,
+    terminalLines: recordedTerminalLines(recorded),
+  };
+}

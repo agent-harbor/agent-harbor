@@ -721,7 +721,11 @@ serving after it. There is no hand-over when a live daemon that already runs wha
 and only the current pointer is published: its identity executable is the
 daemon binary the activation would hand over to and, where the process's
 environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
-version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+version and its `AH_ACTIVATION_STORE` the store. Where the kernel refuses the
+environment (a non-dumpable daemon, APR-AREQ6), the `runtime_root` and
+`activation_store` its PID file publishes must name them instead; a PID file
+that predates those fields leaves the identity executable to decide, as an
+unreadable environment does. `home-switch` activates on
 every switch, so without this rule an unchanged pin restarted the daemon
 every time (issue
 `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
@@ -733,8 +737,11 @@ Otherwise the phases are ordered around that step:
    open the daemon database, because opening it migrates it and a migration
    the successor adds is one the predecessor's build refuses on its next start
    ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-AREQ1). The
-   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`,
-   default 120 s). Past it the coordinator aborts: it kills the successor, the
+   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`;
+   by default the daemon discovery timeout, 120 s unless
+   `AH_DAEMON_DISCOVERY_TIMEOUT` raises it, see
+   [Auto-Daemonization.md](Auto-Daemonization.md) § _Startup: what the PID file
+   waits for_). Past it the coordinator aborts: it kills the successor, the
    predecessor was never signalled and keeps serving with its PID file intact,
    and the activation pointer is unchanged.
 2. **Commit.** The successor signals the predecessor and records `committed`
@@ -812,8 +819,9 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    that is reported, not acted on. Every failure names the phase (and startup
    step) that stalled and who, if anyone, is serving: the predecessor (PID file
    intact), another daemon, a daemon that holds the instance lock without a PID
-   file yet (`ah` commands wait for it, each up to the 120 s discovery timeout,
-   and then fail rather than start a second one), or
+   file yet (`ah` commands wait for it, each up to the discovery timeout, 120 s
+   unless `AH_DAEMON_DISCOVERY_TIMEOUT` raises it, and then fail rather than
+   start a second one), or
    nobody (the next `ah` command starts a fresh daemon). A report never says
    that no daemon is running while one holds the instance lock. When the
    backstop expires with the successor still running, the command exits
@@ -1110,8 +1118,10 @@ M6: the daemon's `--upgrade-from` path (which drains the predecessor) calls
 before its own reconciler starts (not before the drain: that would open, and so
 migrate, the database before commit; see _Current implementation_ above) — it registers the successor version
 in `server_nodes` and writes a **durable** salvage-window extension for the
-drain interval, so the freshly-started successor's reconciler startup pass
-honours the longer window before it admits new launches. The base
+drain interval (a fixed 120 s; it does not follow `AH_DAEMON_DISCOVERY_TIMEOUT`,
+which would keep really dead leases unreaped for as long), so the
+freshly-started successor's reconciler startup pass honours the longer window
+before it admits new launches. The base
 `salvage_window` is the `AH_SALVAGE_WINDOW_SECS` knob (default = the canonical
 `reattach_window`, clamped `>= reattach_window`). See
 [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) §6.
@@ -1230,6 +1240,19 @@ through the same store, so a client retry across an upgrade drain does not
 double-apply the mutation. SSE clients must reconnect with a `since` cursor or
 `Last-Event-Id` equivalent. Session event streams replay from `events.ahr` plus
 runner backlog.
+
+A reconnect is not immediate on every failure. Decided (operator, 2026-11-18, adopting the recommendation), from the operator's decision of
+2026-11-18 that "ah in general should note have high CPU usage": the first
+reconnect after a drain close or a generation change is immediate. After
+that, every failed attempt (refused, closed before the first event, timed out,
+answered `5xx` or undecodable) backs off by the policy of
+[REST-Service/API.md HCC-AREQ4](REST-Service/API.md#hcc-areq4-against-a-peer-it-cannot-fully-serve-a-side-degrades-or-refuses-clearly-and-never-spins),
+whether the server is this machine's daemon or an upstream hub. A successor of
+another build is a server of another build like any other: the follower reads
+its version again before using a capability the predecessor had
+(HCC-AREQ2). _Observed 2026-11-18:_ recorder wrappers on m4 reconnected to the
+hub's event stream with no pause after the hub moved to pin 22, on 6 to 7
+cores.
 
 ### ACP
 

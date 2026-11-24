@@ -22,6 +22,16 @@
 //!   was also pointed at holds none of it), that the bootstrap token redeems
 //!   once (a wrong token is 401, a replay is 410) with the owner API key
 //!   authenticating afterwards, and that no credential-less request is served.
+//! * `test_single_owner_postgres_hub_keeps_notification_routes_in_postgres`:
+//!   the routing store of the mode. `/api/v1/notification-routes` creates, lists,
+//!   reads, patches and deletes routes (it answered 503 before), each state is
+//!   read back from the PostgreSQL `notification_routes` table, and the
+//!   per-host SQLite file never receives a routing row.
+//! * `test_single_owner_postgres_hub_keeps_notification_inbox_in_postgres`: the
+//!   inbox of the mode. Items published through `POST /api/v1/notifications`
+//!   are rows of the PostgreSQL `notifications` and `notification_deliveries`
+//!   tables, list/get/acknowledge work against them, and the per-host SQLite
+//!   file holds zero rows in both tables.
 //! * `test_unhonourable_single_owner_postgres_selection_stops_the_start`: a
 //!   selection that cannot be honoured (empty, not a PostgreSQL URL, an
 //!   unreachable server) stops the start with the cause named and no password
@@ -336,6 +346,450 @@ async fn test_single_owner_postgres_hub_serves_bootstrap_redeem() -> Result<()> 
         sqlite.close().await;
     }
 
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}
+
+/// A `notification-routes` request body with every column populated.
+fn route_body(owner_id: &str, priority: i64) -> Value {
+    json!({
+        "owner_scope": "user",
+        "owner_id": owner_id,
+        "name": "approvals to the inbox",
+        "match_filter": {
+            "kind": {"kind": "any_of", "kinds": ["DraftApproval", "FeedbackRequest"]},
+            "urgency_min": "Medium"
+        },
+        "sink_kind": {"kind": "webui_inbox"},
+        "sink_config": {"max_unread_badge": 99},
+        "priority": priority,
+        "fanout": "first_available",
+        "failover": null,
+        "enabled": true
+    })
+}
+
+/// The routing store of the single-owner PostgreSQL mode, end to end through a
+/// real `ah server start` (`specs/One-Click-Cloud-Launchers.md`, "Single-owner
+/// PostgreSQL mode"): `/api/v1/notification-routes` serves create, list, get,
+/// patch and delete instead of answering 503, every state is read back from the
+/// `notification_routes` table of the hub's PostgreSQL, and the hub's
+/// per-host SQLite file (the one that keeps the agent-notification queue) never
+/// receives a routing row. That last assertion is what fails if routing still
+/// writes SQLite in this mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_single_owner_postgres_hub_keeps_notification_routes_in_postgres() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_single_owner_postgres_hub_keeps_notification_routes_in_postgres",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[])?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+    let http = reqwest::Client::new();
+    let redeemed: Value = redeem(&http, &platform.rest_base, &token).await?.json().await?;
+    let api_key = redeemed["api_key"].as_str().context("api_key")?.to_string();
+    let auth = format!("ApiKey {api_key}");
+    let base = format!("{}/api/v1/notification-routes", platform.rest_base);
+    let pg = database.pool().await?;
+    let sqlite_route_rows = || async {
+        // The per-host SQLite file keeps the queue; its routes
+        // table exists (the store's immutable genesis) and must stay empty.
+        let sqlite = connect(&format!("sqlite:{}", platform.db_path.display())).await?;
+        let rows: i64 = sqlx::query("SELECT count(*) FROM notification_routes")
+            .fetch_one(&sqlite)
+            .await
+            .context("the per-host SQLite file has the notification store's tables")?
+            .try_get(0)?;
+        sqlite.close().await;
+        anyhow::Ok(rows)
+    };
+    let pg_route_rows = || async {
+        anyhow::Ok(
+            sqlx::query("SELECT count(*) FROM notification_routes")
+                .fetch_one(&pg)
+                .await
+                .context("the hub's PostgreSQL has the routing table")?
+                .try_get::<i64, _>(0)?,
+        )
+    };
+
+    // Not open without a credential, and no longer 503 with one.
+    assert_eq!(
+        http.get(&base).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let listed = http.get(&base).header(reqwest::header::AUTHORIZATION, &auth).send().await?;
+    assert_eq!(
+        listed.status(),
+        StatusCode::OK,
+        "the routes list answers on the PostgreSQL hub (it was 503): {}",
+        log.context()
+    );
+    assert_eq!(pg_route_rows().await?, 0);
+
+    // CREATE: a row of PostgreSQL, none of SQLite.
+    let created = http
+        .post(&base)
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&route_body("user-1", 100))
+        .send()
+        .await?;
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "create: {}",
+        log.context()
+    );
+    let created: Value = created.json().await?;
+    let id = created["id"].as_str().context("route id")?.to_string();
+    let second = http
+        .post(&base)
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&route_body("user-2", 7))
+        .send()
+        .await?;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    let second_id = second.json::<Value>().await?["id"].as_str().context("id")?.to_string();
+    assert_eq!(pg_route_rows().await?, 2, "both routes are PostgreSQL rows");
+    assert_eq!(
+        sqlite_route_rows().await?,
+        0,
+        "no routing row may be written to SQLite"
+    );
+    let stored: i64 = sqlx::query("SELECT count(*) FROM notification_routes WHERE id = $1 AND owner_id = 'user-1' AND priority = 100")
+        .bind(id.clone())
+        .fetch_one(&pg)
+        .await?
+        .try_get(0)?;
+    assert_eq!(stored, 1, "the created route is that row, with its columns");
+
+    // LIST and GET read it back, in priority order.
+    let list: Value = http
+        .get(&base)
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let ids: Vec<&str> = list
+        .as_array()
+        .context("list")?
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![id.as_str(), second_id.as_str()],
+        "priority descending"
+    );
+    let got = http
+        .get(format!("{base}/{id}"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .send()
+        .await?;
+    assert_eq!(got.status(), StatusCode::OK);
+    assert_eq!(
+        got.json::<Value>().await?["sink_config"],
+        json!({"max_unread_badge": 99})
+    );
+
+    // UPDATE: the PostgreSQL row changes.
+    let patched = http
+        .patch(format!("{base}/{id}"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&json!({"priority": 500, "enabled": false, "name": "renamed"}))
+        .send()
+        .await?;
+    assert_eq!(patched.status(), StatusCode::OK, "patch: {}", log.context());
+    let changed: i64 = sqlx::query(
+        "SELECT count(*) FROM notification_routes WHERE id = $1 AND priority = 500 \
+         AND enabled = false AND name = 'renamed'",
+    )
+    .bind(id.clone())
+    .fetch_one(&pg)
+    .await?
+    .try_get(0)?;
+    assert_eq!(changed, 1, "the patch is in PostgreSQL");
+    assert_eq!(sqlite_route_rows().await?, 0);
+
+    // DELETE: gone from PostgreSQL; the other route stays.
+    let deleted = http
+        .delete(format!("{base}/{id}"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .send()
+        .await?;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(pg_route_rows().await?, 1);
+    assert_eq!(
+        http.get(format!("{base}/{id}"))
+            .header(reqwest::header::AUTHORIZATION, &auth)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(sqlite_route_rows().await?, 0, "SQLite never held a route");
+
+    // The hosted multi-tenant security layer is not introduced by the table.
+    let policies: i64 =
+        sqlx::query("SELECT count(*) FROM pg_policies WHERE schemaname = current_schema()")
+            .fetch_one(&pg)
+            .await?
+            .try_get(0)?;
+    assert_eq!(
+        policies, 0,
+        "single-owner mode still has no row-level security"
+    );
+
+    pg.close().await;
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}
+
+/// The notification inbox of the single-owner PostgreSQL mode, end to end
+/// through a real `ah server start` (`specs/One-Click-Cloud-Launchers.md`,
+/// "Single-owner PostgreSQL mode"; `specs/Notification-Routing.md`, "Storage by
+/// deployment profile"): items published through `POST /api/v1/notifications`
+/// (the real write path: router, WebUI inbox sink, state machine) are rows of the
+/// hub's PostgreSQL `notifications` and `notification_deliveries` tables, the
+/// list/get/acknowledge endpoints read and write them there, and the hub's
+/// per-host SQLite file (which keeps the agent-notification queue) holds ZERO
+/// rows in both inbox tables. The zero-row assertions are what fail if inbox
+/// items still land in SQLite in this mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_single_owner_postgres_hub_keeps_notification_inbox_in_postgres() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_single_owner_postgres_hub_keeps_notification_inbox_in_postgres",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[])?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+    let http = reqwest::Client::new();
+    let redeemed: Value = redeem(&http, &platform.rest_base, &token).await?.json().await?;
+    let api_key = redeemed["api_key"].as_str().context("api_key")?.to_string();
+    let auth = format!("ApiKey {api_key}");
+    let base = format!("{}/api/v1/notifications", platform.rest_base);
+    let pg = database.pool().await?;
+    let pg_rows = |table: &'static str| {
+        let pg = pg.clone();
+        async move {
+            anyhow::Ok(
+                sqlx::query(&format!("SELECT count(*) FROM {table}"))
+                    .fetch_one(&pg)
+                    .await
+                    .with_context(|| format!("the hub's PostgreSQL has {table}"))?
+                    .try_get::<i64, _>(0)?,
+            )
+        }
+    };
+    let sqlite_rows = |table: &'static str| {
+        let path = platform.db_path.clone();
+        async move {
+            // The per-host SQLite file keeps the queue; its inbox tables exist
+            // (the store's immutable genesis) and must stay empty.
+            let sqlite = connect(&format!("sqlite:{}", path.display())).await?;
+            let rows: i64 = sqlx::query(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&sqlite)
+                .await
+                .context("the per-host SQLite file has the notification store's tables")?
+                .try_get(0)?;
+            sqlite.close().await;
+            anyhow::Ok(rows)
+        }
+    };
+    let body = |title: &str, expect_response: bool| {
+        json!({
+            "recipient": {"kind": "user", "id": "user-1"},
+            "kind": "TaskCompletion",
+            "urgency": "Medium",
+            "source": {"kind": "infrastructure", "component": "single-owner-postgres-hub-test"},
+            "payload": {
+                "title": title,
+                "body": "world",
+                "body_format": "markdown",
+                "attachments": [],
+                "extras": {}
+            },
+            "expect_response": expect_response
+        })
+    };
+
+    // Not open without a credential.
+    assert_eq!(
+        http.get(&base).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(pg_rows("notifications").await?, 0);
+
+    // PUBLISH: two items through the real write path.
+    let mut ids = Vec::new();
+    for (title, expect_response) in [("completed item", false), ("awaiting item", true)] {
+        let created = http
+            .post(&base)
+            .header(reqwest::header::AUTHORIZATION, &auth)
+            .json(&body(title, expect_response))
+            .send()
+            .await?;
+        assert_eq!(
+            created.status(),
+            StatusCode::CREATED,
+            "publish {title}: {}",
+            log.context()
+        );
+        let created: Value = created.json().await?;
+        ids.push(created["id"].as_str().context("notification id")?.to_string());
+    }
+    assert_eq!(
+        pg_rows("notifications").await?,
+        2,
+        "both items are PostgreSQL rows: {}",
+        log.context()
+    );
+    assert_eq!(
+        pg_rows("notification_deliveries").await?,
+        2,
+        "one WebUI inbox delivery each, in PostgreSQL"
+    );
+    assert_eq!(
+        sqlite_rows("notifications").await?,
+        0,
+        "no inbox item may be written to the per-host SQLite file"
+    );
+    assert_eq!(
+        sqlite_rows("notification_deliveries").await?,
+        0,
+        "no inbox delivery may be written to the per-host SQLite file"
+    );
+    let states: Vec<(String, String)> =
+        sqlx::query("SELECT id, state FROM notifications ORDER BY created_at")
+            .fetch_all(&pg)
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<_>>()?;
+    assert_eq!(
+        states,
+        vec![
+            (ids[0].clone(), "completed".to_string()),
+            (ids[1].clone(), "awaiting_response".to_string())
+        ],
+        "the state machine ran against PostgreSQL"
+    );
+
+    // LIST and GET read them back through PostgreSQL.
+    let list: Value = http
+        .get(format!("{base}?recipient_user=user-1"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let listed: Vec<&str> = list
+        .as_array()
+        .context("list")?
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    assert_eq!(listed.len(), 2, "the inbox lists both items: {list}");
+    assert!(ids.iter().all(|id| listed.contains(&id.as_str())));
+    let got: Value = http
+        .get(format!("{base}/{}", ids[1]))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(got["deliveries"].as_array().context("deliveries")?.len(), 1);
+
+    // ACKNOWLEDGE: the PostgreSQL delivery row changes.
+    let acked = http
+        .post(format!("{base}/{}/acknowledge", ids[1]))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert!(
+        acked.status().is_success(),
+        "acknowledge: {} {}",
+        acked.status(),
+        log.context()
+    );
+    let acknowledged: i64 = sqlx::query(
+        "SELECT count(*) FROM notification_deliveries \
+         WHERE notification_id = $1 AND state = 'acknowledged'",
+    )
+    .bind(ids[1].clone())
+    .fetch_one(&pg)
+    .await?
+    .try_get(0)?;
+    assert_eq!(acknowledged, 1, "the acknowledgement is in PostgreSQL");
+    assert_eq!(sqlite_rows("notifications").await?, 0);
+    assert_eq!(sqlite_rows("notification_deliveries").await?, 0);
+
+    // The hosted multi-tenant security layer is not introduced by the tables.
+    let policies: i64 =
+        sqlx::query("SELECT count(*) FROM pg_policies WHERE schemaname = current_schema()")
+            .fetch_one(&pg)
+            .await?
+            .try_get(0)?;
+    assert_eq!(
+        policies, 0,
+        "single-owner mode still has no row-level security"
+    );
+
+    pg.close().await;
     drop(platform);
     database.drop_it().await;
     Ok(())

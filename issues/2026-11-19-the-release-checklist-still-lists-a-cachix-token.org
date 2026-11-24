@@ -1,0 +1,42 @@
+#+TITLE: The release checklist still lists a Cachix token
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft D7, approved by Zahary Karadjov 2026-11-20)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =docs/Release-Checklist.md=
+  :END:
+
+* Observed
+
+  =docs/Release-Checklist.md= lists the secret
+  =| `CACHIX_AUTH_TOKEN` | Nix binary cache auth | Check Cachix dashboard |=
+  and the step "- Verify Cachix token is valid". No workflow at HEAD reads
+  =CACHIX_AUTH_TOKEN=: =git grep CACHIX_AUTH_TOKEN -- .github= finds nothing.
+  172e79376fc deleted the installer's last =CACHIX_*= settings. The Nix
+  binary cache the workflows use is Attic: the =setup-nix= steps
+  authenticate with =ATTIC_PULL_TOKEN=.
+
+* Expected
+
+  The checklist names the secrets a release actually needs, so whoever
+  cuts the release checks the right one.
+
+* Plan
+
+  Fixed by IS-M2's deliverable "Specs and docs as approved: …, and D1 and D6
+  to D11". D7 replaces the row with =ATTIC_PULL_TOKEN= and the step with
+  "Verify the Attic pull token is valid". The text awaits the operator's
+  approval.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). D7
+  replaces the row with =ATTIC_PULL_TOKEN= ("Nix binary cache (Attic) pull
+  token") and the step with "Verify the Attic pull token is valid"
+  (=docs/Release-Checklist.md=).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

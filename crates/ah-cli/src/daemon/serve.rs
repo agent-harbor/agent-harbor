@@ -229,6 +229,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // Loaded when the server starts.
         llm_proxy: None,
         fleet_server_leaf: Default::default(),
+        // No fleet listener in this process waits for the PID file.
+        pid_file_written: None,
     };
 
     run_unified_server(config).await

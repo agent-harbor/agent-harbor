@@ -723,6 +723,29 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1017,
             }),
         ),
+        (
+            "SessionPullRequestMergeObserved",
+            SessionEvent::SessionPullRequestMergeObserved(SessionPullRequestMergeObservedEvent {
+                session_id: b"session_id".to_vec(),
+                repo_fingerprint: b"repo_fingerprint".to_vec(),
+                forge_kind: BadgeForgeKind::Other,
+                pr_number: 1018,
+                head_sha: b"head_sha".to_vec(),
+                evidence: BadgeMergeEvidence::CombinedPatchId,
+                timestamp: 1019,
+            }),
+        ),
+        (
+            "SessionPullRequestBaseBranch",
+            SessionEvent::SessionPullRequestBaseBranch(SessionPullRequestBaseBranchEvent {
+                session_id: b"session_id".to_vec(),
+                repo_fingerprint: b"repo_fingerprint".to_vec(),
+                forge_kind: BadgeForgeKind::Other,
+                pr_number: 1020,
+                base_branch: b"base_branch".to_vec(),
+                timestamp: 1021,
+            }),
+        ),
     ]
 }
 

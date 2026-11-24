@@ -1070,6 +1070,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     .map(|ts| ts.with_timezone(&chrono::Utc))
                     .unwrap_or_else(|_| chrono::Utc::now());
                 ah_rest_api_contract::Session {
+                    cost: None,
                     id: task.id.clone(),
                     org_id: None,
                     project_id: None,

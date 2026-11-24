@@ -21,10 +21,11 @@
  * the page's children read.
  */
 
+import { AppFrame } from '../../components/layout/AppFrame';
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import type { JSX } from 'solid-js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -58,22 +59,30 @@ async function renderAtRoute(
   const root = await screen.findByTestId('task-details');
   // Settled: the fixture's events reached the activity feed.
   await waitFor(() =>
-    expect(screen.getByTestId('task-details-activity-panel').textContent).toContain('OAuth2'),
+    expect(screen.getByTestId('task-details-activity-panel').textContent).toContain(
+      'data validation module',
+    ),
   );
   // ...and the Manager hook's first read of the task's sessions arrived (the live-agents row).
   await screen.findByTestId('active-agents-row');
-  // ...and the modified files the events describe were listed with their diffs.
-  if (options.filesPanel) await screen.findAllByTestId('file-diff-header');
+  // ...and the right sidebar (the changes sidebar) read its scope and opened on what needs
+  // the operator (RS-AREQ13).
+  if (options.filesPanel) await screen.findAllByTestId('areqs-needs-approval');
+  // ...and the usage stream's frame reached the spend chip (no "$ —" left).
+  await waitFor(() => expect(screen.getByTestId('status-chip-cost').textContent).not.toBe('$ —'));
   return root;
 }
 
 function routePage(): JSX.Element {
   // The app gives the route an inbox (its InboxProvider); the stories give the fake one.
+  // The app frame, as the `(app)` layout gives it: the page's status bar is its footer's.
   return (
     <FakeInboxProvider>
-      <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
-        <TaskDetailsRoute />
-      </TaskDetailsServicesProvider>
+      <AppFrame>
+        <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
+          <TaskDetailsRoute />
+        </TaskDetailsServicesProvider>
+      </AppFrame>
     </FakeInboxProvider>
   );
 }
@@ -81,6 +90,10 @@ function routePage(): JSX.Element {
 const storyPage =
   (story: { render?: (args: never, context: never) => JSX.Element }) => (): JSX.Element =>
     story.render!({} as never, {} as never);
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('task details: route and story are the same page', () => {
   it('wta_areq7_task_details_route_and_story_have_equal_structure', async () => {

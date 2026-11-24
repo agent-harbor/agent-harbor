@@ -31,23 +31,26 @@ use ah_domain_types::conversation::{
     Conversation, ConversationTranscript, HISTORY_MODEL_SOURCES, HistoryConversations,
     HistorySearchResults, HistorySources, HistoryThread, SESSION_HISTORY_SOURCE, ThreadBounds,
 };
-use ah_local_db::TenantContext;
 use ah_local_db::history::{
-    ContentFilter, EncryptedHistoryStore, HistoryError, HistoryFilter, HistoryStore, Unfiltered,
-    filter_conversation, filter_transcript, query::HistoryQuery,
+    ContentFilter, HistoryError, HistoryFilter, HistoryStore, Unfiltered, filter_conversation,
+    filter_transcript, query::HistoryQuery,
 };
+use ah_local_db::{TeamContext, TenantContext};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::Deserialize;
 
+pub use super::chat_history::HistoryAudience;
 use super::chat_history::{
-    audit_org, index_recorded_sessions, map_chat_history_err, open_store_for_tenant, response_bytes,
+    attributed_principal, audit_org, index_recorded_sessions, map_chat_history_err,
+    open_backend_for_tenant, response_bytes,
 };
 use crate::data_access::{ContentRead, ReadKind, ReadRequest, budget::Charge, masking};
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// The most conversations a listing returns.
@@ -260,18 +263,19 @@ fn store_filter(sources: &[&str], params: &HistoryFilterParams) -> ServerResult<
 
 /// The history store of the request's tenant and member (FSA12), with the
 /// tenant's recorded coding sessions indexed first when `session-history` is
-/// read.
+/// read. `principal` must already be attributed ([`attributed_principal`]).
 async fn open_history(
     state: &AppState,
     principal: Option<&DataPrincipal>,
     tenant: Option<&Extension<TenantContext>>,
+    audience: &HistoryAudience,
     sources: &[&str],
-) -> ServerResult<EncryptedHistoryStore> {
-    let store = open_store_for_tenant(state, tenant, principal).await?;
+) -> ServerResult<Box<dyn HistoryStore>> {
+    let backend = open_backend_for_tenant(state, tenant, principal, audience).await?;
     if sources.contains(&SESSION_HISTORY_SOURCE) {
-        let _ = index_recorded_sessions(state, store.scope().org_id()).await;
+        let _ = index_recorded_sessions(state, backend.sessions().scope().org_id()).await;
     }
-    Ok(EncryptedHistoryStore::new(store))
+    Ok(backend.history())
 }
 
 fn map_history_err(error: HistoryError) -> ServerError {
@@ -319,9 +323,18 @@ pub async fn get_sources(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Query(params): Query<HistoryFilterParams>,
 ) -> ServerResult<Json<HistorySources>> {
-    let principal = principal.as_ref().map(|Extension(p)| p);
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(p)| p),
+        &audience,
+    );
+    let principal = principal.as_ref();
     let sources = effective_sources(&state, principal, params.source.as_deref())?;
     let filter = store_filter(&sources, &params)?;
     let read = begin(
@@ -334,7 +347,7 @@ pub async fn get_sources(
         false,
     )
     .await?;
-    let store = open_history(&state, principal, tenant.as_ref(), &sources).await?;
+    let store = open_history(&state, principal, tenant.as_ref(), &audience, &sources).await?;
     let mut response = store.sources(&filter).await.map_err(map_history_err)?;
     let mut masked = 0usize;
     if read.masks() {
@@ -362,9 +375,18 @@ pub async fn list_conversations(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Query(params): Query<HistoryListParams>,
 ) -> ServerResult<Json<HistoryConversations>> {
-    let principal = principal.as_ref().map(|Extension(p)| p);
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(p)| p),
+        &audience,
+    );
+    let principal = principal.as_ref();
     let sources = effective_sources(&state, principal, params.source.as_deref())?;
     let filter = store_filter(&sources, &params.filter())?;
     let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
@@ -378,7 +400,7 @@ pub async fn list_conversations(
         false,
     )
     .await?;
-    let store = open_history(&state, principal, tenant.as_ref(), &sources).await?;
+    let store = open_history(&state, principal, tenant.as_ref(), &audience, &sources).await?;
     let mut conversations = store.conversations(&filter, limit).await.map_err(map_history_err)?;
     let mut masked = 0usize;
     if read.masks() {
@@ -414,10 +436,15 @@ pub struct SearchServed {
 ///
 /// `400` for an invalid query or filter, the read path's refusals (`403`,
 /// `429`, `503`) and the store's failures.
+// The reader (principal, tenant, audience) and the query (sources, query,
+// filter, limit) are each what one caller resolved; bundling them would only
+// move the same eight values into a struct built at each of the two calls.
+#[allow(clippy::too_many_arguments)]
 pub async fn search_for(
     state: &AppState,
     principal: Option<&DataPrincipal>,
     tenant: Option<&Extension<TenantContext>>,
+    audience: &HistoryAudience,
     sources: &[&str],
     query: &HistoryQuery,
     filter_params: &HistoryFilterParams,
@@ -434,7 +461,7 @@ pub async fn search_for(
         true,
     )
     .await?;
-    let store = open_history(state, principal, tenant, sources).await?;
+    let store = open_history(state, principal, tenant, audience, sources).await?;
     let content: &dyn ContentFilter = if read.masks() {
         &DaemonMasking
     } else {
@@ -468,9 +495,18 @@ pub async fn search(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Query(params): Query<HistorySearchParams>,
 ) -> ServerResult<Json<HistorySearchResults>> {
-    let principal = principal.as_ref().map(|Extension(p)| p);
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(p)| p),
+        &audience,
+    );
+    let principal = principal.as_ref();
     let raw = params.q.as_deref().unwrap_or_default();
     // Validated before anything is read, like every other parameter.
     let query = HistoryQuery::parse(raw).map_err(map_history_err)?;
@@ -483,6 +519,7 @@ pub async fn search(
         &state,
         principal,
         tenant.as_ref(),
+        &audience,
         &sources,
         &query,
         &params.filter(),
@@ -497,6 +534,7 @@ async fn read_transcript<'a>(
     state: &'a AppState,
     principal: Option<&DataPrincipal>,
     tenant: Option<&Extension<TenantContext>>,
+    audience: &HistoryAudience,
     sources: &[&str],
     id: &str,
     resource: &str,
@@ -515,7 +553,7 @@ async fn read_transcript<'a>(
         false,
     )
     .await?;
-    let store = open_history(state, principal, tenant, sources).await?;
+    let store = open_history(state, principal, tenant, audience, sources).await?;
     // A conversation of a source the caller may not read is not found: its
     // existence is not disclosed either.
     let transcript =
@@ -557,14 +595,31 @@ pub async fn get_conversation(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Path(id): Path<String>,
     Query(params): Query<HistoryFilterParams>,
 ) -> ServerResult<Json<ConversationTranscript>> {
-    let principal = principal.as_ref().map(|Extension(p)| p);
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(p)| p),
+        &audience,
+    );
+    let principal = principal.as_ref();
     let sources = effective_sources(&state, principal, params.source.as_deref())?;
     let resource = format!("history/conversations/{id}");
-    let (guard, transcript) =
-        read_transcript(&state, principal, tenant.as_ref(), &sources, &id, &resource).await?;
+    let (guard, transcript) = read_transcript(
+        &state,
+        principal,
+        tenant.as_ref(),
+        &audience,
+        &sources,
+        &id,
+        &resource,
+    )
+    .await?;
     let bytes = response_bytes(&transcript)?;
     guard.commit_transcript(transcript.conversation.id.clone(), bytes).await?;
     Ok(Json(transcript))
@@ -577,18 +632,35 @@ pub async fn get_thread(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Path(id): Path<String>,
     Query(params): Query<HistoryThreadParams>,
 ) -> ServerResult<Json<HistoryThread>> {
-    let principal = principal.as_ref().map(|Extension(p)| p);
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(p)| p),
+        &audience,
+    );
+    let principal = principal.as_ref();
     let anchor = non_empty(&params.message).ok_or_else(|| {
         ServerError::BadRequest("`message` (the anchor message's id) is required".to_string())
     })?;
     let bounds = ThreadBounds::clamped(params.before, params.after);
     let sources = effective_sources(&state, principal, params.source.as_deref())?;
     let resource = format!("history/conversations/{id}/thread");
-    let (guard, transcript) =
-        read_transcript(&state, principal, tenant.as_ref(), &sources, &id, &resource).await?;
+    let (guard, transcript) = read_transcript(
+        &state,
+        principal,
+        tenant.as_ref(),
+        &audience,
+        &sources,
+        &id,
+        &resource,
+    )
+    .await?;
     let thread = HistoryThread::around(transcript, &anchor, bounds).ok_or_else(|| {
         ServerError::NotFound(format!("conversation {id} has no message {anchor}"))
     })?;
@@ -619,6 +691,7 @@ pub async fn recent_messages_for(
     state: &AppState,
     principal: Option<&DataPrincipal>,
     tenant: Option<&Extension<TenantContext>>,
+    audience: &HistoryAudience,
     sources: &[&str],
     room: &str,
     limit: usize,
@@ -637,7 +710,7 @@ pub async fn recent_messages_for(
         false,
     )
     .await?;
-    let store = open_history(state, principal, tenant, sources).await?;
+    let store = open_history(state, principal, tenant, audience, sources).await?;
     let mut transcript = store.transcript(room, &filter).await.map_err(map_history_err)?;
     if transcript.is_none() {
         let listed = store
@@ -741,12 +814,28 @@ pub async fn post_sync(
             }
             selected
         };
-    // `sync` stays daemon-only: on a multi-tenant server this answers `501`
+    // `sync` stays daemon-only: the adapters run with the daemon's vault
+    // credentials, so a multi-tenant server answers `501`
     // (Encrypted-Chat-History-Database.md "Tenant-scoped history", "Routes").
-    let store = EncryptedHistoryStore::new(
-        open_store_for_tenant(&state, tenant.as_ref(), Some(&principal)).await?,
-    );
-    let reports = state.data_access.history_sync().sync(&store, &selected).await;
+    // The refusal is the route's own: the history store itself is served on
+    // a multi-tenant server.
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        return Err(ServerError::NotImplemented(
+            "the history adapters sync only on a single-user server".to_string(),
+        ));
+    }
+    let store = open_backend_for_tenant(
+        &state,
+        tenant.as_ref(),
+        Some(&principal),
+        &HistoryAudience::default(),
+    )
+    .await?
+    .history();
+    let reports = state.data_access.history_sync().sync(store.as_ref(), &selected).await;
     let org = audit_org(tenant.as_ref());
     let audited = crate::data_access::audit_principal(&principal);
     for report in &reports {

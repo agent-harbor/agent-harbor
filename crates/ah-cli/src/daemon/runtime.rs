@@ -188,6 +188,16 @@ pub struct UnifiedServerConfig {
     /// when there is none). Cloud launches derive their guests' server TLS
     /// pin from it (`crate::agent::cloud_callbacks`).
     pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    /// Set to `true` once this server has written its PID file (and the
+    /// legacy `daemon.pid` shim, when it writes one), so a subsystem of the
+    /// same process that adds to the PID file can wait for that event instead
+    /// of polling the file under a wall-clock deadline. `ah server start`'s
+    /// fleet QUIC listener publishes its endpoint this way
+    /// (`specs/Auto-Daemonization.md` § "Startup: what the PID file waits
+    /// for"): the unified server's startup can take arbitrarily long (a
+    /// recorder slows it by an order of magnitude) and the listener must not
+    /// give up on its own process. `None` when nothing in the process waits.
+    pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -487,12 +497,15 @@ enum SocketOccupant {
     /// A listener accepted a connection (its pid, when the kernel says), or
     /// could not be told apart from one: a connection still pending after
     /// [`SOCKET_PROBE_TIMEOUT`] (a full accept queue) or refused for another
-    /// reason (such as permissions).
+    /// reason (such as permissions). Matched everywhere, but only the Unix
+    /// probe finds one (elsewhere [`socket_occupant`] answers `Stale`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     Live { pid: Option<i32> },
 }
 
 /// How long [`socket_occupant`] waits for a connection: a listener with a
 /// full accept queue keeps a blocking connect waiting indefinitely on Linux.
+#[cfg(unix)]
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
@@ -1082,6 +1095,73 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// SDS3 step 4 (`specs/Encrypted-Chat-History-Database.md` § "Encrypting
+/// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
+/// it, and install it for every later open of the file in this process
+/// (`ah_local_db::daemon_db_key`). Nothing happens unless
+/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
+/// release build until the openers outside the daemon are migrated.
+///
+/// A still-plaintext file is converted only when no other process has it
+/// open (decision 3b); otherwise the daemon runs on it as before, logs why,
+/// and tries again at its next start. A key that cannot be loaded is fatal
+/// only when the file is already encrypted, since the daemon cannot run
+/// without its database; a plaintext or missing file stays as it is.
+async fn key_daemon_database() -> Result<()> {
+    if !ah_local_db::daemon_db_key::keying_enabled() {
+        return Ok(());
+    }
+    let path = opened_daemon_database();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    let storage = crate::chat_history_cmd::configured_history_key_storage();
+    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
+        .await
+        .context("the daemon key loader stopped unexpectedly")?;
+    let key = match loaded {
+        Ok(key) => key,
+        Err(error) => {
+            let encrypted = path.is_file()
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
+                && !ah_local_db::sqlite_file_is_plaintext(&path).unwrap_or(false);
+            if encrypted {
+                return Err(anyhow::anyhow!(
+                    "{} is encrypted and the daemon key cannot be loaded: {error}",
+                    path.display()
+                ));
+            }
+            warn!(path = %path.display(), %error, "the daemon key cannot be loaded; daemon.sqlite stays plaintext (SDS3)");
+            return Ok(());
+        }
+    };
+    let (database, keying) = ah_local_db::Database::open_daemon_database(
+        &path,
+        &ah_local_db::PoolConfig::default(),
+        key.clone(),
+    )
+    .await
+    .with_context(|| format!("opening {} under the daemon key", path.display()))?;
+    database.close().await;
+    match keying {
+        ah_local_db::DaemonDatabaseKeying::Keyed => {
+            ah_local_db::daemon_db_key::install_daemon_database_key(&path, key);
+            info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
+        }
+        // Logged here as well as by `open_daemon_database`: the daemon's log
+        // filter need not include `ah_local_db`'s target.
+        ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
+            path = %path.display(),
+            %reason,
+            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
+             start finds it unused (SDS3)"
+        ),
+    }
+    Ok(())
+}
+
 /// Make this process one that never parses a foreign database itself, and
 /// install the helpers that do it instead: the session writer helper
 /// (`ah_agents::session_writer_helper`) and the generic foreign-database
@@ -1092,7 +1172,7 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// executable cannot be located fails every foreign-database operation
 /// instead of running it next to the history key (SDS3, "Foreign opens leave
 /// the daemon").
-fn install_foreign_database_helpers() {
+pub(crate) fn install_foreign_database_helpers() {
     ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
@@ -1132,6 +1212,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
     install_foreign_database_helpers();
+    // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
+    // it, so the conversion's exclusivity check sees only other processes.
+    key_daemon_database().await?;
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);
@@ -1162,11 +1245,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
     // creates daemon-held surface ends) rather than done for every daemon: no
     // core dump when it crashes, no debugger or profiler attach without root,
-    // and the same-user `/proc` introspection of the daemon falls to its
-    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
-    // count, `ah_server::current_build::runs_this_package`,
-    // `daemon::upgrade::predecessor_path_env`,
-    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // and the same-user `/proc` introspection of the daemon is refused while
+    // it runs. The PID file publishes the executable identity, runtime root,
+    // activation store and `PATH` that
+    // `ah_server::current_build::runs_this_package`,
+    // `daemon::activate::daemon_runs_installed_version` and
+    // `daemon::upgrade::predecessor_path_env` read instead; `ah daemon
+    // footprint` measures a daemon it starts itself and reports an fd count
+    // it is refused as an error. `debugging_pipe` makes any
     // process that creates the ends non-dumpable regardless, so a daemon
     // started without the setting still never holds one dumpable.
     #[cfg(target_os = "linux")]
@@ -1213,6 +1299,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         account_limits_scheduler,
         llm_proxy,
         fleet_server_leaf,
+        pid_file_written,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1355,7 +1442,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 instance_lock = Some(
                     acquire_daemon_instance_lock(
                         &pid_file_path,
-                        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                        ah_server::client::daemon_discovery_timeout(),
                     )
                     .await?,
                 );
@@ -1379,6 +1466,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // blocks the upgrade — the reconciler still honours its
                 // configured salvage window, only the extra extension is lost.
                 {
+                    // Not the discovery timeout: this durably widens the
+                    // reconciler's salvage window, during which leases and
+                    // executors that really died are not reaped. A harness
+                    // that raises `AH_DAEMON_DISCOVERY_TIMEOUT` to hours must
+                    // not stretch that window with it, so it stays at the
+                    // 120 s the drain has always been granted.
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
                     // An invalid selection stops the start (it would stop it
                     // moments later at the hub database resolution anyway): the
@@ -1459,7 +1552,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         instance_lock = Some(
             acquire_daemon_instance_lock(
                 &pid_file_path,
-                ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                ah_server::client::daemon_discovery_timeout(),
             )
             .await?,
         );
@@ -1879,14 +1972,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),
-                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
                 },
             ),
             manager_conversations: std::sync::Arc::new(
                 ah_rest_server::manager_conversations::ConversationStore::open(
-                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                    crate::areq_ledger_settings::configured_conversations(
                         manager_conversations_dir,
-                    )),
+                    ),
                 ),
             ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
@@ -1961,11 +2054,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
+        let mut per_host_database_path: Option<String> = None;
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The machine's own SQLite file keeps the per-host state: the
+            // notification inbox and the agent-notification queue
+            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
+            // mode"). The routing store is in PostgreSQL.
+            per_host_database_path = Some(lease_db_path.clone());
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -1979,11 +2078,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-            server_config.clone(),
-            cloud_vm_image_backend.clone(),
-        )
-        .await
+        let deps = match per_host_database_path {
+            Some(per_host_database_path) => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                    per_host_database_path,
+                )
+                .await
+            }
+            None => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                )
+                .await
+            }
+        }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -3279,6 +3390,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
     // it has no backend. Built once; each connection gets a handle.
     let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
+    // M11 (AUL-AREQ2): the user's registry of TUI dashboards, in memory and
+    // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
+    // § "The primary dashboard", decision L6).
+    let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -3293,6 +3408,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
+                let dashboards = dashboards_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter, browser_session_minter) =
                     match credential_minters.clone() {
                         Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
@@ -3304,7 +3420,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
-                        .with_queue_writer(Some(queue_writer));
+                        .with_queue_writer(Some(queue_writer))
+                        .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -3621,6 +3738,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // § 4.2): the build's commit when it embeds one, and the log file.
         commit: crate::daemon::own_build_commit(),
         log_file: crate::daemon::own_log_file(),
+        // The executable and runtime root a client compares to tell whether
+        // this daemon runs its own package. It reads them from
+        // `/proc/<pid>/{exe,environ}`, which the kernel refuses for a
+        // non-dumpable daemon (APR-AREQ6), and reads these instead
+        // (`ah_server::current_build::runs_this_package`).
+        executable: ah_server::pidfile::ExecutableIdentity::of_current_process(),
+        runtime_root: ah_server::current_build::own_runtime_root(),
+        // The activation store and `PATH`, read from the same refused
+        // `/proc/<pid>/environ` by the activation keep rule
+        // (`daemon::activate`) and a hand-over successor
+        // (`daemon::upgrade::predecessor_path_env`).
+        activation_store: ah_server::current_build::own_activation_store(),
+        path_env: std::env::var("PATH").ok(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -3693,6 +3823,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     } else {
         None
     };
+    // Tell the subsystems of this process that add to the PID file (the hub's
+    // fleet listener) that both files exist now. Only after the legacy shim:
+    // a writer that read the shim before this point would have its addition
+    // overwritten by the shim write above.
+    if let Some(pid_file_written) = pid_file_written.as_ref() {
+        pid_file_written.send_replace(true);
+    }
 
     // Legacy `webui.pid` shim — only when REST is enabled, per the spec
     // (no shim should exist if no REST endpoint is being advertised).
@@ -4904,6 +5041,7 @@ mod tests {
             account_limits_scheduler: false,
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
+            pid_file_written: None,
         };
 
         assert_send(run_unified_server(config));
@@ -4929,13 +5067,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

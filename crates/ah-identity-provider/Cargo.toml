@@ -29,10 +29,17 @@ async-trait = { workspace = true }
 futures-core = "0.3"
 
 # Cross-platform filesystem notification library for the Files provider's
-# watch() implementation. Uses inotify on Linux, kqueue on macOS/BSD.
+# watch() implementation. Uses inotify on Linux and FSEvents on macOS.
+#
+# macOS uses FSEvents, not kqueue, on purpose: notify's backends are not
+# additive. With `macos_kqueue` enabled anywhere in the build it exports no
+# `FsEventWatcher` at all (`#[cfg(all(target_os = "macos", not(feature =
+# "macos_kqueue")))]` in notify 8.2 src/lib.rs), so `ah-agents`' native-session
+# discovery, which names FSEvents to avoid kqueue's descriptor per watched file,
+# stopped compiling on macOS (release dry run 44838349318, Build macOS app).
 # Reference: https://docs.rs/notify/latest/notify/
 notify = { version = "8", default-features = false, features = [
-  "macos_kqueue",
+  "macos_fsevent",
 ] }
 pin-project-lite = "0.2"
 

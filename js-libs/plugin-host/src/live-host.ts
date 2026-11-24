@@ -19,6 +19,7 @@ import { Worker } from 'node:worker_threads';
 import type { DiscoveredPlugin, WorkerFactory, WorkerHandle } from './host.js';
 import type { ContributionEvent, FixedClock, WorkerToHost } from './plugin-api.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
+import { defaultPluginOptions } from './plugin-options.js';
 
 /** Per-frame size and per-contribution frame-rate budgets. */
 export interface FrameBudget {
@@ -106,9 +107,9 @@ export interface LiveSessionOptions {
 /** The default (real) worker factory, mirroring the batch host's. */
 const WORKER_URL = new URL('./worker.mjs', import.meta.url);
 export function defaultLiveWorkerFactory(): WorkerFactory {
-  return ({ pluginDir, main, pluginId, clock, onMessage, onExit, onError }) => {
+  return ({ pluginDir, main, pluginId, clock, options, onMessage, onExit, onError }) => {
     const worker = new Worker(fileURLToPath(WORKER_URL), {
-      workerData: { pluginDir, main, pluginId, clock },
+      workerData: { pluginDir, main, pluginId, clock, options },
     });
     worker.on('message', (m: WorkerToHost) => onMessage(m));
     worker.on('error', (e: Error) => onError(e));
@@ -265,6 +266,8 @@ export class LiveSession {
         main,
         pluginId: discovered.manifest.id,
         clock: this.clock,
+        // A live session has no configuration: the plugin gets its defaults.
+        options: defaultPluginOptions(discovered.manifest.id, discovered.manifest),
         onMessage: (m: WorkerToHost) => {
           switch (m.type) {
             case 'registerPanel':

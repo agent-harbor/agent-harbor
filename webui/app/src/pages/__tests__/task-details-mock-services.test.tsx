@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
+  BINARY_FIXTURE_PATH,
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
 } from '../../stories/pages/task-details-mock-services';
@@ -70,6 +71,29 @@ function renderPage(fixture: TaskDetailsFixture = defaultTaskDetailsFixture()) {
   return { navigated };
 }
 
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
+
+/**
+ * The default fixture with this test's own edits of the sidebar's files: the
+ * Code category lists a file the session's events edited, and the recorded run
+ * the stories serve edits other files than the OAuth2 branch's.
+ */
+function withFileEdits() {
+  const base = defaultTaskDetailsFixture();
+  const edit = (file_path: string) =>
+    ({
+      type: 'file_edit',
+      sessionId: base.session.id,
+      file_path,
+      lines_added: 1,
+      lines_removed: 0,
+      ts: '2026-01-26T10:24:03Z',
+    }) as SessionEvent;
+  return { ...base, events: [edit('src/config.ts'), edit(BINARY_FIXTURE_PATH)] };
+}
+
 describe('TaskDetailsPageView over fake services', () => {
   it('wta_areq8_the_production_view_renders_from_fake_services_alone', async () => {
     renderPage();
@@ -88,16 +112,16 @@ describe('TaskDetailsPageView over fake services', () => {
 
   it('wta_areq8_the_fixture_events_reach_the_activity_feed_and_the_sidebar_shows_the_fixture', async () => {
     renderPage();
-    // An event the fixture replays shows as a card.
+    // An event the fixture replays (the recorded run's prompt) shows as a card.
     await waitFor(() =>
       expect(screen.getByTestId('task-details-activity-panel').textContent).toContain(
-        'analyze the existing auth module',
+        'data validation module',
       ),
     );
-    // The sidebar lists the fixture's other sessions.
+    // The left sidebar lists the stand-in's workspace tree, the home page's own.
     await waitFor(() =>
       expect(screen.getByTestId('task-details-task-list-panel').textContent).toContain(
-        'Fix TypeScript compilation errors',
+        'webui-typeahead: terminal typeahead',
       ),
     );
   });
@@ -127,13 +151,15 @@ describe('TaskDetailsPageView over fake services', () => {
     expect(
       within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
-    // The focused session's row in the sidebar shows it as its second line.
+    // The left sidebar's rows carry the handles of the tree's own records (the
+    // stand-in's) in the title's tooltip.
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('task-details-task-list-panel')).getByTestId(
-          `task-list-item-handle-${base.session.id}`,
-        ).textContent,
-      ).toBe('nixos-ci-bare-001:webui-taskpage'),
+        within(screen.getByTestId('task-details-task-list-panel'))
+          .getByTestId(`sidebar-row-${base.session.id}`)
+          .querySelector('[data-row-title]')!
+          .getAttribute('title'),
+      ).toContain('nixos-ci-bare-001:oauth2'),
     );
     // The breadcrumb's current segment stays what it was.
     expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(
@@ -153,7 +179,9 @@ describe('TaskDetailsPageView over fake services', () => {
     renderPage();
     await screen.findByTestId('task-details');
     await waitFor(() =>
-      expect(screen.getByTestId('task-details-activity-panel').textContent).toContain('OAuth2'),
+      expect(screen.getByTestId('task-details-activity-panel').textContent).toContain(
+        'data validation module',
+      ),
     );
     // Let the page's reads settle.
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -294,14 +322,16 @@ describe('TaskDetailsPageView over fake services', () => {
       onTestFinished(() => {
         if (polyfilled) delete (Blob.prototype as { text?: unknown }).text;
       });
-      renderPage();
+      renderPage(withFileEdits());
+      // The session's diff is the right sidebar's Code category (RS-AREQ9).
+      fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 15_000 }));
       const button = await screen.findByTestId(
         'load-full-file-src-config-ts',
         {},
-        { timeout: 5000 },
+        { timeout: 15_000 },
       );
       fireEvent.click(button);
-      const text = await screen.findByTestId('file-preview-text', {}, { timeout: 5000 });
+      const text = await screen.findByTestId('file-preview-text', {}, { timeout: 15_000 });
       // The head's text, rebuilt from the diff: the added lines, not the removed one.
       expect(text.textContent).toContain('export interface AuthConfig {');
       expect(text.textContent).toContain('storePath: string;');
@@ -314,14 +344,15 @@ describe('TaskDetailsPageView over fake services', () => {
   );
 
   it('the_files_view_load_full_file_of_a_binary_file_shows_the_binary_preview', async () => {
-    renderPage();
+    renderPage(withFileEdits());
+    fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 15_000 }));
     const button = await screen.findByTestId(
       'load-full-file-docs-oauth2-flow-png',
       {},
-      { timeout: 5000 },
+      { timeout: 15_000 },
     );
     fireEvent.click(button);
-    const binary = await screen.findByTestId('file-preview-binary', {}, { timeout: 5000 });
+    const binary = await screen.findByTestId('file-preview-binary', {}, { timeout: 15_000 });
     expect(binary.textContent).toContain('snap-head');
     const preview = screen.getByTestId('file-preview-docs-oauth2-flow-png');
     expect(within(preview).getByTestId('file-preview-content-type').textContent).toBe('image/png');

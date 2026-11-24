@@ -20,6 +20,7 @@
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/bin/oq                        - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-fuse              - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-daemon            - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
@@ -96,8 +97,47 @@ depends:
 # Package names are not uniform across distributions. Keep the Debian/Alpine
 # names above as the default and replace the complete dependency set for RPM
 # and Arch packages where FFmpeg and Tesseract use different names.
+#
+# The apk and Arch packages conflict with the distributions' unrelated `oq`
+# package (a jq wrapper for YAML/XML), which also owns /usr/bin/oq, so the
+# package manager names the clash instead of failing on a file both own
+# (operator decision 2026-11-19, specs/Packaging.md § Package Components).
+# Arch takes `conflicts:`. nfpm's apk packager does not write `conflicts:`,
+# so the apk states the conflict the way apk records one, as the negated
+# dependency `!oq` (https://wiki.alpinelinux.org/wiki/Apk_spec), which means
+# repeating the default `depends:` list above in its override;
+# tests/nfpm_oq_conflict_test.py checks that the two lists agree.
+# deb and rpm are unchanged: on 2026-11-17 no Debian or Ubuntu package
+# shipped a file named `oq`, and Fedora had no package named `oq`.
+#
+# agent-harbor and agent-harbor-cli own the same /usr/bin launchers, payload
+# paths, systemd units and polkit action, so each declares the other a
+# conflict in every format and the package manager never installs both
+# (IS-M9; tests/nfpm_package_relations_test.py). Before, RPM installed both
+# at one version (identical files may have two owners), apk installed both
+# with an error, and removing either ran its final-removal preremove under
+# the other. The .deb also Replaces agent-harbor-cli, so apt switches
+# variant in one step (Debian Policy § 7.6.2,
+# https://www.debian.org/doc/debian-policy/ch-relationships.html#s-replaces).
+# This package also carries agent-harbor-fs's five files, which
+# agent-harbor-cli depends on: the .deb Replaces and the apk `replaces`
+# agent-harbor-fs (a file takeover, not a conflict, so the full package can
+# be added beside an installed agent-harbor-fs), and Arch, which has no file
+# takeover, declares the conflict. RPM shares the identical files. None of
+# these is an RPM Obsoletes or an Arch `replaces`, which would make
+# `dnf upgrade` or `pacman -Syu` swap variant unasked; nFPM writes
+# `replaces:` as RPM Obsoletes, so `replaces:` appears only in the deb and
+# apk overrides.
 overrides:
+  deb:
+    conflicts:
+      - agent-harbor-cli
+    replaces:
+      - agent-harbor-cli
+      - agent-harbor-fs
   rpm:
+    conflicts:
+      - agent-harbor-cli
     depends:
       - fuse3
       - agent-harbor-ai-tools
@@ -123,6 +163,27 @@ overrides:
       - grim
       - tesseract
       - chromium
+    conflicts:
+      - oq
+      - agent-harbor-cli
+      - agent-harbor-fs
+  apk:
+    depends:
+      - fuse3
+      - agent-harbor-ai-tools
+      - tmux
+      - nodejs
+      - sway
+      - dbus
+      - at-spi2-core
+      - ffmpeg
+      - grim
+      - tesseract-ocr
+      - chromium
+      - '!oq'
+      - '!agent-harbor-cli'
+    replaces:
+      - agent-harbor-fs
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps
@@ -160,6 +221,18 @@ contents:
     file_info:
       mode: 0755
 
+  # oq on PATH, as in the Nix packages (operator decision 2026-11-17). A
+  # distribution package that also installs /usr/bin/oq (Alpine's community
+  # `oq` and the AUR's, the unrelated jq wrapper for YAML/XML) cannot be
+  # installed beside this file: the apk and Arch packages declare a
+  # conflict with `oq` (see `overrides:`), and deb/rpm leave it to the package
+  # manager's file-ownership check (operator decision 2026-11-19,
+  # specs/Packaging.md § Package Components).
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/oq
+    file_info:
+      mode: 0755
+
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/agentharborfs-fuse
     file_info:
@@ -188,8 +261,7 @@ contents:
       mode: 0755
 
   # oq (Org query/schema CLI) beside `ah`, which names it in AH_OQ_BIN for
-  # the processes it starts; no /usr/bin launcher, so it never shadows an oq
-  # the system provides.
+  # the processes it starts; /usr/bin/oq above launches this payload.
   - src: ${BINDIR}/oq
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq
     file_info:
@@ -242,6 +314,16 @@ contents:
     file_info:
       mode: 0644
 
+  # The OpenRC service for the same daemon (IS-M6), in the .apk only: Alpine
+  # runs OpenRC, and the other packagers' systems run the systemd pair above.
+  # nFPM leaves an entry with `packager:` out of every other format
+  # (https://nfpm.goreleaser.com/docs/configuration/, contents.packager).
+  - src: ${OPENRC_DIR}/ah-fs-snapshots-daemon
+    dst: /etc/init.d/ah-fs-snapshots-daemon
+    packager: apk
+    file_info:
+      mode: 0755
+
   # APR-AREQ6: the polkit action through which the daemon asks the person to
   # confirm it is them deciding an approval request (ah_user_presence::polkit).
   # Without it a Linux host cannot confirm the person, and the payment
@@ -291,11 +373,21 @@ deb:
 # https://nfpm.goreleaser.com/configuration/#archlinux
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
 # Note: nfpm doesn't support optdepends; Arch users should install zellij manually if desired
+# pacman runs post_upgrade(), not post_install(), on an upgrade, so the
+# activation is wired to it as well, as in agent-harbor-cli.yaml; without it
+# `pacman -Syu` left /usr/bin/ah on the previous version (IS-M9, G2;
+# tests/nfpm_upgrade_hooks_test.py).
 archlinux:
   # Arch uses 'pkgrel' instead of 'release', auto-mapped by nfpm
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh
 
 # Alpine Linux APK-specific settings
 # https://nfpm.goreleaser.com/configuration/#apk
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
-apk: {}
+# apk runs .post-upgrade, not .post-install, on an upgrade; the same
+# activation is wired to it (IS-M9, G2).
+apk:
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh

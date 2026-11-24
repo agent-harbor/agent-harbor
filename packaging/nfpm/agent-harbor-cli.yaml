@@ -13,6 +13,7 @@
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/bin/oq                        - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
 #                                        Versioned package-source binaries
 #
@@ -47,6 +48,42 @@ depends:
   - agent-harbor-fs
   - tmux
 
+# The apk and Arch packages conflict with the distributions' unrelated `oq`
+# package (a jq wrapper for YAML/XML), which also owns /usr/bin/oq, so the
+# package manager names the clash instead of failing on a file both own
+# (operator decision 2026-11-19, specs/Packaging.md § Package Components).
+# Arch takes `conflicts:`. nfpm's apk packager does not write `conflicts:`,
+# so the apk states the conflict the way apk records one, as the negated
+# dependency `!oq` (https://wiki.alpinelinux.org/wiki/Apk_spec), which means
+# repeating the default `depends:` list above in its override;
+# tests/nfpm_oq_conflict_test.py checks that the two lists agree.
+# deb and rpm are unchanged: on 2026-11-17 no Debian or Ubuntu package
+# shipped a file named `oq`, and Fedora had no package named `oq`.
+#
+# This package and the unified agent-harbor own the same files, so each
+# declares the other a conflict in every format; the .deb also Replaces
+# it, so apt switches variant in one step. See agent-harbor.yaml's
+# `overrides:` (IS-M9; tests/nfpm_package_relations_test.py).
+overrides:
+  deb:
+    conflicts:
+      - agent-harbor
+    replaces:
+      - agent-harbor
+  rpm:
+    conflicts:
+      - agent-harbor
+  archlinux:
+    conflicts:
+      - oq
+      - agent-harbor
+  apk:
+    depends:
+      - agent-harbor-fs
+      - tmux
+      - '!oq'
+      - '!agent-harbor'
+
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # zellij is an alternative terminal multiplexer to tmux
 recommends:
@@ -71,6 +108,18 @@ contents:
     file_info:
       mode: 0755
 
+  # oq on PATH, as in the Nix packages (operator decision 2026-11-17). A
+  # distribution package that also installs /usr/bin/oq (Alpine's community
+  # `oq` and the AUR's, the unrelated jq wrapper for YAML/XML) cannot be
+  # installed beside this file: the apk and Arch packages declare a
+  # conflict with `oq` (see `overrides:`), and deb/rpm leave it to the package
+  # manager's file-ownership check (operator decision 2026-11-19,
+  # specs/Packaging.md § Package Components).
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/oq
+    file_info:
+      mode: 0755
+
   # Versioned package source copied by activation into
   # /var/lib/agent-harbor/versions/${VERSION}/.
   - src: ${BINDIR}/ah
@@ -89,8 +138,7 @@ contents:
       mode: 0755
 
   # oq (Org query/schema CLI) beside `ah`, which names it in AH_OQ_BIN for
-  # the processes it starts; no /usr/bin launcher, so it never shadows an oq
-  # the system provides.
+  # the processes it starts; /usr/bin/oq above launches this payload.
   - src: ${BINDIR}/oq
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq
     file_info:
@@ -116,6 +164,16 @@ contents:
     dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.socket
     file_info:
       mode: 0644
+
+  # The OpenRC service for the same daemon (IS-M6), in the .apk only: Alpine
+  # runs OpenRC, and the other packagers' systems run the systemd pair above.
+  # nFPM leaves an entry with `packager:` out of every other format
+  # (https://nfpm.goreleaser.com/docs/configuration/, contents.packager).
+  - src: ${OPENRC_DIR}/ah-fs-snapshots-daemon
+    dst: /etc/init.d/ah-fs-snapshots-daemon
+    packager: apk
+    file_info:
+      mode: 0755
 
   # APR-AREQ6: the polkit action through which the daemon asks the person to
   # confirm it is them deciding an approval request (ah_user_presence::polkit).

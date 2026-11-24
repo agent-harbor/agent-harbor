@@ -83,6 +83,9 @@ struct Fixture {
     owner_key: String,
     alice_key: String,
     bob_key: String,
+    /// The configuration the server was started with, so [`Fixture::restart`]
+    /// starts the next one with the same keys.
+    config: ServerConfig,
 }
 
 fn random_secret(prefix: &str) -> String {
@@ -128,13 +131,45 @@ impl Fixture {
             ..ServerConfig::default()
         };
         let harness =
-            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config.clone())
+                .await;
         Self {
             harness,
             client: reqwest::Client::new(),
             owner_key,
             alice_key,
             bob_key,
+            config,
+        }
+    }
+
+    /// A hub restart: the server stops, and a new one starts with the same
+    /// configuration over the same database. Nothing the old process held in
+    /// memory reaches the new one.
+    async fn restart(self) -> Self {
+        let Self {
+            harness,
+            client,
+            owner_key,
+            alice_key,
+            bob_key,
+            config,
+        } = self;
+        let database = Arc::clone(&harness.db);
+        harness.shutdown();
+        let harness = RestHarness::start_with_config_and_database(
+            Arc::new(TestTaskController::new()),
+            config.clone(),
+            database,
+        )
+        .await;
+        Self {
+            harness,
+            client,
+            owner_key,
+            alice_key,
+            bob_key,
+            config,
         }
     }
 
@@ -2271,4 +2306,399 @@ async fn read_records<B: AsRef<[u8]>>(
         }
     }
     Ok(text)
+}
+
+/// A service token with the `llm-usage:write` scope, minted with the owner key.
+async fn usage_writer(fx: &Fixture) -> String {
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/service-tokens",
+            Some(&format!("ApiKey {}", fx.owner_key)),
+            Some(json!({"name": "proxy-usage", "scopes": ["llm-usage:write"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+    serde_json::from_str::<Value>(&body).expect("token JSON")["token"]
+        .as_str()
+        .expect("token")
+        .to_string()
+}
+
+/// `POST /api/v1/llm-proxy/usage` with `service`; the `(accepted, refused)`
+/// counts of a `200` answer.
+async fn post_usage_items(fx: &Fixture, service: &str, items: Vec<Value>) -> (Value, Value) {
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/usage",
+            Some(&format!("Bearer {service}")),
+            Some(json!({ "items": items })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "usage post: {body}");
+    let answer: Value = serde_json::from_str(&body).expect("usage answer JSON");
+    (answer["accepted"].clone(), answer["refused"].clone())
+}
+
+/// `GET /api/v1/sessions/{session}/events` with the API key `key`.
+async fn open_session_events(fx: &Fixture, key: &str, session: &str) -> reqwest::Response {
+    fx.client
+        .get(format!(
+            "{}/api/v1/sessions/{session}/events",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {key}"))
+        .send()
+        .await
+        .expect("events request")
+}
+
+/// The owner the hub has stored for `session`'s usage binding, waiting up to
+/// ten seconds for its writer, which stores bindings after the post that
+/// made them is answered (read-only inspection of the server's database).
+async fn wait_for_stored_binding(fx: &Fixture, session: &str) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let user: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT user_id FROM llm_proxy_usage_bindings WHERE ah_session_id = ?",
+        )
+        .bind(session)
+        .fetch_optional(fx.harness.db.pool())
+        .await
+        .expect("read the stored bindings");
+        if let Some(user) = user {
+            return user;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the binding of {session} was not stored within ten seconds"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// LRC-AREQ1, "A binding outlasts a hub restart" (operator decision of
+/// 2026-11-18, "Persist bindings in the DB"; issue
+/// `2026-11-18-a-hub-restart-forgets-every-remote-proxy-usage-binding-...`).
+/// The remote proxy announces a capture session once. Before the fix a
+/// restarted hub forgot the binding that announcement made, and answered the
+/// owner's recorder `404` on every reconnect until the agent's next request.
+/// Here the session the hub holds no row for is bound to Alice, the hub
+/// restarts over the same database, and with no new item Alice's stream is
+/// still served, Bob is still refused, and Alice's next record reaches her
+/// open stream. The records the old process held are gone (they lived in its
+/// memory); only the binding is stored.
+#[tokio::test]
+async fn a_bound_rowless_session_keeps_its_event_stream_across_a_hub_restart() {
+    use futures::StreamExt as _;
+    let mut log =
+        TestLog::new("a_bound_rowless_session_keeps_its_event_stream_across_a_hub_restart");
+    let fx = Fixture::start().await;
+    let service = usage_writer(&fx).await;
+    let alice_device = device_id();
+    let alice_token = fx.issue_device_token(&fx.alice_key, &alice_device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let bob_device = device_id();
+    let bob_token = fx.issue_device_token(&fx.bob_key, &bob_device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-usage-restart-1";
+
+    // The proxy's opening notice and one record: the session is Alice's.
+    let counts = post_usage_items(
+        &fx,
+        &service,
+        vec![
+            usage_item(session, &alice_device, &alice_token, None),
+            usage_item(session, &alice_device, &alice_token, Some("req_before")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        counts,
+        (json!(2), json!(0)),
+        "the opening notice and a record"
+    );
+    assert_eq!(
+        wait_for_stored_binding(&fx, session).await.as_deref(),
+        Some("alice"),
+        "the binding is stored with its owner"
+    );
+    let before = open_session_events(&fx, &fx.alice_key, session).await;
+    assert_eq!(
+        before.status(),
+        StatusCode::OK,
+        "the owner's stream before the restart"
+    );
+    drop(before);
+
+    let fx = fx.restart().await;
+
+    // No item since the restart: the owner's recorder reconnects and is served.
+    let after = open_session_events(&fx, &fx.alice_key, session).await;
+    let status = after.status();
+    log.line(format!("owner after the restart: {status}"));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the owner's stream after a hub restart, with no new item: {}",
+        after.text().await.unwrap_or_default()
+    );
+    // The reloaded binding keeps its owner: another user is still refused.
+    let bobs = open_session_events(&fx, &fx.bob_key, session).await;
+    assert_eq!(
+        bobs.status(),
+        StatusCode::NOT_FOUND,
+        "another user after the restart"
+    );
+    // ... and so are another owner's items.
+    let counts = post_usage_items(
+        &fx,
+        &service,
+        vec![usage_item(
+            session,
+            &bob_device,
+            &bob_token,
+            Some("req_forged"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        counts,
+        (json!(0), json!(1)),
+        "another owner's item after the restart"
+    );
+
+    // The owner's next record reaches the stream that was opened before it.
+    let counts = post_usage_items(
+        &fx,
+        &service,
+        vec![usage_item(
+            session,
+            &alice_device,
+            &alice_token,
+            Some("req_after"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        counts,
+        (json!(1), json!(0)),
+        "the owner's record after the restart"
+    );
+    let mut stream = after.bytes_stream();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !text.contains("req_after") {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+            other => panic!("the stream ended without the record: {other:?}; got {text}"),
+        }
+    }
+    log.line(format!("stream: {text}"));
+    assert!(
+        !text.contains("req_before") && !text.contains("req_forged"),
+        "only the binding outlasts the restart, and only the owner's records are sent: {text}"
+    );
+}
+
+/// LRC-AREQ1, "A binding outlasts a hub restart": only for its day. A stored
+/// binding whose owner last posted more than a day ago is not reloaded (its
+/// owner's stream is `404` after the restart) and its row is deleted. The row
+/// is written through the production store with a time 25 hours back, because
+/// waiting out the day is not a test (duration reduction).
+#[tokio::test]
+async fn a_binding_past_its_day_is_not_reloaded_after_a_hub_restart() {
+    let fx = Fixture::start().await;
+    let alice_device = device_id();
+    let session = "ses-usage-restart-expired";
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let stale = ah_local_db::ProxyUsageBinding {
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        ah_session_id: session.to_string(),
+        user_id: Some("alice".to_string()),
+        device_id: alice_device.clone(),
+        capture_session_id: "cs-expired".to_string(),
+        last_item_at_ms: now_ms - 25 * 60 * 60 * 1000,
+    };
+    let fresh = ah_local_db::ProxyUsageBinding {
+        ah_session_id: "ses-usage-restart-fresh".to_string(),
+        last_item_at_ms: now_ms - 23 * 60 * 60 * 1000,
+        ..stale.clone()
+    };
+    let store = ah_local_db::ProxyUsageBindingStore::new(fx.harness.db.pool());
+    store.upsert(&stale).await.expect("store the stale binding");
+    store.upsert(&fresh).await.expect("store the fresh binding");
+
+    let fx = fx.restart().await;
+
+    let expired = open_session_events(&fx, &fx.alice_key, session).await;
+    assert_eq!(
+        expired.status(),
+        StatusCode::NOT_FOUND,
+        "a binding past its day is not reloaded"
+    );
+    let kept = open_session_events(&fx, &fx.alice_key, "ses-usage-restart-fresh").await;
+    assert_eq!(
+        kept.status(),
+        StatusCode::OK,
+        "a binding within its day is reloaded"
+    );
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT ah_session_id FROM llm_proxy_usage_bindings ORDER BY 1")
+            .fetch_all(fx.harness.db.pool())
+            .await
+            .expect("stored bindings");
+    assert_eq!(
+        rows,
+        vec!["ses-usage-restart-fresh".to_string()],
+        "the expired row is deleted"
+    );
+}
+
+/// Alice's event stream of `session` once it carried every one of `ids`, read
+/// one more second so a copy queued after them is caught too.
+async fn alice_stream_text(fx: &Fixture, session: &str, ids: &[&str]) -> String {
+    use futures::StreamExt as _;
+    let response = fx
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{session}/events",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {}", fx.alice_key))
+        .send()
+        .await
+        .expect("events request");
+    assert_eq!(response.status(), StatusCode::OK, "alice's stream");
+    let mut stream = Box::pin(response.bytes_stream());
+    let mut text = read_records(&mut stream, ids).await.unwrap_or_else(|error| panic!("{error}"));
+    let settle = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(settle, stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// LRC-AREQ1 re-posts (`POST /api/v1/llm-proxy/usage`, "Re-posts"): the proxy
+/// posts a batch again when it got no answer, without knowing whether the hub
+/// took it. Here the hub took it: the re-post is answered as taken, item for
+/// item, and the session's stream carries each record once. A later batch
+/// that repeats one record beside a new one adds only the new one.
+///
+/// The hub cannot tell a re-post after a timeout from any other second post
+/// of the same records, so posting the batch twice is that case exactly; the
+/// proxy's timeout itself is driven in llm-api-proxy's
+/// `tests/usage_feed_reposts.rs`.
+#[tokio::test]
+async fn a_reposted_usage_batch_the_hub_took_adds_no_record() {
+    let mut log = TestLog::new("a_reposted_usage_batch_the_hub_took_adds_no_record");
+    let fx = Fixture::start().await;
+    let service = usage_writer(&fx).await;
+    let device = device_id();
+    let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-repost-taken";
+    let batch = [
+        usage_item(session, &device, &token, None),
+        usage_item(session, &device, &token, Some("req_repost_a")),
+        usage_item(session, &device, &token, Some("req_repost_b")),
+    ];
+    let first = post_usage_items(&fx, &service, batch.to_vec()).await;
+    log.line(format!("first post: {first:?}"));
+    assert_eq!(first, (json!(3), json!(0)), "the first post");
+    let again = post_usage_items(&fx, &service, batch.to_vec()).await;
+    log.line(format!("re-post: {again:?}"));
+    assert_eq!(
+        again,
+        (json!(3), json!(0)),
+        "a re-post is answered as taken, so the proxy stops"
+    );
+    let mixed = post_usage_items(
+        &fx,
+        &service,
+        vec![
+            usage_item(session, &device, &token, Some("req_repost_b")),
+            usage_item(session, &device, &token, Some("req_repost_c")),
+        ],
+    )
+    .await;
+    assert_eq!(mixed, (json!(2), json!(0)), "a repeated and a new record");
+    let text = alice_stream_text(
+        &fx,
+        session,
+        &["req_repost_a", "req_repost_b", "req_repost_c"],
+    )
+    .await;
+    log.line(format!("stream: {text}"));
+    for id in ["req_repost_a", "req_repost_b", "req_repost_c"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
+}
+
+/// LRC-AREQ1 re-posts, the other side: a post the hub took only part of (the
+/// server drops a handler whose client went away, and the items it had
+/// attached stay) or none of. The whole batch posted again is taken with each
+/// record exactly once.
+#[tokio::test]
+async fn a_reposted_usage_batch_the_hub_took_part_of_is_taken_once() {
+    let mut log = TestLog::new("a_reposted_usage_batch_the_hub_took_part_of_is_taken_once");
+    let fx = Fixture::start().await;
+    let service = usage_writer(&fx).await;
+    let device = device_id();
+    let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-repost-partial";
+    let batch = [
+        usage_item(session, &device, &token, None),
+        usage_item(session, &device, &token, Some("req_part_a")),
+        usage_item(session, &device, &token, Some("req_part_b")),
+        usage_item(session, &device, &token, Some("req_part_c")),
+    ];
+    // The part the hub took before the post was cut.
+    let part = post_usage_items(&fx, &service, batch[..2].to_vec()).await;
+    assert_eq!(part, (json!(2), json!(0)), "the part taken");
+    let whole = post_usage_items(&fx, &service, batch.to_vec()).await;
+    log.line(format!("re-post: {whole:?}"));
+    assert_eq!(whole, (json!(4), json!(0)), "the whole batch again");
+    // A session the hub took none of: its re-post is its first post.
+    let untouched = "ses-repost-none";
+    let none_taken = [
+        usage_item(untouched, &device, &token, Some("req_none_a")),
+        usage_item(untouched, &device, &token, Some("req_none_b")),
+    ];
+    assert_eq!(
+        post_usage_items(&fx, &service, none_taken.to_vec()).await,
+        (json!(2), json!(0)),
+        "a batch the hub never took"
+    );
+    let text = alice_stream_text(&fx, session, &["req_part_a", "req_part_b", "req_part_c"]).await;
+    log.line(format!("stream: {text}"));
+    for id in ["req_part_a", "req_part_b", "req_part_c"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
+    let text = alice_stream_text(&fx, untouched, &["req_none_a", "req_none_b"]).await;
+    for id in ["req_none_a", "req_none_b"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
 }

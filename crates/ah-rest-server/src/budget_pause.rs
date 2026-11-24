@@ -77,13 +77,20 @@ pub const BUDGET_APPROVAL_EXTRAS_TYPE: &str = "budget_approval_required";
 /// higher scope)"). The branch and campaign scopes are named by their session
 /// and campaign whatever their window.
 pub fn pause_key(pause: &BudgetPauseState, session_id: &str, campaign: Option<&str>) -> String {
+    ceiling_key(&pause.scope, &pause.window, session_id, campaign)
+}
+
+/// [`pause_key`] of the cap of `scope` (its wire name: `campaign`,
+/// `role:<id>`, ...) over `window`, for session `session_id` of `campaign`:
+/// the key a session paused on that cap stands on.
+pub fn ceiling_key(scope: &str, window: &str, session_id: &str, campaign: Option<&str>) -> String {
     let campaign_or_session = campaign.unwrap_or(session_id);
-    let owner = match (pause.window.as_str(), pause.scope.as_str()) {
+    let owner = match (window, scope) {
         ("per_branch", _) | (_, "branch") => session_id,
         ("per_campaign", _) | (_, "campaign") => campaign_or_session,
         _ => "",
     };
-    format!("{}|{}|{}", pause.scope, pause.window, owner)
+    format!("{scope}|{window}|{owner}")
 }
 
 /// The key of one pause of a cap: [`pause_key`], the calendar window the

@@ -6,11 +6,13 @@
 //! opportunity stage updates and call-prep notes, and the bounded SOQL reads
 //! (Salesforce, which no production build can reach yet); live publication
 //! (WordPress.com, Webflow, X, LinkedIn). Staging drafts on a provider have no
-//! function: their tier is open operator decision P. They are transport-independent: an approved proposal's
-//! executor calls them in process with the proposal id as the idempotency
-//! key (which executor, over which transport, is operator decision I, so
-//! nothing here wires them to an approval). These tests drive them in
-//! process exactly that way.
+//! function: their tier is open operator decision P. They are
+//! transport-independent functions taking the proposal id as the idempotency
+//! key. Each handler runs one only for a call the server marked as an
+//! approved execution (`ToolCall::approved_execution`, set only in the process
+//! the approved-call executor started, for its one call:
+//! `ah_mcp_connector::approved`), passing that key; the last test drives the
+//! handlers that way.
 //!
 //! What is a stand-in, and why: **the SaaS APIs are the framework's
 //! fixture-replay server** (`ReplayServer`), reached through the test-only
@@ -254,10 +256,10 @@ async fn salesforce_queries_are_bounded_and_writes_send_exactly_the_approved_cha
     // The handler, given a client, serves the hygiene audit.
     let handler = salesforce::SalesforceConnector::new(AccessMode::ReadOnly, Some(api.clone()));
     let audit = handler
-        .call_tool(ToolCall {
-            name: "salesforce.pipeline.hygiene".into(),
-            arguments: args(json!({"as_of": "2026-11-15"})),
-        })
+        .call_tool(ToolCall::new(
+            "salesforce.pipeline.hygiene",
+            args(json!({"as_of": "2026-11-15"})),
+        ))
         .await
         .expect("the audit runs");
     let findings: Vec<(&str, Vec<&str>)> = audit.structured["records"]
@@ -518,4 +520,165 @@ async fn cms_and_social_publications_send_exactly_the_approved_content() {
             .iter()
             .all(|tool| cms_social::WRITE_TOOLS.contains(tool))
     );
+}
+
+/// A handler's write tool as the server hands it over: `approved` is the
+/// approved execution's key, or `None` for any other call.
+fn write_call(tool: &str, arguments: Value, approved: Option<&str>) -> ToolCall {
+    ToolCall {
+        approved_execution: approved.map(str::to_string),
+        ..ToolCall::new(tool, args(arguments))
+    }
+}
+
+/// The tool error of a write that was not executed.
+fn not_executed(result: &Result<ToolOutput, ToolError>) -> bool {
+    matches!(result, Err(ToolError::Failed { details: Some(details), .. }) if details["executed"] == false)
+}
+
+/// Department SaaS Connectors M5 (approved execution): each marketing handler
+/// runs a write tool only for a call marked as an approved execution, through
+/// its write function with that call's key, which the result carries (none
+/// of these providers deduplicates by key); unmarked, the same call is the
+/// tool error of a write that was not executed and sends nothing. The
+/// Salesforce handler with no client (every production build, until the
+/// tenant host template) sends nothing even for an approved execution.
+#[tokio::test]
+async fn each_marketing_handler_runs_a_write_only_as_an_approved_execution() {
+    let mut log = TestLog::new(SUITE, "approved_execution");
+
+    // HubSpot: a deal stage.
+    let server = ReplayServer::start(marketing_fixtures("hubspot-writes.json")).await.unwrap();
+    let handler = hubspot::HubSpotConnector::new(
+        AccessMode::WriteGated,
+        api(&server, "/", "HubSpot", hubspot::CREDENTIAL_ENV),
+    );
+    let stage = json!({"deal_id": "4451", "stage_id": "closedwon"});
+    let refused = handler
+        .call_tool(write_call(
+            "hubspot.deals.update_stage",
+            stage.clone(),
+            None,
+        ))
+        .await;
+    note(&mut log, "hubspot unmarked", &refused, &server);
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler
+        .call_tool(write_call("hubspot.deals.update_stage", stage, Some(KEY)))
+        .await;
+    note(&mut log, "hubspot approved", &done, &server);
+    let done = done.expect("the approved stage change is sent");
+    assert_eq!(
+        idempotency(&done),
+        &json!({"key": KEY, "provider_deduplicates": false})
+    );
+    last(
+        &server,
+        "PATCH",
+        "/crm/v3/objects/deals/4451",
+        "token-for-HubSpot",
+    );
+
+    // CMS/social: a Webflow item publication.
+    let server = ReplayServer::start(marketing_fixtures("cms-social-writes.json")).await.unwrap();
+    let credential = |var: &'static str, provider: &str| {
+        BearerCredential::new(var, Some(format!("token-for-{provider}")))
+    };
+    let handler = cms_social::CmsSocialConnector::new(
+        AccessMode::WriteGated,
+        cms_social::CmsSocialApis::new(
+            client(&server, "/wp/v2/sites"),
+            client(&server, "/v2"),
+            client(&server, "/2"),
+            client(&server, "/rest"),
+            [
+                credential(cms_social::WORDPRESS_COM_CREDENTIAL_ENV, "WordPress.com"),
+                credential(cms_social::WEBFLOW_CREDENTIAL_ENV, "Webflow"),
+                credential(cms_social::X_CREDENTIAL_ENV, "X"),
+                credential(cms_social::LINKEDIN_CREDENTIAL_ENV, "LinkedIn"),
+            ],
+        ),
+    );
+    let publication = json!({"collection_id": "6501f2b8a8d6c1e5d0a1b2c3", "item_ids": ["6501f3c0b9e7d2f6e1b2c3d6"]});
+    let refused = handler
+        .call_tool(write_call(
+            "webflow.items.publish",
+            publication.clone(),
+            None,
+        ))
+        .await;
+    note(&mut log, "webflow unmarked", &refused, &server);
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler
+        .call_tool(write_call("webflow.items.publish", publication, Some(KEY)))
+        .await;
+    note(&mut log, "webflow approved", &done, &server);
+    assert_eq!(
+        idempotency(&done.expect("the approved publication is sent"))["key"],
+        KEY
+    );
+    last(
+        &server,
+        "POST",
+        "/v2/collections/6501f2b8a8d6c1e5d0a1b2c3/items/publish",
+        "token-for-Webflow",
+    );
+
+    // Salesforce: given a client, an approved stage update is sent; with
+    // none, it is refused with nothing sent, approved or not.
+    let server = ReplayServer::start(marketing_fixtures("salesforce.json")).await.unwrap();
+    let sf = api(&server, "/", "Salesforce", salesforce::CREDENTIAL_ENV);
+    let stage = json!({"opportunity_id": "0065g00000XyZaBAAV", "stage": "Closed Won", "next_step": "Kick-off call"});
+    let handler = salesforce::SalesforceConnector::new(AccessMode::WriteGated, Some(sf));
+    let refused = handler
+        .call_tool(write_call(
+            "salesforce.opportunities.update_stage",
+            stage.clone(),
+            None,
+        ))
+        .await;
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler
+        .call_tool(write_call(
+            "salesforce.opportunities.update_stage",
+            stage.clone(),
+            Some(KEY),
+        ))
+        .await;
+    note(&mut log, "salesforce approved", &done, &server);
+    assert_eq!(
+        idempotency(&done.expect("the approved stage update is sent"))["key"],
+        KEY
+    );
+    assert_eq!(server.requests().len(), 1);
+    let unreachable = salesforce::SalesforceConnector::new(AccessMode::WriteGated, None);
+    let pending = unreachable
+        .call_tool(write_call(
+            "salesforce.opportunities.update_stage",
+            stage,
+            Some(KEY),
+        ))
+        .await;
+    match &pending {
+        Err(ToolError::Failed { message, details }) => {
+            assert_eq!(message, salesforce::TENANT_HOST_PENDING);
+            assert_eq!(
+                details.as_ref().map(|d| d["sent"].clone()),
+                Some(json!(false))
+            );
+        }
+        other => panic!("no client sends nothing: {other:?}"),
+    }
 }

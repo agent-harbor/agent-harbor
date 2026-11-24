@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The served install script has one dispatcher: install/install.sh's own
+# (IS-M1, milestones/2026-11-19-Install-Script-and-Nix-Route).
+#
+# Before IS-M1, scripts/bundle-install-script.sh wrote a hand-copied
+# usage/parse_args/main into the bundle ("PART 4"), which disagreed with
+# install/install.sh: the bundle rejected -v, had an --auto mode install.sh
+# lacked, and exited early on an existing install where install.sh did not.
+#
+# Checked here, by running both entry points:
+#   1. every shell function in the bundle is defined in install/ and is defined
+#      once (so the bundler adds no logic of its own and nothing is overridden);
+#   2. the bundle's --help is install/install.sh's --help, byte for byte;
+#   3. every option install/install.sh's parse_args accepts, the bundle
+#      accepts;
+#   4. the dropped aliases (--full, --cli-only, --fs-only, --skip-verify,
+#      --no-color) are refused with exit status 2 before any change.
+# Checks 1 to 3 need no faked host: --help exits before any detection. Check 4
+# runs on a faked Ubuntu (tests/lib/install-script-harness.sh, whose header
+# justifies each fake) so that a dropped alias that was accepted would be seen
+# installing through the fake package manager.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-one-dispatcher.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+
+# function_names FILE...: the names of the shell functions the files define.
+function_names() {
+  sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)()[[:space:]]*{.*$/\1/p' "$@"
+}
+
+# --- 1. the bundle's functions all come from install/, once each ------------
+mapfile -t install_fns < <(function_names "${root}"/install/*.sh "${root}"/install/lib/*.sh | sort -u)
+mapfile -t bundle_fns < <(function_names "$bundle" | sort)
+if [ "${#bundle_fns[@]}" -eq 0 ]; then
+  fail "[functions] the bundle defines no function"
+fi
+for fn in $(printf '%s\n' "${bundle_fns[@]}" | sort -u); do
+  if printf '%s\n' "${install_fns[@]}" | grep -qx "$fn"; then
+    pass
+  else
+    fail "[functions] the bundle defines ${fn}(), which no file in install/ defines"
+  fi
+done
+dups="$(printf '%s\n' "${bundle_fns[@]}" | uniq -d | tr '\n' ' ')"
+if [ -n "$dups" ]; then
+  fail "[functions] defined more than once in the bundle (a second definition overrides the first): ${dups}"
+else
+  pass
+fi
+# Every dispatcher function of install/install.sh is in the bundle.
+for fn in $(function_names "${root}/install/install.sh"); do
+  if printf '%s\n' "${bundle_fns[@]}" | grep -qx "$fn"; then pass; else fail "[functions] install/install.sh's ${fn}() is not in the bundle"; fi
+done
+
+bin="${work}/bin"
+ish_make_bin "$bin"
+osr="${work}/os-release"
+ish_os_release "$osr" ID=ubuntu ID_LIKE=debian VERSION_ID=24.04
+
+# --- 2. one usage text -------------------------------------------------------
+ish_run "$bin" "$osr" "file:bash" "${root}/install/install.sh" --help
+dev_help="$out"
+dev_rc=$rc
+ish_run "$bin" "$osr" "stdin:bash" "$bundle" --help
+if [ "$dev_rc" -eq 0 ] && [ "$rc" -eq 0 ]; then pass; else fail "[help] exit statuses: install/install.sh ${dev_rc}, bundle ${rc}"; fi
+if [ "$dev_help" = "$out" ]; then
+  pass
+else
+  fail "[help] the bundle's --help differs from install/install.sh's: $(diff <(printf '%s\n' "$dev_help") <(printf '%s\n' "$out") | head -n 8 | tr '\n' ' ')"
+fi
+
+# --- 3. every option of install/install.sh's parse_args ---------------------
+# The case labels of parse_args, e.g. `--yes | -y)`.
+options="$(sed -n '/^parse_args()/,/^}/p' "${root}/install/install.sh" |
+  sed -n 's/^[[:space:]]*\(-[-A-Za-z0-9 |]*\))$/\1/p' | tr '|' '\n' | tr -d ' ' | grep -v '^$' | sort -u)"
+if [ -z "$options" ]; then
+  fail "[options] found no option in install/install.sh's parse_args"
+fi
+# The options the hand-copied dispatcher disagreed on (it rejected -v) are
+# named here too, so that dropping one from both copies cannot pass unseen.
+for opt in -v --verbose --auto --dry-run --yes; do
+  if printf '%s\n' "$options" | grep -qxF -- "$opt"; then
+    pass
+  else
+    fail "[options] install/install.sh's parse_args no longer accepts ${opt}"
+  fi
+done
+for opt in $options; do
+  case "$opt" in
+  -h | --help) continue ;;
+  --variant) args=(--variant agent-harbor) ;;
+  --version) args=(--version latest) ;;
+  *) args=("$opt") ;;
+  esac
+  # The option, then --help: an accepted option reaches --help (exit 0, usage);
+  # a rejected one stops at "Unknown option".
+  ish_run "$bin" "$osr" "stdin:bash" "$bundle" "${args[@]}" --help
+  if [ "$rc" -eq 0 ] && [[ "$out" == *"Usage:"* ]]; then
+    pass
+  else
+    fail "[options] the bundle rejects ${opt} (exit ${rc}): $(printf '%s' "$out" | tail -n 1)"
+  fi
+done
+
+# --- 4. the dropped aliases ----------------------------------------------------
+# --full, --cli-only, --fs-only, --skip-verify and --no-color were dropped
+# (operator decision 2026-11-20, Q8 of the install-script draft;
+# specs/Packaging.md § Installation Method Selection). Each is refused with
+# exit status 2 before any change, saying what to use instead, and --help no
+# longer lists it. --yes is given so that an accepted alias would install.
+dropped_alias_check() { # dropped_alias_check ALIAS HINT
+  local alias="$1" hint="$2" how
+  for how in "stdin:dash" "stdin:bash"; do
+    ish_run "$bin" "$osr" "$how" "$bundle" "$alias" --yes
+    expect_rc "dropped ${alias} (${how})" 2
+    expect_contains "dropped ${alias} (${how})" "$out" "${alias} is no longer supported"
+    expect_contains "dropped ${alias} (${how})" "$out" "$hint"
+    expect_contains "dropped ${alias} (${how})" "$out" "Nothing was installed."
+    expect_no_changes "dropped ${alias} (${how})"
+  done
+  # The option is refused wherever it stands, before --help could answer.
+  ish_run "$bin" "$osr" "stdin:bash" "$bundle" --yes "$alias" --help
+  expect_rc "dropped ${alias} before --help" 2
+  expect_lacks "dropped ${alias}: usage" "$dev_help" "$alias"
+}
+dropped_alias_check --full "use --variant agent-harbor"
+dropped_alias_check --cli-only "use --variant agent-harbor-cli"
+dropped_alias_check --fs-only "use --variant agent-harbor-fs"
+dropped_alias_check --skip-verify "the installer always verifies what it installs"
+dropped_alias_check --no-color "set NO_COLOR=true"
+# The environment alias of --skip-verify went with it.
+expect_lacks "dropped SKIP_VERIFY: usage" "$dev_help" "SKIP_VERIFY"
+
+ish_finish install-script-one-dispatcher "the bundle's dispatcher, usage and options are install/install.sh's own"

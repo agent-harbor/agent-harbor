@@ -2141,10 +2141,15 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 /// - `Some((kind, mode))` when the request asked for an AgentHarborFS-backed
 ///   workspace (variants: `agentharborfs`, `agentharborfs-fuse`, `agentharborfs-interpose`,
 ///   `agentharborfs-fskit`).
-/// - `Some((SnapshotProviderKind::AgentHarborFs, AgentHarborFsMode::Interpose))` for
-///   `auto` and `agentharborfs` — the Linux VM/devcontainer bases expose an
+/// - For `auto` and `agentharborfs` the mode depends on the guest OS, via
+///   [`in_vm_default_agentharborfs_mode`]: a Linux/Windows guest resolves to
+///   `AgentHarborFsMode::Interpose` (its VM/devcontainer base exposes an
 ///   `agentharborfs-daemon` interpose socket at boot, not a pre-mounted FUSE
-///   workspace.
+///   workspace), while a macOS guest resolves to `AgentHarborFsMode::Auto` so
+///   it defers to the provider's `effective_mode()` — which selects FSKit on
+///   macOS 15.4+ and interpose otherwise — matching the host `--fs-snapshots
+///   auto` / `agentharborfs` path (`AgentHarborFsProvider::new()`) rather than
+///   silently diverging from it on a macOS target.
 /// - `None` for `git`, `disable`, an empty string, or an unrecognised
 ///   value (caller falls back to the SC21-D3 git path).
 ///
@@ -2153,17 +2158,14 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 /// path uses the same vocabulary as `ah agent start --fs-snapshots`.
 fn parse_agentharborfs_request(value: &str) -> Option<(SnapshotProviderKind, AgentHarborFsMode)> {
     match value.trim().to_ascii_lowercase().as_str() {
-        // Auto: prefer the AgentHarborFS interpose socket baked into the SC27/SC28
-        // image. `AgentHarborFsMode::Auto` resolves to FUSE on Linux, which only
-        // works after a separate mount has already placed the workspace under
-        // an `.agentharborfs/control` tree.
-        "auto" => Some((
+        // Bare `auto` / `agentharborfs`: let the guest OS decide. On a
+        // Linux/Windows guest this is the interpose socket baked into the
+        // SC27/SC28 image; on a macOS guest it defers to the provider's
+        // `effective_mode()` so FSKit is chosen where the host would choose it
+        // (see `in_vm_default_agentharborfs_mode`).
+        "auto" | "agentharborfs" => Some((
             SnapshotProviderKind::AgentHarborFs,
-            AgentHarborFsMode::Interpose,
-        )),
-        "agentharborfs" => Some((
-            SnapshotProviderKind::AgentHarborFs,
-            AgentHarborFsMode::Interpose,
+            in_vm_default_agentharborfs_mode(std::env::consts::OS),
         )),
         "agentharborfs-fuse" => {
             Some((SnapshotProviderKind::AgentHarborFs, AgentHarborFsMode::Fuse))
@@ -2179,6 +2181,29 @@ fn parse_agentharborfs_request(value: &str) -> Option<(SnapshotProviderKind, Age
             AgentHarborFsMode::FSKit,
         )),
         _ => None,
+    }
+}
+
+/// The AgentHarborFS mode a bare `auto` / `agentharborfs` in-VM request
+/// resolves to for a guest whose OS is `guest_os` (`std::env::consts::OS` of
+/// the process serving the request, which runs inside the guest).
+///
+/// - A **macOS** guest resolves to `AgentHarborFsMode::Auto` so the provider's
+///   `effective_mode()` decides: FSKit on macOS 15.4+ with the extension
+///   registered, interpose otherwise. This matches the host's `--fs-snapshots
+///   auto` / `agentharborfs` path, which also builds an `Auto` provider, so the
+///   in-VM default does not silently diverge from the host default on a macOS
+///   target (`specs/CLI-FS-Snapshot-Provider-Selection.md`).
+/// - Every other guest (**Linux**, **Windows**) resolves to
+///   `AgentHarborFsMode::Interpose`: the VM/devcontainer bases expose an
+///   `agentharborfs-daemon` interpose socket at boot rather than a pre-mounted
+///   FUSE/FSKit workspace, and `Auto` would otherwise resolve to FUSE, which
+///   only works once a separate mount has placed the workspace under an
+///   `.agentharborfs/control` tree.
+fn in_vm_default_agentharborfs_mode(guest_os: &str) -> AgentHarborFsMode {
+    match guest_os {
+        "macos" => AgentHarborFsMode::Auto,
+        _ => AgentHarborFsMode::Interpose,
     }
 }
 
@@ -4875,6 +4900,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
         | RestSessionEvent::SessionGitCommitMessageDigest(_)
+        | RestSessionEvent::SessionPullRequestMergeObserved(_)
+        | RestSessionEvent::SessionPullRequestBaseBranch(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)
@@ -10994,6 +11021,7 @@ mod tests {
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
 
         let err = acp_agent_cmd_for_request(&request)
@@ -11558,6 +11586,7 @@ mod tests {
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
 
         let result = svc.execute_agent(req).await.expect("execute_agent should complete");
@@ -11640,6 +11669,7 @@ touch '{}'
                 credential_env: &[],
                 output_files: &[],
                 prompt_snapshot: None,
+                session_deadline_unix: None,
             };
             let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
             std::fs::write(
@@ -11713,6 +11743,7 @@ touch '{}'
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let refused = svc
             .execute_agent(req)
@@ -11783,6 +11814,7 @@ touch '{}'
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let svc = InVmLocalServices::new();
         let refused = {
@@ -14077,9 +14109,12 @@ diff --git a/y b/y
     #[test]
     #[serial_test::parallel(env)]
     fn sc31_parse_agentharborfs_request_recognises_canonical_values() {
+        // `auto` / `agentharborfs` resolve per guest OS: interpose on
+        // Linux/Windows, Auto (deferring to FSKit-or-interpose) on macOS.
+        let default_mode = super::in_vm_default_agentharborfs_mode(std::env::consts::OS);
         let cases = [
-            ("auto", Some(AgentHarborFsMode::Interpose)),
-            ("agentharborfs", Some(AgentHarborFsMode::Interpose)),
+            ("auto", Some(default_mode)),
+            ("agentharborfs", Some(default_mode)),
             ("agentharborfs-fuse", Some(AgentHarborFsMode::Fuse)),
             (
                 "agentharborfs-interpose",
@@ -14106,6 +14141,34 @@ diff --git a/y b/y
                 "raw='{raw}' should not be an AgentHarborFS request"
             );
         }
+    }
+
+    /// The bare `auto` / `agentharborfs` in-VM default is OS-gated: a macOS
+    /// guest defers to `AgentHarborFsMode::Auto` (so `effective_mode()` can pick
+    /// FSKit, matching the host), while Linux/Windows guests take the interpose
+    /// socket their VM/devcontainer bases expose at boot.
+    ///
+    /// Regression guard for the issue "the in-VM fs-snapshots parser hard-codes
+    /// agentharborfs to interpose on a macOS guest" (2026-11-17): the mapping
+    /// must not be the unconditional `Interpose` it used to be.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sc31_in_vm_default_agentharborfs_mode_is_os_gated() {
+        assert_eq!(
+            super::in_vm_default_agentharborfs_mode("macos"),
+            AgentHarborFsMode::Auto,
+            "a macOS guest must defer to Auto/effective_mode so FSKit can win"
+        );
+        assert_eq!(
+            super::in_vm_default_agentharborfs_mode("linux"),
+            AgentHarborFsMode::Interpose,
+            "a Linux guest uses the baked-in interpose socket"
+        );
+        assert_eq!(
+            super::in_vm_default_agentharborfs_mode("windows"),
+            AgentHarborFsMode::Interpose,
+            "a Windows guest uses the baked-in interpose socket"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -9,6 +9,8 @@
  * `@agent-harbor/rest-client` once the server has them on `agents`.
  */
 
+import type { Session } from '@agent-harbor/rest-client';
+
 export type ConversationOrigin = 'operator' | 'event' | 'schedule' | 'split';
 export type ConversationState = 'active' | 'settled' | 'hidden';
 export type TurnAuthor = 'operator' | 'manager' | 'system';
@@ -113,8 +115,27 @@ export interface TreeSession {
   parentId?: string;
   /** `observed` for sub-agents a third-party agent started for itself (FM-AREQ20). */
   kind?: 'session' | 'fork' | 'observed';
+  /** The handle the server sent, as sent (WSID-AREQ1); absent: none is shown. */
+  handle?: { text: string; superseded: boolean };
   /** Milestones done of the session's plan, when it works through one: its dot draws a pie. */
   progress?: { completed: number; total: number };
+  /**
+   * The workspace branch the session works on (`vcs.branch`), and its
+   * repository (`vcs.repo_url`, or a plan's repo name): the sidebar groups
+   * live sessions under their branch.
+   */
+  branch?: string;
+  repo?: string;
+  /** Where a session with no known branch works (its mount path, else its host). */
+  workdir?: string;
+  /** When the session last changed (`updatedAt`): the branches' order. */
+  lastActivityAt?: string;
+  /**
+   * The session's REST record, which the dashboard's session card draws when
+   * the sidebar is wide enough for cards (WHOME-AREQ3). Absent (a fixture
+   * session): the card is drawn from the fields above.
+   */
+  record?: Session;
 }
 
 /** Where a message from the input box goes (WHOME-AREQ4). */

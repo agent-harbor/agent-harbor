@@ -175,6 +175,8 @@ pub enum NotificationKind {
     ErrorEscalation,
     HeartbeatReport,
     General,
+    CallRequest,             // a prepared call offered to the user (Voice-Channel.md)
+    UrgentCall,              // an urgent call the Manager places (Voice-Channel.md → Urgent Calls)
 
     // Automation-driven
     AutomationTwoFactor,     // ah browser/ah desktop 2FA prompt
@@ -451,6 +453,21 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
             }),
             ..
         },
+        // UrgentCall → presence-aware, then the failover chain; the user's own
+        // route replaces it (Voice-Channel.md → Urgent Calls)
+        NotificationRoute {
+            match_filter: MatchFilter {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![NotificationKind::UrgentCall])),
+                ..
+            },
+            sink_kind: SinkKind::PresenceAware,
+            failover: Some(FailoverChain {
+                timeout_secs: 45,
+                next_route_id: /* the user's next configured sink */,
+                max_escalations: 2,
+            }),
+            ..
+        },
         // Default: WebUI inbox + no-op other sinks
         NotificationRoute {
             match_filter: MatchFilter::default(), // matches everything
@@ -462,6 +479,10 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
     ]
 }
 ```
+
+Urgent-call budgets are enforced by the Voice Channel before publication
+([Voice-Channel.md → Urgent Calls](Voice-Channel.md#urgent-calls)), not by the router
+(approved 2026-11-21 by Zahary Karadjov).
 
 ## Inbox State Machine
 
@@ -946,6 +967,31 @@ in v1 because postcard cannot encode the adjacently-tagged enums or
 `serde_json::Value` fields that the configuration and payload types
 require — a more compact codec may be introduced later if storage
 size becomes a bottleneck.
+
+### Storage by deployment profile
+
+On the default SQLite hub all three tables live in the daemon's SQLite file.
+In the single-owner PostgreSQL mode
+([One-Click Cloud Launchers](One-Click-Cloud-Launchers.md), "Single-owner
+PostgreSQL mode") the hub state moves to the hub's PostgreSQL: the **routing
+store**, the `notification_routes` table behind `/api/v1/notification-routes` and
+the resolver, and the **inbox tables**, `notifications` and
+`notification_deliveries`, behind `/api/v1/notifications` and every sink's
+delivery bookkeeping. They keep the same columns and the same mandatory `org_id`
+predicate on every query (PostgreSQL types: `bytea` for the JSON blobs, `boolean`
+and `bigint` for flags and counters, RFC 3339 text for timestamps), and the SQLite
+copies of those tables in the per-host file are then never read or written. The
+crate creates and validates the PostgreSQL tables itself from `pg-migrations/`
+under an advisory lock and refuses a table that lost a column.
+
+The **agent-notification queue** (`agent_session_events` and its reader cursors,
+see [Agent-Notification-Channel](Agent-Notification-Channel.md)) stays in the
+host's local SQLite file in that mode, by design: it is per-machine daemon state
+addressed by file path (as are the recorder's own database and the account-limits
+snapshot import), not part of the hub's shared state. No data flows from that
+queue into the inbox: the router writes the inbox when it publishes, and the
+agent-session sink writes the queue as one delivery of that notification. The
+hosted multi-tenant schema is unchanged and carries no notification table.
 
 ## Quiet Hours
 

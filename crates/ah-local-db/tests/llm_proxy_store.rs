@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The remote LLM proxy store (`llm_proxy_tokens`, `llm_proxy_revoked_devices`,
-//! `llm_proxy_registrations`; `specs/Remote-LLM-Proxy.md`, milestone M3).
+//! `llm_proxy_registrations`; `specs/Remote-LLM-Proxy.md`, milestone M3) and
+//! the stored usage bindings (`llm_proxy_usage_bindings`;
+//! `specs/LLM-Request-Capture.md` LRC-AREQ1, "A binding outlasts a hub
+//! restart").
 //!
 //! # Mocks
 //!
@@ -18,7 +21,8 @@ mod test_log;
 
 use ah_local_db::{
     Database, DeviceTokenRefusal, LlmProxyStore, NewProxyToken, PoolConfig, PostgresConfig,
-    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, SslMode,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyUsageBinding,
+    ProxyUsageBindingStore, SslMode,
 };
 use test_log::TestLog;
 
@@ -296,4 +300,65 @@ async fn llm_proxy_store_postgres() {
     let mut log = TestLog::new("llm_proxy_store_postgres");
     let db = open_postgres().await;
     exercise(&mut log, &db).await;
+}
+
+/// The stored usage bindings on one backend: a write replaces the row
+/// (owner, nullable user, capture session, time), a delete removes one row,
+/// `load_since` reads by time, oldest first, and `delete_before` drops the
+/// rows past their day. Rows of other tests sharing the database are told
+/// apart by a fresh organization; the times are far in the past, so
+/// `delete_before` removes no other test's rows.
+async fn exercise_usage_bindings(log: &mut TestLog, db: &Database) {
+    let store = ProxyUsageBindingStore::new(db.pool());
+    let org = fresh("org");
+    let binding = |session: &str, user: Option<&str>, at: i64| ProxyUsageBinding {
+        org_id: org.clone(),
+        ah_session_id: session.to_string(),
+        user_id: user.map(str::to_string),
+        device_id: "device-1".to_string(),
+        capture_session_id: format!("cs-{at}"),
+        last_item_at_ms: at,
+    };
+    let ours = |rows: Vec<ProxyUsageBinding>| {
+        rows.into_iter().filter(|row| row.org_id == org).collect::<Vec<_>>()
+    };
+    store.upsert(&binding("s1", Some("alice"), 30)).await.expect("write s1");
+    store.upsert(&binding("s1", None, 20)).await.expect("replace s1");
+    store.upsert(&binding("s2", Some("bob"), 10)).await.expect("write s2");
+    store.upsert(&binding("s3", Some("bob"), 40)).await.expect("write s3");
+    let rows = ours(store.load_since(0).await.expect("load"));
+    log.record(format!("rows: {rows:?}"));
+    assert_eq!(
+        rows,
+        vec![
+            binding("s2", Some("bob"), 10),
+            binding("s1", None, 20),
+            binding("s3", Some("bob"), 40)
+        ],
+        "oldest first; the replaced row holds the later write, NULL user included"
+    );
+    assert_eq!(ours(store.load_since(20).await.expect("load")).len(), 2);
+    store.delete(&org, "s3").await.expect("delete s3");
+    assert!(store.delete_before(15).await.expect("expire") >= 1);
+    assert_eq!(
+        ours(store.load_since(0).await.expect("load")),
+        vec![binding("s1", None, 20)]
+    );
+}
+
+#[tokio::test]
+async fn llm_proxy_usage_bindings_sqlite() {
+    let mut log = TestLog::new("llm_proxy_usage_bindings_sqlite");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_sqlite_path(&dir.path().join("proxy.db"), &PoolConfig::default())
+        .await
+        .expect("open SQLite");
+    exercise_usage_bindings(&mut log, &db).await;
+}
+
+#[tokio::test]
+async fn llm_proxy_usage_bindings_postgres() {
+    let mut log = TestLog::new("llm_proxy_usage_bindings_postgres");
+    let db = open_postgres().await;
+    exercise_usage_bindings(&mut log, &db).await;
 }

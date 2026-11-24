@@ -141,6 +141,7 @@ mod tests {
             api_key_file: None,
             user_id: Some("operator".to_string()),
             enabled: true,
+            ca_cert_file: None,
         }
     }
 

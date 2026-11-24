@@ -144,6 +144,8 @@
   =tests/electron_linux_release_channels.py=. The issue stays open until a
   release dry run shows the job complete.
 
+  2026-11-18: BPP-M2n removed the Nix-bundler agent-harbor packages; the image step now compiles ah-binary itself, still once and in build-linux.
+
 * Related
 
   - =2026-11-04-release-docker-amd64-fetches-the-private-platform-input-from-github-and-fails-with-404.org=:

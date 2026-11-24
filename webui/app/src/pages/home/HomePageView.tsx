@@ -2,26 +2,28 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the tree
- * on the left, the Manager conversation as a chat in the middle with an input
+ * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the left
+ * sidebar (the task page's own, `WorkspaceSidebar`), the Manager conversation as a chat in the middle with an input
  * that names no model or repository, and the changes sidebar on the right
  * (WHOME-AREQ1..WHOME-AREQ6, TDP-AREQ17). Renders only from its ViewModel and
  * from components (WTA-AREQ3).
  */
 
 import { Title } from '@solidjs/meta';
-import { Dynamic } from 'solid-js/web';
-import { For, Show, createEffect, on, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
+import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import { HomeTree } from '../../components/home/HomeTree';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
+import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
-import { InboxNavigation } from '../../components/common/InboxNavigation';
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import {
   PageTopBar,
-  TopBarIconButton,
+  TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
@@ -39,7 +41,7 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
 };
 
 /** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
-function Turn(props: { turn: TurnRecord }) {
+function Turn(props: { turn: TurnRecord; index: number }) {
   return (
     <div
       data-turn={props.turn.seq}
@@ -47,6 +49,7 @@ function Turn(props: { turn: TurnRecord }) {
       data-pending={props.turn.seq < 0 ? '' : undefined}
     >
       <ConversationTurnCard
+        index={props.index}
         speaker={AUTHOR_LABEL[props.turn.author]}
         role={props.turn.author}
         mine={props.turn.author === 'operator'}
@@ -97,18 +100,27 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
       data-testid="home-changes-sidebar"
     >
       <Show
-        when={props.vm.changesSidebar}
+        when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
             <p class="text-xs text-secondary">
-              AREQs to approve, feedback requests and the changes of the Manager's branches appear
-              here (the changes sidebar, coming from the ux-changes track).
+              AREQs to approve and the changes of the Manager's branches appear here (the changes
+              sidebar, coming from the ux-changes track).
             </p>
           </div>
         }
       >
-        {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
+        {api => (
+          <ReviewSidebar
+            api={api()}
+            scope={scope()}
+            onOpenSession={props.vm.openSession}
+            // A comment sent to the Manager opens the conversation it went to.
+            onCommentSent={props.vm.openConversation}
+            class="min-h-0 flex-1"
+          />
+        )}
       </Show>
     </aside>
   );
@@ -116,26 +128,23 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
 
 export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
-  let scroller: HTMLDivElement | undefined;
   let input: HTMLTextAreaElement | undefined;
 
-  // Follow new turns only while the reader is at the bottom: a refresh that
-  // brings nothing new, or a reader scrolled up to an older turn, is left alone.
-  let atBottom = true;
-  const onScroll = () => {
-    if (scroller)
-      atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  };
+  // Follow new turns only while the reader is stuck to the bottom (the shared
+  // createStickToBottom, the operator 2026-11-19): a scroll up by the reader
+  // stops it at once, the very bottom resumes it, and new turns alone never
+  // stop it.
+  const stick = createStickToBottom();
   createEffect(
     on(
       () => vm.turns().length,
       (count, previous) => {
-        if (scroller && (previous === undefined || count > previous) && atBottom)
-          scroller.scrollTop = scroller.scrollHeight;
+        if (previous === undefined || count > previous) stick.contentChanged();
       },
     ),
   );
-  createEffect(on(vm.conversationId, () => (atBottom = true)));
+  // A conversation opens at its latest turn.
+  createEffect(on(vm.conversationId, () => stick.resume()));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -154,9 +163,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           <>
             <TaskDetailsSidebarToggleButton
               side="left"
-              label="Toggle the conversations and initiatives tree"
+              label="Toggle the conversations and branches sidebar"
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              otherMaximized={vm.fullWidth() === 'right'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
               {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
@@ -193,9 +205,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         actions={
           <>
-            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
-                nothing without the app's InboxProvider (Storybook, tests). */}
-            <InboxNavigation />
             <Show when={vm.conversation()}>
               <Show
                 when={vm.conversation()?.state === 'settled'}
@@ -220,27 +229,14 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-            <TopBarIconButton
-              label="Changes at the full width"
-              pressed={vm.fullWidth() === 'right'}
-              testId="home-changes-fullscreen"
-              onClick={() => vm.toggleChangesFullScreen()}
-            >
-              <svg
-                class="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                />
-              </svg>
-            </TopBarIconButton>
+            {/* The task page's search box with its completions (WHOME-AREQ7):
+                the conversations and sessions, opened on Enter. */}
+            <TopBarSearch
+              complete={vm.searchCompletions}
+              onSelect={vm.openSearchCompletion}
+              bindShortcut
+              testId="home-search"
+            />
           </>
         }
         right={
@@ -249,11 +245,14 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             label="Toggle the changes sidebar"
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
+            maximized={vm.fullWidth() === 'right'}
+            otherMaximized={vm.fullWidth() === 'left'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }
       />
       {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
-          sidebars and toggles, with the home tree and the changes sidebar in them. */}
+          sidebars and toggles, with the left sidebar and the changes sidebar in them. */}
       <TaskDetailsShell
         class="min-h-0 flex-1"
         layout={vm.layout()}
@@ -263,24 +262,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
-        taskList={
-          <HomeTree
-            tree={vm.tree()}
-            selectedConversationId={vm.conversationId()}
-            isExpanded={vm.isExpanded}
-            onToggle={vm.toggle}
-            historyOpen={vm.historyOpen()}
-            onToggleHistory={vm.toggleHistory}
-            initiativesShown={vm.initiativesShown}
-            allInitiatives={vm.allInitiatives()}
-            onToggleAllInitiatives={vm.toggleAllInitiatives}
-            onNewConversation={vm.newConversation}
-            onOpenConversation={vm.openConversation}
-            onOpenSession={vm.openSession}
-            onFullScreen={vm.openFullScreen}
-            loading={!vm.loaded()}
-          />
-        }
+        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
             class="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -314,9 +296,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
 
             <div
-              ref={scroller}
-              onScroll={onScroll}
-              class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
+              ref={element => onCleanup(stick.attach(element))}
+              class="flex flex-1 flex-col overflow-y-auto py-2"
+              data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
                 <Show when={vm.missing()}>
@@ -328,10 +310,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     tree.
                   </div>
                 </Show>
-                <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
-                  <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
+                {/* The turns as the task page's feed rows: one background, no
+                    cards (WHOME-AREQ7, the operator 2026-11-19). */}
+                <div class="flex w-full flex-col">
+                  <For each={vm.turns()}>
+                    {(turn, index) => <Turn turn={turn} index={index()} />}
+                  </For>
                   <Show when={vm.awaitingReply()}>
-                    <div class="text-xs text-muted italic" data-testid="home-awaiting-reply">
+                    <div
+                      class="px-3 py-2 text-xs text-muted italic"
+                      data-testid="home-awaiting-reply"
+                    >
                       The Manager is working on it…
                     </div>
                   </Show>
@@ -339,16 +328,18 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            <div class="mx-auto w-full max-w-3xl px-4 pb-4">
+            {/* The instructions card as the task page draws it: flush, full
+                width, along the column's bottom edge. */}
+            <div class="border-t border-bdr-subtle" data-testid="home-instructions-host">
               <Show when={vm.notice()}>
-                <p class="mb-2 text-xs text-amber-300" role="status">
+                <p class="px-3 pt-2 text-xs text-amber-300" role="status">
                   {vm.notice()}
                 </p>
               </Show>
               <Show when={vm.sendTo()}>
                 {target => (
                   <div
-                    class="mb-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
+                    class="mx-3 mt-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
                     data-testid="home-send-to-chip"
                   >
                     <span>
@@ -372,6 +363,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <Show keyed when={vm.draft()}>
                 {draft => (
                   <InstructionsCard
+                    flush
                     initialText={draft.text}
                     onSubmit={text => vm.send(text)}
                     showModelSelector={false}
@@ -395,6 +387,10 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
         files={<ChangesSidebar vm={vm} />}
       />
+      {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
+          Next › at its right end (operator, 2026-11-18); the inbox draws
+          nothing without the app's InboxProvider (tests). */}
+      <PageStatusBar testId="home-status-bar" label="Status" trailing={<StatusBarInbox />} />
 
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal

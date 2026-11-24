@@ -17,6 +17,7 @@
 import { For, Show } from 'solid-js';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js';
+import type { CompactCostChip } from '../../../viewmodel/watch-stream-vm.js';
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
 import { getStatusDisplay } from './SessionStatusDisplay.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
@@ -56,9 +57,30 @@ const ACTION_BUTTON = `
 `;
 
 /**
+ * The dashboard card's frame (its shape, padding and type size), shared with
+ * every card that sits beside a session card: the left sidebar's initiative,
+ * conversation and history cards when it is widened (WHOME-AREQ3).
+ */
+export const SESSION_CARD_FRAME =
+  'relative rounded-lg border px-4 py-3 text-[11px] leading-relaxed transition-colors hover:border-white/[0.14]';
+
+/** The frame's surface for a card in no particular state. */
+export const SESSION_CARD_SURFACE = 'border-white/[0.08] bg-white/[0.05]';
+
+/**
  * Pure presentational view for a session card.
  */
-export const SessionCardView = (props: SessionCardViewProps) => {
+/**
+ * The compact cost chip and the card's root element (M12a; WebUI-PRD.md § Where the
+ * figures come from). The chip is the one dollar figure a card shows, and only when
+ * the page has one for the card; `rootRef` lets the page watch the card's visibility.
+ */
+export interface SessionCardWatchViewProps {
+  costChip?: CompactCostChip | null;
+  rootRef?: (element: HTMLElement) => void;
+}
+
+export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchViewProps) => {
   const statusDisplay = () => getStatusDisplay(props.sessionStatus);
   const accountBadges = () => sessionAccountBadges(props.accountAffinity, Date.now());
   const permittedTitle = () => {
@@ -92,21 +114,18 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       return 'border-white/[0.08] bg-white/[0.05] border-l-2 border-l-red-500/40';
     }
     if (props.sessionStatus === 'completed') return 'border-white/[0.06] bg-white/[0.03]';
-    return 'border-white/[0.08] bg-white/[0.05]';
+    return SESSION_CARD_SURFACE;
   };
 
   return (
     <article
+      ref={element => props.rootRef?.(element)}
       data-testid="task-card"
       id={`task-${props.sessionId}`}
       data-task-id={props.sessionId}
       aria-labelledby={`session-heading-${props.sessionId}`}
       aria-selected={props.isSelected}
-      class={`
-        relative cursor-pointer rounded-lg border px-4 py-3 text-[11px] leading-relaxed
-        transition-colors hover:border-white/[0.14]
-        ${surfaceClass()}
-      `}
+      class={`${SESSION_CARD_FRAME} cursor-pointer ${surfaceClass()}`}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
       onContextMenu={event => {
@@ -303,6 +322,17 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         <Show when={props.pendingFeedbackCount && props.pendingFeedbackCount > 0}>
           <span class="mx-0.5">·</span>
           <FeedbackBadge pendingCount={props.pendingFeedbackCount!} />
+        </Show>
+
+        {/* Compact cost chip: the figure alone, no rate and no popup (WUI-AREQ1 exception) */}
+        <Show when={props.costChip}>
+          <span
+            data-testid="session-cost-chip"
+            class="ml-auto whitespace-nowrap text-[10px] text-zinc-400"
+            aria-label={props.costChip!.ariaLabel}
+          >
+            {props.costChip!.text}
+          </span>
         </Show>
       </div>
 

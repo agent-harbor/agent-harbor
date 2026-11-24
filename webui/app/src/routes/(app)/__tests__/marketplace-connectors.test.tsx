@@ -5,8 +5,9 @@
  * Department SaaS Connectors M6 — the Marketplace **Department Connectors**
  * tab: the connector and preset catalog grouped by department with each
  * connector's vault credential health badge (operator decision R), and the
- * read-only cards of held write-gated tool calls with their role spend
- * envelope.
+ * cards of held write-gated tool calls with their role spend envelope and,
+ * on a pending card, Approve & Execute / Reject with Feedback (operator
+ * decision Q).
  *
  * Mock justification: `~/lib/api` is replaced by `vi.fn` stand-ins (the
  * repo's pattern for route tests, as in `marketplace.install.test.tsx`)
@@ -15,24 +16,31 @@
  * built-in manifests in `crates/ah-rest-server/tests/connector_catalog.rs`,
  * the proposal endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`,
  * the credential status over a real server and vault in
- * `crates/ah-rest-server/tests/connector_credentials.rs`, and the client's
- * requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
+ * `crates/ah-rest-server/tests/connector_credentials.rs`, the decisions with
+ * the WebUI's credentials over a real server in the same proposals file, and
+ * the client's requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
  *
- * Not covered, because nothing renders them yet: the Configure Credentials
- * wizard (decisions H, F) and Approve / Reject actions (Q). The test asserts
- * that no decision control is rendered.
+ * Not covered, because nothing renders it yet: the Configure Credentials
+ * wizard (decisions H, F). The test asserts that it is not rendered.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MetaProvider } from '@solidjs/meta';
 import {
+  APPROVED_BY_WEBUI,
+  APPROVED_IN_BROWSER,
   CONNECTORS,
   CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
   PENDING_REFUND,
   PRESETS,
+  REJECTED_BY_WEBUI,
 } from '~/test/fixtures/department-connectors';
+
+/** The server's reason for refusing a decision whose WebUI cookie it did not accept (an expired session). */
+const COOKIE_REFUSAL =
+  "the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live and the request comes from the WebUI's own page (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in again with `ah webui --open`, or decide with `ah proposals approve|reject`";
 
 const browseMarketplace = vi.hoisted(() => vi.fn());
 const listExtras = vi.hoisted(() => vi.fn());
@@ -40,6 +48,8 @@ const listSaasConnectors = vi.hoisted(() => vi.fn());
 const listDepartmentPresets = vi.hoisted(() => vi.fn());
 const listConnectorProposals = vi.hoisted(() => vi.fn());
 const getExtensionCredentialStatus = vi.hoisted(() => vi.fn());
+const approveConnectorProposal = vi.hoisted(() => vi.fn());
+const rejectConnectorProposal = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
@@ -49,6 +59,8 @@ vi.mock('~/lib/api', () => ({
     listDepartmentPresets,
     listConnectorProposals,
     getExtensionCredentialStatus,
+    approveConnectorProposal,
+    rejectConnectorProposal,
   },
 }));
 
@@ -198,7 +210,7 @@ describe('renders department connectors catalog and write-gated proposal approva
     }
   });
 
-  it('renders held proposals read-only with parameters, authority, route and receipt', async () => {
+  it('renders held proposals with parameters, authority, route and receipt', async () => {
     await openConnectorsTab();
     await waitFor(() =>
       expect(screen.getByTestId(`proposal-card-${PENDING_REFUND.id}`)).toBeTruthy(),
@@ -221,9 +233,11 @@ describe('renders department connectors catalog and write-gated proposal approva
     );
     expect(within(pending).queryByTestId('proposal-receipt')).toBeNull();
 
-    // No decision control and no CLI fallback anywhere on the tab (decision Q).
+    // The pending card offers both decisions (decision Q); no CLI fallback
+    // and no Configure Credentials wizard are shown.
+    expect(within(pending).getByRole('button', { name: 'Approve & Execute' })).toBeTruthy();
+    expect(within(pending).getByRole('button', { name: 'Reject with Feedback' })).toBeTruthy();
     const tab = screen.getByTestId('department-connectors');
-    expect(within(tab).queryByRole('button', { name: /approve|reject/i })).toBeNull();
     expect(tab.textContent).not.toMatch(/ah proposals (approve|reject)/);
     expect(within(tab).queryByText(/Configure Credentials/)).toBeNull();
 
@@ -239,6 +253,124 @@ describe('renders department connectors catalog and write-gated proposal approva
       'effect_performed',
     );
     expect(within(executed).getByTestId('proposal-receipt').textContent).toContain('re_1');
+    // A decided card offers no decision.
+    expect(within(executed).queryByTestId('proposal-actions')).toBeNull();
+  });
+
+  async function pendingCard() {
+    await openConnectorsTab();
+    await waitFor(() =>
+      expect(screen.getByTestId(`proposal-card-${PENDING_REFUND.id}`)).toBeTruthy(),
+    );
+    return screen.getByTestId(`proposal-card-${PENDING_REFUND.id}`);
+  }
+
+  it('approves after confirmation, shows the answered card and reloads the queue', async () => {
+    approveConnectorProposal.mockResolvedValue(APPROVED_BY_WEBUI);
+    const card = await pendingCard();
+    const loads = listConnectorProposals.mock.calls.length;
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve & Execute' }));
+    const confirm = within(card).getByTestId('proposal-approve-confirm');
+    expect(confirm.textContent).toContain('Approve and run stripe.refunds.create for $150.00 now?');
+    expect(approveConnectorProposal).not.toHaveBeenCalled();
+    fireEvent.input(within(confirm).getByLabelText('Note (optional)'), {
+      target: { value: 'checked the charge' },
+    });
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm Approve & Execute' }));
+    await waitFor(() =>
+      expect(approveConnectorProposal).toHaveBeenCalledWith(PENDING_REFUND.id, {
+        note: 'checked the charge',
+      }),
+    );
+    // The queue is loaded again (the approved proposal leaves `pending`).
+    await waitFor(() => expect(listConnectorProposals.mock.calls.length).toBeGreaterThan(loads));
+    expect(rejectConnectorProposal).not.toHaveBeenCalled();
+  });
+
+  it('rejects only with feedback, which is sent as the note', async () => {
+    rejectConnectorProposal.mockResolvedValue(REJECTED_BY_WEBUI);
+    // The queue keeps answering the pending refund, so the card stays and
+    // shows the answer it was given.
+    const card = await pendingCard();
+    fireEvent.click(within(card).getByRole('button', { name: 'Reject with Feedback' }));
+    const form = within(card).getByTestId('proposal-reject-form');
+    const send = within(form).getByRole('button', { name: 'Reject' }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    const field = within(form).getByLabelText('Feedback for the agent (required)');
+    fireEvent.input(field, { target: { value: '   ' } });
+    expect(send.disabled).toBe(true);
+    fireEvent.input(field, { target: { value: 'Refund the original card instead' } });
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(rejectConnectorProposal).toHaveBeenCalledWith(
+        PENDING_REFUND.id,
+        'Refund the original card instead',
+      ),
+    );
+    expect(approveConnectorProposal).not.toHaveBeenCalled();
+  });
+
+  it('shows the decided card the server answered', async () => {
+    rejectConnectorProposal.mockResolvedValue(REJECTED_BY_WEBUI);
+    // Reloading would replace the card; hold the reload so the answered card
+    // is what the test sees.
+    const card = await pendingCard();
+    listConnectorProposals.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(within(card).getByRole('button', { name: 'Reject with Feedback' }));
+    const form = within(card).getByTestId('proposal-reject-form');
+    fireEvent.input(within(form).getByLabelText('Feedback for the agent (required)'), {
+      target: { value: 'Refund the original card instead' },
+    });
+    fireEvent.click(within(form).getByRole('button', { name: 'Reject' }));
+    await waitFor(() =>
+      expect(within(card).getByTestId('proposal-status').textContent).toBe('rejected'),
+    );
+    const decision = within(card).getByTestId('proposal-decision').textContent;
+    expect(decision).toContain('owner');
+    expect(decision).toContain('with the desktop app');
+    expect(decision).toContain('Refund the original card instead');
+    expect(within(card).queryByTestId('proposal-actions')).toBeNull();
+  });
+
+  // In a plain browser the WebUI decides with its session cookie (operator
+  // decision Q): the answered card names the WebUI as the proof.
+  it('shows a decision made in a plain browser as made with the WebUI', async () => {
+    approveConnectorProposal.mockResolvedValue(APPROVED_IN_BROWSER);
+    const card = await pendingCard();
+    listConnectorProposals.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve & Execute' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Confirm Approve & Execute' }));
+    await waitFor(() =>
+      expect(within(card).getByTestId('proposal-status').textContent).toBe('approved'),
+    );
+    expect(within(card).getByTestId('proposal-decision').textContent).toContain('with the WebUI');
+    expect(within(card).queryByTestId('proposal-actions')).toBeNull();
+  });
+
+  // A cookie the server does not accept (an expired session) is refused: the
+  // card shows that reason.
+  it("shows a refused decision's reason and keeps the card pending", async () => {
+    approveConnectorProposal.mockRejectedValue(
+      Object.assign(new Error('Forbidden'), {
+        status: 403,
+        apiError: {
+          type: 'about:blank',
+          title: 'Forbidden',
+          status: 403,
+          detail: COOKIE_REFUSAL,
+        },
+      }),
+    );
+    const card = await pendingCard();
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve & Execute' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Confirm Approve & Execute' }));
+    await waitFor(() => expect(within(card).getByTestId('proposal-decision-error')).toBeTruthy());
+    const alert = within(card).getByTestId('proposal-decision-error');
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toContain('Not allowed to decide this proposal');
+    expect(alert.textContent).toContain(COOKIE_REFUSAL);
+    expect(within(card).getByTestId('proposal-status').textContent).toBe('pending');
   });
 
   it('says so when the server serves no proposals, and shows catalog failures', async () => {

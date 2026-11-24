@@ -1169,6 +1169,7 @@ async fn seed_event_backed_session(
     let created_at = chrono::DateTime::from_timestamp_millis(timestamp as i64 - 2_000)
         .expect("fixture timestamp");
     let session = Session {
+        cost: None,
         id: session_id.to_string(),
         org_id: Some(org_id.to_string()),
         project_id: None,

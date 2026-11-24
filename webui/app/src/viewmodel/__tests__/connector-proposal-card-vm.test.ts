@@ -3,23 +3,35 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Connector proposal card view-model (Department SaaS Connectors M6). Pure
- * functions over wire `Proposal` fixtures; `loadProposalQueue` is given a
- * plain function standing in for `apiClient.listConnectorProposals`, because
+ * functions over wire `Proposal` fixtures; `loadProposalQueue` and
+ * `decideProposal` are given plain functions standing in for
+ * `apiClient.listConnectorProposals` and the decision calls, because
  * its contract is how it maps an answer or a refusal to a state, and the
  * proposal endpoints are tested over a real server in
  * `crates/ah-rest-server/tests/connector_proposals.rs`.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  approveConfirmation,
+  credentialLabel,
+  decideProposal,
   executionTone,
+  feedbackError,
   flattenArguments,
   loadProposalQueue,
   MAX_ARGUMENT_ROWS,
   proposalCard,
+  refusalMessage,
   spendEnvelope,
 } from '../connector-proposal-card-vm';
-import { EXECUTED_REFUND, PENDING_REFUND } from '~/test/fixtures/department-connectors';
+import {
+  APPROVED_BY_WEBUI,
+  APPROVED_IN_BROWSER,
+  EXECUTED_REFUND,
+  PENDING_REFUND,
+  REJECTED_BY_WEBUI,
+} from '~/test/fixtures/department-connectors';
 
 describe('flattenArguments', () => {
   it('lists every leaf with its path and JSON value, marking the amount', () => {
@@ -194,5 +206,141 @@ describe('loadProposalQueue', () => {
         throw Object.assign(new Error('forbidden'), { status: 403 });
       }, 'pending'),
     ).toEqual({ kind: 'error', message: 'forbidden' });
+  });
+});
+
+describe('deciding a proposal (operator decision Q)', () => {
+  const refusal = (status: number, detail: string) =>
+    Object.assign(new Error(`Forbidden: ${detail}`), {
+      status,
+      apiError: { type: 'about:blank', title: 'x', status, detail },
+    });
+
+  it('offers the actions on a pending card only', () => {
+    expect(proposalCard(PENDING_REFUND).decidable).toBe(true);
+    expect(proposalCard(EXECUTED_REFUND).decidable).toBe(false);
+    expect(proposalCard(REJECTED_BY_WEBUI).decidable).toBe(false);
+  });
+
+  it('names the proof the local owner decided with', () => {
+    expect(proposalCard(REJECTED_BY_WEBUI).decision).toEqual({
+      by: 'owner',
+      at: '2026-11-18T09:00:00Z',
+      note: 'Refund the original card instead',
+      credential: 'the desktop app',
+    });
+    expect(proposalCard(APPROVED_IN_BROWSER).decision?.credential).toBe('the WebUI');
+    expect(credentialLabel('approver_token')).toContain('approver credential');
+    expect(credentialLabel('gui_token')).toBe('the desktop app');
+    expect(credentialLabel('webui_session')).toBe('the WebUI');
+    expect(credentialLabel('something_new')).toBe('something_new');
+    expect(credentialLabel(undefined)).toBeUndefined();
+  });
+
+  it('needs non-blank feedback to reject, and sends nothing without it', async () => {
+    expect(feedbackError('')).toBeDefined();
+    expect(feedbackError('  \n ')).toBeDefined();
+    expect(feedbackError('wrong charge')).toBeUndefined();
+    const services = { approve: vi.fn(), reject: vi.fn() };
+    const outcome = await decideProposal(services, PENDING_REFUND.id, {
+      verdict: 'reject',
+      feedback: '   ',
+    });
+    expect(outcome).toMatchObject({ kind: 'refused', reload: false });
+    expect(services.reject).not.toHaveBeenCalled();
+  });
+
+  it('rejects with the trimmed feedback and rebuilds the card from the answer', async () => {
+    const services = {
+      approve: vi.fn(),
+      reject: vi.fn(async () => REJECTED_BY_WEBUI),
+    };
+    const outcome = await decideProposal(services, PENDING_REFUND.id, {
+      verdict: 'reject',
+      feedback: '  Refund the original card instead ',
+    });
+    expect(services.reject).toHaveBeenCalledWith(
+      PENDING_REFUND.id,
+      'Refund the original card instead',
+    );
+    expect(services.approve).not.toHaveBeenCalled();
+    expect(outcome.kind).toBe('decided');
+    if (outcome.kind !== 'decided') return;
+    expect(outcome.card.status).toBe('rejected');
+    expect(outcome.card.decidable).toBe(false);
+  });
+
+  it('approves with an optional note and shows the receipt it answers', async () => {
+    const services = {
+      approve: vi.fn(async () => APPROVED_BY_WEBUI),
+      reject: vi.fn(),
+    };
+    const plain = await decideProposal(services, PENDING_REFUND.id, { verdict: 'approve' });
+    await decideProposal(services, PENDING_REFUND.id, { verdict: 'approve', note: ' ok ' });
+    await decideProposal(services, PENDING_REFUND.id, { verdict: 'approve', note: '  ' });
+    expect(services.approve.mock.calls).toEqual([
+      [PENDING_REFUND.id, {}],
+      [PENDING_REFUND.id, { note: 'ok' }],
+      [PENDING_REFUND.id, {}],
+    ]);
+    expect(services.reject).not.toHaveBeenCalled();
+    expect(plain.kind).toBe('decided');
+    if (plain.kind !== 'decided') return;
+    expect(plain.card.execution.tone).toBe('done');
+    expect(plain.card.execution.receipt?.outcome).toBe('effect_performed');
+  });
+
+  it("reports a refusal with the server's reason, reloading after a conflict", async () => {
+    const answer = async (status: number, detail: string) =>
+      decideProposal(
+        {
+          approve: async () => {
+            throw refusal(status, detail);
+          },
+          reject: vi.fn(),
+        },
+        PENDING_REFUND.id,
+        { verdict: 'approve' },
+      );
+    const forbidden = await answer(
+      403,
+      'the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live',
+    );
+    expect(forbidden).toMatchObject({ kind: 'refused', status: 403, reload: false });
+    if (forbidden.kind === 'refused') {
+      expect(forbidden.message).toContain('Not allowed');
+      expect(forbidden.message).toContain('only when the session is live');
+    }
+    expect(await answer(409, 'already approved')).toMatchObject({ status: 409, reload: true });
+    const unregistered = await answer(422, 'no action');
+    expect(unregistered).toMatchObject({ status: 422, reload: false });
+    if (unregistered.kind === 'refused') {
+      expect(unregistered.message).toContain('no integration action');
+    }
+    const offline = await decideProposal(
+      {
+        approve: async () => {
+          throw new Error('Network down');
+        },
+        reject: vi.fn(),
+      },
+      PENDING_REFUND.id,
+      { verdict: 'approve' },
+    );
+    expect(offline).toMatchObject({ kind: 'refused', reload: false });
+    if (offline.kind === 'refused')
+      expect(offline.message).toBe('The decision failed: Network down');
+    expect(refusalMessage(400, undefined)).toBe('The server refused the request');
+  });
+
+  it('asks to confirm an approval with the tool and the amount', () => {
+    const card = proposalCard(PENDING_REFUND);
+    expect(approveConfirmation(card)).toBe(
+      'Approve and run stripe.refunds.create for $150.00 now? It runs once, exactly as shown.',
+    );
+    const { amount_usd: _amount, ...rest } = PENDING_REFUND;
+    expect(approveConfirmation(proposalCard(rest))).toBe(
+      'Approve and run stripe.refunds.create now? It runs once, exactly as shown.',
+    );
   });
 });

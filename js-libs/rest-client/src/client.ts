@@ -80,6 +80,7 @@ import type {
   ConnectorCatalogResponse,
   ExtensionCredentialStatusResponse,
   ConnectorProposal,
+  ConnectorProposalDecideRequest,
   ConnectorProposalListQuery,
   ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
@@ -353,14 +354,18 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
   AccountPickerItems,
+  AccountSwitchRequest,
+  AccountSwitchResponse,
   SessionUsageSummary,
-  UsageSummaryEnd,
-  UsageSummaryStreamHandlers,
+  SessionWatchCardFrame,
+  SessionWatchDetailFrame,
+  SessionWatchHandlers,
+  SessionWatchLevel,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
+import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -1558,8 +1563,10 @@ export class ApiClient {
    * A refusal throws an `ApiClientError` whose body
    * `readSpendApprovalRefusal` reads: `spend_approval_forbidden` or
    * `spend_envelope_exceeded` (403, naming the next approver),
-   * `not_paused_by_budget` or `spend_pause_already_approved` (409), or
-   * `spend_top_up_invalid` (422).
+   * `not_paused_by_budget`, `spend_pause_already_approved` or
+   * `spend_ancestor_top_up_required` (409, naming each ancestor level's
+   * minimum top-up in `topUpGaps`), or `spend_top_up_invalid` or
+   * `spend_top_up_not_required` (422).
    *
    * @param id - The paused session's id
    * @param request - The top-up, in the tripped ceiling's unit
@@ -1905,6 +1912,25 @@ export class ApiClient {
     return this.request(`/account-picker?${params.toString()}`);
   }
 
+  /**
+   * The operator-initiated switch of a session's LLM account
+   * (`POST /api/v1/sessions/{id}/account-switch`, REST-Service/API.md
+   * § Switch Session Account): `target_account` names an account, `strategy`
+   * an automatic strategy, never both (neither is the default `balanced`). A
+   * refusal (`400`, `409`, `429`, `502` to `504`) throws `ApiClientError`;
+   * {@link readAccountSwitchFailure} reads its status, `reason` and `error`
+   * code.
+   */
+  async postAccountSwitch(
+    sessionId: string,
+    request: AccountSwitchRequest,
+  ): Promise<AccountSwitchResponse> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/account-switch`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
   /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */
   async getPlanWorth(): Promise<PlanWorthList> {
     return this.request('/account-limits/plan-worth');
@@ -1942,46 +1968,50 @@ export class ApiClient {
     return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
   }
 
-  /** The URL of a session's usage-summary stream, for an `EventSource`. */
-  getSessionUsageSummaryStreamUrl(id: string): string {
+  /** The URL of a session's watch stream at `level`, for an `EventSource`. */
+  getSessionWatchUrl(id: string, level: SessionWatchLevel): string {
     return this.activeTeamUrl(
-      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/usage-summary/stream`,
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/watch?level=${level}`,
     );
   }
 
   /**
-   * Subscribes to a session's usage-summary stream with the browser's
-   * EventSource (`GET /api/v1/sessions/{id}/usage-summary/stream`): a `summary`
-   * frame is the whole state and replaces any earlier one, `end` closes the
-   * stream for good (the source is closed here, so it does not reconnect), and
-   * a dropped connection is reconnected by the browser, which gets a full
-   * `summary` first (a frame carries no id; nothing is replayed). Authenticates
-   * as the session event stream does.
+   * Subscribes to a session's watch stream at `level` with the browser's
+   * EventSource (`GET /api/v1/sessions/{id}/watch?level=card|detail`,
+   * REST-Service/API.md § Session watch streams). `snapshot` is the complete
+   * state at the level and `change` a later one; each replaces what it names.
+   * A dropped connection is reconnected by the browser, which gets a new
+   * snapshot first (no id, nothing is replayed). Authenticates as the session
+   * event stream does.
    *
    * @returns EventSource instance (call .close() to unsubscribe)
    */
-  subscribeToSessionUsageSummary(id: string, handlers: UsageSummaryStreamHandlers): EventSource {
+  subscribeToSessionWatch(
+    id: string,
+    level: SessionWatchLevel,
+    handlers: SessionWatchHandlers,
+  ): EventSource {
     if (typeof EventSource === 'undefined') {
       throw new Error(
         'EventSource is not available. Use @agent-harbor/sse-client outside the browser.',
       );
     }
-    const eventSource = new EventSource(this.getSessionUsageSummaryStreamUrl(id));
-    eventSource.addEventListener(USAGE_SUMMARY_SSE_EVENT, (event: MessageEvent<string>) => {
+    const eventSource = new EventSource(this.getSessionWatchUrl(id, level));
+    const parse = (event: MessageEvent<string>) => {
       try {
-        handlers.onSummary(JSON.parse(event.data) as SessionUsageSummary);
+        return JSON.parse(event.data) as SessionWatchCardFrame | SessionWatchDetailFrame;
       } catch (error) {
-        console.error('Failed to parse a usage summary frame:', error);
+        console.error('Failed to parse a session watch frame:', error);
+        return null;
       }
+    };
+    eventSource.addEventListener(SESSION_WATCH_SNAPSHOT_EVENT, (event: MessageEvent<string>) => {
+      const frame = parse(event);
+      if (frame) handlers.onSnapshot(frame);
     });
-    eventSource.addEventListener(USAGE_SUMMARY_END_SSE_EVENT, (event: MessageEvent<string>) => {
-      eventSource.close();
-      try {
-        handlers.onEnd?.(JSON.parse(event.data) as UsageSummaryEnd);
-      } catch (error) {
-        console.error('Failed to parse the usage summary end frame:', error);
-        handlers.onEnd?.({ reason: 'session_ended' });
-      }
+    eventSource.addEventListener(SESSION_WATCH_CHANGE_EVENT, (event: MessageEvent<string>) => {
+      const frame = parse(event);
+      if (frame) handlers.onChange(frame);
     });
     eventSource.onerror = () => {
       handlers.onError?.(eventSource.readyState === EventSource.CLOSED);
@@ -3708,6 +3738,66 @@ export class ApiClient {
    */
   async getConnectorProposal(id: string): Promise<ConnectorProposal> {
     return this.request(`/proposals/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Approves a held write-gated tool call, which runs it once
+   * (`POST /api/v1/proposals/{id}/approve`). Answers the updated proposal,
+   * whose `execution` says whether the effect ran.
+   *
+   * On a single-user server the WebUI decides as the local owner (operator
+   * decision Q, `specs/Department-SaaS-Connectors.md` § Approval Proposals):
+   * in the Electron app with the GUI token the app adds, and in a plain
+   * browser with its session cookie, which the server accepts only with
+   * `Sec-Fetch-Site: same-origin` (the browser adds it) and
+   * `X-AH-Requested-With: webui`, which this call sends (the SDS5 CSRF rule).
+   * A refusal throws `ApiClientError`: 403 (no accepted credential, such as
+   * an expired session, or over the approver's spend envelope and
+   * escalated), 404
+   * (no such proposal, or a multi-tenant server), 409 (already decided) and
+   * 422 (no integration action is registered for the tool).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param request - An optional note
+   * @returns The proposal after the decision
+   */
+  async approveConnectorProposal(
+    id: string,
+    request: ConnectorProposalDecideRequest = {},
+  ): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'approve', request);
+  }
+
+  /**
+   * Rejects a held write-gated tool call, which then never runs
+   * (`POST /api/v1/proposals/{id}/reject`). The feedback is the `note`, which
+   * the server requires (400 when blank); it is recorded on the proposal and
+   * appended to its artifact for the requesting agent. Credentials and
+   * refusals as {@link approveConnectorProposal}.
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param note - The feedback
+   * @returns The rejected proposal
+   */
+  async rejectConnectorProposal(id: string, note: string): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'reject', { note });
+  }
+
+  /**
+   * `POST /api/v1/proposals/{id}/{verdict}`, with `X-AH-Requested-With: webui`
+   * so the WebUI's session cookie may decide (see
+   * {@link approveConnectorProposal}).
+   */
+  private async decideConnectorProposal(
+    id: string,
+    verdict: 'approve' | 'reject',
+    request: ConnectorProposalDecideRequest,
+  ): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}/${verdict}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+      headers: { 'X-AH-Requested-With': 'webui' },
+    });
   }
 
   /**

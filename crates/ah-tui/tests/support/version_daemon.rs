@@ -4,7 +4,8 @@
 //! A real daemon control socket for the version popup's tests
 //! (`specs/Session-Viewer-Status-Bar.md` § Version popup): the daemon's own
 //! connection loop (`ah_server::rpc::server::serve_daemon_control_socket`)
-//! on a Unix socket, answering `GetServerConnections` from a real upstream
+//! on the daemon's control endpoint (`ah_ipc`: a Unix socket, a named pipe on
+//! Windows), answering `GetServerConnections` from a real upstream
 //! connection pool (`ServerConnectionPool`, `UpstreamBroker`) that holds the
 //! catalog the test gives it, and a PID file naming this process and that
 //! socket, as `ah daemon serve` writes one. The viewer finds the daemon
@@ -41,6 +42,7 @@ pub fn hub_entry(url: &str) -> ServerEntry {
         api_key_file: None,
         user_id: None,
         enabled: true,
+        ca_cert_file: None,
     }
 }
 
@@ -73,10 +75,10 @@ impl TestDaemon {
             hubs.iter().map(|(name, url)| (name.to_string(), hub_entry(url))).collect();
         pool.reconcile(&catalog);
         let broker = UpstreamBroker::start(pool);
-        let listener = tokio::net::UnixListener::bind(&control_sock).expect("bind control socket");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).expect("bind control socket");
         let accept = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok(stream) = listener.accept().await else {
                     return;
                 };
                 let broker = broker.clone();
@@ -120,14 +122,7 @@ pub fn write_pid_file(path: &Path, control_sock: &Path) {
             version: "0.0.0-test".to_string(),
             started_at: "2026-11-17T00:00:00Z".to_string(),
             control_sock: control_sock.to_path_buf(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            commit: None,
-            log_file: None,
-            database: None,
-            build: None,
+            ..Default::default()
         },
     )
     .expect("write the PID file");

@@ -484,6 +484,17 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
   const remainingLines = createMemo(() => totalLineCount() - visibleCount());
 
+  // The lines in hunks (a hunk header starts one). Each hunk scrolls sideways
+  // on its own, so a long line is read by scrolling its hunk, not clipped.
+  const hunks = createMemo(() => {
+    const groups: DiffLineProps[][] = [];
+    for (const line of linesToRender()) {
+      if (line.type === 'hunk' || groups.length === 0) groups.push([]);
+      groups[groups.length - 1]!.push(line);
+    }
+    return groups;
+  });
+
   return (
     <div
       class="font-mono text-sm leading-relaxed"
@@ -491,13 +502,17 @@ export const DiffViewer = (props: DiffViewerProps) => {
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
     >
-      <For each={linesToRender()}>
-        {(line, index) => (
+      <For each={hunks()}>
+        {(hunk, index) => (
           <>
-            <Show when={line.type === 'hunk' && index() > 0}>
+            <Show when={hunk[0]?.type === 'hunk' && index() > 0}>
               <HunkExpander />
             </Show>
-            <DiffLine line={line} />
+            <div class="overflow-x-auto" role="rowgroup" data-testid="diff-hunk">
+              <div class="w-max min-w-full">
+                <For each={hunk}>{line => <DiffLine line={line} />}</For>
+              </div>
+            </div>
           </>
         )}
       </For>

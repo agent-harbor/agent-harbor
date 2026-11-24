@@ -1,0 +1,80 @@
+#+TITLE: A REST-server real-agent session's files answer 500 once it ends, because nothing records its Git end
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-20
+  :resolved: 2026-11-20
+  :observed_in: agent-harbor @ 9cbef1ad0 (origin/agents, 2026-11-18); read again at 8a092b0570
+  :area: =crates/ah-rest-server/src/mock_dependencies.rs= (=RealAgentDependencies=, the session's
+         terminal status update); =crates/ah-rest-server/src/session_git.rs= (=record_end=,
+         =Inspection::terminal_content=)
+  :END:
+
+* Observed
+
+  In the M7 real-agent worktree e2e
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/codetracer_contract_m0.rs=,
+  =e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree=), once the
+  session reaches =completed=, =GET /api/v1/sessions/{id}/files= answers
+  =500= with
+
+  #+begin_example
+  terminal session has no captured ending snapshot (manifest not finalized)
+  #+end_example
+
+  The same request made while the session is still running lists the
+  agent's edit (=src/feature.nim=). This was measured with and without the
+  baseline fix that records the launch baseline before the agent starts, so it
+  is independent of that fix. The e2e checks the files while the session runs
+  for this reason. CodeTracer's Agent Workspace hits the same 500 for any
+  finished session served by this server.
+
+* Analysis
+
+  A terminal session's files come from its frozen end tree, and
+  =Inspection::terminal_content= (and the files/diff paths, through
+  =IncompleteInspection::Unfinalized=) refuses until the inspection is
+  finalized. =session_git::record_end= finalizes it, and the stores call it
+  through =session_git::record_session= when they see a session's terminal
+  status, either from =update_session= or from
+  =publish_recorder_terminal_status=.
+
+  (As first recorded, this section said that only =ah-cli= calls
+  =record_end=. That was wrong: =record_session= reaches it too.)
+
+  The ACP bridge ends a session with its terminal status *event* alone
+  (=acp_bridge.rs=, the execution end:
+  =add_session_event(SessionEvent::status(end.wire_status, ..))=). The REST
+  view derives the session's status from its events, so the session reads
+  as =completed=. But nothing updates the stored session, and none of the
+  stores' terminal hooks run, so =record_session= never sees it end. No
+  "could not capture session Git inspection" warning was logged: the
+  capture was never attempted, not attempted and failed.
+
+* Expected
+
+  When a REST-server real-agent session reaches a terminal status, its Git end
+  is recorded (=record_end= against the session's =mount_path=) before or with
+  that status, so =files=, =file= and =diff= answer from the frozen end tree.
+
+* Resolution
+
+  =MockControlSessionStore::add_session_event= (=mock_control_store.rs=)
+  records the session's end through =session_git::record_session= when it
+  receives a terminal status event for a session it has not seen end. It is
+  the store the ACP bridge writes to: =AcpBridgeSessionStore= hands the
+  bridge its inner =MockControlSessionStore=, so a hook on the wrapper never
+  runs, and a first fix placed there left the e2e failing. The end is
+  recorded before the event is stored, so a client that lists a finished
+  session's files as soon as it reads =completed= finds them. A recorder
+  that publishes its terminal status after the event records the end a
+  second time, and =record_end= answers that call with the end it already
+  published. =DatabaseSessionStore=, the production store, is unchanged:
+  production ends sessions through =publish_recorder_terminal_status= and
+  =update_session=, which already record the end.
+
+  The M7 real-agent worktree e2e
+  (=e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree=) now
+  also lists the session's files once it has completed, requires the
+  request to succeed, and requires =src/feature.nim= in the list.

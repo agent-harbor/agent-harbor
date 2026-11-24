@@ -1,0 +1,55 @@
+#+TITLE: ah lint rejects the provisional issue status that Issue-Files admits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ e6e5ebacd2
+  :area: crates/ah-cli/src/lint/rules.rs
+  :END:
+
+* Observed
+
+  =ah lint= refuses every issue file whose =:status:= is =provisional=:
+
+  #+begin_example
+  issues/2026-11-16-the-cold-cache-ledger-of-serve-remote-grows-with-every-turn-and-is-never-rotated.org:
+    [ERROR] Line:5: Invalid :status: 'provisional'; the closed vocabulary is filed, open, in_progress. Closure is deletion, so there is no terminal value
+  #+end_example
+
+  The linter's vocabulary is =ISSUE_STATUS_VALUES= in
+  =crates/ah-cli/src/lint/rules.rs=, which holds =filed=, =open= and
+  =in_progress= only. The same rule refuses
+  =issues/2026-11-18-dormant-resume-relaunches-without-re-probing-or-re-checking-the-recorded-capability-revision.org=,
+  which is =provisional= because it was found by reading and nothing has
+  demonstrated it yet.
+
+* Expected
+
+  =ah-lib/specs/Issue-Files.md= gives the closed vocabulary as
+  =filed|provisional|open|in_progress= (its property schema and § "The
+  =:status:= vocabulary"), and =ah-lib/guides/Recording-Issues.md= § "The
+  =:status:= vocabulary" says a finding recorded from reading, with nothing
+  run, "is =provisional= until such a test exists".
+  =ah-lib/guides/Provisional-Issues.md= says not to stretch another state to
+  cover a provisional one. So a conformant provisional issue fails the
+  linter, and the only way to pass it is the stretch the guide forbids.
+
+* Evidence
+
+  On 2026-11-18, with the =ah= built from origin/agents e6e5ebacd2 + M2 P10
+  (=just build-rust-test-binaries=):
+  =ah lint issues/2026-11-16-the-cold-cache-ledger-of-serve-remote-grows-with-every-turn-and-is-never-rotated.org=
+  printed the error above. That file is unchanged on origin/agents
+  e6e5ebacd2.
+
+* Suggested direction
+
+  Add =provisional= to =ISSUE_STATUS_VALUES= and to the admitted-values test
+  beside it, and check whatever else the linter requires of a provisional
+  record (a =* Confirmation= section) against Issue-Files.md.
+
+* Related
+
+  =ah-lib/specs/Issue-Files.md=, =ah-lib/guides/Recording-Issues.md=,
+  =ah-lib/guides/Provisional-Issues.md=.

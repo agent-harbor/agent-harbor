@@ -1230,10 +1230,575 @@ fn recording_not_held(session_id: &str) -> ServerError {
     ))
 }
 
+// =============================================================================
+// Terminal keyframes (TDP-AREQ7: the timeline scrubs the TUI)
+// =============================================================================
+
+/// Query of `GET /api/v1/sessions/{id}/recording/keyframes`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingKeyframesQuery {
+    /// The moment to show (Unix ms).
+    pub at: Option<u64>,
+    /// Keyframe indices the client holds already: their screen is left out.
+    pub have: Option<String>,
+}
+
+/// One keyframe as the client receives it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingKeyframeDto {
+    pub index: usize,
+    pub t_ms: u64,
+    pub byte_off: u64,
+    pub cols: u16,
+    pub rows: u16,
+    /// The bytes that repaint the screen on a reset terminal; absent when the
+    /// client said it has this keyframe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
+}
+
+/// PTY output or a resize after the keyframe.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum RecordingOutputDto {
+    Data {
+        t_ms: u64,
+        byte_off: u64,
+        data_base64: String,
+    },
+    Resize {
+        t_ms: u64,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+/// Response of `GET /api/v1/sessions/{id}/recording/keyframes`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingKeyframesResponse {
+    pub session_id: String,
+    pub interval_ms: u64,
+    pub interval_bytes: u64,
+    /// How many keyframes the recording has.
+    pub count: usize,
+    /// Every keyframe's time (Unix ms), in order: the client picks the nearest
+    /// one before a moment and asks only for what it lacks.
+    pub times_ms: Vec<u64>,
+    /// The keyframe at or before `at` (absent without `at`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyframe: Option<RecordingKeyframeDto>,
+    /// The output from the keyframe up to `at`.
+    pub output: Vec<RecordingOutputDto>,
+}
+
+/// A recording's keyframe index, built once and kept while the file is
+/// unchanged; a recording that grew (a live session) is extended from its last
+/// indexed block.
+struct KeyframeState {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    builder: ah_recorder::keyframes::KeyframeBuilder,
+    /// The AHR blocks (unsealed recordings): a seek decodes from the one that
+    /// holds its keyframe.
+    blocks: Option<Vec<ah_recorder::keyframes::BlockIndexEntry>>,
+    /// Where the next block to index starts (after the last complete block).
+    next_block_off: u64,
+    /// The PTY events, kept only when the blocks cannot be read (a sealed recording).
+    events: Option<Vec<AhrEvent>>,
+    /// How many times the index was extended rather than built.
+    extensions: u32,
+}
+
+impl KeyframeState {
+    /// The bytes the entry holds, for the cache's budget.
+    fn approx_bytes(&self) -> usize {
+        self.builder.approx_bytes()
+            + self.blocks.as_ref().map_or(0, |blocks| blocks.len() * 24)
+            + self.events.as_ref().map_or(0, |events| {
+                events
+                    .iter()
+                    .map(|event| match event {
+                        AhrEvent::Data { data, .. } => data.len() + 32,
+                        _ => 32,
+                    })
+                    .sum()
+            })
+    }
+
+    /// Builds the index of the recording at `path` (one pass). An unsealed
+    /// recording is read block by block up to its last complete block, so a
+    /// block still being written is left for the next request.
+    fn build(path: &Path, len: u64, modified: Option<std::time::SystemTime>) -> ServerResult<Self> {
+        let failed = |e: std::io::Error| {
+            ServerError::Internal(format!(
+                "failed to replay recording {}: {e}",
+                path.display()
+            ))
+        };
+        let unsealed = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| {
+                ah_recorder::keyframes::read_blocks_from(std::io::BufReader::new(file), 0).ok()
+            })
+            .filter(|(blocks, ..)| !blocks.is_empty());
+        let (replay, blocks, next_block_off) = match unsealed {
+            Some((blocks, events, next)) => (
+                ah_recorder::replay_ahr_events(events).map_err(failed)?,
+                Some(blocks),
+                next,
+            ),
+            None => (replay_ahr_file(path).map_err(failed)?, None, len),
+        };
+        let mut builder = ah_recorder::keyframes::KeyframeBuilder::new(
+            replay.initial_cols,
+            replay.initial_rows,
+            ah_recorder::keyframes::KEYFRAME_INTERVAL_NS,
+            ah_recorder::keyframes::KEYFRAME_INTERVAL_BYTES,
+        );
+        builder.feed(&replay.events);
+        let events = blocks.is_none().then(|| {
+            replay
+                .events
+                .into_iter()
+                .filter(|event| matches!(event, AhrEvent::Data { .. } | AhrEvent::Resize { .. }))
+                .collect()
+        });
+        Ok(Self {
+            len,
+            modified,
+            builder,
+            blocks,
+            next_block_off,
+            events,
+            extensions: 0,
+        })
+    }
+
+    /// Extends the index with the blocks written since it was last read.
+    /// Returns false when it cannot (a sealed recording, or one that shrank),
+    /// and the caller builds it again.
+    fn extend(&mut self, path: &Path, len: u64, modified: Option<std::time::SystemTime>) -> bool {
+        let Some(blocks) = self.blocks.as_mut() else {
+            return false;
+        };
+        if len < self.next_block_off {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        // Only complete blocks are read; one still being written is read
+        // again on the next request.
+        let Ok((new_blocks, events, next)) = ah_recorder::keyframes::read_blocks_from(
+            std::io::BufReader::new(file),
+            self.next_block_off,
+        ) else {
+            return false;
+        };
+        blocks.extend(new_blocks);
+        self.builder.feed(&events);
+        self.next_block_off = next;
+        self.len = len;
+        self.modified = modified;
+        self.extensions += 1;
+        true
+    }
+}
+
+struct KeyframeCacheEntry {
+    state: std::sync::Mutex<KeyframeState>,
+}
+
+/// The keyframe indexes the server keeps, least recently used first, bounded
+/// by the bytes they hold.
+#[derive(Default)]
+struct KeyframeCache {
+    entries: Vec<(
+        std::path::PathBuf,
+        std::sync::Arc<KeyframeCacheEntry>,
+        usize,
+    )>,
+}
+
+/// The keyframe cache's budget.
+const KEYFRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+impl KeyframeCache {
+    /// The entry of `path`, now the most recently used.
+    fn touch(&mut self, path: &Path) -> Option<std::sync::Arc<KeyframeCacheEntry>> {
+        let at = self.entries.iter().position(|(p, ..)| p == path)?;
+        let item = self.entries.remove(at);
+        let entry = item.1.clone();
+        self.entries.push(item);
+        Some(entry)
+    }
+
+    /// Records `path`'s entry at `bytes` and evicts the least recently used
+    /// entries past the budget (never the one just recorded).
+    fn record(
+        &mut self,
+        path: &Path,
+        entry: std::sync::Arc<KeyframeCacheEntry>,
+        bytes: usize,
+        budget: usize,
+    ) {
+        self.entries.retain(|(p, ..)| p != path);
+        self.entries.push((path.to_path_buf(), entry, bytes));
+        let mut total: usize = self.entries.iter().map(|(.., b)| b).sum();
+        while total > budget && self.entries.len() > 1 {
+            let (.., evicted) = self.entries.remove(0);
+            total -= evicted;
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(.., b)| b).sum()
+    }
+}
+
+static KEYFRAME_CACHE: std::sync::LazyLock<std::sync::Mutex<KeyframeCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The keyframe index of the recording at `path`: from the cache when the
+/// file is unchanged, extended when it grew, else built (one pass) and cached.
+fn keyframe_index_for(path: &Path) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
+    keyframe_index_in(&KEYFRAME_CACHE, path, KEYFRAME_CACHE_BYTES)
+}
+
+fn keyframe_index_in(
+    cache: &std::sync::Mutex<KeyframeCache>,
+    path: &Path,
+    budget: usize,
+) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let cached = cache.lock().ok().and_then(|mut cache| cache.touch(path));
+    if let Some(entry) = cached {
+        let bytes = {
+            let mut state = entry
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("keyframe cache poisoned".into()))?;
+            let fresh = state.len == len && state.modified == modified;
+            if !fresh && !state.extend(path, len, modified) {
+                *state = KeyframeState::build(path, len, modified)?;
+            }
+            state.approx_bytes()
+        };
+        if let Ok(mut cache) = cache.lock() {
+            cache.record(path, entry.clone(), bytes, budget);
+        }
+        return Ok(entry);
+    }
+    let state = KeyframeState::build(path, len, modified)?;
+    let bytes = state.approx_bytes();
+    let entry = std::sync::Arc::new(KeyframeCacheEntry {
+        state: std::sync::Mutex::new(state),
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.record(path, entry.clone(), bytes, budget);
+    }
+    Ok(entry)
+}
+
+/// The keyframe at or before `at_ms` and the output from it up to `at_ms`.
+pub fn render_keyframes_from_file(
+    path: &Path,
+    session_id: &str,
+    query: &RecordingKeyframesQuery,
+) -> ServerResult<RecordingKeyframesResponse> {
+    let entry = keyframe_index_for(path)?;
+    let state = entry
+        .state
+        .lock()
+        .map_err(|_| ServerError::Internal("keyframe cache poisoned".into()))?;
+    let index = state.builder.index();
+    let ms = |ns: u64| ns / 1_000_000;
+    let mut response = RecordingKeyframesResponse {
+        session_id: session_id.to_string(),
+        interval_ms: ms(index.interval_ns),
+        interval_bytes: index.interval_bytes,
+        count: index.keyframes.len(),
+        times_ms: index.keyframes.iter().map(|k| ms(k.ts_ns)).collect(),
+        keyframe: None,
+        output: Vec::new(),
+    };
+    let Some(at_ms) = query.at else {
+        return Ok(response);
+    };
+    let until_ns = at_ms.saturating_mul(1_000_000).saturating_add(999_999);
+    let Some(keyframe) = index.at(until_ns) else {
+        return Ok(response);
+    };
+    let have: Vec<usize> = query
+        .have
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    let output = match (&state.blocks, &state.events) {
+        (Some(blocks), _) => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?;
+            ah_recorder::keyframes::read_output_between(
+                std::io::BufReader::new(file),
+                blocks,
+                keyframe.byte_off,
+                until_ns,
+            )
+            .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?
+        }
+        (None, Some(events)) => events
+            .iter()
+            .filter(|event| match event {
+                AhrEvent::Data {
+                    ts_ns,
+                    start_byte_off,
+                    data,
+                } => *ts_ns <= until_ns && start_byte_off + data.len() as u64 > keyframe.byte_off,
+                AhrEvent::Resize { ts_ns, .. } => *ts_ns >= keyframe.ts_ns && *ts_ns <= until_ns,
+                _ => false,
+            })
+            .cloned()
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+    response.output = output
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::Data {
+                ts_ns,
+                start_byte_off,
+                data,
+            } => {
+                // Only the bytes from the keyframe on.
+                let skip = keyframe.byte_off.saturating_sub(start_byte_off) as usize;
+                let rest = data.get(skip.min(data.len())..).unwrap_or_default();
+                (!rest.is_empty()).then(|| RecordingOutputDto::Data {
+                    t_ms: ms(ts_ns),
+                    byte_off: start_byte_off.max(keyframe.byte_off),
+                    data_base64: B64.encode(rest),
+                })
+            }
+            AhrEvent::Resize { ts_ns, cols, rows } if ts_ns >= keyframe.ts_ns => {
+                Some(RecordingOutputDto::Resize {
+                    t_ms: ms(ts_ns),
+                    cols,
+                    rows,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    response.keyframe = Some(RecordingKeyframeDto {
+        index: keyframe.index,
+        t_ms: ms(keyframe.ts_ns),
+        byte_off: keyframe.byte_off,
+        cols: keyframe.cols,
+        rows: keyframe.rows,
+        screen: (!have.contains(&keyframe.index)).then(|| keyframe.screen.clone()),
+    });
+    Ok(response)
+}
+
+/// `GET /api/v1/sessions/{id}/recording/keyframes?at=<ms>&have=<i,j>` — the
+/// terminal at a moment, for the activity strip's scrub (TDP-AREQ7): the
+/// nearest keyframe before it and the output after it. The keyframe index is
+/// built once per recording and cached; the output is decoded from the AHR
+/// block that holds the keyframe.
+///
+/// **Owner-only**, as `recording/history`: it returns raw PTY bytes, which an
+/// external share token must never reach. Served from the recording this
+/// server holds; a recording held by an executor is not delegated (yet).
+pub async fn recording_keyframes(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<RecordingKeyframesQuery>,
+) -> ServerResult<Response> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let Some(path) = session_recording_on(&state, &session_id)? else {
+        return Err(recording_not_held(&session_id));
+    };
+    let response =
+        tokio::task::spawn_blocking(move || render_keyframes_from_file(&path, &session_id, &query))
+            .await
+            .map_err(|e| ServerError::Internal(format!("keyframes task: {e}")))??;
+    Ok(Json(response).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ah_recorder::{AhrSnapshot, replay_ahr_events};
+
+    /// A recording of `seconds` of output, a line every 100 ms, in blocks of
+    /// about 4 KB (the recorder's own block bound is larger; smaller blocks
+    /// make the seek's block choice visible).
+    fn line_recording(dir: &Path, seconds: u64) -> std::path::PathBuf {
+        use ah_recorder::format::{RecData, RecResize, Record};
+        use ah_recorder::writer::{AhrWriter, WriterConfig};
+        let path = dir.join("rec.ahr");
+        let start = 1_795_000_000_000_000_000u64;
+        let mut writer =
+            AhrWriter::create(&path, WriterConfig::default().with_max_block_size(4096)).unwrap();
+        writer.append_record(Record::Resize(RecResize::new(start, 80, 24))).unwrap();
+        let mut off = 0u64;
+        for i in 0..seconds * 10 {
+            let line = format!("\x1b[32mline {i:06}\x1b[0m output of a long session\r\n");
+            writer
+                .append_record(Record::Data(RecData::new(
+                    start + 1_000_000 + i * 100_000_000,
+                    off,
+                    line.as_bytes().to_vec(),
+                )))
+                .unwrap();
+            off += line.len() as u64;
+        }
+        writer.finalize().unwrap();
+        path
+    }
+
+    fn screen_at(response: &RecordingKeyframesResponse, screen: &str) -> String {
+        let keyframe = response.keyframe.as_ref().unwrap();
+        let mut parser = vt100::Parser::new(keyframe.rows, keyframe.cols, 0);
+        parser.process(screen.as_bytes());
+        for output in &response.output {
+            if let RecordingOutputDto::Data { data_base64, .. } = output {
+                parser.process(&B64.decode(data_base64).unwrap());
+            }
+        }
+        parser.screen().contents()
+    }
+
+    #[test]
+    fn tdp_areq7_a_growing_recording_extends_its_keyframe_index_from_the_last_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = line_recording(dir.path(), 120);
+        let bytes = std::fs::read(&full).unwrap();
+        let blocks = ah_recorder::keyframes::index_blocks(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(blocks.len() > 8);
+        let growing = dir.path().join("growing.ahr");
+        let cache = std::sync::Mutex::new(KeyframeCache::default());
+        // Mid-write: a third of the blocks and part of the next one.
+        let third = blocks.len() / 3;
+        let cut = (blocks[third].file_off + blocks[third + 1].file_off) / 2;
+        std::fs::write(&growing, &bytes[..cut as usize]).unwrap();
+        let entry = keyframe_index_in(&cache, &growing, usize::MAX).unwrap();
+        let early = entry.state.lock().unwrap().builder.index().keyframes.len();
+        assert_eq!(
+            entry.state.lock().unwrap().next_block_off,
+            blocks[third].file_off
+        );
+        // The rest arrives: the index grows from the last complete block.
+        std::fs::write(&growing, &bytes).unwrap();
+        let entry = keyframe_index_in(&cache, &growing, usize::MAX).unwrap();
+        let state = entry.state.lock().unwrap();
+        assert_eq!(state.extensions, 1);
+        assert!(state.builder.index().keyframes.len() > early);
+        let whole = KeyframeState::build(&full, bytes.len() as u64, None).unwrap();
+        assert_eq!(state.builder.index(), whole.builder.index());
+        assert_eq!(state.blocks, whole.blocks);
+    }
+
+    #[test]
+    fn tdp_areq7_the_keyframe_cache_evicts_the_least_recently_used_past_its_budget() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let paths: Vec<_> = dirs.iter().map(|dir| line_recording(dir.path(), 30)).collect();
+        let cache = std::sync::Mutex::new(KeyframeCache::default());
+        keyframe_index_in(&cache, &paths[0], usize::MAX).unwrap();
+        let one = cache.lock().unwrap().total_bytes();
+        assert!(one > 0);
+        // A budget for two: the third evicts the least recently used.
+        let budget = one * 2 + one / 2;
+        keyframe_index_in(&cache, &paths[1], budget).unwrap();
+        keyframe_index_in(&cache, &paths[0], budget).unwrap();
+        keyframe_index_in(&cache, &paths[2], budget).unwrap();
+        let kept: Vec<_> =
+            cache.lock().unwrap().entries.iter().map(|(path, ..)| path.clone()).collect();
+        assert_eq!(kept, vec![paths[0].clone(), paths[2].clone()]);
+        assert!(cache.lock().unwrap().total_bytes() <= budget);
+    }
+
+    #[test]
+    fn tdp_areq7_the_terminal_at_a_moment_is_its_keyframe_and_the_output_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = line_recording(dir.path(), 120);
+        let start_ms = 1_795_000_000_000u64;
+        // 61.25 s in: lines 0..=612 are written (line i at 1 ms + 100 ms * i).
+        let at = start_ms + 61_250;
+        let query = RecordingKeyframesQuery {
+            at: Some(at),
+            have: None,
+        };
+        let response = render_keyframes_from_file(&path, "s", &query).unwrap();
+        assert_eq!(response.count, 60);
+        let keyframe = response.keyframe.as_ref().unwrap();
+        assert_eq!(keyframe.t_ms, start_ms + 60_001);
+        let screen = keyframe.screen.clone().unwrap();
+        let contents = screen_at(&response, &screen);
+        assert!(contents.contains("line 000612"), "{contents}");
+        assert!(!contents.contains("line 000613"), "{contents}");
+        // A client that has the keyframe gets the output only.
+        let again = render_keyframes_from_file(
+            &path,
+            "s",
+            &RecordingKeyframesQuery {
+                at: Some(at),
+                have: Some(format!("{}", keyframe.index)),
+            },
+        )
+        .unwrap();
+        assert!(again.keyframe.unwrap().screen.is_none());
+        assert_eq!(again.output.len(), response.output.len());
+    }
+
+    /// TDP-AREQ7's budget, the server's share: a hover preview on a one-hour
+    /// recording. The index is built once (the first call); each seek then
+    /// decodes only the block holding its keyframe. Prints the measurement.
+    #[test]
+    fn tdp_areq7_a_seek_in_a_one_hour_recording_is_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = line_recording(dir.path(), 3600);
+        let start_ms = 1_795_000_000_000u64;
+        let build = std::time::Instant::now();
+        let first =
+            render_keyframes_from_file(&path, "s", &RecordingKeyframesQuery::default()).unwrap();
+        let build_ms = build.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.count, 1800);
+        let mut samples = Vec::new();
+        for i in 0..200u64 {
+            let at = start_ms + (i * 17_929) % 3_600_000;
+            let started = std::time::Instant::now();
+            let response = render_keyframes_from_file(
+                &path,
+                "s",
+                &RecordingKeyframesQuery {
+                    at: Some(at),
+                    have: None,
+                },
+            )
+            .unwrap();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert!(response.keyframe.is_some());
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = samples[samples.len() * 95 / 100];
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stdout(),
+                "keyframe index of a one-hour recording: built in {build_ms:.1} ms; seek p95 {p95:.2} ms"
+            );
+        }
+        assert!(p95 < 50.0, "seek p95 {p95} ms");
+    }
 
     fn write_recording(root: &Path, session_id: &str) -> std::path::PathBuf {
         let path = root.join(session_id).join(ah_core::SESSION_RECORDING_AHR_FILE_NAME);

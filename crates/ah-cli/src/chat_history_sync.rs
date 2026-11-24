@@ -26,12 +26,13 @@ use std::time::Duration;
 
 use ah_local_db::chat_history::{
     AccountSighting, BackfillSweepState, ChatAeadCipher, ChatConversationPayload, ChatOrigin,
-    ChatSessionAccount, ChatSurface, CompleteListing, EncryptedChatHistoryStore, EnvelopeInput,
-    EnvelopePage, PageComparison, SweepReason, SyncAccountState, SyncFailureKind, SyncQueueOptions,
-    SyncReadFailure, SyncReadStored, SyncReadWrite, UpsertChatSessionRequest, account_key_for_id,
+    ChatSessionAccount, ChatSurface, CompleteListing, EnvelopeInput, EnvelopePage, PageComparison,
+    SweepReason, SyncAccountState, SyncFailureKind, SyncQueueOptions, SyncReadFailure,
+    SyncReadStored, SyncReadWrite, UpsertChatSessionRequest, account_key_for_id,
     canonical_remote_time, format_chat_timestamp, is_valid_provider_account_id,
     parse_chat_timestamp, sync_conversation_id,
 };
+use ah_local_db::history::{ChatSessionStore, ChatSyncState};
 use chrono::{DateTime, Utc};
 
 use crate::chat_history_cmd::{
@@ -233,7 +234,7 @@ pub(crate) struct SyncSweep {
 
 /// Run one sweep. Never fails: what went wrong is in [`SyncSweep::stop`].
 pub(crate) async fn run_sweep(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
 ) -> SyncSweep {
     let mut sweep = SyncSweep::default();
@@ -252,15 +253,21 @@ fn open_window(state: &BackfillSweepState, now: DateTime<Utc>) -> Option<String>
     (parsed > now).then(|| until.to_string())
 }
 
+/// The sync state of `store` (accounts, listings, sync rows, throttles): the
+/// part of the chat-session seam that touches no session record.
+fn sync_of(store: &dyn ChatSessionStore) -> Result<ChatSyncState<'_>, SweepStop> {
+    store.sync_state().map_err(|e| SweepStop::store("open the sync state", &e))
+}
+
 /// The open throttle window of `(provider, account_key)`, if any, with the
 /// deferred count it recorded. A window that cannot be read is never taken
 /// to be closed.
 async fn account_window(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     provider: &str,
     account_key: &str,
 ) -> Result<Option<(String, u64)>, SweepStop> {
-    let state = store
+    let state = sync_of(store)?
         .get_account_throttle(provider, account_key)
         .await
         .map_err(|e| SweepStop::store("read the account's throttle window", &e))?;
@@ -361,7 +368,7 @@ async fn fetch_one(
 // Progress lines go to stderr, as the rest of the backfill's do.
 #[allow(clippy::disallowed_methods)]
 async fn sweep_with_host(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     host: &mut BackfillHostSession,
     sweep: &mut SyncSweep,
@@ -417,7 +424,7 @@ async fn sweep_with_host(
     sweep.account_email = match &reported {
         Some(email) => Some(email.clone()),
         // The label the store records for the account, if any (§4.1.3).
-        None => store
+        None => sync_of(store)?
             .get_chat_account(provider, &key)
             .await
             .map_err(|e| SweepStop::store("read the account", &e))?
@@ -483,7 +490,7 @@ async fn sweep_with_host(
     }
 
     // --- Body fetch.
-    let queue = store
+    let queue = sync_of(store)?
         .sync_fetch_queue(
             provider,
             &key,
@@ -598,7 +605,7 @@ impl Account<'_> {
 
 /// Commit one page and add it to the sweep's counts.
 async fn commit_page(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     account: &Account<'_>,
     default_context: &str,
@@ -662,7 +669,7 @@ fn note_throttle(sweep: &mut SyncSweep, stop: BackfillThrottleStop) {
 /// of every context (spec §5.6, §5.7). Returns whether the sweep may go on
 /// to read.
 async fn whole_listing(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     account: &Account<'_>,
     page: EnvelopePageResponse,
@@ -671,7 +678,7 @@ async fn whole_listing(
     sweep: &mut SyncSweep,
 ) -> Result<bool, SweepStop> {
     for context in account.contexts {
-        store
+        sync_of(store)?
             .record_sync_listing_started(settings.provider, account.key, context, started)
             .await
             .map_err(|e| SweepStop::store("record the listing start", &e))?;
@@ -692,7 +699,7 @@ async fn whole_listing(
             .iter()
             .filter(|i| i.account_context.as_deref().unwrap_or(&account.contexts[0]) == context)
             .count();
-        store
+        sync_of(store)?
             .record_complete_listing(&CompleteListing {
                 provider: settings.provider,
                 account_key: account.key,
@@ -730,7 +737,7 @@ enum ListingEnd {
 /// ChatGPT and Grok: every context's listings, page by page. Returns whether
 /// the sweep may go on to read.
 async fn paged_listings(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     host: &mut BackfillHostSession,
     account: &Account<'_>,
@@ -747,7 +754,7 @@ async fn paged_listings(
     };
     for context in account.contexts {
         let context_started = if first.is_some() { started } else { Utc::now() };
-        let state = store
+        let state = sync_of(store)?
             .get_sync_account_state(settings.provider, account.key, context)
             .await
             .map_err(|e| SweepStop::store("read the listing state", &e))?
@@ -755,7 +762,7 @@ async fn paged_listings(
                 listing_trusted: true,
                 ..SyncAccountState::default()
             });
-        store
+        sync_of(store)?
             .record_sync_listing_started(settings.provider, account.key, context, context_started)
             .await
             .map_err(|e| SweepStop::store("record the listing start", &e))?;
@@ -796,7 +803,7 @@ async fn paged_listings(
             }
         }
         if context_complete {
-            store
+            sync_of(store)?
                 .record_complete_listing(&CompleteListing {
                     provider: settings.provider,
                     account_key: account.key,
@@ -821,7 +828,7 @@ async fn paged_listings(
 /// page by page (spec §5.1–§5.3).
 #[allow(clippy::too_many_arguments)]
 async fn one_listing(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     host: &mut BackfillHostSession,
     account: &Account<'_>,
@@ -919,7 +926,7 @@ async fn one_listing(
         context_ids.extend(page.items.iter().map(|i| sync_conversation_id(provider, &i.id)));
         if violated_here && !violated {
             violated = true;
-            store
+            sync_of(store)?
                 .record_sync_listing_untrusted(provider, account.key, context)
                 .await
                 .map_err(|e| SweepStop::store("record an order violation", &e))?;
@@ -994,7 +1001,7 @@ fn truncate_ms(at: DateTime<Utc>) -> String {
 /// Move a listing's watermark after it ended cleanly (§5.2): the smaller of
 /// its first page's newest update time and the local time it started.
 async fn record_watermark(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     account: &Account<'_>,
     context: &str,
@@ -1003,7 +1010,7 @@ async fn record_watermark(
     listing_started: DateTime<Utc>,
 ) -> Result<(), SweepStop> {
     let watermark = first_newest.map_or(listing_started, |newest| newest.min(listing_started));
-    store
+    sync_of(store)?
         .record_sync_watermark(
             settings.provider,
             account.key,
@@ -1019,7 +1026,7 @@ async fn record_watermark(
 /// transaction, or the empty read, or the failure.
 #[allow(clippy::too_many_arguments)]
 async fn store_read(
-    store: &EncryptedChatHistoryStore,
+    store: &dyn ChatSessionStore,
     settings: &SweepSettings<'_>,
     key: &str,
     label: Option<&str>,
@@ -1035,7 +1042,7 @@ async fn store_read(
         let conversation_id = sync_conversation_id(provider, &thread.id);
         let turns = build_chat_turns(&thread.turns, &thread.markdown);
         if turns.is_empty() {
-            store
+            sync_of(store)?
                 .record_sync_empty(
                     provider,
                     key,
@@ -1078,7 +1085,7 @@ async fn store_read(
         let read_title = thread.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let title = match read_title {
             Some(title) => title.to_string(),
-            None => store
+            None => sync_of(store)?
                 .sync_envelope_title(provider, key, &conversation_id)
                 .await
                 .ok()
@@ -1153,7 +1160,7 @@ async fn store_read(
         sweep.failures.remove(&thread.id);
     }
     for empty in &answer.empty {
-        store
+        sync_of(store)?
             .record_sync_empty(
                 provider,
                 key,
@@ -1184,7 +1191,7 @@ async fn store_read(
         // A read refused by rate limiting leaves the row as it was (§5.5):
         // the throttle window is the account's.
         if !reported.is_throttled(sweep.saw_429 || throttle_seen) {
-            store
+            sync_of(store)?
                 .record_sync_failure(
                     provider,
                     key,

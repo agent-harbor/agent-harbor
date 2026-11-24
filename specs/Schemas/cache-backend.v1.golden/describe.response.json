@@ -1,0 +1,13 @@
+{
+  "protocol_version": 1,
+  "operation": "describe",
+  "result": {
+    "name": "ah-composable-reference",
+    "version": "0.1.0",
+    "protocol_versions": [
+      1
+    ],
+    "schema_version": 3,
+    "mode": "composable"
+  }
+}

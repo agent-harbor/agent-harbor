@@ -1042,6 +1042,17 @@ pub struct AcpConfig {
     pub unstable: Option<bool>,
     #[serde(default)]
     pub models: Option<Vec<AcpModelInfo>>,
+    /// Replay the timeline in real time over ACP (`acp.realTime: true`).
+    ///
+    /// Off by default: a `session/prompt` streams the turn's updates at once
+    /// and answers, whatever `relativeTime` / `baseTimeDelta` the timeline
+    /// declares, which keeps scenario tests fast. On, the mock agent sends
+    /// each update when the timeline schedules it and holds the turn until
+    /// the last one, so a client sees a turn that runs for its declared time;
+    /// a `session/cancel` during it ends the turn promptly, answered with
+    /// `stopReason: cancelled`.
+    #[serde(default)]
+    pub real_time: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
