@@ -100,27 +100,35 @@ Top workflows:
 - **LSB-1** The header block holds, top to bottom, the **top row** and the
   filter box, separated from the scroll area by one subtle 1 px rule.
   Nothing else (no "Agent Harbor [maximize]" row, no full-screen button;
-  WHOME-AREQ3). The top row is `[fleet pulse strip | + New]` (the operator,
+  WHOME-AREQ3). The top row is `[sessions] [tok/s] [cpu] [+ New]`: the fleet
+  pulse strip's three tiles and + New, evenly spaced (the operator,
   2026-11-24;
   [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)),
-  34 px tall, the strip filling the width left of the button.
-- **LSB-1a** **The fleet pulse strip** is one button that opens the fleet
-  dialog; its cells and their states are
+  34 px tall: the sidebars' shared header band (`--spacing-sidebar-header`,
+  42 px, the right sidebar's tab bar) less its 8 px top inset (LSB-45,
+  LSB-52), the strip filling the width left of the button.
+- **LSB-1a** **The fleet pulse strip** is a row of three tiles, each its
+  own button that opens the fleet dialog on its factor's drill-down
+  (sessions on the operator, tok/s on inference, cpu on compute); a click
+  between the tiles opens the overview. Its tiles and their states are
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row):
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
   repeated here), **tok/s** (the burn rate against a thin target line) and,
   from a row width of 250 px, **cpu** ("N/M" over the fleet CPU profile,
-  a line like the other two plots). The strip pads its cells by 4 px, the
-  same distance as its gap to + New (one token, `pulse`). The shown cells are **equal in width** (the operator,
+  a line like the other two plots). The tiles are 4 px apart, the same
+  distance as the last tile's gap to + New (one token, `pulse`; the
+  operator, 2026-11-24: "I still don't see the margin between them as big
+  as I requested"). The shown tiles are **equal in width** (the operator,
   2026-11-24: "the sessions/tokens/cpu indicators should be equal in
   width"), and nothing in them truncates at any sidebar width from the
   220 px minimum up (its width rules:
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row),
-  "Widths: equal thirds, nothing truncates"). It sits on `--surface-inset`
-  with no border, so it reads as information beside the bordered + New; its
-  cells are separated by 1 px `--border-subtle` rules; text in text tokens,
-  overload in the error text colour.
+  "Widths: equal thirds, nothing truncates"). Each tile is a rounded (8 px,
+  like + New) `--surface-inset` box with no border, 3 px of padding at its
+  sides, so the tiles read as information beside the bordered + New; a
+  tile's hover is `--surface-hover`; text in text tokens, overload in the
+  error text colour.
 - **LSB-2** **+ New** starts a New Conversation: the `+` glyph in the brand
   colour and the word **New** (12 px / 500), 34 px tall, 10 px horizontal
   padding, 8 px radius, at the
@@ -366,7 +374,10 @@ Top workflows:
 
 ## 6. Interaction states
 
-- **LSB-45** Targets: the top row 34 px tall (+ New and the strip); rows 32 px;
+- **LSB-45** Targets: the top row (+ New and the strip's tiles) is 34 px,
+  the sidebars' shared header band (`--spacing-sidebar-header`, 42 px, the
+  right sidebar's tab bar) less its 8 px top inset, so both sidebars' filter
+  boxes align (the operator, 2026-11-24; LSB-52); rows 32 px;
   pie, count, tags, dismiss and Retry ≥ 24 × 24 px hit areas, ≥ 4 px apart
   from neighbouring targets.
 - **LSB-46** Focus: the row's title button shows a 2 px `--border-active`

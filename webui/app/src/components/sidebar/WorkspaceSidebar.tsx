@@ -27,7 +27,11 @@ import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } 
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { FleetDialog } from '../fleet-pulse/FleetDialog';
-import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
+import {
+  FleetPulseStrip,
+  NewConversationButton,
+  TOP_ROW_HEIGHT,
+} from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import {
@@ -920,12 +924,12 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             RSB-1). */}
         <div class="flex h-sidebar-header flex-none px-inset-panel pt-inset-panel">
           {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
-              presentation): the fleet pulse strip, then + New at the right,
-              as tall as the band leaves (the band less its top inset). The
-              row is the strip's container, so its cells follow the sidebar's
-              width. */}
+              presentation): the fleet pulse strip's tiles, then + New at the
+              right, as tall as the band leaves (the band less its top inset,
+              `TOP_ROW_HEIGHT`). The row is the strip's container, so its
+              cells follow the sidebar's width. */}
           <div
-            class="@container/pulse flex min-w-0 flex-1 items-stretch gap-pulse"
+            class={`@container/pulse flex ${TOP_ROW_HEIGHT} min-w-0 flex-1 items-stretch gap-pulse`}
             data-testid="sidebar-top-row"
           >
             <Show when={vm.fleet}>

@@ -1543,12 +1543,13 @@
   --spacing-gutter-grid: 0.5rem;
   /* The top bar's leading controls (the left sidebar toggle, the menu, the
      workspace crumb's ▾) are evenly spaced as the eye sees them (the
-     operator, 2026-11-24; top-bar.md TOP-68): 6 px between the toggle's and
-     the menu's boxes, 2 px between the menu's box and the crumb, whose ▾ has
+     operator, 2026-11-24; top-bar.md TOP-68), and a little wider than they
+     were ("slightly increase the distances"): 10 px between the toggle's and
+     the menu's boxes, 6 px between the menu's box and the crumb, whose ▾ has
      2 px of padding before it; with the glyphs' own insets both visible gaps
-     are 14 px. */
-  --spacing-topbar-toggle: 0.375rem;
-  --spacing-topbar-leading: 0.125rem;
+     are 18 px. */
+  --spacing-topbar-toggle: 0.625rem;
+  --spacing-topbar-leading: 0.375rem;
   /* The fleet pulse strip: its padding around the indicators equals its gap
      to the + New button (the operator, 2026-11-24; Fleet-Summary.md). */
   --spacing-pulse: 0.25rem;
