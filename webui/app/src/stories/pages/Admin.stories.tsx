@@ -136,3 +136,6 @@ function tenantSection(section: TenantSection) {
 
 /** Acme's API keys: list, create, revoke. */
 export const TenantApiKeys: Story = { render: () => tenantSection('api-keys') };
+
+/** Acme's quotas: requests per day, storage, sessions. */
+export const TenantQuotas: Story = { render: () => tenantSection('quotas') };
