@@ -47,11 +47,18 @@ import type {
 } from '../../pages/home/home-tree';
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
+import { progressFraction, progressText, type PlanProgress } from '../../viewmodel/milestone-vm';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { SIDEBAR_HEADING } from './sidebar-heading';
-import { countSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
-
-const fraction = (completed: number, total: number) => (total > 0 ? completed / total : 0);
+import {
+  campaignProgress,
+  countSessions,
+  forestHas,
+  initiativeProgress,
+  initiativeSessions,
+  sessionProgress,
+  sessionsProgress,
+} from './workspace-tree';
 
 /** One indentation step of a nested session. */
 const INDENT_PX = 14;
@@ -184,16 +191,19 @@ function Row(props: {
   );
 }
 
-/** The progress pie of a row: a button that opens the progress popup. */
+/**
+ * The progress pie of a row: a button that opens the progress popup. Its arc
+ * counts deliverables (milestones when they are not known); its tooltip and
+ * name give both ratios (WHOME-AREQ8).
+ */
 function ProgressPie(props: {
   tone: ProgressDotTone;
-  completed: number;
-  total: number;
+  progress: PlanProgress;
   label: string;
   testId: string;
   onOpen: () => void;
 }): JSX.Element {
-  const name = () => `${props.completed} of ${props.total} milestones`;
+  const name = () => progressText(props.progress);
   return (
     <button
       type="button"
@@ -207,7 +217,7 @@ function ProgressPie(props: {
     >
       <ProgressDot
         tone={props.tone}
-        fraction={fraction(props.completed, props.total)}
+        fraction={progressFraction(props.progress)}
         title={name()}
         testId={props.testId}
       />
@@ -366,7 +376,7 @@ function SessionRow(props: {
         }}
         leading={
           <Show
-            when={props.node.progress && props.node.progress.total > 0 && props.node.progress}
+            when={sessionProgress(props.node)}
             fallback={
               <ProgressDot
                 tone={progressDotTone(props.node.status)}
@@ -378,8 +388,7 @@ function SessionRow(props: {
             {progress => (
               <ProgressPie
                 tone={progressDotTone(props.node.status)}
-                completed={progress().completed}
-                total={progress().total}
+                progress={progress()}
                 label={props.node.title}
                 testId="session-progress-dot"
                 onOpen={() => vm.openProgress({ kind: 'session', session: props.node })}
@@ -544,8 +553,7 @@ function CampaignRow(props: {
         leading={
           <ProgressPie
             tone={progressDotTone(props.campaign.state)}
-            completed={props.campaign.completed}
-            total={props.campaign.total}
+            progress={campaignProgress(props.campaign)}
             label={`${props.campaign.title} (${props.campaign.state})`}
             testId="campaign-progress-dot"
             onOpen={() => vm.openProgress({ kind: 'campaign', campaign: props.campaign })}
@@ -593,10 +601,8 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const title = () => planBranch() ?? props.node.title;
   const tooltip = () =>
     planBranch() ? `${planBranch()}\nPlan: ${props.node.title}` : props.node.title;
-  const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
-  const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   // A plan-less branch draws a pie only when a session under it reports progress.
-  const sessionProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
+  const branchSessionsProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
   const open = () => subtreeShown(vm, subtreeKey(), count());
@@ -605,11 +611,10 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   // alone (the card names its branch): no branch-only box beside it.
   const lone = () =>
     vm.cards() && !hasPlan() && sessions().length === 1 ? sessions()[0] : undefined;
-  const pie = (p: { completed: number; total: number }) => (
+  const pie = (p: PlanProgress) => (
     <ProgressPie
       tone={progressDotTone(state())}
-      completed={p.completed}
-      total={p.total}
+      progress={p}
       label={`${title()} (${state()})`}
       testId="initiative-progress-dot"
       onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
@@ -646,7 +651,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
               when={hasPlan()}
               fallback={
                 <Show
-                  when={sessionProgress()}
+                  when={branchSessionsProgress()}
                   fallback={
                     <span
                       class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px]"
@@ -659,7 +664,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
                 </Show>
               }
             >
-              {pie({ completed: completed(), total: total() })}
+              {pie(initiativeProgress(props.node) ?? { milestones: { done: 0, total: 0 } })}
             </Show>
           }
           trailing={
@@ -1111,6 +1116,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           onClose={() => vm.closeProgress()}
           taskName={vm.progress()?.title ?? ''}
           milestones={vm.progress()?.plan?.milestones ?? []}
+          progress={vm.progress()?.plan?.progress}
           {...(vm.progress()?.plan?.currentMilestone
             ? { currentMilestone: vm.progress()!.plan!.currentMilestone! }
             : {})}

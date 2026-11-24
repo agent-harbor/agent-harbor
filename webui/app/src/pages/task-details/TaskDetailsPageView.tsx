@@ -1187,19 +1187,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onClick={() => setShowTaskProgress(!showTaskProgress())}
                         aria-expanded={showTaskProgress()}
                         class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                        title={`${progress().completed} of ${progress().total} milestones${
+                        title={`${progress().text}${
                           progress().current ? ` · now ${progress().current}` : ''
                         } — milestones and sessions`}
-                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                        aria-label={`${progress().text}. Open the milestones and sessions`}
                         data-testid="breadcrumb-progress"
                       >
                         <ProgressDot
                           tone={progressDotTone(focusedSessionStatus())}
-                          fraction={
-                            progress().total > 0 ? progress().completed / progress().total : 0
-                          }
+                          fraction={progress().fraction}
                           size={10}
-                          title={`${progress().completed} of ${progress().total} milestones`}
+                          title={progress().text}
                           testId="breadcrumb-progress-dot"
                         />
                       </button>

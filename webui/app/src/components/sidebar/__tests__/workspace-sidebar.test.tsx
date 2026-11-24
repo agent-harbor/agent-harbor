@@ -168,7 +168,7 @@ describe('the left sidebar', () => {
     // The pill ends the row; the pie leads it.
     expect(pill.parentElement!.lastElementChild).toBe(pill);
     expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
-      '9 of 19 milestones',
+      '71 of 132 deliverables · 9 of 19 milestones',
     );
     // The whole tree, finished sessions included, indented by depth.
     for (const id of [
@@ -333,10 +333,25 @@ describe('the left sidebar', () => {
     const { row, loaded } = setup();
     await loaded();
     const initiativePie = row('initiative:Manager UX')!.querySelector('button[aria-label]')!;
-    expect(initiativePie.getAttribute('aria-label')).toBe('21 of 35 milestones');
+    // The pie counts deliverables and names both ratios (the operator, 2026-11-24).
+    expect(initiativePie.getAttribute('aria-label')).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
+    expect(
+      Number(
+        initiativePie
+          .querySelector('[data-testid="initiative-progress-dot"]')!
+          .getAttribute('data-fraction'),
+      ),
+    ).toBeCloseTo(129 / 202);
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    // Its overall progress is the pie's: the deliverables, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('64%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
     // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
     fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
@@ -345,11 +360,14 @@ describe('the left sidebar', () => {
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
+    // A session whose deliverables are not known: its milestones.
     expect(sessionPie.getAttribute('aria-label')).toBe('2 of 5 milestones');
     fireEvent.click(sessionPie);
     await waitFor(() =>
       expect(screen.getByTestId('task-progress-viewer').textContent).toContain('M11: priorities'),
     );
+    expect(screen.getByTestId('progress-percent').textContent).toBe('40%');
+    expect(screen.getByTestId('progress-ratios').textContent).toBe('2 of 5 milestones');
   });
 
   it('lists finished sessions and history entries in History, which the search filters', async () => {
