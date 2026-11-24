@@ -4024,6 +4024,15 @@ fn check_publish_plans() {
 /// The release workflow parses, triggers on tags, publishes nothing, and runs
 /// only scripts that exist.
 #[cfg(unix)]
+/// The `needs:` of a workflow job as a list (GitHub accepts a string or a list).
+fn job_needs(job: &Value) -> Vec<String> {
+    match job.get("needs") {
+        None => Vec::new(),
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(many) => many.as_sequence().unwrap().iter().map(str_of).collect(),
+    }
+}
+
 fn check_release_workflow() {
     let path = repo_root().join(".github/workflows/cloud-launcher-release.yml");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -4147,7 +4156,8 @@ fn check_release_workflow() {
         BTreeSet::from([
             "artifacts".to_string(),
             "image-plan".to_string(),
-            "oss-hub-images".to_string()
+            "oss-hub-images".to_string(),
+            "release-ref-check".to_string()
         ])
     );
     for (name, job) in jobs {
@@ -4193,6 +4203,53 @@ fn check_release_workflow() {
     assert!(
         !cond.contains("workflow_dispatch") && !cond.contains("||"),
         "{cond}"
+    );
+    // RELEASE-REF ANCESTRY (same guard as release.yml's `release-ref-check`,
+    // pinned for both by tests/release_channel_ancestry_contract.py): the image
+    // job builds with AH_BUILD_CHANNEL=release, so it may only run once a
+    // secret-free job has proven, with full history, that the tagged commit is
+    // an ancestor of a release ref and that the checkout is clean.
+    assert_eq!(
+        job_needs(img),
+        ["release-ref-check"],
+        "the image job waits for the ancestry check, and only for it"
+    );
+    let guard = &jobs["release-ref-check"];
+    assert!(
+        job_needs(guard).is_empty(),
+        "the ancestry check waits for no other job"
+    );
+    assert_eq!(
+        str_of(&guard["if"]),
+        cond,
+        "the ancestry check runs under the image job's own condition"
+    );
+    let guard_steps = guard["steps"].as_sequence().unwrap();
+    let guard_checkout = guard_steps
+        .iter()
+        .find(|s| s.get("uses").map(str_of).is_some_and(|u| u.starts_with("actions/checkout@")))
+        .expect("the ancestry check has a checkout");
+    assert_eq!(
+        str_of(&guard_checkout["with"]["fetch-depth"]),
+        "0",
+        "ancestry needs full history"
+    );
+    assert_eq!(
+        str_of(&guard_checkout["with"]["persist-credentials"]),
+        "false"
+    );
+    assert!(
+        guard_checkout["with"].get("submodules").is_none()
+            && guard_checkout["with"].get("token").is_none(),
+        "the ancestry check needs neither submodules nor a token"
+    );
+    assert!(
+        guard_steps
+            .iter()
+            .any(|s| s.get("run").map(str_of).is_some_and(
+                |r| r.contains("scripts/check-release-ref-ancestry.sh --require-clean")
+            )),
+        "the ancestry check runs the ancestry script with --require-clean"
     );
     let timeout = img["timeout-minutes"].as_u64().unwrap();
     assert!((30..=360).contains(&timeout), "timeout {timeout}");
