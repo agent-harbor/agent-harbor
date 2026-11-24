@@ -220,7 +220,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           when={editing() === 'title' && proposed()}
           fallback={
             <h4
-              class={`min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
+              class={`prose-measure min-w-0 flex-1 text-[13px] font-medium leading-snug text-heading outline-offset-1 ${editable()}`}
               data-areq-field="title"
               data-testid={`areq-title-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -261,7 +261,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
+                class="prose-measure line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -274,7 +274,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
+              class={`prose-measure space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -294,7 +294,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
               el.style.height = `${el.scrollHeight + 2}px`;
             }, 0)
           }
-          class="w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
+          class="prose-measure w-full resize-none rounded border border-brand bg-surface-card p-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-heading focus:outline-none"
           rows={4}
           value={reflowText(a().text)}
           disabled={busy()}

@@ -644,9 +644,9 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                   <Show when={summary.wideBlastRadius}>
                     <span class="chip chip-warning">wide blast radius</span>
                   </Show>
-                  <span class="flex-none text-[10px] text-muted">{group.label}</span>
+                  <span class="flex-none text-[11px] text-muted">{group.label}</span>
                 </div>
-                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <p class="prose-measure mt-0.5 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <For each={summary.areqs}>
@@ -758,15 +758,15 @@ function ImplementationByMilestone(props: {
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
                   <span class="min-w-0 flex-1 truncate">{m.title}</span>
-                  <span class="flex-none text-[10px] text-muted">{m.status}</span>
+                  <span class="flex-none text-[11px] text-muted">{m.status}</span>
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                  <div class="prose-measure whitespace-pre-wrap text-xs leading-relaxed text-secondary">
                     {m.implementationDetails}
                   </div>
                 </Show>
                 <Show when={m.keySourceFiles.length > 0}>
-                  <h5 class="mt-2 text-[10px] font-semibold uppercase text-muted">
+                  <h5 class="mt-2 text-[11px] font-semibold uppercase text-muted">
                     Key source files
                   </h5>
                   <ul class="flex flex-col">
