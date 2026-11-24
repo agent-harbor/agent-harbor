@@ -414,9 +414,61 @@ def markdown(export: dict) -> str:
 # the export
 # --------------------------------------------------------------------------
 
+# The export keeps each long text (instructions, talker items, N3's fact
+# lists) once, in export["texts"] by sha256, and a record holds {TEXT_REF:
+# sha256} in its place; the talker's health documents, which repeat per
+# session, are kept the same way as canonical JSON ({JSON_REF: sha256}). The committed file stays under the repository's 1 MB limit (the
+# instructions alone repeat 180 times). expand() restores the records.
+TEXT_REF = "$text"
+JSON_REF = "$json"
+JSON_KEYS = ("health_before", "health_after", "health_start", "health_end")
+
+
+def expand(value, texts: dict, problems: list):
+    """`value` with every reference replaced by its text or document."""
+    if isinstance(value, dict):
+        if len(value) == 1 and set(value) <= {TEXT_REF, JSON_REF}:
+            (kind, digest), = value.items()
+            text = texts.get(digest)
+            if text is None or c9.sha256_text(text) != digest:
+                problems.append(f"reference {digest[:12]} is missing or does not match its sha256")
+                return ""
+            return text if kind == TEXT_REF else json.loads(text)
+        return {k: expand(v, texts, problems) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand(v, texts, problems) for v in value]
+    return value
+
+
+def _store(texts: dict, text: str) -> str:
+    digest = c9.sha256_text(text)
+    texts[digest] = text
+    return digest
+
+
+def compact(value, texts: dict, min_len: int = 200):
+    """The inverse of expand(): every string of `min_len` characters or more,
+    and every document under a JSON_KEYS key, goes into `texts` by sha256
+    and is replaced by a reference."""
+    if isinstance(value, str) and len(value) >= min_len:
+        return {TEXT_REF: _store(texts, value)}
+    if isinstance(value, dict):
+        return {k: ({JSON_REF: _store(texts, json.dumps(v, sort_keys=True, ensure_ascii=False))}
+                    if k in JSON_KEYS and isinstance(v, dict) else compact(v, texts, min_len))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [compact(v, texts, min_len) for v in value]
+    return value
+
+
 def check(export: dict, md_text: str | None, *, prereg=None, verify_commit: bool = True) -> list[str]:
     if export.get("schema") != SCHEMA:
         return [f"schema {export.get('schema')!r} is not {SCHEMA}"]
+    if "texts" in export:
+        problems: list[str] = []
+        export = dict(export, runs=expand(export.get("runs", {}), export["texts"], problems))
+        if problems:
+            return problems
     prereg = prereg if prereg is not None else load_prereg()
     import nudging  # the bench's file bindings
 

@@ -18,8 +18,9 @@ natural or stilted. The hand-check file holds, per run name ("Q0-1",
 
 `build` reads every pre-registered run present as <work>/<run>-judged.json,
 in the pre-registered order, embeds the hand check, computes the summary
-with check_c9_nudging.summarize(), writes <export>.json and <export>.md and
-runs the checker. Standard library only.
+with check_c9_nudging.summarize(), keeps each long text once
+(check_c9_nudging.compact()), writes <export>.json and <export>.md and runs
+the checker. Standard library only.
 """
 
 from __future__ import annotations
@@ -88,8 +89,12 @@ def build_main(args) -> int:
         "runs": runs,
     }
     export["summary"] = chk.summarize(export, prereg, delegation)
+    texts: dict = {}
+    export["runs"] = chk.compact(export["runs"], texts)
+    export["texts"] = texts
     args.export.parent.mkdir(parents=True, exist_ok=True)
-    args.export.with_suffix(".json").write_text(json.dumps(export, indent=1, ensure_ascii=False) + "\n")
+    # One line: the export must stay under the repository's 1 MB file limit.
+    args.export.with_suffix(".json").write_text(json.dumps(export, ensure_ascii=False, separators=(",", ":")) + "\n")
     args.export.with_suffix(".md").write_text(chk.markdown(export))
     return chk.main([str(args.export.with_suffix(".json"))])
 

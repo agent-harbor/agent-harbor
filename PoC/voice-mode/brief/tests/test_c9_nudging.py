@@ -333,3 +333,18 @@ def test_an_edited_summary_or_table_is_invalid(honest):
     export = export_of(copy.deepcopy(honest))
     assert any("Markdown" in p for p in chk.check(export, md.replace("| Q3 | FAIL", "| Q3 | PASS"),
                                                    prereg=PREREG, verify_commit=False))
+
+
+def test_the_compact_export_expands_to_the_same_runs_and_is_checked(honest):
+    """The committed export keeps long texts and health documents once by
+    sha256 (compact); check() expands them, and a tampered text is invalid."""
+    export = export_of(copy.deepcopy(honest))
+    texts = {}
+    small = dict(export, runs=chk.compact(copy.deepcopy(export["runs"]), texts), texts=texts)
+    assert len(json.dumps(small)) < len(json.dumps(export)) / 2
+    problems = []
+    assert chk.expand(small["runs"], texts, problems) == export["runs"] and problems == []
+    assert check(small) == []
+    digest = next(iter(texts))
+    tampered = dict(small, texts=dict(texts, **{digest: texts[digest] + " "}))
+    assert any("does not match its sha256" in p for p in check(tampered))
