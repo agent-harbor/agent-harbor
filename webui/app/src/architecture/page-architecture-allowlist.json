@@ -2,9 +2,8 @@
   "route": [
     "routes/(app)/analytics/index.tsx",
     "routes/(app)/analytics/sessions/[id].tsx",
-    "routes/(app)/arena.tsx",
     "routes/(app)/audit/data-sources.tsx",
-    "routes/(app)/leaderboard.tsx",
+    "routes/(app)/changes.tsx",
     "routes/(app)/marketplace.tsx",
     "routes/(app)/org-chart.tsx",
     "routes/(app)/plan.tsx",
@@ -32,6 +31,7 @@
     "routes/auth/passkey.tsx",
     "routes/auth/password.tsx",
     "routes/auth/reset-password.tsx",
+    "routes/auth/sign-out.tsx",
     "routes/auth/signup.tsx",
     "routes/auth/verify-email.tsx",
     "routes/onboarding.tsx",
@@ -59,8 +59,6 @@
     "stories/SettingsPage.stories.tsx",
     "stories/auth/DeviceVerificationPage.stories.tsx",
     "stories/auth/InviteAcceptPage.stories.tsx",
-    "stories/auth/VerifyEmailPage.stories.tsx",
-    "stories/pages/Arena.stories.tsx",
-    "stories/pages/Leaderboard.stories.tsx"
+    "stories/auth/VerifyEmailPage.stories.tsx"
   ]
 }
