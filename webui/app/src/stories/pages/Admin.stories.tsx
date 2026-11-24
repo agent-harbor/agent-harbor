@@ -5,7 +5,9 @@
  * Admin plane page stories (WTA-AREQ5): each renders the production page View
  * the `/admin` routes render, in the admin layout's frame (the app shell and
  * the section tabs, `portal-admin-layouts.tsx`) over the stand-in admin API
- * (`stand-ins/admin.ts`) on a hosted deployment.
+ * (`stand-ins/admin.ts`) on a hosted deployment. The customer, fleet and
+ * revenue pages are the platform's, through the platform-contract seam: in a
+ * checkout without the platform submodule they show the contract's notice.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -13,9 +15,13 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { AdminDashboardPageView } from '../../pages/admin/AdminDashboardPageView';
 import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-page-vm';
 import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
+import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView';
+import { CustomersPageView } from '../../pages/admin/CustomersPageView';
+import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
+import { RevenuePageView } from '../../pages/admin/RevenuePageView';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
-import { createStandInAdminApi } from '../../stand-ins/admin';
+import { createStandInAdminApi, createStandInAdminPlatformApi } from '../../stand-ins/admin';
 import { AdminPageLayout } from '../portal-admin-layouts';
 
 const meta = {
@@ -52,6 +58,45 @@ export const AuditLogs: Story = {
   render: () => (
     <AdminPageLayout activeNav="Audit Logs">
       <AuditLogsPageView />
+    </AdminPageLayout>
+  ),
+};
+
+/** The customer organizations: plans, seats, revenue, one suspended. */
+export const Customers: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Customers">
+      <CustomersPageView api={standInServices(createStandInAdminPlatformApi())} />
+    </AdminPageLayout>
+  ),
+};
+
+/** One customer: Acme's members, its team subscription and two invoices. */
+export const CustomerDetail: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Customers">
+      <CustomerDetailPageView
+        api={standInServices(createStandInAdminPlatformApi())}
+        orgId="org-1"
+      />
+    </AdminPageLayout>
+  ),
+};
+
+/** Every customer's executors: five machines across three regions, one offline. */
+export const ExecutorFleet: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Executors">
+      <ExecutorFleetPageView api={standInServices(createStandInAdminPlatformApi())} />
+    </AdminPageLayout>
+  ),
+};
+
+/** The revenue dashboard: the four customers' seats and executor spend. */
+export const Revenue: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Revenue">
+      <RevenuePageView api={standInServices(createStandInAdminPlatformApi())} />
     </AdminPageLayout>
   ),
 };
