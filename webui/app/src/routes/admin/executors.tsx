@@ -5,16 +5,17 @@
  * Admin Executor Fleet page (thin route shell, M12).
  *
  * Renders the real `FleetPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/admin` seam, injecting the admin `apiClient`
- * slice. The cross-tenant fleet view + filters live in the commercial component.
+ * `@agent-harbor/platform-contract/admin` seam
+ * (pages/admin/ExecutorFleetPageView), handing it the admin calls
+ * (`useAdminPlatformApi`). The cross-tenant fleet view + filters live in the commercial component.
  * Access is gated by the `/admin` layout's `HostedAuthGate requireAdmin`; the
  * backend `/admin/executors` endpoint is operator-audience-gated and reads under
  * the audited maintenance DB role.
  */
 
-import { FleetPage } from '@agent-harbor/platform-contract/admin';
-import { apiClient } from '~/lib/api';
+import { ExecutorFleetPageView } from '~/pages/admin/ExecutorFleetPageView';
+import { useAdminPlatformApi } from '~/pages/admin/platform-services-context';
 
 export default function AdminExecutorFleetRoute() {
-  return <FleetPage api={apiClient} />;
+  return <ExecutorFleetPageView api={useAdminPlatformApi()} />;
 }

@@ -38,6 +38,8 @@ const apiClientMock = vi.hoisted(() => ({
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
   getSessionTerminalWsUrl: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 // xterm.js is a browser/canvas library; mock it so the panel mounts under jsdom.
@@ -166,15 +168,15 @@ vi.mock('../../../hooks/useSudoApprovals', () => ({
 // NOTE: TaskDetailsShell is intentionally NOT mocked so the real three-column
 // layout (and its files-panel collapse) is exercised.
 
-vi.mock('../../../components/task-details/ModifiedFiles', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ModifiedFiles', () => ({
   ModifiedFiles: () => <div data-testid="modified-files" />,
 }));
 
-vi.mock('../../../components/task-details/InstructionsCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/InstructionsCard', () => ({
   InstructionsCard: () => <div data-testid="instructions-card" />,
 }));
 
-vi.mock('../../../components/task-details/FileDiff', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/FileDiff', () => ({
   FileDiff: () => <div data-testid="file-diff" />,
 }));
 
@@ -182,23 +184,15 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/FeedbackBadge', () => ({
-  FeedbackBadge: () => <button data-testid="feedback-badge" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
 }));
 
-vi.mock('../../../components/task-details/SemanticSearchPanel', () => ({
-  SemanticSearchPanel: () => <div data-testid="semantic-search-panel" />,
-}));
-
-vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ContextFilesPanel', () => ({
   ContextFilesPanel: () => <div data-testid="context-files-panel" />,
 }));
 
-vi.mock('../../../components/task-details/SessionBreadcrumbs', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs', () => ({
   SessionBreadcrumbs: (props: { currentSessionId: string }) => (
     <div data-testid="session-breadcrumbs">current:{props.currentSessionId}</div>
   ),
@@ -208,7 +202,7 @@ vi.mock('../../../components/task-details/ManagerPopupHeader', () => ({
   ManagerPopupHeader: () => <div data-testid="manager-popup-header" />,
 }));
 
-vi.mock('../../../components/task-details/SessionTimelineScrubber', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber', () => ({
   SessionTimelineScrubber: () => <div data-testid="session-timeline-scrubber" />,
 }));
 
@@ -216,15 +210,15 @@ vi.mock('../../../components/task-details/OpenInIdeButton', () => ({
   OpenInIdeButton: () => <button data-testid="open-in-ide" />,
 }));
 
-vi.mock('../../../components/task-details/SnapshotBrowser', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SnapshotBrowser', () => ({
   SnapshotBrowser: () => <div data-testid="snapshot-browser" />,
 }));
 
-vi.mock('../../../components/task-details/TaskHealthChips', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/TaskHealthChips', () => ({
   TaskHealthChips: () => <div data-testid="task-health-chips" />,
 }));
 
-vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard', () => ({
   SudoApprovalCard: () => <div data-testid="sudo-approval-card" />,
 }));
 

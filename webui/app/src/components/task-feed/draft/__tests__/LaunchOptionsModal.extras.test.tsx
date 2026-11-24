@@ -18,7 +18,7 @@ import {
   LaunchOptionsModal,
   type LaunchExtraOption,
   type LaunchOptions,
-} from '~/components/task-feed/draft/LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 const OFFERED: LaunchExtraOption[] = [
   // Disabled by default, session-affecting, with a schema-driven option.

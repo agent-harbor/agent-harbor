@@ -3,27 +3,35 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The `windowControls` Storybook global: previews a page as the Electron app
- * on macOS draws it, with the OS window controls (the traffic lights) over the
- * WebUI's top-left corner (WUI-SH-9; specs/Design-System/WebUI/top-bar.md
- * TOP-57..TOP-59).
+ * draws it on each OS, with the OS window controls over the WebUI's top bar
+ * (WUI-SH-9; specs/Design-System/WebUI/top-bar.md TOP-57..TOP-59).
  *
- * `macos` sets the production attribute `data-window-controls="macos-inset"`
- * on the root element, so the production safe-area CSS applies (app.css), and
- * draws a stand-in of the lights where `trafficLightPosition`
- * (electron-app/src/main/index.ts, { x: 16, y: 25 }) puts them: three 12 px
- * circles with a 1 px darker rim, 8 px apart, centred at x = 23, 43, 63 and
- * y = 32. The stand-in ignores the pointer and paints above everything.
+ * Each variant feeds a simulated Window Controls Overlay
+ * (src/stories/window-controls-simulation.tsx) to the production watcher
+ * (`watchWindowControls`, src/lib/window-controls.ts), which marks the root
+ * element and sets the safe-area variables exactly as the app does from the
+ * real overlay, and draws stand-ins of the controls where the OS draws them:
+ *   macos        the traffic lights at the top-left
+ *   windows      minimize / maximize / close at the top-right
+ *   linux-right  Electron's Linux buttons at the top-right
+ *   linux-left   the same buttons at the top-left
  *
- * Both only on full-page stories (`layout: 'fullscreen'`): a component story
- * is not at the window's corner. There is no Windows or Linux option: those
- * apps keep the native window frame, so nothing is drawn over the WebUI there.
+ * Both only on full-page stories: `layout: 'fullscreen'` and a title under one
+ * of WINDOW_LEVEL_ROOTS (pages and the shell). A component story is not at
+ * the window's corner, even when it fills the frame (a sidebar, a panel).
  */
 
-import { For, type JSX } from 'solid-js';
+import type { JSX } from 'solid-js';
 
-import { setWindowControlsMode } from '../src/lib/window-controls';
+import { watchWindowControls } from '../src/lib/window-controls';
+import {
+  createSimulatedOverlay,
+  isWindowControlsVariant,
+  SimulatedWindowControls,
+  type WindowControlsVariant,
+} from '../src/stories/window-controls-simulation';
 
-export type WindowControlsGlobal = 'none' | 'macos';
+export type WindowControlsGlobal = 'none' | WindowControlsVariant;
 
 export const WINDOW_CONTROLS_GLOBAL_TYPE = {
   name: 'Window controls',
@@ -35,68 +43,50 @@ export const WINDOW_CONTROLS_GLOBAL_TYPE = {
     icon: 'browser',
     dynamicTitle: true,
     items: [
-      { value: 'none', title: 'None (browser, Windows/Linux frame)' },
-      { value: 'macos', title: 'macOS traffic lights' },
+      { value: 'none', title: 'None (browser, native frame, full screen)' },
+      { value: 'macos', title: 'macOS traffic lights (left)' },
+      { value: 'windows', title: 'Windows buttons (right)' },
+      { value: 'linux-right', title: 'Linux buttons (right)' },
+      { value: 'linux-left', title: 'Linux buttons (left)' },
     ],
   },
 } as const;
 
-/** The macOS lights: fill and the 1 px darker rim. */
-const LIGHTS = [
-  { name: 'close', fill: '#ff5f57', rim: '#e0443e' },
-  { name: 'minimize', fill: '#febc2e', rim: '#dea123' },
-  { name: 'zoom', fill: '#28c840', rim: '#1aab29' },
-];
+/** The Storybook title roots whose stories render a whole window. */
+const WINDOW_LEVEL_ROOTS = ['Pages', 'Platform', 'Shell', 'Admin', 'Sign In', 'Prototypes'];
 
-/** The first light's top-left corner: trafficLightPosition + 1 px (the 14 px button frame around the 12 px light). */
-const FIRST_LIGHT = { left: 17, top: 26 };
-const LIGHT_SIZE = 12;
-const LIGHT_GAP = 8;
-
-export function TrafficLights(): JSX.Element {
-  return (
-    <div
-      aria-hidden="true"
-      data-testid="simulated-window-controls"
-      style={{
-        position: 'fixed',
-        left: `${FIRST_LIGHT.left}px`,
-        top: `${FIRST_LIGHT.top}px`,
-        display: 'flex',
-        gap: `${LIGHT_GAP}px`,
-        'z-index': 2147483647,
-        'pointer-events': 'none',
-      }}
-    >
-      <For each={LIGHTS}>
-        {light => (
-          <span
-            data-light={light.name}
-            style={{
-              display: 'block',
-              width: `${LIGHT_SIZE}px`,
-              height: `${LIGHT_SIZE}px`,
-              'box-sizing': 'border-box',
-              'border-radius': '50%',
-              background: light.fill,
-              border: `1px solid ${light.rim}`,
-            }}
-          />
-        )}
-      </For>
-    </div>
-  );
+/** True for a story that renders a whole window (a page or the shell). */
+export function isWindowLevelStory(context: { title?: string; parameters?: any }): boolean {
+  const root = (context.title ?? '').split('/')[0];
+  return context.parameters?.layout === 'fullscreen' && WINDOW_LEVEL_ROOTS.includes(root);
 }
 
-/** The decorator: the attribute and the stand-in lights on full-page stories. */
+/** The running simulation (one per preview frame), stopped when the story or the global changes. */
+let stopSimulation: (() => void) | null = null;
+
+function simulate(variant: WindowControlsVariant | null): void {
+  stopSimulation?.();
+  stopSimulation = null;
+  if (!variant) return;
+  const overlay = createSimulatedOverlay(variant, () => window.innerWidth);
+  const stopWatching = watchWindowControls({ overlay, windowWidth: () => window.innerWidth });
+  const onResize = () => overlay.notify();
+  window.addEventListener('resize', onResize);
+  stopSimulation = () => {
+    window.removeEventListener('resize', onResize);
+    stopWatching();
+  };
+}
+
+/** The decorator: the production safe area and the stand-in controls on full-page stories. */
 export const withWindowControls = (Story: () => JSX.Element, context: any) => {
-  const on =
-    context.globals.windowControls === 'macos' && context.parameters?.layout === 'fullscreen';
-  setWindowControlsMode(on ? 'macos-inset' : null);
+  const global = context.globals.windowControls;
+  const variant = isWindowControlsVariant(global) && isWindowLevelStory(context) ? global : null;
+  simulate(variant);
   return (
     <>
       <Story />
-      {on ? <TrafficLights /> : null}
+      {variant ? <SimulatedWindowControls variant={variant} /> : null}
     </>
   );
 };

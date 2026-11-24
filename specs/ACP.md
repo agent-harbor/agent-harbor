@@ -541,8 +541,11 @@ wrapper on the daemon-client route with nothing handed to it: it resolved a
 daemon from the environment left after the scrub, the platform default of
 its `HOME`. A launch under an isolated `AH_HOME` had the wrapper report to,
 and start, a second daemon at that default. In a local task window, whose
-`HOME` is the user's real one (`GenericLocalTaskManager::build_pane_env_vars`
-resolves it past `HOME`), that daemon ran in the user's own state root with
+`HOME` is the user's real one outside the test harness
+(`GenericLocalTaskManager::build_pane_env_vars` resolves it past `HOME`; under
+the harness it is the test's own, see
+[Auto-Daemonization.md § Test-run binding](Auto-Daemonization.md#test-run-binding)),
+that daemon ran in the user's own state root with
 the user's configuration, its sync servers included; started from inside the
 agent's supervised tree, it was retired with the session only when the tree
 walk found it. A launch without `AH_HOME` resolved the same default as its

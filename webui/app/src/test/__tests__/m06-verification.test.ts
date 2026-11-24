@@ -213,9 +213,8 @@ describe('M0.6: storybook_all_card_variants', () => {
       const content = readFile(storyFile);
 
       // Check for dark background configuration
-      // Should have bg-surface-page (semantic token) or bg-gray-950 / #030712 (legacy)
-      const hasDarkBgDecorator =
-        /bg-surface-page/.test(content) || /bg-gray-950/.test(content) || /#030712/.test(content);
+      // Should have bg-surface-page (the page's semantic token)
+      const hasDarkBgDecorator = /bg-surface-page/.test(content);
       const hasDarkBgParameter = /default:\s*['"]dark['"]/.test(content);
 
       if (!hasDarkBgDecorator && !hasDarkBgParameter) {

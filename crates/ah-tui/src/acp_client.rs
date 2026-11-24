@@ -2056,12 +2056,12 @@ async fn spawn_task_event_forwarder(
 /// `ah agent start` scrubbed `AH_HOME` and `AH_DAEMON_*` before starting this
 /// client, so this
 /// process's own discovery would resolve the platform default of whatever
-/// `HOME` it runs with. A local task window's launch runs with the user's
-/// real `HOME` (`GenericLocalTaskManager::build_pane_env_vars`), so a launch
-/// under an isolated `AH_HOME` had its client start a second daemon in the
-/// user's own state root, with the user's configuration, which the launch's
-/// supervised tree did not always retire. Unrecorded clients keep their own
-/// discovery.
+/// `HOME` it runs with. Outside the test harness a local task window's launch
+/// runs with the user's real `HOME` (`GenericLocalTaskManager::build_pane_env_vars`;
+/// under the harness it gets the test's own `HOME`), so a launch under an
+/// isolated `AH_HOME` had its client start a second daemon in the user's own
+/// state root, with the user's configuration, which the launch's supervised
+/// tree did not always retire. Unrecorded clients keep their own discovery.
 fn daemon_route_options() -> ah_server::client::EnsureDaemonOptions {
     daemon_route_options_for(AcpClientDaemon::from_env())
 }

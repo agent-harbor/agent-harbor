@@ -195,10 +195,15 @@ pub struct UnifiedServerConfig {
     /// recorder slows it by an order of magnitude) and the listener must not
     /// give up on its own process. `None` when nothing in the process waits.
     pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
+    /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
+    /// `None` serves no metrics (HHP-M1).
+    pub metrics_listen: Option<std::net::SocketAddr>,
 }
 
+/// Read through `server_secrets::var`: the daemon took its secrets out of its
+/// environment at start-up, and several of these names are secrets.
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name)
+    ah_proc_contain::server_secrets::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
@@ -1296,6 +1301,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         llm_proxy,
         fleet_server_leaf,
         pid_file_written,
+        metrics_listen,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1315,10 +1321,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // after the REST server and is installed into this shared handle then.
     let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
     // Badge milestone M6: where the periodic merge detector delivers the
-    // user's session-less merge observations (the server this daemon
-    // uploads its sessions' recordings to, under the user's `ah login`
-    // credential). Installed below with the AHR uploader; empty otherwise,
-    // and then the observations reach this daemon's own ledger only.
+    // user's session-less merge observations: each server that holds one of
+    // the request's sessions (D6), the `--remote-server` uploader's under the
+    // user's `ah login` credential and each catalog server over its pooled
+    // connection. Installed below with the AHR uploader and the direct
+    // upstream; empty otherwise, and then the observations reach this
+    // daemon's own ledger only.
     let badge_observation_delivery =
         ah_rest_server::badge_periodic_merge::BadgeObservationDeliverySlot::default();
 
@@ -1889,7 +1897,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // can still serve non-Telegram traffic but `ah manager join
         // telegram` will fail.
         let token_encryption_key_path =
-            std::env::var("AH_TOKEN_ENCRYPTION_KEY_PATH").ok().map(std::path::PathBuf::from);
+            ah_proc_contain::server_secrets::var("AH_TOKEN_ENCRYPTION_KEY_PATH")
+                .ok()
+                .map(std::path::PathBuf::from);
         if token_encryption_key_path.is_none() {
             warn!(
                 "AH_TOKEN_ENCRYPTION_KEY_PATH is not set; Telegram bot registration will fail. \
@@ -1915,7 +1925,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // ran `age -d` on the encrypted token).  Branded per-team bots
         // (M5) don't use this path; they live in the channels DB.
         let platform_bot_token_source =
-            if let Ok(path) = std::env::var("AH_PLATFORM_BOT_TOKEN_FILE") {
+            if let Ok(path) = ah_proc_contain::server_secrets::var("AH_PLATFORM_BOT_TOKEN_FILE") {
                 let trimmed = path.trim();
                 if trimmed.is_empty() {
                     None
@@ -1924,7 +1934,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         std::path::PathBuf::from(trimmed),
                     ))
                 }
-            } else if std::env::var_os("AH_PLATFORM_BOT_TOKEN").is_some() {
+            } else if ah_proc_contain::server_secrets::var_os("AH_PLATFORM_BOT_TOKEN").is_some() {
                 Some(ah_bot_manager::PlatformTokenSource::EnvVar(
                     "AH_PLATFORM_BOT_TOKEN".to_string(),
                 ))
@@ -1936,6 +1946,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
+            metrics_listen,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -2038,6 +2049,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     ah_repository_fetcher::FetcherConfig::server()
                 },
             ),
+            // Badge M6 (D7): the `[badges]` section of the same host files,
+            // for the device daemon and `ah server start` alike (one set of
+            // defaults); `None`, the detector off, when it is refused.
+            badge_merge_detector: crate::badges_config::configured_detector_settings(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3275,9 +3290,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // reconciler uses, so "which session backs this row" has one answer. A
     // daemon whose fleet inputs could not be resolved gets no recovery, exactly
     // as it gets no reconciliation.
-    let mut fleet_pool_config = crate::server::enrollment_pool::PoolConfig::new(Arc::new(
-        crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
-    ));
+    // `network.quic-handshake-timeout` (FOBS-AREQ12): the connector bounds
+    // each handshake by it, and the whole dial is given room to outlast it.
+    let fleet_connector =
+        crate::server::enrollment_pool::production_connector::ProductionConnector::from_host_configuration();
+    let fleet_connect_timeout =
+        crate::server::enrollment_pool::production_connector::connect_timeout_covering(
+            fleet_connector.handshake_timeout(),
+        );
+    let mut fleet_pool_config =
+        crate::server::enrollment_pool::PoolConfig::new(Arc::new(fleet_connector));
+    fleet_pool_config.connect_timeout = fleet_connect_timeout;
     if let Some(ctx) = fleet_context.clone() {
         fleet_pool_config = fleet_pool_config
             .with_revocation_recovery(Arc::new(crate::fleet::SelfEnrollRecovery::new(ctx)));
@@ -3498,22 +3521,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                let env_auth_set =
-                    std::env::var("AH_REST_TOKEN").ok().is_some_and(|s| !s.is_empty())
-                        || std::env::var("AH_REST_BEARER").ok().is_some_and(|s| !s.is_empty());
+                let env_auth_set = ah_proc_contain::server_secrets::var("AH_REST_TOKEN")
+                    .ok()
+                    .is_some_and(|s| !s.is_empty())
+                    || ah_proc_contain::server_secrets::var("AH_REST_BEARER")
+                        .ok()
+                        .is_some_and(|s| !s.is_empty());
                 let uploader_res = match remote_server_access.as_ref() {
                     Some(access)
                         if !env_auth_set && access.method != ah_rest_client::AuthMethod::None =>
                     {
                         // Badge milestone M6: the same server, under the same
                         // user credential, receives the periodic detector's
-                        // observations (retried by the detector on failure).
+                        // observations of the requests whose sessions it
+                        // holds (D6; retried by the detector on failure).
                         match access.rest_client(ah_rest_client::AuthConfig::default()) {
-                            Ok(client) => badge_observation_delivery.install(Arc::new(
-                                ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
-                                    client,
+                            Ok(client) => badge_observation_delivery.install(
+                                ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                Arc::new(
+                                    ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
+                                        ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                        client,
+                                        ah_server::badge_delivery::uploaded_sessions(
+                                            recordings_dir.clone(),
+                                        ),
+                                    ),
                                 ),
-                            )),
+                            ),
                             Err(err) => warn!(
                                 remote = %url,
                                 error = %err,
@@ -3580,6 +3614,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
+        // Badge milestone M6 (D6): each catalog server the sessions are
+        // streamed to receives the periodic detector's observations of the
+        // requests whose sessions it holds, over its pooled connection
+        // (the access those sessions are streamed with).
+        if direct_upstream.is_some() {
+            badge_observation_delivery.install(
+                ah_server::badge_delivery::POOL_DELIVERY,
+                Arc::new(ah_server::badge_delivery::PoolObservationDelivery::new(
+                    &server_pool,
+                    recordings_dir.clone(),
+                )),
+            );
+        }
         shutdown_uploader = uploader.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
@@ -5073,6 +5120,7 @@ mod tests {
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
             pid_file_written: None,
+            metrics_listen: None,
         };
 
         assert_send(run_unified_server(config));

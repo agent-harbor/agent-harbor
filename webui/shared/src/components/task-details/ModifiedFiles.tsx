@@ -5,8 +5,40 @@
 
 import { Present } from '../common/Present';
 import { For, Show } from 'solid-js';
+import { SIDEBAR_INPUT_FRAME } from './HistorySearch.js';
 
-import { getStatusBadge, type ModifiedFile } from './file-types.js';
+import {
+  LINES_ADDED_CLASS,
+  LINES_REMOVED_CLASS,
+  getStatusBadge,
+  type ModifiedFile,
+} from './file-types.js';
+
+/**
+ * A file's `+A −D` (RSB-29/31): the one formatter of the changed-files list,
+ * the files popup and the diff header. A zero side is left out (`+45`, `−14`;
+ * `+0` when nothing changed), the minus is U+2212; `binary` for a binary file.
+ */
+export function LineCounts(props: {
+  file: Pick<ModifiedFile, 'linesAdded' | 'linesRemoved' | 'binary'>;
+  class?: string;
+}) {
+  const added = () => props.file.linesAdded;
+  const removed = () => props.file.linesRemoved;
+  return (
+    <span class={`whitespace-nowrap font-mono text-[11px] text-secondary ${props.class ?? ''}`}>
+      <Show when={!props.file.binary} fallback="binary">
+        <Show when={added() > 0 || removed() === 0}>
+          <span class={LINES_ADDED_CLASS}>+{added()}</span>
+        </Show>
+        <Show when={added() > 0 && removed() > 0}> </Show>
+        <Show when={removed() > 0}>
+          <span class={LINES_REMOVED_CLASS}>−{removed()}</span>
+        </Show>
+      </Show>
+    </span>
+  );
+}
 
 type ModifiedFilesProps = {
   files: ModifiedFile[];
@@ -39,7 +71,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     data-testid="modified-files-panel"
   >
     <Show when={props.heading !== ''}>
-      <h3 class="mb-3 flex-shrink-0 text-sm font-semibold text-heading">
+      <h3 class="mb-2 flex-shrink-0 text-[11px] font-semibold uppercase tracking-wide text-secondary">
         {props.heading ?? 'Modified Files'}
       </h3>
     </Show>
@@ -53,12 +85,9 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     <div class="mb-3 flex-shrink-0 space-y-2">
       <input
         type="text"
-        placeholder="Search files..."
-        class={`
-          w-full rounded-md border border-bdr px-3 py-1 text-sm
-          focus:ring-1 focus:ring-brand/30 focus:border-brand/50
-          focus:outline-none
-        `}
+        placeholder="Filter files…"
+        aria-label="Filter files"
+        class={`w-full px-2.5 py-1.5 text-xs leading-5 text-primary placeholder:text-text-muted focus:outline-none ${SIDEBAR_INPUT_FRAME}`}
         value={props.searchQuery}
         onInput={event => props.onSearchChange(event.currentTarget.value)}
       />
@@ -85,39 +114,27 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
         </For>
       </div>
     </div>
-    <div class="min-h-0 flex-1 space-y-2 overflow-y-auto">
+    <div class="min-h-0 flex-1 overflow-y-auto">
       <For each={props.files}>
         {file => {
           const badge = getStatusBadge(file.status);
           return (
             <div
-              class={`
-                flex cursor-pointer items-center justify-between rounded p-2
-                hover:bg-surface-hover/50 transition-colors duration-150
-              `}
+              class="flex min-h-7 cursor-pointer items-center justify-between gap-2 rounded px-2 transition-colors duration-150 hover:bg-surface-hover"
               onClick={() => props.onFileSelect(file)}
             >
-              <div class="flex min-w-0 flex-1 items-center space-x-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2">
                 <span
-                  class={`
-                    inline-flex items-center rounded-full border px-1.5 py-1
-                    text-xs font-medium
-                  `}
-                  classList={{
-                    [badge.bg]: true,
-                    [badge.text]: true,
-                    [badge.border]: true,
-                  }}
+                  class={`chip ${badge.chip} w-[1.125rem] justify-center px-0`}
+                  title={badge.label}
                 >
-                  {badge.icon}
+                  {badge.letter}
                 </span>
-                <span class="truncate text-sm text-heading" title={file.path}>
+                <span class="truncate font-mono text-xs text-primary" title={file.path}>
                   {file.path}
                 </span>
               </div>
-              <div class="flex-shrink-0 text-xs text-muted">
-                {file.binary ? 'binary' : `+${file.linesAdded} -${file.linesRemoved}`}
-              </div>
+              <LineCounts file={file} class="flex-shrink-0" />
             </div>
           );
         }}

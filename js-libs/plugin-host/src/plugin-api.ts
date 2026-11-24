@@ -34,7 +34,11 @@ export interface PanelContribution {
 /**
  * A typed interaction the container forwards to a contribution. Mirrors the
  * `contribution/event` protocol message: `type` is one of `action`, `input`,
- * `key`, `scope`, `timeRange`, `theme`.
+ * `key`, `scope`, `timeRange`, `theme`, `resize` (a TUI box, `value: { w, h }`),
+ * and, for a status row widget (protocol 1.4, specs/Plugin-Framework.md
+ * § Per-viewer slot content), `open` (`value: {@link SlotViewerOpen}`: a viewer
+ * shows the widget, or its session or view changed) and `close`
+ * (`value: { viewer }`: that viewer stopped showing it).
  */
 export interface ContributionEvent {
   contributionId: string;
@@ -42,6 +46,17 @@ export interface ContributionEvent {
   type: string;
   name?: string;
   value?: unknown;
+}
+
+/**
+ * What an `open` event of a status row widget tells its plugin (protocol 1.4):
+ * the viewer's id, to address content to it with {@link SlotContent.viewer},
+ * the id of the session it shows, and the view it shows it in.
+ */
+export interface SlotViewerOpen {
+  viewer: string;
+  session: string;
+  view: 'native-live' | 'post-record' | 'activity';
 }
 
 /** A handler a plugin registers to react to `contribution/event`s. */
@@ -288,6 +303,12 @@ export interface SlotContent {
   /** Its forms, widest first; the host shows the widest that fits. */
   forms: SlotForm[];
   action?: SlotAction;
+  /**
+   * Protocol 1.4: the viewer this content is for, as an `open` event named it;
+   * only that viewer draws it. The host drops content addressed to a viewer
+   * that has not opened the widget (or has closed it). Absent: every viewer.
+   */
+  viewer?: string;
 }
 
 /** A plugin module exports `activate(ctx)`. */

@@ -53,6 +53,35 @@
           }
         }
       },
+      "AccountBindingUpload": {
+        "type": "object",
+        "description": "One element of [`AccountLimitObservationsBatch::bindings`] (milestone\nEWS10; `specs/Account-Limits-Dashboard.md` § \"Push: every collection point\nto the hub\", \"Bindings (EWS10 …)\"): an account id and the three members of\nits latest binding, on the wire as\n`{account_id, reason, reset_ordering_decided, at_ms}`. The account id is\nthe one the hub already holds; no account name or credential is sent.",
+        "required": [
+          "account_id",
+          "reason",
+          "reset_ordering_decided",
+          "at_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "[`AccountLatestBinding::at_ms`], on the proxy host's clock."
+          },
+          "reason": {
+            "type": "string",
+            "description": "[`AccountLatestBinding::reason`]."
+          },
+          "reset_ordering_decided": {
+            "type": "boolean",
+            "description": "[`AccountLatestBinding::reset_ordering_decided`]."
+          }
+        }
+      },
       "AccountCredentialFactor": {
         "type": "object",
         "description": "One enrolled factor: never a seed, code or secret.",
@@ -542,6 +571,30 @@
           }
         }
       },
+      "AccountLatestBinding": {
+        "type": "object",
+        "description": "An account's latest binding as the account-limits answer serves it\n([`AccountLimits::latest_binding`]; milestone EWS10,\n`specs/Account-Limits-Dashboard.md` § REST API, \"`latest_binding`\n(EWS10 …)\"): the decision reason and whether the weekly reset ordering\ndecided it (`specs/Credentials-Management.md` § Expiry-weighted ordering,\nMAS-AREQ7).\n\nThe wire twin of `ah_account_limits::LatestBinding`, which the proxy host\nrecords in its own store (`ah_credentials::account_bindings`). The contract\ncrate depends on no model crate, so it defines its own type with the same\nthree members; a crate that depends on both copies them field by field (the\norphan rule allows no `From` between them outside their own crates).",
+        "required": [
+          "reason",
+          "reset_ordering_decided",
+          "at_ms"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the binding was made, on the proxy host's clock (Unix\nmilliseconds)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The decision reason (`policy`, `load_fallback`, `only_account`, …), as\nthe proxy host's selection named it."
+          },
+          "reset_ordering_decided": {
+            "type": "boolean",
+            "description": "Whether the weekly reset ordering decided the binding (MAS-AREQ7): the\naccount was bound because its weekly window resets soonest."
+          }
+        }
+      },
       "AccountLimitCollector": {
         "type": "object",
         "description": "One collector's bookkeeping for an account (spec\n§ `account_limit_collector_state`).",
@@ -1026,7 +1079,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The optional members of the batch the hub stored ([`batch_member`]:\n`facts`, `roster`, `device_status`; milestone AL39). A hub older than\nAL39 ignores the members and names none, which a device reports as\n`sync_status.reason` `hub_partial`. Empty, and left out, for a batch\nthat carried none."
+            "description": "The optional members of the batch the hub stored ([`batch_member`]:\n`facts`, `roster`, `device_status`, milestone AL39; `bindings`,\nmilestone EWS10). A hub older than AL39 ignores the members and names\nnone, which a device reports as `sync_status.reason` `hub_partial`; a\nhub older than EWS10 does not name `bindings`, so a proxy host keeps\nthem and sends them again. Empty, and left out, for a batch that\ncarried none."
           },
           "acked_through_seq": {
             "type": "integer",
@@ -1042,12 +1095,19 @@
       },
       "AccountLimitObservationsBatch": {
         "type": "object",
-        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15), and from a\ndevice daemon or an executor its credential facts, and from a device\ndaemon its roster and device status (milestone AL39).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
+        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15), and from a\ndevice daemon or an executor its credential facts, and from a device\ndaemon its roster and device status (milestone AL39), and from a proxy its\nlatest binding decisions (milestone EWS10).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
         "required": [
           "sent_at_ms",
           "observations"
         ],
         "properties": {
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountBindingUpload"
+            },
+            "description": "The latest binding decision per account that the sending proxy host\nrecorded since the hub last acknowledged its bindings (milestone EWS10;\n`specs/Account-Limits-Dashboard.md` § \"Push: every collection point to\nthe hub\", \"Bindings (EWS10 …)\"; `specs/REST-Service/API.md` § Account\nLimits). Accepted **only** from a proxy credential: a batch from a\ndevice, an executor or any other sender that carries one is refused,\nthe mirror image of `facts`. At most one element per account\n([`Self::repeated_binding_account`]); the hub keeps one row per account\nand the newest `at_ms` wins against the stored row. At most\n[`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`]. A batch may carry bindings and\nno observations. Empty, and left out, otherwise, so a\nbatch without bindings keeps the shape an older hub reads; an older hub\nignores the member (the batch has no `deny_unknown_fields`)."
+          },
           "device_status": {
             "oneOf": [
               {
@@ -1512,6 +1572,17 @@
               {
                 "$ref": "#/components/schemas/AccountLastRefresh",
                 "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
+          "latest_binding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLatestBinding",
+                "description": "The latest decision by which a new session was bound to the account,\nas a proxy host reported it in a batch's\n[`AccountLimitObservationsBatch::bindings`] (milestone EWS10;\n`specs/Account-Limits-Dashboard.md` § REST API, \"`latest_binding`\n(EWS10 …)\", and `specs/REST-Service/API.md` § Account Limits). The\nWebUI shows \"ordering decided this binding\" and the reason beside the\nweekly reset and the unspent share. Omitted for an account never bound\nthrough a proxy and by a hub that predates it, which a client reads as\n\"nothing to show\"; never serialized as `null`."
               }
             ]
           },
@@ -4325,6 +4396,8 @@
           "Grok",
           "Amp",
           "Muse",
+          "Zcode",
+          "MinimaxCode",
           "AntiGravity",
           "Antigravity",
           "Acp",
@@ -9948,6 +10021,17 @@
               "type": "string"
             }
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The Manager's consent for this session: which waiting items it may\nanswer and when it evaluates them. The same block as\n[`CreateTaskRequest::manager`], stored with the session and enforced\nthe same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive\nsession that carries it lets the Manager answer its questions and\npermission requests mid-session. Omitted, the Manager drafts only."
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -10556,6 +10640,14 @@
           }
         }
       },
+      "DeclaredCredentialRole": {
+        "type": "string",
+        "description": "Who uses a declared credential (`specs/REST-Service/API.md`\n§\"Extensions\", the credential status's `role`).\n\nAdded within `/api/v1` as an additive field: a server always sends it,\nand an entry without it, from a server that predates it, is a session\ncredential ([`Default`]), so a client of this crate reads such an answer\nunchanged.",
+        "enum": [
+          "session",
+          "executor"
+        ]
+      },
       "DeclaredCredentialState": {
         "type": "string",
         "description": "Where a declared credential stands in the vault.",
@@ -10568,9 +10660,10 @@
       },
       "DeclaredCredentialStatus": {
         "type": "object",
-        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "description": "One `[[credentials]]` or `[[executor_credentials]]` entry of the manifest\nand its state in the vault. Carries no secret and nothing derived from\none.",
         "required": [
           "name",
+          "role",
           "kind",
           "state"
         ],
@@ -10603,6 +10696,10 @@
                 "description": "Present when the matched entry is an OAuth bundle."
               }
             ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/DeclaredCredentialRole",
+            "description": "Which table declares it. Always sent; absent from an older server's\nanswer, which then reads as [`DeclaredCredentialRole::Session`]."
           },
           "service": {
             "type": [
@@ -12782,7 +12879,7 @@
             "items": {
               "$ref": "#/components/schemas/DeclaredCredentialStatus"
             },
-            "description": "Each declared credential, in manifest order."
+            "description": "Each declared credential: the session credentials, then the\nexecutor credentials, each in manifest order."
           },
           "name": {
             "type": "string",

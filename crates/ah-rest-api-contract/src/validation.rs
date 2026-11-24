@@ -927,6 +927,7 @@ mod tests {
             continues_from: None,
             name: None,
             replace: false,
+            manager: None,
         };
 
         // Verify serialization includes taskExecutor

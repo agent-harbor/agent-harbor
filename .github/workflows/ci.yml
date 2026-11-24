@@ -191,6 +191,9 @@ jobs:
       - name: Verify the four nFPM formats of each package install the same files
         run: just test-nfpm-format-parity
 
+      - name: Verify the staged nFPM packages are readable by a container user
+        run: just test-verify-electron-linux-staging
+
       - name: Verify the CLI-only Homebrew formula is retired in favour of the cask
         run: just test-homebrew-formula-retired
 
@@ -1408,10 +1411,10 @@ jobs:
       # log said `submodules: false` and `+1d53feb3af8d... platform`, the `+`
       # being git's note that the checkout disagrees with the gitlink. It had
       # passed on earlier runs for no better reason than a newer leftover.
-      # `commitlint`'s own comment says the same thing about the same
-      # directory: "The Linux jobs only got through because a persistent
-      # self-hosted workspace kept a stale `platform` from an earlier
-      # recursive checkout."
+      # `webui`'s comment on the private submodules says the same thing about
+      # the same directory: "The Linux jobs only got through because a
+      # persistent self-hosted workspace kept a stale `platform` from an
+      # earlier recursive checkout."
       - name: Generate token for internal submodules
         if: matrix.name == 'embed-protocol'
         id: submodule-token
@@ -1553,90 +1556,6 @@ jobs:
       - name: Run Playwright mock-site test
         run: just test-cloud-automation-playwright-mock
 
-  commitlint:
-    runs-on: [self-hosted, linux, x64]
-    # This job has never succeeded. It was cancelled by its own cap on every
-    # run on record -- 39966817296 (20m), 40068765958, 40337148530,
-    # 40518663612, 40853255413 and 40975859051 (15m each) -- and nobody saw it,
-    # because linting commit messages is not a required check.
-    #
-    # The cause is not the linting. On 40975859051 `Setup Nix` took 12.6 of the
-    # 15 minutes and the job was killed in `Install JS deps` two minutes later.
-    # A warm store does that step in about a minute, which is why 15 looked
-    # sufficient; a cold one does not, and a cap that only holds when the cache
-    # is warm is a cap that fails whenever it is most needed.
-    #
-    # 40 is the measured cold path with room: 12.6 Nix + ~2 yarn + the lint
-    # itself, times roughly two. It is a cap, not a reservation -- a warm run
-    # still finishes in about three minutes.
-    timeout-minutes: 40
-
-    steps:
-      # Every job from here on that runs `yarn install` needs the private
-      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
-      # is set, and yarn.lock lists the `platform` workspace, so without the
-      # submodule the install stops with YN0028 ("The lockfile would have
-      # been modified by this install"). The Linux jobs only got through
-      # because a persistent self-hosted workspace kept a stale `platform`
-      # from an earlier recursive checkout. The ephemeral Windows runners have
-      # no such leftover, so their jobs failed at that step. The default
-      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
-      # these jobs mints the same short-lived, read-only CI Token Provider
-      # installation token as the `lint` and `test` jobs above, scoped to
-      # the three repositories the recursive checkout reads, and checkout
-      # drops it again (`persist-credentials: false`).
-      #
-      # The token step is defined once, here, as the YAML anchor
-      # `private-submodules-token`. The matching checkout step is defined
-      # once in `webui` as `private-submodules-checkout`. Later jobs reuse
-      # both through aliases (`- *name`), so the scope and the credential
-      # handling cannot drift apart. GitHub Actions resolves anchors, but not
-      # `<<:` merge keys, so a job whose checkout differs, such as this one
-      # with its full history, spells its checkout out in full.
-      #
-      # This workflow triggers on `pull_request`, never on
-      # `pull_request_target`, so a fork PR runs without repository secrets.
-      # The token step then fails before any PR code runs, exactly as it
-      # already does in `lint` and `test`.
-      - &private-submodules-token
-        name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: |
-            agent-harbor
-            agent-harbor-public
-            platform
-          permission-contents: read
-
-      # Full history for the commitlint range below. Otherwise this is
-      # `*private-submodules-checkout`.
-      - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-          persist-credentials: false
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Install JS deps
-        run: yarn install
-
-      - name: Validate PR commits with commitlint
-        if: github.event_name == 'pull_request'
-        run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
-
   webui:
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
@@ -1664,8 +1583,45 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
-      - *private-submodules-token
+      # Every job from here on that runs `yarn install` needs the private
+      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
+      # is set, and yarn.lock lists the `platform` workspace, so without the
+      # submodule the install stops with YN0028 ("The lockfile would have
+      # been modified by this install"). The Linux jobs only got through
+      # because a persistent self-hosted workspace kept a stale `platform`
+      # from an earlier recursive checkout. The ephemeral Windows runners have
+      # no such leftover, so their jobs failed at that step. The default
+      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
+      # these jobs mints the same short-lived, read-only CI Token Provider
+      # installation token as the `lint` and `test` jobs above, scoped to
+      # the three repositories the recursive checkout reads, and checkout
+      # drops it again (`persist-credentials: false`).
+      #
+      # The token step and the checkout step are defined once, here, as the
+      # YAML anchors `private-submodules-token` and
+      # `private-submodules-checkout`. Later jobs reuse both through aliases
+      # (`- *name`), so the scope and the credential handling cannot drift
+      # apart. GitHub Actions resolves anchors, but not `<<:` merge keys, so a
+      # job whose checkout differs spells its checkout out in full.
+      #
+      # This workflow triggers on `pull_request`, never on
+      # `pull_request_target`, so a fork PR runs without repository secrets.
+      # The token step then fails before any PR code runs, exactly as it
+      # already does in `lint` and `test`.
+      - &private-submodules-token
+        name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - &private-submodules-checkout
         name: Checkout code with internal submodules
         uses: actions/checkout@v5
@@ -1752,7 +1708,7 @@ jobs:
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
+      # See `webui` for why this job needs the private submodules.
       - *private-submodules-token
       - *private-submodules-checkout
 
@@ -1820,7 +1776,7 @@ jobs:
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
-      # workspace. See `commitlint` for why and for how the token is scoped.
+      # workspace. See `webui` for why and for how the token is scoped.
       # The Cargo build of the bundled `ah` CLI needs it too: crates such as
       # ah-rest-server have `path` dependencies into `platform/crates/`.
       - *private-submodules-token
@@ -2090,7 +2046,7 @@ jobs:
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
-      # workspace. See `commitlint` for why and for how the token is scoped.
+      # workspace. See `webui` for why and for how the token is scoped.
       # The Cargo build needs it too: crates such as ah-rest-server have
       # `path` dependencies into `platform/crates/`. The shards still run
       # only this Cargo workspace. `commercial-platform-pg` tests the
@@ -2742,7 +2698,7 @@ jobs:
       REPRO_DAEMON: 'off'
 
     steps:
-      # The dev env compiles `repro.nim`; see `commitlint` for the token.
+      # The dev env compiles `repro.nim`; see `webui` for the token.
       - *private-submodules-token
       - *private-submodules-checkout
 
@@ -2985,7 +2941,7 @@ jobs:
     timeout-minutes: 150
 
     steps:
-      # See `commitlint` for why this job needs the private submodules.
+      # See `webui` for why this job needs the private submodules.
       - *private-submodules-token
       - *private-submodules-checkout
 

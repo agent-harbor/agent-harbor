@@ -17,7 +17,6 @@ import type { Component, JSX } from 'solid-js';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import * as conversationTurnStories from '../../components/task-details/ConversationTurnCard.stories';
-import * as llmRequestDetailStories from '../../components/task-details/LlmRequestDetailModal.stories';
 import * as taskDetailsStories from '../pages/TaskDetails.stories';
 
 afterEach(cleanup);
@@ -111,7 +110,6 @@ describe('no story renders a raw model id outside a tooltip', () => {
   }
 
   const componentStories: [string, Record<string, unknown>][] = [
-    ['LlmRequestDetailModal', llmRequestDetailStories],
     ['ConversationTurnCard', conversationTurnStories],
   ];
   for (const [title, module] of componentStories) {

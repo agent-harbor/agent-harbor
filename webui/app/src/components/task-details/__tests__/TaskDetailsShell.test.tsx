@@ -12,8 +12,8 @@ import {
   SIDEBAR_TOGGLE_DOUBLE_CLICK_MS,
   TaskDetailsSidebarToggleButton,
   fitSidebarWidths,
-} from '../TaskDetailsShell';
-import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {
@@ -417,7 +417,7 @@ describe('TaskDetailsShell', () => {
     });
 
     it('narrows the sidebars to fit, the right one first, so the centre keeps 360 px', () => {
-      // A 1140 px canvas: 288 + 384 + 360 = 1032 fits.
+      // A 1140 px canvas: 288 + 384 + 2 × 4 (the handles) + 360 = 1040 fits.
       expect(
         fitSidebarWidths({
           width: 1140,
@@ -427,7 +427,8 @@ describe('TaskDetailsShell', () => {
           rightVisible: true,
         }),
       ).toEqual({ left: 288, right: 384 });
-      // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives 52 px.
+      // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives
+      // 60 px, so the centre keeps 360 px beside the two 4 px handles.
       expect(
         fitSidebarWidths({
           width: 980,
@@ -436,7 +437,7 @@ describe('TaskDetailsShell', () => {
           leftVisible: true,
           rightVisible: true,
         }),
-      ).toEqual({ left: 288, right: 332 });
+      ).toEqual({ left: 288, right: 324 });
       // Narrower still: both stop at 220.
       expect(
         fitSidebarWidths({
@@ -476,11 +477,11 @@ describe('TaskDetailsShell', () => {
       const left = screen.getByTestId('task-details-left-resize-handle');
       const panel = screen.getByTestId('task-details-task-list-panel');
       // 1440 px, the files at the even split's 572 (kept once dragging starts):
-      // the left sidebar stops at 1440 - 572 - 360 = 508.
+      // the left sidebar stops at 1440 - 572 - 360 - 2 × 4 (the handles) = 500.
       fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
       for (let x = 328; x <= 568; x += 40)
         fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
-      expect(panel.style.width).toBe('508px');
+      expect(panel.style.width).toBe('500px');
       expect(onExpandedChange).not.toHaveBeenCalled();
       // The pointer goes on, in small steps, beyond the overshoot.
       for (let x = 608; x <= 648; x += 40)
@@ -493,7 +494,7 @@ describe('TaskDetailsShell', () => {
     });
 
     it('drags from the widths as drawn in a shell too narrow for both sidebars', () => {
-      // A 1000 px shell: the files are drawn at 1000 - 288 - 360 = 352, not 384.
+      // A 1000 px shell: the files are drawn at 1000 - 288 - 360 - 2 × 4 = 344, not 384.
       const observers: Array<() => void> = [];
       vi.stubGlobal(
         'ResizeObserver',

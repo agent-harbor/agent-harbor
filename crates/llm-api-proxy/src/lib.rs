@@ -65,6 +65,7 @@ pub mod proxy_admin;
 /// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;
 pub mod remote;
+pub mod request_log;
 pub mod request_recorder;
 pub mod request_shield;
 pub mod response_rehydrate;

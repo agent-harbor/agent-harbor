@@ -30,7 +30,6 @@ const HOSTED_ONLY_ROUTES: Array<{ path: string; shows: 'route-guard' | 'feature-
   { path: '/admin/executors', shows: 'route-guard' },
   { path: '/admin/revenue', shows: 'route-guard' },
   { path: '/admin/audit', shows: 'route-guard' },
-  { path: '/admin/settings', shows: 'route-guard' },
   // The tenant portal's hosted pages (their endpoints are the platform's).
   { path: '/portal', shows: 'route-guard' },
   { path: '/portal/api-keys', shows: 'route-guard' },

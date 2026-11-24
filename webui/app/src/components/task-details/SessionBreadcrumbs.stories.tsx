@@ -14,11 +14,18 @@
  */
 
 import { createSignal } from 'solid-js';
+import { userEvent, waitFor } from 'storybook/test';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
-import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import {
+  SessionBreadcrumbs,
+  type SessionPathEntry,
+} from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
+import {
+  buildSessionGraph,
+  type SessionInfo,
+} from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { ManagerPopupHeader } from './ManagerPopupHeader';
-import { InstructionsCard } from './InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 import { mockAvailableModels } from '~/stories/fixtures/task-details';
 
 // =============================================================================
@@ -732,11 +739,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
@@ -822,11 +824,29 @@ export const LargeScale: Story = {
   args: makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth'),
 };
 
+/** A play function: open the session dropdown with its trigger, as the operator does. */
+async function openDropdown({ canvasElement }: { canvasElement: HTMLElement }) {
+  const trigger = await waitFor(() => {
+    const element = canvasElement.querySelector<HTMLElement>(
+      '[data-testid^="breadcrumb-dropdown-"]',
+    );
+    if (!element) throw new Error('no session dropdown trigger');
+    return element;
+  });
+  await userEvent.click(trigger);
+  await waitFor(() => {
+    if (!canvasElement.querySelector('[data-testid="session-navigator"]')) {
+      throw new Error('the session navigator did not open');
+    }
+  });
+}
+
 /**
  * Dropdown open by default (for visual review).
  * Uses the standard long-horizon data.
  */
 export const DropdownOpen: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(standardLongHorizon, 'rev-sec');
     const [lastAction, setLastAction] = createSignal('');
@@ -845,7 +865,7 @@ export const DropdownOpen: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -856,6 +876,7 @@ export const DropdownOpen: Story = {
  * Multi-iteration dropdown open — shows the full complexity.
  */
 export const MultiIterationDropdown: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(multiIteration, 'sup-i2');
     const [lastAction, setLastAction] = createSignal('');
@@ -873,7 +894,7 @@ export const MultiIterationDropdown: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -884,6 +905,7 @@ export const MultiIterationDropdown: Story = {
  * Large scale dropdown — 20+ sessions stress test.
  */
 export const LargeScaleDropdown: Story = {
+  play: openDropdown,
   render: () => {
     const props = makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth');
     const [lastAction, setLastAction] = createSignal('');
@@ -901,7 +923,7 @@ export const LargeScaleDropdown: Story = {
           onWorkspaceClick={() => setLastAction('→ workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+          Action: <span class="text-brand">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -988,8 +1010,8 @@ export const WithActiveAgents: Story = {
           }}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Focused leaf: <span class="text-cyan-400">{focusedId()}</span> • Manager popup:{' '}
-          <span class="text-purple-300">{isManagerOpen() ? 'open' : 'closed'}</span>
+          Focused leaf: <span class="text-brand">{focusedId()}</span> • Manager popup:{' '}
+          <span class="text-manager">{isManagerOpen() ? 'open' : 'closed'}</span>
         </div>
       </div>
     );
@@ -1016,7 +1038,7 @@ export const Interactive: Story = {
           onWorkspaceClick={() => console.log('workspace')}
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Current: <span class="text-cyan-400">{currentId()}</span>
+          Current: <span class="text-brand">{currentId()}</span>
         </div>
       </div>
     );

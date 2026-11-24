@@ -19,7 +19,7 @@ import { Effect } from 'effect';
 import { useToast } from './ToastContext';
 import { type Session } from '../lib/api.js';
 import { type SessionsResponse } from '../lib/server-data';
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { getLiveStore } from '~/state/live-store';
 
 const STATUS_OPTIONS = [

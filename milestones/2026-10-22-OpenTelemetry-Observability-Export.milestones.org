@@ -1305,7 +1305,7 @@
 
 ** M8: Vendor credentials stop at the exporters
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M4
    :requires: os.linux
    :END:
@@ -1317,11 +1317,12 @@
    does not trust. This milestone also settles the nested =ah= question with this spec.
 
 *** Deliverables
-    - [ ] Decide, in specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", how a nested =ah= the agent starts exports, if it does, without the agent's environment holding the operator's keys.
-    - [ ] Remove from the agent's environment, at each place =ah= starts it (the direct launch, the =raw-tls-mitm-launch= child, the recorder's child when it is the agent), every variable the effective table names (=*_env=, =headers_env=) and the presets' default variables, after the launching process's exporter has read them.
+    - [X] Decide, in specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", how a nested =ah= the agent starts exports, if it does, without the agent's environment holding the operator's keys. Decided (2026-11-21): it exports nothing directly; a relay is rejected there.
+    - [X] Remove from the agent's environment, at each place =ah= starts it (the direct launch, the =raw-tls-mitm-launch= child, the recorder's child when it is the agent), every variable the effective table names (=*_env=, =headers_env=) and the presets' default variables, after the launching process's exporter has read them.
 
 *** Verification
     - test_name: test_an_agent_inherits_no_telemetry_vendor_credential
       description: A session launched with each vendor preset configured, through each launch path, exports its spans (the exporters read the keys), and the agent's environment, read from =/proc=, holds none of the table's variables or the presets' defaults.
       status: pending
       falsifying_mutation: The removal at one launch path dropped makes it red for that path.
+      notes: Per-path tests implemented 2026-11-21 (pending landing): =ah-cli= =test_an_agent_inherits_no_telemetry_vendor_credential= (a real child after =ah agent start='s scrub, and the Linux sandbox environment), =llm-api-proxy= =telemetry_credentials_stop_at_the_wrapper= (the real binary, the child's =/proc/<pid>/environ=), =ah-recorder= =a_recorded_agent_inherits_no_telemetry_vendor_credential=, =ah-otel= =the_credential_names_are_the_defaults_and_every_variable_the_table_names=. The end-to-end form (a session exporting under each preset through each path) is not yet run, so the status stays pending.

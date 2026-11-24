@@ -7,7 +7,9 @@
 //! durable system instruction; attach-only and native-auto-continue select
 //! none; a non-empty restart capture forces the generation's one instruction
 //! and travels in it; OOM wording needs confirmed OOM evidence; a process
-//! change alone never causes prompt injection.
+//! change alone never causes prompt injection; an exit 0 without a completion
+//! proof waits for the manager (SS-15) and an earlier generation's ambiguous
+//! delivery blocks the next generation (SS-12), both selecting nothing.
 //!
 //! Real boundaries: the capabilities are the registry's own entries
 //! (`registry()`), unmodified wherever the registry has an entry with the
@@ -37,20 +39,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ah_domain_types::AgentSoftware;
 use ah_domain_types::session_supervision::{
     AmbiguityKind, DesiredProgress, InstructionAttribution, OomEvidenceSource, ProcessTermination,
     RecoveryCause, RecoveryEvidence, RecoveryEvidenceRecord, RecoveryInstruction,
     RecoveryInstructionTemplate, RestartCaptureSummary, TerminalObservation,
     TerminationObservation, WakeBehavior, classify_termination,
 };
+use ah_domain_types::{AgentSoftware, BlockedRecoveryKind};
 use ah_recovery_capability::{
     Backend, PromptTransport, RecordedRemoteIdentity, RecoveryCapability, RemoteStateReport,
     registry,
 };
 use ah_session_supervision::{
     BlockReason, BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason,
-    ObligationSnapshot, OpenSpecDecision, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
+    ObligationSnapshot, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
     SupervisionObservations, decide_recovery, render_recovery_instruction,
 };
 
@@ -182,6 +184,7 @@ fn observations() -> SupervisionObservations {
         remote_state: None,
         committed_maintenance_ids: vec![CHECKPOINT.to_string()],
         input_accepted_after_evidence: false,
+        ambiguous_instruction_generation: None,
     }
 }
 
@@ -783,22 +786,101 @@ fn test_session_supervision_recovery_message_selection() {
             reason: NoInstructionReason::NothingResumed,
         },
     );
-    let zero_decision = decide(claude, &zero, &observations, Some(&summary));
-    expect_none(
-        &mut log,
-        "zero exit without proof",
-        &zero_decision,
-        &ContinuationInput::None {
-            reason: NoInstructionReason::NothingResumed,
-        },
-    );
-    log.check(
-        zero_decision.action
-            == RecoveryAction::Held {
-                open_decision: OpenSpecDecision::ZeroExitWithoutProof,
-            },
-        "a zero exit is held on the open decision",
-    );
+    // SS-15 (operator decision 2026-11-23): an exit 0 without a completion
+    // proof (a real shell's exit 0, classified by the production classifier)
+    // is a wait for the manager. It keeps the session dormant awaiting
+    // input, restarts nothing, selects no instruction even with a capture,
+    // and leaves the obligation open: through the Claude native entry and
+    // the Claude ACP entry alike.
+    for (capability, name) in [
+        (claude, "Claude native"),
+        (
+            entry(AgentSoftware::Claude, Backend::AcpAdapter),
+            "Claude ACP",
+        ),
+    ] {
+        for capture in [None, Some(&summary)] {
+            let case = format!(
+                "{name} zero exit without proof, capture={}",
+                capture.is_some()
+            );
+            let decision = decide(capability, &zero, &observations, capture);
+            expect_none(
+                &mut log,
+                &case,
+                &decision,
+                &ContinuationInput::AwaitAuthorizedInput,
+            );
+            log.check(
+                decision.action
+                    == RecoveryAction::KeepDormant {
+                        desired: DesiredProgress::AwaitingInput,
+                    }
+                    && decision.next_desired == DesiredProgress::AwaitingInput
+                    && !decision.closes_obligation()
+                    && !decision.resumes()
+                    && decision.cause().is_none(),
+                format!("{case}: dormant awaiting input, open, not restarted, not completed"),
+            );
+        }
+    }
+    // SS-12 (operator decision 2026-11-23): while an earlier generation's
+    // instruction was reconciled as ambiguous, the next generation is
+    // blocked with the reason `ambiguous_instruction_delivery`, which is
+    // shown to the user and is not retried automatically; the same evidence
+    // resumes once nothing is ambiguous.
+    let held_back = SupervisionObservations {
+        ambiguous_instruction_generation: Some(GENERATION - 1),
+        ..observations.clone()
+    };
+    for (evidence, name) in [
+        (&crash, "crash"),
+        (&sigkill_without_evidence, "unexpected termination"),
+    ] {
+        for capture in [None, Some(&summary)] {
+            let case = format!(
+                "{name} after an ambiguous delivery, capture={}",
+                capture.is_some()
+            );
+            let decision = decide(claude, evidence, &held_back, capture);
+            expect_none(
+                &mut log,
+                &case,
+                &decision,
+                &ContinuationInput::None {
+                    reason: NoInstructionReason::NothingResumed,
+                },
+            );
+            let blocked = match &decision.action {
+                RecoveryAction::Blocked { reason } => Some(reason.blocked_recovery()),
+                _ => None,
+            };
+            log.check(
+                decision.action
+                    == RecoveryAction::Blocked {
+                        reason: BlockReason::AmbiguousInstructionDelivery {
+                            generation: GENERATION - 1,
+                        },
+                    }
+                    && !decision.resumes()
+                    && decision.next_desired == DesiredProgress::Progressing
+                    && blocked.as_ref().is_some_and(|blocked| {
+                        blocked.kind == BlockedRecoveryKind::AmbiguousInstructionDelivery
+                            && serde_json::to_value(blocked.kind).ok()
+                                == Some(serde_json::json!("ambiguous_instruction_delivery"))
+                            && blocked
+                                .public_reason
+                                .contains(&format!("generation {}", GENERATION - 1))
+                            && !blocked.retryable
+                    }),
+                format!("{case}: recovery_blocked / ambiguous_instruction_delivery ({blocked:?})"),
+            );
+            log.check(
+                decide(claude, evidence, &observations, capture).resumes(),
+                format!("{case}: control, the same evidence resumes without the ambiguity"),
+            );
+        }
+    }
     for desired in [DesiredProgress::AwaitingInput, DesiredProgress::Suspended] {
         let mut dormant = obligation(claude);
         dormant.desired = desired;

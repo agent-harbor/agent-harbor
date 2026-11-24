@@ -48,6 +48,33 @@ describe('OutputInspectionModal', () => {
     expect(screen.queryByTestId('output-inspection-modal')).toBeNull();
   });
 
+  it('marks stderr lines with a gutter glyph, warnings apart from errors', () => {
+    render(() => (
+      <OutputInspectionModal
+        isOpen
+        onClose={() => {}}
+        command="npm run build"
+        lines={[
+          { content: 'building', isStderr: false },
+          { content: '[WARN] Large bundle size detected', isStderr: true },
+          { content: 'npm WARN deprecated package@1.0.0', isStderr: true },
+          { content: 'error TS2304: Cannot find name', isStderr: true },
+        ]}
+        totalBytes={80}
+        exitCode={143}
+      />
+    ));
+    const kinds = [0, 1, 2, 3].map(i =>
+      screen.getByTestId(`output-line-${i}`).getAttribute('data-kind'),
+    );
+    expect(kinds).toEqual(['stdout', 'warning', 'warning', 'stderr']);
+    expect(screen.getByTestId('output-line-3').textContent).toContain('!');
+    expect(screen.getByTestId('output-line-1').textContent).toContain('▲');
+    expect(screen.getByTestId('output-exit-chip').textContent).toBe('SIGTERM');
+    expect(screen.getByText('1 stderr line')).toBeTruthy();
+    expect(screen.getByText('2 warnings')).toBeTruthy();
+  });
+
   it('shows binary bytes as hex with an ASCII column', () => {
     const bytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x41, 0x42, 0x43, 0x00, 0xff, 0x0a]);
     render(() => (

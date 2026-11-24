@@ -24,6 +24,8 @@ default = [
   "grok-build",
   "amp",
   "muse",
+  "zcode",
+  "minimax-code",
 ]
 # Feature gates for each agent backend
 claude = []
@@ -40,6 +42,8 @@ groq = []
 amp = []
 grok-build = []
 muse = []
+zcode = []
+minimax-code = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []

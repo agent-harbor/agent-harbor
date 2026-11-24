@@ -27,12 +27,12 @@ use ah_rest_api_contract::{
 use ah_rest_client::{RestClient, RestClientError, auth::AuthConfig};
 
 fn auth_from_env() -> AuthConfig {
-    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_TOKEN") {
         if !token.is_empty() {
             return AuthConfig::with_api_key(token);
         }
     }
-    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_BEARER") {
         if !token.is_empty() {
             return AuthConfig::with_bearer(token);
         }
@@ -708,6 +708,17 @@ fn write_marker_atomic(path: &std::path::Path, acknowledged_seq: u64) -> std::io
 pub fn read_acknowledged_offset(recordings_dir: &std::path::Path, session_id: &str) -> u64 {
     let path = marker_path_for(recordings_dir, session_id);
     read_marker(&path).unwrap_or(0)
+}
+
+/// Whether the M10 upload server holds `session_id`: its upload marker
+/// exists, which the uploader writes when the server first acknowledges a
+/// batch of the session's records. The periodic badge detector delivers a
+/// request's merge observation to the `--remote-server` only when it holds
+/// one of the request's sessions (`specs/Public-Telemetry-Badges.md` §2
+/// item 2, D6).
+pub fn server_holds_session(recordings_dir: &std::path::Path, session_id: &str) -> bool {
+    ah_rest_server::ahr_events::is_safe_session_id_component(session_id)
+        && read_marker(&marker_path_for(recordings_dir, session_id)).is_some()
 }
 
 /// Initialize the uploader's per-session in-memory state from the

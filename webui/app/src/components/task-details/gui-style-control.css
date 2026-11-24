@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The `[GUI [E]]` control (activity-feed-gui.md FST-B-25, FST-B-43). The nested
+ * The `[[E] GUI]` control (activity-feed-gui.md FST-B-25, FST-B-43). The nested
  * box: no frame — a smaller (16 px) box told apart from the GUI choice by
  * a slightly different background only (the text colour at 9 % over the
  * choice's fill, 14 % on hover / open), a 3 px radius, its initial in the
@@ -18,7 +18,7 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  margin-right: 4px;
+  margin-left: 4px;
   padding: 0;
   border: 0;
   border-radius: 4px;

@@ -19,8 +19,8 @@ import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-detail
 import { StorybookProviders } from '../../../stories/MockProviders';
 import { DraftContext, useDrafts } from '../../../contexts/DraftContext';
 import { FocusContext, useFocus } from '../../../contexts/FocusContext';
-import type { FocusState } from '../../../state/types';
-import { FakeInboxProvider, storyInboxItems } from '../../../stories/fixtures/inbox';
+import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
+import { FakeInboxProvider, storyInboxItems } from '../../../stand-ins/inbox';
 import { StatusBarInbox } from '../../common/InboxNavigation';
 import { inboxStepForKey } from '../../../contexts/InboxContext';
 import { AppFrame } from '../AppFrame';
@@ -61,6 +61,31 @@ function renderFrame(active: () => boolean = () => true) {
 }
 
 describe('the app frame and a page status bar', () => {
+  it('draws the inbox itself at its left edge on a page with no bar (no top-bar Prev/Next)', async () => {
+    const history = createMemoryHistory();
+    history.set({ value: '/settings' });
+    render(() => (
+      <StorybookProviders>
+        <FakeInboxProvider>
+          <MemoryRouter history={history}>
+            <Route
+              path="/settings"
+              component={() => (
+                <AppFrame>
+                  <div data-testid="page">Settings</div>
+                </AppFrame>
+              )}
+            />
+          </MemoryRouter>
+        </FakeInboxProvider>
+      </StorybookProviders>
+    ));
+    const own = await screen.findByTestId('app-footer-own-inbox');
+    expect(screen.getByTestId('app-footer-left').firstElementChild).toBe(own);
+    expect(own.contains(screen.getByTestId('input-required-trigger'))).toBe(true);
+    expect(screen.queryByTestId('inbox-prev')).toBeNull();
+  });
+
   it('puts the bell and the global shortcuts at the left, the hints right-aligned', async () => {
     renderFrame();
     const footer = await screen.findByTestId('app-footer');
@@ -148,13 +173,14 @@ describe("the status bar's inbox", () => {
     expect(next.tagName).toBe('BUTTON');
     expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
     expect(next.getAttribute('aria-label')).toBe('Next in inbox (Alt+])');
-    // The key before the label, bold, as every hint of the bar.
+    // The key before the label, a key cap (the shared `.kbd`, as the search
+    // box's), as every hint of the bar.
     expect(next.firstElementChild!.textContent).toBe('Alt+]');
-    // The key is set apart by its weight, never by a brighter colour than its
-    // label (the operator, 2026-11-21).
-    expect(next.firstElementChild!.className).toContain('font-semibold');
-    const textColour = (el: Element) => el.className.split(' ').find(c => c.startsWith('text-'));
-    expect(textColour(next.firstElementChild!)).toBe(textColour(next.lastElementChild!));
+    expect(next.firstElementChild!.tagName).toBe('KBD');
+    expect(next.firstElementChild!.classList.contains('kbd')).toBe(true);
+    // Never brighter than its label (the operator, 2026-11-21): the key cap's
+    // colour is the secondary text, the label's too.
+    expect(next.lastElementChild!.className).toContain('text-secondary');
   });
 
   it("the bell's number sits inside its button, never over a neighbour", async () => {

@@ -18,7 +18,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Effect } from 'effect';
 import { createTestRuntime } from '~/test/TestRuntime';
-import { advanceTimeAndFlush, resetTestTime } from '~/services/clock';
+import { advanceTimeAndFlush, resetTestTime } from '@agent-harbor/webui-shared/services/clock';
 import { LiveStore } from '../live-store';
 
 const hoisted = vi.hoisted(() => ({

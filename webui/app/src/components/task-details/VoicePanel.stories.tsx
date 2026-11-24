@@ -10,8 +10,11 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { VoicePanel } from './VoicePanel';
-import type { AssistantFinding, TranscriptSegment } from './VoicePanel';
+import { VoicePanel } from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
+import type {
+  AssistantFinding,
+  TranscriptSegment,
+} from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 
 // =============================================================================
 // Meta
@@ -31,11 +34,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {

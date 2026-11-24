@@ -85,3 +85,20 @@
     publishes only an x86_64 Windows engine, so even a resolved =rustc= lacks the
     =aarch64-pc-windows-msvc= std (reprobuild-pm issue of 2026-11-14, items B
     and 2). Both must be fixed for the arm64 job to build.
+
+* Update 2026-11-24: the last two dry runs did not reach this error
+
+  Release dry runs 45320467851 (04:34Z, garm-r1io5ewp5wuo) and 45444662350
+  (17:43Z, garm-ow0l8zrewwca) both failed the Windows arm64 job earlier, in "Set
+  up the Reprobuild dev environment", before any Rust build, so the missing arm64
+  std above was *not* what they hit. (The earlier summary of run 45320467851 that
+  attributed its Windows arm64 failure to the std error was written without
+  reading that job's failing step, and was wrong.)
+
+  The nested =setup-reprobuild@c155573= finds no =windows-aarch64= asset in repro
+  v0.2.10 and falls back to a source build; the source bootstrap's =ensure-gcc=
+  and prebuilt nim are x64-only, so it dies on the arm64 guest. On 2026-11-22
+  (=setup-reprobuild@7cfa9a7=) that step was skipped because the =repro= that
+  "Install the pinned repro CLI" had put on PATH was accepted. Recorded in
+  metacraft-labs/metacraft-github-actions#136, which is the repo that has to
+  change; this issue's std problem still stands behind it.

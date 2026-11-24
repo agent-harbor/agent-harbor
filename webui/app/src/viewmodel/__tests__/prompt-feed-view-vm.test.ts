@@ -21,7 +21,7 @@ import {
   filterPromptFeed,
   sessionTimelineRoute,
   taskDetailsRoute,
-} from '../prompt-feed-view-vm';
+} from '@agent-harbor/webui-shared/viewmodel/prompt-feed-view-vm';
 
 // A representative feed for user `u-alice`. It also contains a message authored
 // by a DIFFERENT user (`u-bob`) that leaked into the payload — the store must

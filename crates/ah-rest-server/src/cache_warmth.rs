@@ -1581,7 +1581,8 @@ impl Worker {
                 biased;
                 command = receiver.recv() => {
                     let Some(command) = command else { return };
-                    self.handle(command).await;
+                    // HHP-M1: each command is timed as `cache_warmth`.
+                    ah_hub_metrics::time_job(ah_hub_metrics::Job::CacheWarmth, self.handle(command)).await;
                 }
                 change = plan_change => match change {
                     Ok(Some(change)) => {

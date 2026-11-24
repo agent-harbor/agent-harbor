@@ -50,7 +50,7 @@
   right: 100%;
   width: 1ch;
   margin-right: -2px;
-  color: var(--status-error);
+  color: var(--status-error-text);
   font-weight: 700;
   text-align: center;
 }
@@ -126,23 +126,23 @@
 
 .af-code-g[data-stderr],
 .af-code-line[data-stderr] {
-  background: color-mix(in oklch, var(--status-error) 7%, transparent);
+  background: var(--output-error-bg);
 }
 
 .af-code-line[data-stderr] .af-code-text {
-  color: var(--status-error);
+  color: var(--status-error-text);
 }
 
 .af-code-g[data-type='+'],
 .af-code-line[data-type='+'] {
-  background: var(--af-diff-add-bg, color-mix(in oklch, var(--status-success) 10%, transparent));
-  color: var(--af-diff-add-fg, var(--status-success));
+  background: var(--diff-add-bg);
+  color: var(--status-success-text);
 }
 
 .af-code-g[data-type='-'],
 .af-code-line[data-type='-'] {
-  background: var(--af-diff-del-bg, color-mix(in oklch, var(--status-error) 10%, transparent));
-  color: var(--af-diff-del-fg, var(--status-error));
+  background: var(--diff-del-bg);
+  color: var(--status-error-text);
 }
 
 /* The tail ("… +7 lines") on the last line's right end. */
@@ -219,9 +219,9 @@
 }
 
 .af-code-row[data-stderr] {
-  background: color-mix(in oklab, var(--status-error) 7%, transparent);
+  background: var(--output-error-bg);
 }
 
 .af-code-row[data-stderr] .af-code-text {
-  color: var(--status-error);
+  color: var(--status-error-text);
 }

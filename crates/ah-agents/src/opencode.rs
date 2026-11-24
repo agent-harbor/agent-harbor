@@ -105,6 +105,11 @@ pub use ah_credentials::opencode_login::AUTH_CONTENT_ENV;
 /// (`env` of the provider entry, <https://models.dev/api.json>). Listed are the
 /// providers Agent Harbor can name for OpenCode: those its model policy uses
 /// and those a stored account can hold.
+///
+/// `zai-coding-plan` is the member onboarding seals a Z.ai GLM Coding Plan key
+/// under (`KeyPlan::opencode_member`), and `zai` the pay-as-you-go Z.ai API;
+/// models.dev lists `ZHIPU_API_KEY` for both (checked 2026-11-23,
+/// specs/3rd-Party-Agents/Zai-ZCode.md § "OpenCode provider-mapping path").
 pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
     match provider {
         "openai" => &["OPENAI_API_KEY"],
@@ -113,9 +118,23 @@ pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
         "xai" => &["XAI_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "opencode" => &["OPENCODE_API_KEY"],
+        "zai-coding-plan" | "zai" => &["ZHIPU_API_KEY"],
         _ => &[],
     }
 }
+
+/// The providers whose key variables ([`provider_env_keys`]) count as an
+/// OpenCode provider credential in [`launch_has_provider_credential`]. `zai`
+/// shares `zai-coding-plan`'s variable, so it needs no entry of its own.
+pub const KEY_VARIABLE_PROVIDERS: &[&str] = &[
+    "openai",
+    "anthropic",
+    "google",
+    "xai",
+    "openrouter",
+    "opencode",
+    "zai-coding-plan",
+];
 
 /// The warning a one-shot OpenCode launch with no provider credential prints
 /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast"). Not a
@@ -153,21 +172,15 @@ pub fn launch_has_provider_credential(config: &AgentLaunchConfig) -> bool {
     {
         return true;
     }
-    let has_key = [
-        "openai",
-        "anthropic",
-        "google",
-        "xai",
-        "openrouter",
-        "opencode",
-    ]
-    .iter()
-    .flat_map(|provider| provider_env_keys(provider).iter())
-    .any(|key| {
-        config.credential_for_var("opencode", key).is_some()
-            || launch_env(key)
-                .is_some_and(|value| !crate::llm_credentials::is_known_placeholder_api_key(&value))
-    });
+    let has_key = KEY_VARIABLE_PROVIDERS
+        .iter()
+        .flat_map(|provider| provider_env_keys(provider).iter())
+        .any(|key| {
+            config.credential_for_var("opencode", key).is_some()
+                || launch_env(key).is_some_and(|value| {
+                    !crate::llm_credentials::is_known_placeholder_api_key(&value)
+                })
+        });
     if has_key {
         return true;
     }
@@ -1316,14 +1329,7 @@ mod tests {
             EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT"),
             EnvVarGuard::remove("XDG_DATA_HOME"),
         ];
-        for provider in [
-            "openai",
-            "anthropic",
-            "google",
-            "xai",
-            "openrouter",
-            "opencode",
-        ] {
+        for provider in KEY_VARIABLE_PROVIDERS {
             for key in provider_env_keys(provider) {
                 guards.push(EnvVarGuard::remove(*key));
             }
@@ -1347,6 +1353,13 @@ mod tests {
         let mut key = bare();
         key.env_vars.push(("ANTHROPIC_API_KEY".into(), "fixture-anthropic-key".into()));
         assert!(launch_has_provider_credential(&key), "a provider key");
+
+        let mut zai = bare();
+        zai.env_vars.push(("ZHIPU_API_KEY".into(), "fixture-zai-key".into()));
+        assert!(
+            launch_has_provider_credential(&zai),
+            "a Z.ai key (zai-coding-plan / zai)"
+        );
 
         let mut projected = bare();
         projected.env_vars.push((
@@ -1379,6 +1392,51 @@ mod tests {
             "an auth.json entry"
         );
         drop(guards);
+    }
+
+    /// ZCode campaign M22: a launched `zai-coding-plan` account (the member
+    /// onboarding seals a Z.ai GLM Coding Plan key under) resolves both a
+    /// provider and a model in OpenCode: its key variable is `ZHIPU_API_KEY`
+    /// (so an exported key is found, and blanked beside the account), and a
+    /// fresh configuration runs the pinned GLM model of that provider rather
+    /// than OpenCode's own first choice (OpenCode Zen).
+    ///
+    /// Fails without the mapping: `provider_env_keys` returns nothing and
+    /// `opencode_model_for_provider` returns `None`, leaving the turn to Zen.
+    #[test]
+    #[serial_test::serial(env)]
+    fn opencode_zai_coding_plan_account_resolves() {
+        use crate::test_support::EnvVarGuard;
+
+        let _guards: Vec<EnvVarGuard> = [
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "AH_MODEL_DEFAULT_ZAI",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::remove)
+        .collect();
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let config = test_config(home.path(), work.path());
+
+        for provider in ["zai-coding-plan", "zai"] {
+            assert_eq!(
+                provider_env_keys(provider),
+                &["ZHIPU_API_KEY"],
+                "{provider}"
+            );
+            assert_eq!(
+                crate::opencode_model_for_provider(&config, provider),
+                Some(format!(
+                    "{provider}/{}",
+                    ah_domain_types::model_defaults::ZAI
+                )),
+                "{provider}"
+            );
+        }
     }
 
     /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`

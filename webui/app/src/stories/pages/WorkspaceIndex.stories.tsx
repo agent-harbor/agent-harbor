@@ -14,19 +14,19 @@ import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
 
-import { AppFrame } from '../../components/layout/AppFrame';
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
-import { createFixtureHomeApi } from '../../pages/home/fixture-api';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
+import { createFixtureHomeApi } from '../../stand-ins/home';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createWorkspaceIndexPageVM } from '../../pages/workspace-index/workspace-index-page-vm';
 import { WorkspaceIndexPageView } from '../../pages/workspace-index/WorkspaceIndexPageView';
 import type { WorkspaceIndexApi } from '../../pages/workspace-index/services';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../viewmodel/workspace-index-vm';
+import { standInServices } from '../../stand-ins';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
-import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../fixtures/workspace-index';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
-import { LOCAL_CAPABILITIES } from './task-details-mock-services';
+import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../stand-ins/workspace-index';
+import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
+import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
 
 const meta = {
   title: 'Pages/Workspace Index',
@@ -57,17 +57,20 @@ function page(opts: PageOptions) {
     setItem(url.searchParams.get('item') ?? undefined);
   };
   const vm = createWorkspaceIndexPageVM(
-    {
+    standInServices({
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
-      workspaceSwitcher: createFakeWorkspaceSwitcher(),
+      // The crumb names the page's workspace (WSI-47).
+      workspaceSwitcher: createFakeWorkspaceSwitcher({
+        current: STORY_WORKSPACES.find(w => w.id === (opts.workspaceId ?? 'ws-agent-harbor'))!,
+      }),
       sidebar: createStandInWorkspaceSidebarServices({
         tree: createFixtureHomeApi(),
         navigate,
         pollMs: 0,
       }),
-    },
+    }),
     {
       workspaceId: () => opts.workspaceId ?? 'ws-agent-harbor',
       tab,
@@ -77,11 +80,9 @@ function page(opts: PageOptions) {
   );
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
-        <AppFrame>
-          <WorkspaceIndexPageView vm={vm} />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false}>
+        <WorkspaceIndexPageView vm={vm} />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }
@@ -95,18 +96,45 @@ const plannedAreq = AGENT_HARBOR_INDEX.areqs.find(
 
 const never = <T,>() => new Promise<T>(() => {});
 
+/**
+ * A linked item (`?item=`) is brought into view once the list has loaded and
+ * laid out (WSI-28): wait for the selected card to sit whole in the list's
+ * scroll area.
+ */
+const selectedCardInView = async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+  const list = await within(canvasElement).findByTestId('workspace-index-list');
+  await waitFor(
+    () => {
+      const card = list.querySelector<HTMLElement>('[aria-selected="true"]');
+      expect(card).not.toBeNull();
+      const view = list.parentElement!.getBoundingClientRect();
+      const box = card!.getBoundingClientRect();
+      expect(box.top).toBeGreaterThanOrEqual(view.top);
+      expect(box.bottom).toBeLessThanOrEqual(view.bottom);
+    },
+    { timeout: 10000 },
+  );
+};
+
 /** The issues tab, opened from the selector's issues counter: the open issue's file in the right sidebar. */
-export const Issues: Story = { render: () => page({ tab: 'issues', item: newestOpenIssue }) };
+export const Issues: Story = {
+  render: () => page({ tab: 'issues', item: newestOpenIssue }),
+  play: selectedCardInView,
+};
 
 /** The issues tab with nothing selected. */
 export const IssuesNothingSelected: Story = { render: () => page({ tab: 'issues' }) };
 
 /** The AREQs tab, opened from the selector's AREQs counter: a card with its spec section. */
-export const Areqs: Story = { render: () => page({ tab: 'areqs', item: ownAreq }) };
+export const Areqs: Story = {
+  render: () => page({ tab: 'areqs', item: ownAreq }),
+  play: selectedCardInView,
+};
 
 /** A planned AREQ: the milestone that cites it. */
 export const AreqPlanned: Story = {
   render: () => page({ tab: 'areqs', ...(plannedAreq ? { item: plannedAreq } : {}) }),
+  play: selectedCardInView,
 };
 
 /** Both sidebars hidden: the cards in as many columns as fit, the selected one marked. */

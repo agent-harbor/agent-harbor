@@ -201,6 +201,15 @@ impl StoreLocations {
                     env_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
                 vec![data.join("muse").join("sessions")]
             }
+            // ZCode's data root is `ZCODE_DATA_BASE_DIR`, else the home
+            // (`docs/research/ZCode-Session-File-Format.md`). The store holds
+            // every session of that root; it is read as one source, its most
+            // recently updated session (per-session planning is ZCode
+            // campaign M10's, with the writer).
+            SessionFileAgent::Zcode => {
+                let root = env_dir("ZCODE_DATA_BASE_DIR").unwrap_or_else(|| home.to_path_buf());
+                vec![root.join(".zcode").join("cli").join("db")]
+            }
         }
     }
 

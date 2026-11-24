@@ -86,12 +86,18 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# Badge M6 (D6): `tests/badge_observations_reach_streamed_servers.rs` runs the
+# real periodic merge detector over a real repository state fetcher, with the
+# request events the executor-side builders produce.
+ah-badge-attribution = { workspace = true }
 # WS16 cross-machine tunnel test: stand up an in-process QUIC loopback (the
 # stand-in enrollment connection) and bridge a real recorder session socket over
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-process-output = { workspace = true }
+# Badge M6 (D6): the same test's fetcher (see ah-badge-attribution above).
+ah-repository-fetcher = { workspace = true }
 # Self dev-dependency so `cargo test -p ah-server` compiles (and therefore runs)
 # the unit tests inside the optional `test_support` module. Without it the
 # module is cfg'd out of the test build and its regression coverage silently

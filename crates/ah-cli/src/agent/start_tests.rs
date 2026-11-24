@@ -273,6 +273,104 @@ fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
     );
 }
 
+/// The `[telemetry.otel]` table a launcher hands on, as `AH_TELEMETRY_OTEL`,
+/// naming credential variables of its own beside the presets' defaults.
+fn telemetry_table_naming_its_own_credentials() -> String {
+    let table: ah_config_types::telemetry::OtelConfig = serde_json::from_value(serde_json::json!({
+        "enabled": false,
+        "preset": "custom",
+        "endpoint": "http://127.0.0.1:9",
+        "api_key_env": "OUR_TABLE_API_KEY",
+        "headers_env": { "x-our-team": "OUR_TABLE_HEADER" },
+    }))
+    .expect("a [telemetry.otel] table");
+    serde_json::to_string(&table).expect("serialize the table")
+}
+
+/// The telemetry vendors' credentials stop at the processes that export
+/// (OpenTelemetry export M8, specs/OpenTelemetry-Observability-Export.md
+/// § "Exporter Lifecycle"). Two of `ah agent start`'s launch paths, each read
+/// from what the agent really gets:
+///
+/// - every arm but the Linux sandbox's starts the agent with this process's
+///   environment: after the launch's scrub (`scrub_internal_env_vars`) a real
+///   child's `/proc/self/environ` holds none of them, and the exporting
+///   wrapper still gets them (`withheld_vendor_credentials`);
+/// - the Linux sandbox arm builds the agent's environment
+///   (`build_sandbox_process_environment`): none gets in, from the parent or
+///   from a command entry.
+///
+/// The `raw-tls-mitm-launch` child and the recorder's child have their own
+/// tests (`llm-api-proxy`'s `telemetry_credentials_stop_at_the_wrapper`,
+/// `ah-recorder`'s `a_recorded_agent_inherits_no_telemetry_vendor_credential`).
+#[test]
+#[serial_test::serial(env)]
+fn test_an_agent_inherits_no_telemetry_vendor_credential() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let table = telemetry_table_naming_its_own_credentials();
+    let credentials = [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "DD_API_KEY",
+        "HONEYCOMB_API_KEY",
+        "OUR_TABLE_API_KEY",
+        "OUR_TABLE_HEADER",
+    ];
+    const VALUE: &str = "telemetry-vendor-credential-value";
+
+    // The arms that start the agent with this process's environment.
+    std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, &table);
+    for name in credentials {
+        std::env::set_var(name, VALUE);
+    }
+    std::env::set_var("AH_M8_KEPT_MARKER", "kept-marker");
+    scrub_internal_env_vars();
+    let child = std::process::Command::new("cat")
+        .arg("/proc/self/environ")
+        .reliable_output()
+        .expect("run a child");
+    let seen = String::from_utf8_lossy(&child.stdout).replace('\0', "\n");
+    assert!(
+        seen.contains("AH_M8_KEPT_MARKER=kept-marker"),
+        "vacuity guard: {seen}"
+    );
+    assert!(
+        !seen.contains(VALUE),
+        "the agent inherits a vendor credential:\n{seen}"
+    );
+    let withheld = crate::telemetry::withheld_vendor_credentials();
+    for name in credentials {
+        assert!(
+            withheld.iter().any(|(held, value)| held == name && value == VALUE),
+            "the exporting wrapper would not get {name}: {withheld:?}"
+        );
+    }
+
+    // The Linux sandbox arm.
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            (ah_otel::TELEMETRY_OTEL_ENV.to_string(), table.clone()),
+        ];
+        parent.extend(credentials.iter().map(|name| (name.to_string(), VALUE.to_string())));
+        let command: Vec<(String, Option<String>)> = credentials
+            .iter()
+            .map(|name| (name.to_string(), Some(VALUE.to_string())))
+            .collect();
+        let environment = build_sandbox_process_environment(parent, command);
+        assert!(
+            environment.iter().any(|(key, value)| key == "PATH" && value == "/usr/bin:/bin"),
+            "vacuity guard: {environment:?}"
+        );
+        let leaked: Vec<_> = environment.iter().filter(|(_, value)| value == VALUE).collect();
+        assert!(
+            leaked.is_empty(),
+            "the sandboxed agent would get {leaked:?}"
+        );
+    }
+}
+
 // ==================================================================
 // EG3 — the base egress allowlist always includes the agent's LLM
 // endpoint so a sandboxed agent can reach its model.
@@ -7494,6 +7592,43 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// MiniMax Code campaign M5: a supervised run's session histories go
+/// together with the SQLite index that lists them; the login, the config
+/// (custom providers) and the MCP list stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_minimax_code_sessions_with_their_index_without_removing_auth() {
+    let _log = create_test_log("minimax-code-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".minimax/auth/prod/global/client/auth.json"),
+        home.path().join(".minimax/config.yaml"),
+        home.path().join(".minimax/mcp.json"),
+    ];
+    let pruned = [
+        home.path()
+            .join(".minimax/v2/sessions/2026/11/24/05-53-53-951-session_bXZz/messages.jsonl"),
+        home.path().join(".minimax/v2/sqlite/session-index.sqlite"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::MinimaxCode, home.path())
+            .await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(report.removed_paths, 2, "v2/sessions/ and v2/sqlite/");
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+}
+
 /// Muse campaign M5: a supervised Muse run's session logs go together with
 /// the index that lists them; the credential, settings and installed
 /// plugins stay.
@@ -8176,6 +8311,8 @@ async fn test_mcp_config_tilde_expansion() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8185,6 +8322,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -8329,6 +8467,8 @@ async fn test_mcp_config_absolute_path() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8338,6 +8478,7 @@ async fn test_mcp_config_absolute_path() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -11696,6 +11837,8 @@ fn vm_orch_test_args(
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11705,6 +11848,7 @@ fn vm_orch_test_args(
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),

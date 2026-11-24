@@ -21,8 +21,9 @@ import { StartClient } from '@solidjs/start/client';
 
 import { applyWindowControls } from './lib/window-controls';
 
-// The OS window controls' safe area (the Electron app on macOS: the traffic
-// lights overlay the top-left corner), before the first render.
+// The OS window controls' safe area (the desktop app on every OS: the
+// controls overlay a corner of the window), before the first render, so the
+// top bars never lay out under them.
 applyWindowControls();
 
 // Initialize _$HY to prevent hydration errors
