@@ -26,9 +26,9 @@ const BADGE_CLASS = {
 } as const;
 
 const FILL_CLASS: Record<GaugeTone, string> = {
-  ok: 'bg-green-500',
-  warn: 'bg-amber-400',
-  tripped: 'bg-red-500',
+  ok: 'bg-status-success',
+  warn: 'bg-status-waiting',
+  tripped: 'bg-status-error',
   unobserved: 'bg-transparent',
   'no-ceiling': 'bg-transparent',
 };
@@ -56,8 +56,8 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
       <p
         class="text-sm"
         classList={{
-          'text-amber-400': gauge().state === 'unobserved',
-          'text-red-300': gauge().state === 'tripped',
+          'text-status-waiting-text': gauge().state === 'unobserved',
+          'text-status-error-text': gauge().state === 'tripped',
           'text-secondary': gauge().state !== 'unobserved' && gauge().state !== 'tripped',
         }}
         data-testid="breaker-explanation"
@@ -79,7 +79,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
                 <div
                   class="mt-1 h-2 overflow-hidden rounded bg-surface-hover"
                   classList={{
-                    'border border-dashed border-amber-400/50': window.tone === 'unobserved',
+                    'border border-dashed border-status-waiting/50': window.tone === 'unobserved',
                   }}
                   role={window.percent === undefined ? 'img' : 'progressbar'}
                   aria-label={`${window.window} spend`}

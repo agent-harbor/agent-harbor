@@ -72,7 +72,7 @@ export const EscalationPathHighlighter = (props: EscalationPathHighlighterProps)
       >
         {chain => (
           <div
-            class="rounded-lg border border-cyan-400/40 bg-cyan-500/5 p-3 text-sm"
+            class="rounded-lg border border-brand-primary/40 bg-brand-primary/5 p-3 text-sm"
             data-testid="escalation-chain"
           >
             <p class="text-heading">
