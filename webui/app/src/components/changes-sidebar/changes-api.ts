@@ -83,6 +83,9 @@ export interface Areq {
   branches?: string[];
   milestones: MilestoneRef[];
   sessions: string[];
+  /** ux-ledger 2ce74a0845: the active branch (`branch:<name>`); replaces `initiative`. */
+  activeBranch?: string | null;
+  /** Pre-rename ledgers: read through `areqActiveBranch`. */
   initiative?: string | null;
   conversationId?: string | null;
   origin?: string | null;

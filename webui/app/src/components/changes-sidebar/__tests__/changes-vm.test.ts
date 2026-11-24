@@ -119,6 +119,17 @@ describe('undeliveredGroups', () => {
     ]);
   });
 
+  it('reads activeBranch, falling back to initiative', () => {
+    const grouped = undeliveredGroups(
+      [
+        areq('A-AREQ1', 'approved', { activeBranch: 'branch:x' }),
+        areq('A-AREQ2', 'approved', { initiative: 'old' }),
+      ],
+      'initiative',
+    );
+    expect(grouped.map(g => g.key).sort()).toEqual(['branch:x', 'old']);
+  });
+
   it('groups by initiative, with a catch-all last', () => {
     expect(undeliveredGroups(items, 'initiative').map(g => [g.key, g.items.length])).toEqual([
       ['Ledger', 1],

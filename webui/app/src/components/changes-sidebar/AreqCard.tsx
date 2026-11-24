@@ -24,6 +24,7 @@ import { For, Show, createSignal, type JSX } from 'solid-js';
 import type { Areq, ChangesApi } from './changes-api';
 import {
   ageInStage,
+  areqActiveBranch,
   areqCommentText,
   reflowParagraphs,
   reflowText,
@@ -362,7 +363,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           <Show when={ageInStage(a().stageSince, Date.now())}>
             {age => <span>{age()} in stage</span>}
           </Show>
-          <Show when={a().initiative}>{i => <span>{i()}</span>}</Show>
+          <Show when={areqActiveBranch(a())}>{i => <span>{i()}</span>}</Show>
           <Show when={a().milestones.length > 0}>
             <span
               class="font-mono"
