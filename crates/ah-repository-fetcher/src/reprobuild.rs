@@ -30,7 +30,14 @@
 //!   with an explicit refspec prunes only what its destination matches
 //!   (<https://git-scm.com/docs/git-fetch#Documentation/git-fetch.txt---prune>).
 //!   No `--filter`: a filter on a promisor remote that has none configured
-//!   would be recorded as `remote.origin.partialclonefilter`.
+//!   would be recorded as `remote.origin.partialclonefilter`. In a
+//!   blob-less pool ([`pool_is_blob_less`]) the fetch is blob-less too, the
+//!   filter declared for that one process
+//!   (`-c remote.origin.partialclonefilter=blob:none`,
+//!   [`POOL_LAZY_FETCH_CONFIG`]): an unfiltered fetch there is answered with
+//!   a thin pack whose deltas may be based on blobs the pool lacks, which
+//!   `GIT_NO_LAZY_FETCH` makes fatal ("unresolved deltas left after
+//!   unpacking"). A full pool keeps the unfiltered fetch.
 //! * **Only an existing, matching pool.** For a remote with a canonical
 //!   form, the candidates are Reprobuild's slug of each URL the checkouts
 //!   give ([`url_slug`], Reprobuild's `urlSlug`) and the canonical form
@@ -103,10 +110,73 @@ pub const POOL_HOLD_LIMIT: Duration = Duration::from_secs(60);
 pub const POOL_TERMINATION_GRACE: Duration = Duration::from_secs(3);
 
 /// The configuration a read that lets Git fetch missing objects in a pool
-/// declares for its one process (§ "Reprobuild clone-cache mode", rule 7):
-/// Git's lazy fetch otherwise records the filter it uses in the pool's
-/// configuration when none is set.
+/// declares for its one process (§ "Reprobuild clone-cache mode", rule 7),
+/// and a round's fetch of a blob-less pool (rule 2): Git's lazy fetch, and a
+/// fetch given `--filter`, otherwise record the filter in the pool's
+/// configuration when none is set. Declared with `-c`, it is the default
+/// filter of the promisor remote `origin` for that process alone, which Git
+/// applies to the fetch and records nowhere (measured on Git 2.54.0: the
+/// fetch requests `filter blob:none` and the configuration file is
+/// unchanged; a `--filter=blob:none` on the command line is not needed, and
+/// without the `-c` it writes the key).
 pub const POOL_LAZY_FETCH_CONFIG: &str = "remote.origin.partialclonefilter=blob:none";
+
+/// Whether `pool` is **blob-less**: it may lack objects that its commits
+/// reach (§ "Reprobuild clone-cache mode", rule 2). Reads only: a
+/// `git config --file` read of the pool's own configuration file and a
+/// listing of `objects/pack`; nothing is written.
+///
+/// Either signal is enough:
+///
+/// * `remote.origin.partialclonefilter` is set. Git applies it to every
+///   unfiltered fetch of `origin`, so the pool's refreshes are already
+///   filtered; Reprobuild never writes the key itself, but Git's first lazy
+///   fetch in a pool (Reprobuild's refill, or a stock lazy fetch) records it.
+/// * a `*.promisor` file is in `objects/pack`. Git writes one beside every
+///   pack it receives from a promisor remote under a filter, and it marks
+///   the objects that pack references and lacks as promised, so it stays the
+///   pool's own record that objects are missing after the key is gone
+///   (`Documentation/technical/partial-clone.adoc`,
+///   <https://git-scm.com/docs/partial-clone>). Reprobuild reads the same
+///   file for the same question (`hasPromisorPacks` in `shared_clones.nim`).
+///
+/// `extensions.partialClone` and `remote.origin.promisor` are not signals:
+/// Reprobuild gives every pool both (`reprobuild-pm`
+/// `spec/Shared-Clone-Pool-Integrity.md` §3.1), full or not, and rule 3
+/// requires the first. A pool whose directory cannot be listed answers
+/// `false`, the fetch the fetcher ran before it asked.
+pub fn pool_is_blob_less(git: &GitRunner, pool: &Path) -> bool {
+    let config = pool.join("config").display().to_string();
+    let declared = git
+        .text(
+            None,
+            &[
+                "config",
+                "--file",
+                &config,
+                "--get",
+                "remote.origin.partialclonefilter",
+            ],
+        )
+        .is_ok_and(|filter| !filter.is_empty());
+    declared
+        || std::fs::read_dir(pool.join("objects/pack")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".promisor"))
+        })
+}
+
+/// The `-c` options before `fetch` in a round's fetch of `pool`: the filter
+/// of a blob-less pool ([`pool_is_blob_less`]), declared for the process so
+/// that Git records it nowhere, and nothing for a full pool.
+fn pool_fetch_config(git: &GitRunner, pool: &Path) -> &'static [&'static str] {
+    if pool_is_blob_less(git, pool) {
+        &["-c", POOL_LAZY_FETCH_CONFIG]
+    } else {
+        &[]
+    }
+}
 
 /// The configuration every process the fetcher runs under a pool's lock
 /// declares (§ "Reprobuild clone-cache mode", rule 1): a fetch, and the lazy
@@ -671,22 +741,24 @@ impl MirrorLocation for ReprobuildClones {
     ) -> anyhow::Result<Vec<String>> {
         match mirror.kind {
             MirrorKind::Daemon => self.daemon.fetch_args(git, mirror, url),
-            MirrorKind::ReprobuildPool => Ok([
-                "fetch",
-                "--quiet",
-                "--refmap=",
-                "--prune",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-auto-gc",
-                "--no-auto-maintenance",
-                "--no-recurse-submodules",
-                "origin",
-                &format!("+refs/heads/*:{}*", mirror.heads_prefix()),
-            ]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect()),
+            MirrorKind::ReprobuildPool => Ok(pool_fetch_config(git, &mirror.path)
+                .iter()
+                .copied()
+                .chain([
+                    "fetch",
+                    "--quiet",
+                    "--refmap=",
+                    "--prune",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--no-auto-gc",
+                    "--no-auto-maintenance",
+                    "--no-recurse-submodules",
+                    "origin",
+                    &format!("+refs/heads/*:{}*", mirror.heads_prefix()),
+                ])
+                .map(|arg| arg.to_string())
+                .collect()),
         }
     }
 

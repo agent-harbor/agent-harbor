@@ -65,6 +65,13 @@ That manager knows where every campaign stands, mostly from the plans and issues
 the repositories rather than from session screens, well enough to spot duplicated
 work and conflicting plans or directions.
 
+**Wherever the sessions run** (approved by the operator, 2026-11-24, verbatim: "the
+hub and the daemons form a communication substrate that should abstract details like
+where sessions are running, how notifications are delivered, etc."). The Manager sees
+every session's events, and acts on them, through the hub and the daemons, whatever
+host the Manager runs on and whatever hosts the sessions run on. Nothing in its
+behaviour depends on where a session runs or how its notifications travel.
+
 ### FM-AREQ3: Fleet-wide operational problems are solved proactively
 
 Problems that affect many sessions — disk space, the aftermath of outages, tooling
@@ -75,6 +82,13 @@ operator having to find them.
 
 Every manager is a session the operator can see and interact with, surfaced on the
 main dashboard, never a hidden sub-agent.
+
+**Launched from the command line** (approved by the operator, 2026-11-24). The
+Manager can be launched as a TUI from the command line, in any working directory,
+with its workspace given by path (for example `--workspace <dir>`). The workspace
+supplies the Manager's state: the Manager Journal, the Workspace Index and the
+Behavior Files (FM-AREQ22). The working directory supplies the environment and the
+tools the Manager's agent runs with. ☐ Open: the command's name.
 
 ### FM-AREQ5: Management can be reorganized freely
 
@@ -101,7 +115,8 @@ system is configured for drafting and the operator has not answered by
 click. If it is configured for automatic answers and `time-to-answer` is reached,
 the manager answers on the operator's behalf. Drafting without automatic answers is
 a supported configuration. Which agent drafts — the campaign's manager or a fresh
-agent given the specs — is configurable.
+agent given the specs — is configurable. Every answer reaches the agent through Agent
+Harbor's wrapper, its only writer ([How a decision is delivered](#how-a-decision-is-delivered)).
 
 ### FM-AREQ9: The inbox models the operator's memory of a session
 
@@ -144,6 +159,13 @@ and there is no manager tier between it and the campaign managers that
 When an agent's event monitor expires, Agent Harbor re-arms it without relying on
 the model, by the same proxy mechanism that armed it, if the agent offers no way to
 automate this.
+
+**The Manager's watches live on the Agent Harbor side** (approved by the operator,
+2026-11-24). The watches a Manager session arms are Agent Harbor monitors
+(`ah agent monitor`), not background processes inside the agent's process, so every
+fork of the Manager session and every restart of it sees them. A fork is a new
+process, and a monitor armed inside the forked session's process would not carry
+over.
 
 ### FM-AREQ15: Specs describe the product, not one operator's fleet
 
@@ -206,7 +228,10 @@ it (FM-AREQ25), from three file groups:
    discovering governing specs;
 2. **The Manager Behavior Files (`manager-behavior-paths`)** — the files defining the
    behavior, operating rules, and autonomy policy of the Manager Agent (`AGENTS.md`,
-   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository); and
+   `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository). A
+   deployment changes the Manager's role by changing the Behavior Files its workspace
+   lists, not the product's role prompt (approved by the operator, 2026-11-24): two
+   Managers with different roles differ only in those files; and
 3. **The Manager Journal (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository)** —
    hierarchical, timestamped Org-mode entry files at
    `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (alongside
@@ -456,7 +481,9 @@ every fork can read one provider cache. Observed (☐ not yet): the live runs of
 § How a Manager Session Is Made report, per fork, the cache-read share of its first
 request, through a local and through the remote proxy.
 
-### FM-AREQ33: Manager forks can run in an agent's terminal UI
+<a id="fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui"></a>
+
+### FM-AREQ33: Manager forks can run in an agent's terminal UI, from the seeded state
 
 Operator requirement (2026-11-13), verbatim: "I hope that we'll be able to drive the
 fork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will
@@ -468,6 +495,12 @@ yet): per agent, a fork started from a TUI baseline appears as a multiplexer pan
 its first request's prefix is recorded in the fork matrix
 ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
 item 3).
+
+**Forks start from the seeded state and inherit its environment** (approved by the
+operator, 2026-11-24). An event fork starts from the Manager session's seeded state
+(the seeded start, FM-AREQ36), so every fork shares its prefix and the prompt cache
+serves it. A fork runs with the working directory and the environment of the session
+it forks from (FM-AREQ4), so it can use the same tools.
 
 ### FM-AREQ34: Each agent's Manager session mechanism is the most efficient one buildable
 
@@ -539,6 +572,28 @@ The grounds are § Results (2026-11-14, part 4): at 200 entries it is at cache
 parity with continuing forward, each journal entry written once, and costs about
 2.8 times less per event in steady state than the native fork.
 
+**The seeded start** (approved by the operator, 2026-11-24). Before the Manager
+session is handed to the upstream model, it is built through the proxy-fed baseline:
+the proxy answers the agent's requests with scripted model turns, and the real agent
+executes the tool calls those turns make. In order:
+
+1. the Manager's system prompt: what the fleet or workspace is, where its Behavior
+   Files are and how to change them, and what the Manager Journal and the Workspace
+   Index are and where;
+2. reads of the Behavior Files (FM-AREQ22);
+3. reads of the journal's current window and of the Workspace Index, with any cut
+   stated in the tool result (for example "the last N entries; older ones in
+   `<path>`");
+4. the arming of the Manager's watches (FM-AREQ14).
+
+Because the agent executes the reads, the session holds the files' exact current
+bytes, and none of this reaches the upstream model. Then the proxy hands off: from the
+next turn on it forwards the session's turns upstream. The operator's rationale
+(2026-11-24, verbatim): "simulating the reading of the files with simulated
+in-session tool use will prime the LLMs better … so they make more accurate edits
+right away instead of first orienting themselves". Event forks start from this
+seeded state (FM-AREQ33).
+
 Stated as an outcome: the proxy's feed stage is a production part of the proxy,
 not a test-only measurement build
 ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
@@ -561,8 +616,8 @@ model as Claude Code. agy uses the IN-PROCESS FORK with prefix normalization
 after pin 22 deploys (the hub needs listed Codex accounts and Q119)."
 
 Stated as an outcome: a Manager whose agent is claude-code-acp makes its sessions
-as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
-event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
+as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, starting
+with the seeded start, each event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
 agy instance holding the journal, and each event is a `ForkConversation` fork of
 it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
 several events can be evaluated at once. "Rule 4" ships as both of the proxy's agy
@@ -3377,6 +3432,14 @@ agent's process is still alive:
 - if the session is **`Live`**, the message is pushed to the running agent;
 - if the session has gone **`Dormant`** while parked, `deliver` **restores and resumes** it,
   and the resumed process consumes the message on startup.
+
+**The wrapper is the only writer into the agent's terminal** (approved by the operator,
+2026-11-24). A third-party agent running in its own TUI runs under Agent Harbor's
+wrapper, which owns the agent's PTY: it reads the screen and carries out decisions by
+writing to the PTY. Every Manager decision reaches the agent through the wrapper, never
+by typing into a terminal or multiplexer pane that shows the session: those bytes reach
+the same PTY behind the wrapper's back, and can land in the composer or collide with
+what the wrapper or the operator types.
 
 For the unblock-a-parked-session case, the session leaves `Dormant` emitting `SessionResumed`
 with the deliverer marked as the **Manager** — which is what lets analytics count it as a
