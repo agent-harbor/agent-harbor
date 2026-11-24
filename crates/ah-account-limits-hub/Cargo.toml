@@ -53,4 +53,7 @@ ah-local-db = { workspace = true }
 ah-rest-server = { workspace = true, features = ["test-support"] }
 # The property test of `src/lib.rs`.
 proptest = "1.6"
+# `tests/support/binding_hub.rs` (milestone EWS10): counts the rows of the
+# binding and history tables through the hub's own `AnyPool`.
+sqlx = { version = "0.8", default-features = false, features = ["any"] }
 tempfile = { workspace = true }

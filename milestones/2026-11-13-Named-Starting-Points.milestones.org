@@ -936,11 +936,51 @@ Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and 
       - teardown is verified through the EC2 API: no instance, volume or security group with the run's tag remains;
       - =just aws-credits-status= runs before any launch.
     - The CLI-started session needs from the operator: an AWS profile for the Agent Harbor account with a fresh login and the short-lived role (EC2 and tags in us-east-1 only); region us-east-1; instance type =t3.small= (=t3.medium= if a dry run shows memory pressure); the operator's IP; a budget alert under the cap; whether a session base image exists in us-east-1 or the run uses the plain Ubuntu image (CVA-AREQ3 option A, which needs a static =ah= and its SHA-256 for =[cloud.aws] plain-base-ah-binary=).
-    - Open before the run, and blocking it: no AWS session guest has an agent CLI. Neither the session image nor the plain-base provisioning installs one, and =ExecuteAgent= installs nothing on demand, so an =opencode= session would find no binary. How an agent gets onto a cloud guest is unspecified and needs a human decision and a spec amendment first: =issues/2026-11-24-no-cloud-session-guest-has-an-agent-cli-and-no-spec-says-how-one-gets-there.org=.
+    - Decided 2026-11-24 (operator, relayed by the manager): the agent CLI is baked into the session image. The image carries the agent CLIs pinned by version and by the SHA-256 of their release archive, installed by the image build, starting with OpenCode =1.18.31= (=specs/Cloud-VM-Base-Images.md= §3.0 "Agent CLIs"; =infra/packer/scripts/install-agents.sh=, wired into =infra/packer/aws-session-base.pkr.hcl=; pins equal to =nix/agent-versions.nix=). The plain-AMI fallback (CVA-AREQ3 option A) installs no agent, so the run uses the session image, not the plain AMI (=specs/Cloud-VM-Adapters.md=, "The agent CLI: none is installed"). The decision is recorded in =issues/2026-11-24-no-cloud-session-guest-has-an-agent-cli-and-no-spec-says-how-one-gets-there.org= (status decided; it stays until the real run shows an OpenCode session on the built image). Installing the session's agent during provisioning is a possible follow-up, not started.
+    - Confirmed by the manager (2026-11-24): LLM provider =zai= (Z.ai GLM Coding Plan) with =--agent opencode=, =kimi= as the fallback; test repository =hukkin/tomli= pinned to one commit (the commit is chosen and recorded when the run is prepared); =t3.small= for both the session instance and the callback daemon; region us-east-1, its default VPC.
+    - Open before the run (2026-11-24), each blocking it:
+      - The in-VM executor passes an OpenCode session's prompt as OpenCode's =[project]= positional, which starts the TUI instead of running the prompt (=build_agent_arg_plan= has no =opencode= arm; the host-side launcher uses =opencode run=): =issues/2026-11-24-the-in-vm-executor-passes-an-opencode-sessions-prompt-as-the-project-directory.org=. Fix it, and show it locally, before spending.
+      - A local run of the real pinned OpenCode on the stand-in guest: =install-agents.sh= with the real release inside the NSP10 Ubuntu VM (=tests/nsp10-session-guest/run.sh=), then an OpenCode session there with a provider stub or the =zai= key. Today the script is tested against stub archives only (the real binary does not run on the NixOS hosts).
+      - From the operator: the AWS profile and short-lived role, now also with the image-build rights Packer needs (=RunInstances=/=TerminateInstances=, =CreateImage=, =RegisterImage=, =DeregisterImage=, =DeleteSnapshot=, =CreateTags=, =CreateKeyPair=/=DeleteKeyPair=, =CreateSecurityGroup=/=DeleteSecurityGroup=, =Describe*=, us-east-1 only); the operator's IP; the budget alert; the Z.ai endpoint URL confirmed against docs.z.ai.
+      - The static Linux =ah= the image is built from (=-var ah_binary=), and its SHA-256 recorded with the run.
+      - A missing agent fails the session late and unclearly (=issues/2026-11-24-a-session-naming-an-agent-its-cloud-guest-lacks-fails-late-with-a-bare-execvp-error.org=). Not blocking for a session that names =opencode= on the built image, but it is what the run would show if the image lacked it.
+
+**** Run plan: the image build and the cost (2026-11-24)
+    The real run builds the session image itself (no session image exists in the account), then launches from it.
+    1. Pre-flight: =just aws-credits-status=, the budget alert, the role's identity (=aws sts get-caller-identity=), and =packer validate= of the template with the run's variables.
+    2. Image build: =packer build -var ah_version=<YYYY.MM.DD.HHMM> -var ah_binary=<static ah> -var arch=x86_64 aws-session-base.pkr.hcl= in us-east-1, default VPC. The builder instance (=t3.small=, the template's x86_64 default) and its temporary key pair and security group carry the template's build tags (=ah-image-build=) and the run tag (=-var 'extra_tags={"ah:run"="nsp11-<date>"}'=; the template applies =extra_tags= to the builder instance, its volume, its temporary key pair and security group, the AMI and its snapshots). The resulting AMI and its snapshot carry the template's =ah-*= tags plus the run tag. The build log and =aws-session-base-manifest.json= (the AMI id) are kept with the run's record. The build fails closed if the OpenCode archive's SHA-256 or =--version= differs from the pin.
+    3. The callback daemon (=t3.small=), the smoke and the CLI-started OpenCode session against =hukkin/tomli=, from that AMI, as in the deliverables below.
+    4. Teardown: terminate the instances, delete the security groups, then deregister the AMI (=DeregisterImage=) and delete its EBS snapshot (=DeleteSnapshot=, the snapshot id taken from the AMI's block device mapping before deregistering). Verified through the EC2 API: =DescribeImages= (owner self, the run tag) and =DescribeSnapshots= (owner self, the run tag, and the recorded snapshot id) return nothing, as do =DescribeInstances= (not terminated), =DescribeVolumes= and =DescribeSecurityGroups= for the run tag.
+
+    Cost estimate, us-east-1 on-demand list prices from the AWS public price list files fetched on 2026-11-24 (=https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/<offer>/current/us-east-1/index.json=, offers =AmazonEC2=, =AmazonVPC=, =AWSDataTransfer=): EC2 =t3.small= $0.0208/h (EC2 on-demand Linux, published 2026-11-23T17:10Z), T3 unlimited surplus CPU credits $0.05/vCPU-h, gp3 $0.08/GB-month, EBS snapshot $0.05/GB-month (AmazonEC2 offer, published 2026-11-23T17:10Z), public IPv4 $0.005/h per address (AmazonVPC offer, published 2026-11-23T22:22Z), data transfer out to the internet $0.09/GB beyond the free tier and in free (AWSDataTransfer offer, published 2026-11-19). A month is 730 h. Durations are upper bounds, not expectations.
+
+    | Item | Assumption | Cost (USD) |
+    |------+------------+------------|
+    | Builder instance, =t3.small= | 1 h (a build takes about 20 to 30 min, mostly the snapshot) | 0.021 |
+    | Builder CPU credits (T3 unlimited) | 2 vCPU at 100% for the whole hour, 0.4 vCPU-h earned: 1.6 vCPU-h | 0.080 |
+    | Builder root volume, gp3 16 GiB | 1 h | 0.002 |
+    | Builder public IPv4 | 1 h | 0.005 |
+    | AMI snapshot storage | 16 GB (the whole volume; the snapshot holds only used blocks, about 5 GB) for 24 h before deletion | 0.026 |
+    | Session instances, =t3.small= | 2 (smoke, CLI session) x 1 h (the 60 min hard deadline) | 0.042 |
+    | Session CPU credits | 2 x 1.6 vCPU-h worst case | 0.160 |
+    | Session root volumes, gp3 16 GiB | 2 x 1 h | 0.004 |
+    | Session public IPv4 | 2 x 1 h | 0.010 |
+    | Callback daemon, =t3.small= | 4 h (the whole run) | 0.083 |
+    | Callback CPU credits | 4 h x 1.6 vCPU-h worst case | 0.320 |
+    | Callback root volume, gp3 8 GiB | 4 h | 0.004 |
+    | Callback public IPv4 | 4 h | 0.020 |
+    | Data transfer | in (OpenCode 185 MB, =ah=, packages) free; out to the LLM and the operator under 1 GB, charged as if the free tier were used up | 0.090 |
+    | Subtotal, one pass | | 0.867 |
+    | Margin: two further full passes (failed attempts rebuilt and relaunched) | 2 x subtotal | 1.734 |
+    | Margin: one leaked =t3.small= with its 16 GiB volume and address found after 24 h | 24 x (0.0208 + 0.005 + 0.0018) + 24 x 0.08 credits | 2.582 |
+    | Total, worst case | | 5.18 |
+
+    It fits the $10 cap with about $4.80 to spare even in the worst case above; the expected cost of one clean pass is under $0.50. The LLM side adds nothing to the cap (=zai= is a flat coding plan). Not priced, because the run does not use them: AMI copies to other regions (=ami_regions= stays empty), NAT gateways, Elastic IPs, CloudWatch.
 
 *** Deliverables
     - [ ] A =just aws-credits-status= recipe in the infra repository (=live= mainline, through the infra dev shell): account credits, quotas for the vCPUs the smoke needs, and the default VPC or the subnet and security group to use.
     - [ ] A =live-aws= smoke test (one instance, minutes of runtime, hard deadline and tags, terminated and verified gone) and one real session started from the AH CLI that runs an agent command and is torn down, recorded in the infra status document.
+    - [ ] The session image built in us-east-1 from =infra/packer/aws-session-base.pkr.hcl= (OpenCode baked in at its pin) on a tagged builder instance, the AMI tagged, used by the smoke and the session, and at teardown deregistered with its EBS snapshot deleted, both verified gone through the EC2 API ("Run plan" above).
 
 *** Verification
     - test_name: live_aws_smoke_launches_enrolls_and_terminates
