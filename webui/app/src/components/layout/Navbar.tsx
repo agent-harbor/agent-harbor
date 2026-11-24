@@ -13,7 +13,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
-import { PageTitleCrumbs } from './PageWorkspaceSwitcher';
+import { PageTitleCrumbs, PageWorkspaceSwitcher } from './PageWorkspaceSwitcher';
 import { ExecutorSummary } from './ExecutorSummary';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { getAppMenuSections, type NavSection } from '../../lib/nav-registry';
@@ -76,10 +76,12 @@ export const Navbar = (props: NavbarProps) => {
       }
       crumbs={
         // The shell bar's crumbs: the workspace item, then the page's title.
-        <PageTitleCrumbs
-          services={props.workspaceSwitcher}
-          title={props.title ?? menuTitle(menuSections(), location.pathname) ?? ''}
-        />
+        <Show
+          when={props.title ?? menuTitle(menuSections(), location.pathname)}
+          fallback={<PageWorkspaceSwitcher services={props.workspaceSwitcher} />}
+        >
+          {title => <PageTitleCrumbs services={props.workspaceSwitcher} title={title()} />}
+        </Show>
       }
       actions={
         <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
