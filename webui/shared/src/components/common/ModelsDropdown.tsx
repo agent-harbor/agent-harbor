@@ -349,6 +349,8 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         <Icon
           as="button"
           variant="arrow-down"
+          wrapperSize="md"
+          size="sm"
           type="button"
           aria-label={isOpen() ? 'Close' : 'Open model list'}
           aria-expanded={isOpen()}
@@ -359,7 +361,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
             else openDropdown();
           }}
           iconProps={{ 'aria-hidden': 'true' }}
-          wrapperClass="ml-auto h-6 w-6 rounded-md text-secondary transition-transform duration-200 hover:bg-surface-hover hover:text-heading"
+          wrapperClass="ml-auto transition-transform duration-200"
           wrapperClassList={{ 'rotate-180': isOpen() }}
         />
       </div>

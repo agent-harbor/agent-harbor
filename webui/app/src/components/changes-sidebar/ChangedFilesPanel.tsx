@@ -24,15 +24,10 @@ import {
 } from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import { FileDiff } from '../task-details/FileDiff';
-import { ModifiedFiles } from '../task-details/ModifiedFiles';
+import { LineCounts, ModifiedFiles } from '../task-details/ModifiedFiles';
 import { TaskDiffSummary } from '../task-details/TaskDiffSummary';
 import type { FilePreviewState } from '../task-details/FileDiff';
-import {
-  LINES_ADDED_CLASS,
-  LINES_REMOVED_CLASS,
-  getStatusBadge,
-  type ModifiedFile,
-} from '../task-details/file-types';
+import { getStatusBadge, type ModifiedFile } from '../task-details/file-types';
 import { SelectionComment, diffLineOf, type SelectedRange } from './SelectionComment';
 
 export interface DiffRange {
@@ -238,7 +233,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
       data-testid={props.testId ?? 'changed-files-panel'}
     >
       <div
-        class="border-b border-white/[0.04] bg-surface-page px-3 py-2"
+        class="border-b border-bdr-subtle bg-surface-section px-3 py-2"
         classList={{ 'sticky top-0 z-20': !!props.scroll }}
       >
         <Show when={props.title || props.status}>
@@ -313,10 +308,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
                         <StatusLetter status={file.status} />
                         <span class="truncate">{file.path}</span>
                       </span>
-                      <span class="ml-2 flex-shrink-0 text-[11px]">
-                        <span class={LINES_ADDED_CLASS}>+{file.linesAdded}</span>{' '}
-                        <span class={LINES_REMOVED_CLASS}>−{file.linesRemoved}</span>
-                      </span>
+                      <LineCounts file={file} class="ml-2 flex-shrink-0" />
                     </button>
                   )}
                 </For>

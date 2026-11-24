@@ -382,8 +382,10 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
           onToggle={(v, on) => edit(f => toggleHistoryFilterValue(f.has as string[], v, on))}
         />
       </AdvancedPanelSection>
+      {/* One rule in both sidebars' panels: Clear is disabled while no filter is set. */}
       <AdvancedPanelClear
         testId="history-panel-clear"
+        disabled={parseHistoryQuery(props.value, options()).terms.every(t => t.type === 'text')}
         onClick={() => props.onChange(clearHistoryQueryFilters(props.value, options()))}
       />
     </div>

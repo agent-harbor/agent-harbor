@@ -51,8 +51,6 @@ export default {
   },
 } satisfies Meta<typeof Icon>;
 
-// TODO: Fix colors and sizes after icons are ready
-
 export const Default = {};
 
 export const AllVariants = {
@@ -99,8 +97,7 @@ export const AllSizes = {
 export const AsButton = {
   args: {
     as: 'button',
-    wrapperSize: 'md',
-    wrapperClass: 'bg-gray-200',
+    'aria-label': 'Add',
   },
 };
 
@@ -109,7 +106,7 @@ export const AsDiv = {
     variant: 'models',
     as: 'div',
     wrapperSize: 'md',
-    wrapperClass: 'bg-gray-100',
+    wrapperClass: 'text-secondary',
   },
 };
 
