@@ -15,6 +15,7 @@ import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as accountLimits from '../pages/AccountLimits.stories';
 import * as admin from '../pages/Admin.stories';
 import * as login from '../auth/LoginPage.stories';
 import * as resetPassword from '../auth/ResetPasswordPage.stories';
@@ -41,6 +42,7 @@ interface StoryLike {
 
 /** Each story file and a test id its page always draws. */
 const files: [string, Record<string, unknown>, string][] = [
+  ['account limits', accountLimits, '[data-testid="account-limits-page"]'],
   // The admin layout's section tabs frame every admin page.
   ['admin', admin, '[data-testid="app-shell-page"] h1, [data-testid="app-shell-page"] h2'],
   [

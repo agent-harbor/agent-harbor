@@ -412,9 +412,14 @@ Spec: [Account-Limits-Dashboard.md → WebUI dashboard](../../Account-Limits-Das
 [AL-AREQ15](../../Account-Limits-Dashboard.md#al-areq15-usage-is-shown-as-a-number-coloured-by-severity),
 [AL-AREQ16](../../Account-Limits-Dashboard.md#al-areq16-dead-accounts-do-not-clutter-the-listing);
 the planned [numeric severity cells (AL54)](../../Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
-Route `routes/portal/account-limits.tsx`, component
-`components/portal/AccountLimitsDashboard.tsx`. **No story exists**; the
-proposed stories are in §9.
+Route `routes/portal/account-limits.tsx`, page View
+`pages/account-limits/AccountLimitsPageView.tsx` over
+`createAccountLimitsPageVM`, component
+`components/portal/AccountLimitsDashboard.tsx`. Stories: `Pages/Account
+Limits` (`pages-account-limits--live`, `--polling`, `--focused-account`,
+`--sign-in-required`, `--unreadable`), in the portal frame over the stand-in
+daemon (`stand-ins/account-limits.ts`); the further states proposed in §9
+are still to add.
 
 - **SET-80 Header.** "Account limits" `h1` + description (SET-2), then the
   view line (`role="status"`): "Fleet view from hub hub-a · live" as a quiet
@@ -656,10 +661,12 @@ production hard-coding):
 
 ### `states-account-limits`
 
-No story exists for the page or `AccountLimitsDashboard`; "needs a story".
-Proposed title `Pages/Portal Account Limits`, rendered in the portal shell
-with a stand-in model (the view model is framework-free):
-`pages-portal-account-limits--populated` (8–12 accounts, mixed providers and
+`Pages/Account Limits` renders the production page View in the portal frame
+over the stand-in daemon: `pages-account-limits--live` (two accounts),
+`--polling`, `--focused-account`, `--sign-in-required` and `--unreadable`
+(the loading placeholder shows until the first list). Still to add, as
+stand-in options (more accounts, stream events): `--populated`
+(8–12 accounts, mixed providers and
 severities), `--loading`, `--error`, `--sign-in-required`, `--empty`,
 `--local-fallback` (warning view banner), `--refreshing` (two rows
 "Refreshing…", a Refresh-all summary), `--row-expanded` (detail open,

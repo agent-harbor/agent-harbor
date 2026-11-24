@@ -3330,7 +3330,7 @@ the device daemon that holds the account. Two of its gates delay it: the
 newest reading must be at least `auto-refresh-after` (15 minutes) old, and
 each path is called again only `auto-refresh-after` after its last attempt.
 Neither surface asks for anything: the WebUI page says it "never POSTs a
-refresh on its own" (`webui/app/src/routes/portal/account-limits.tsx`), and
+refresh on its own" (`webui/app/src/pages/account-limits/account-limits-page-vm.ts`), and
 the TUI's `AccountLimitsApi` has no refresh method
 (`crates/ah-tui/src/account_limits/mod.rs`). So a row can stay "no data yet"
 or stale for up to a quarter of an hour after the operator opens the page.
@@ -5919,7 +5919,8 @@ Question 22, decided by the operator on 2026-11-04 as built). Where the text abo
 
 Serves: AL-AREQ1, AL-AREQ2, AL-AREQ4.
 
-The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`,
+The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`
+(the page View and ViewModel in `webui/app/src/pages/account-limits/`),
 with nav label "Account limits". It is not a tab of the Credentials page,
 and it does not reuse `portal/usage.tsx`, which is Agent Harbor's own
 billing usage. Its parts:
