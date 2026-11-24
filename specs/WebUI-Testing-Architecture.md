@@ -279,8 +279,9 @@ activity feed replaced them.)
 The page ViewModels live with their page under `pages/`: the task details
 page (`createTaskDetailsPageVM`), home and conversation
 (`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
-(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`)
-and leaderboard (`createLeaderboardPageVM`); each has a `services.ts`, a
+(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
+leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
+`/changes` (`createChangesPageVM`) and sign-out (`createSignOutPageVM`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
 its services, and its stand-in in `stand-ins/`.
 

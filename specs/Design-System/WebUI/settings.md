@@ -11,8 +11,9 @@ human-factors rules, evaluation criteria, how to report),
 
 This brief has two jobs:
 
-1. It judges the **Settings page** (`/settings`, `routes/(app)/settings.tsx`,
-   eight tabs), the **account-limits dashboard** (`/portal/account-limits`),
+1. It judges the **Settings page** (`/settings`: `pages/settings/SettingsPageView.tsx`
+   over `createSettingsPageVM`, eight tabs; its stories run over the stand-in
+   services of `stand-ins/settings.ts`), the **account-limits dashboard** (`/portal/account-limits`),
    and the settings-like components (Extras default editors, notification
    channel settings, the executor summary).
 2. It owns the **shared secondary-page controls**: the page frame, inputs,
