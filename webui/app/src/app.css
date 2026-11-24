@@ -754,6 +754,12 @@ progress {
     font-size: 0.8125rem;
     line-height: 1.25;
   }
+  /* Every placeholder is the muted text token (>= 4.5:1 on the input fill in
+     both themes), not the preflight's half-transparent current colour. */
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
 }
 input[type='checkbox'],
 input[type='radio'] {
@@ -1244,6 +1250,48 @@ select option {
 }
 
 /* =============================================================================
+ * Tabs
+ * =============================================================================
+ * The one underline tab of a tab bar (the right sidebar's categories, the
+ * Settings, Arena and Leaderboard sections): 32 px, 12 px label, a 2 px
+ * brand underline and heading text when selected (`aria-selected`),
+ * secondary text otherwise. A count rides after the label. A call site's
+ * padding utilities still apply (the sidebar's narrow tabs).
+ */
+@layer components {
+  .tab {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 0.25rem;
+    height: 2rem;
+    padding: 0 0.5rem;
+    border-bottom: 2px solid transparent;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      color 120ms,
+      border-color 120ms,
+      opacity 120ms;
+  }
+  .tab:hover {
+    color: var(--text-heading);
+  }
+  .tab[aria-selected='true'] {
+    border-bottom-color: var(--brand-primary);
+    color: var(--text-heading);
+    font-weight: 500;
+  }
+  .tab:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: -2px;
+  }
+}
+
+/* =============================================================================
  * Chips
  * =============================================================================
  * The one status chip (stages, change kinds, file statuses, `stuck`, `wide
@@ -1551,8 +1599,10 @@ select option {
     box-shadow: inset 0 0 0 1px
       color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
   }
+  /* A segment that cannot be chosen now (Share the code / branch with no
+     branch): the muted label, still readable (>= 4.5:1), not faded. */
   .segmented-item:is(:disabled, [aria-disabled='true']) {
-    opacity: 0.45;
+    color: var(--text-muted);
     cursor: not-allowed;
   }
 }
