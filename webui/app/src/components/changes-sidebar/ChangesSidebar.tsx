@@ -38,6 +38,7 @@ import type {
   ManagerCommentResult,
   MilestoneReview,
   ReviewRecord,
+  AreqChangeKind,
 } from './changes-api';
 import { createHttpChangesApi } from './changes-api';
 import { sortVerifications } from './milestone-review';
@@ -568,6 +569,13 @@ function tabCount(
   return groups.reduce((n, g) => n + filesForTab(g.record, tab).length, 0);
 }
 
+/** An AREQ change kind's tone of the shared `.chip`: the word and a tone (RSB-20). */
+const CHANGE_CHIP: Record<AreqChangeKind, string> = {
+  added: 'chip-success',
+  modified: 'chip-brand',
+  removed: 'chip-error',
+};
+
 const STATUS_DOT: Record<string, string> = {
   passing: 'bg-status-success',
   failing: 'bg-status-error',
@@ -614,9 +622,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                     {summary.file.path}
                   </span>
                   <Show when={summary.wideBlastRadius}>
-                    <span class="rounded bg-amber-500/15 px-1 text-[9px] uppercase text-amber-400">
-                      wide blast radius
-                    </span>
+                    <span class="chip chip-warning">wide blast radius</span>
                   </Show>
                   <span class="flex-none text-[10px] text-muted">{group.label}</span>
                 </div>
@@ -626,10 +632,10 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                     <For each={summary.areqs}>
                       {a => (
                         <span
-                          class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-secondary"
+                          class="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary"
                           data-testid={`spec-areq-${a.id}`}
                         >
-                          <span class="uppercase text-muted">{a.change}</span> {a.id}
+                          <span class={`chip ${CHANGE_CHIP[a.change]}`}>{a.change}</span> {a.id}
                         </span>
                       )}
                     </For>
@@ -683,9 +689,7 @@ function TestsByMilestone(props: {
                           />
                           <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>
                           <Show when={v.added}>
-                            <span class="rounded bg-brand/15 px-1 text-[9px] uppercase text-brand">
-                              added
-                            </span>
+                            <span class="chip chip-brand">added</span>
                           </Show>
                           <span class="flex-none text-[10px] text-muted">{v.status}</span>
                         </div>
@@ -929,10 +933,11 @@ function AreqsTab(props: {
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
-                    <span class="rounded bg-surface-hover px-1 text-[10px] uppercase text-muted">
-                      {scoped.change}
+                    <span class={`chip ${CHANGE_CHIP[scoped.change]}`}>{scoped.change}</span>
+                    {/* An id never breaks at its hyphens; the title truncates instead. */}
+                    <span class="flex-none whitespace-nowrap font-mono text-heading">
+                      {scoped.id}
                     </span>
-                    <span class="font-mono text-heading">{scoped.id}</span>
                     <Show when={scoped.areq}>
                       {a => <span class="min-w-0 truncate text-secondary">{a().title}</span>}
                     </Show>
