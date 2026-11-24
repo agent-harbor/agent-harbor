@@ -296,10 +296,11 @@ describe('the task details top bar', () => {
       ).toBeTruthy();
     }
     for (const control of order) expect(control.className).toContain('h-6');
-    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    // The priority trigger is styled as the other crumb icons (the bar's icon
+    // button): same box, hover, ring and pressed fill.
     for (const cls of [
-      'rounded',
-      'text-muted',
+      'rounded-md',
+      'text-secondary',
       'hover:bg-surface-hover',
       'focus-visible:ring-brand/60',
     ]) {

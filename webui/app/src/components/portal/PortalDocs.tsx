@@ -113,7 +113,7 @@ export function PortalDocs(props: PortalDocsProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-2xl font-bold text-heading">API Documentation</h1>
+        <h1 class="text-xl font-semibold text-heading">API Documentation</h1>
         <p class="mt-1 text-sm text-secondary">
           Learn how to integrate with Agent Harbor using our APIs.
         </p>

@@ -268,9 +268,9 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Audit Logs</h2>
+          <h1 class="text-xl font-semibold text-heading">Audit Logs</h1>
           <p class="mt-1 text-sm text-secondary">
-            View and filter security and access events across tenants.
+            Review security events, access decisions, and administrative actions across all tenants.
           </p>
         </div>
         <button

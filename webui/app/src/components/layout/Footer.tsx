@@ -35,10 +35,10 @@ import {
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { useLocation } from '@solidjs/router';
 
-import { useDrafts } from '../../contexts/DraftContext';
+import { BLANK_DRAFT, useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
-import { keyLabel } from '../common/InboxNavigation';
+import { StatusBarInbox, keyLabel } from '../common/InboxNavigation';
 import { verbosityKeyLabel } from '../task-details/VerbosityControl';
 import {
   ShortcutButton,
@@ -98,13 +98,7 @@ export const Footer = (props: FooterProps = {}) => {
       console.log('[Footer] New Task button clicked');
     }
 
-    const created = await createDraft({
-      prompt: '',
-      repo: { mode: 'none' },
-      agents: [],
-      runtime: { type: 'local' },
-      delivery: { mode: 'patch' },
-    });
+    const created = await createDraft(BLANK_DRAFT);
 
     if (!import.meta.env.PROD) {
       console.log('[Footer] Draft creation result:', created);
@@ -400,13 +394,26 @@ export const Footer = (props: FooterProps = {}) => {
       data-page-bar={props.pageBar ? '' : undefined}
     >
       {/* Left: the global group. The inbox (the bell and Next in inbox) is the
-          page's bar's; it stays to the last as the window narrows. */}
+          page's bar's, or the footer's own on a page with no bar; it stays to
+          the last as the window narrows. */}
       <div
         role="toolbar"
         aria-label="Global shortcuts"
         class="flex h-full min-w-0 flex-none items-center gap-3"
         data-testid="app-footer-left"
       >
+        {/* A page with no bar of its own (Settings, Arena, Leaderboard...)
+            still has the inbox here, at the same place as on every other
+            page: no top bar carries inbox controls (one inbox, in the status
+            bar, on every page). */}
+        <Show when={!props.pageBar}>
+          <div
+            class="flex h-full flex-none items-center font-sans text-[11px]"
+            data-testid="app-footer-own-inbox"
+          >
+            <StatusBarInbox />
+          </div>
+        </Show>
         <div
           ref={element => props.inboxSlotRef?.(element)}
           class="flex h-full flex-none items-center font-sans empty:hidden"

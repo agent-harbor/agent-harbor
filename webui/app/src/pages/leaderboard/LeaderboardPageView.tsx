@@ -138,9 +138,10 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
             </div>
           }
         >
-          <table class="mx-auto w-full max-w-[1200px] text-left text-sm">
+          {/* Left-aligned at the page's 24 px edge, with the title, tabs and filters above. */}
+          <table class="w-full max-w-[1200px] text-left text-sm">
             <thead class="sticky top-0 bg-surface-page">
-              <tr class="border-b border-bdr text-xs font-medium text-secondary">
+              <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-secondary">
                 <th class="w-16 px-3 py-3 text-center">Rank</th>
                 <th class="px-3 py-3">Model</th>
                 <th class="px-3 py-3">Provider</th>

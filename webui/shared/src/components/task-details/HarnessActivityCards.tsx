@@ -20,6 +20,7 @@
 import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from './ActivityCard.js';
+import { STATUS_DOT_CLASS, STATUS_TEXT_CLASS, statusTone } from '../common/status-tone.js';
 import { modelDisplayName } from '../../lib/model-display-name.js';
 
 // =============================================================================
@@ -52,50 +53,60 @@ export interface SubAgentActivityCardProps {
   onDrillDown?: (subAgentId: string) => void;
 }
 
-/**
- * Status dot color mapping for sub-agent status.
- */
-const STATUS_DOT_COLORS: Record<string, string> = {
-  spawned: 'bg-yellow-400',
-  running: 'bg-green-400',
-  completed: 'bg-gray-400',
-  failed: 'bg-red-400',
+/** A sub-agent's status in words, toned by the one status map (status-tone.ts). */
+const SUB_AGENT_STATUS: Record<NonNullable<SubAgentActivityCardProps['status']>, string> = {
+  spawned: 'Starting',
+  running: 'Running',
+  completed: 'Completed',
+  failed: 'Failed',
 };
 
 /**
  * Activity card for sub-agent lifecycle events.
  *
- * Shows the sub-agent identity, current status badge, latest activity,
- * and event count. Accumulates state from the SubAgentCardVM.
+ * The header names the sub-agent (its id); the body says its status once
+ * (a dot and the word in the status tone), its event count, and the latest
+ * activity unless that only repeats the status.
  */
 export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Element {
-  const title = () => `Sub-Agent: ${props.latestActivity}`;
-  const statusDotColor = () => STATUS_DOT_COLORS[props.status ?? 'spawned'] ?? 'bg-gray-400';
+  const status = () => props.status ?? 'spawned';
+  const tone = () => statusTone(status() === 'spawned' ? 'starting' : status());
+  const word = () => SUB_AGENT_STATUS[status()];
+  const activity = () => {
+    const text = props.latestActivity.trim();
+    const bare = text
+      .replace(/^status:\s*/i, '')
+      .replace(/[.\u2026]+$/, '')
+      .toLowerCase();
+    return bare === status() || bare === word().toLowerCase() ? '' : text;
+  };
 
   return (
     <ActivityCard
       type="sub-agent"
-      title={title()}
+      title={props.subAgentId}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
     >
       <div class="min-w-0 space-y-1.5" data-testid="sub-agent-card">
         <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <span
-            class={`inline-block w-1.5 h-1.5 rounded-full ${statusDotColor()}`}
-            aria-label={`Status: ${props.status ?? 'spawned'}`}
+            class={`inline-block size-2 flex-none rounded-full ${STATUS_DOT_CLASS[tone()]}`}
+            aria-label={`Status: ${status()}`}
           />
-          <span class="min-w-0 break-all font-mono text-indigo-400/80 text-[10px]">
-            {props.subAgentId}
-          </span>
+          <span class={`font-medium ${STATUS_TEXT_CLASS[tone()]}`}>{word()}</span>
           <Show when={props.eventCount && props.eventCount > 0}>
-            <span class="text-text-ghost">{'\u00B7'}</span>
-            <span class="text-text-ghost">{props.eventCount} events</span>
+            <span class="text-muted" aria-hidden="true">
+              {'\u00B7'}
+            </span>
+            <span class="text-muted">{props.eventCount} events</span>
           </Show>
         </div>
-        <p class="text-xs text-secondary break-words">{props.latestActivity}</p>
+        <Show when={activity()}>
+          <p class="text-xs text-secondary break-words">{activity()}</p>
+        </Show>
         <Show when={props.activityLines?.length}>
-          <ul class="space-y-0.5 text-[11px] text-muted">
+          <ul class="space-y-0.5 text-xs text-muted">
             <For each={props.activityLines}>{line => <li class="min-w-0 truncate">{line}</li>}</For>
           </ul>
         </Show>
@@ -149,8 +160,9 @@ export interface DelegationActivityCardProps {
  * Shows the delegation phase, a description, and active/total sub-agent counts.
  */
 export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.Element {
-  const title = () =>
-    `Delegation ${props.kind}: ${props.description} (${props.activeSubAgents}/${props.totalSubAgents} agents)`;
+  // The header says the phase once (`Delegation · Started`); the body the
+  // counts, the description and the progress.
+  const title = () => props.kind.charAt(0).toUpperCase() + props.kind.slice(1);
 
   return (
     <ActivityCard
@@ -160,19 +172,14 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
       isDimmed={props.isDimmed ?? false}
     >
       <div class="min-w-0 space-y-2" data-testid="delegation-card">
-        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span class="text-xs font-semibold uppercase tracking-wide text-teal-400">
-            {props.kind}
-          </span>
-          <span class="text-xs text-gray-500">
-            {props.activeSubAgents}/{props.totalSubAgents} agents
-          </span>
-        </div>
         <Show when={props.description}>
-          <p class="text-sm text-gray-300 break-words">{props.description}</p>
+          <p class="text-sm text-primary break-words">{props.description}</p>
         </Show>
+        <p class="text-xs text-muted">
+          {props.activeSubAgents}/{props.totalSubAgents} agents
+        </p>
         {/* Progress bar */}
-        <div class="h-1 w-full rounded-full bg-gray-800 overflow-hidden">
+        <div class="h-1 w-full rounded-full bg-surface-hover overflow-hidden">
           <div
             class="h-full rounded-full bg-teal-400 transition-all duration-300"
             style={{
@@ -276,7 +283,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
       <div class="min-w-0 space-y-2" data-testid="orchestration-card">
         <Show
           when={isSessionLogKind(props.kind)}
-          fallback={<p class="text-sm text-gray-300 break-words">{props.description}</p>}
+          fallback={<p class="text-sm text-primary break-words">{props.description}</p>}
         >
           <pre
             class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
@@ -286,7 +293,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
           </pre>
         </Show>
         <Show when={props.targetSessionId}>
-          <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-gray-500">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted">
             <span>Target:</span>
             <span class="min-w-0 break-all font-mono text-amber-300/80">
               {props.targetSessionId}

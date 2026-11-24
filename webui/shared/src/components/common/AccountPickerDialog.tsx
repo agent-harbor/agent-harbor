@@ -144,13 +144,13 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
       bodyClass="flex flex-col"
       footerStart={
         <Show when={read(() => props.vm.confirming === null)}>
-          <kbd class="font-semibold text-secondary">↑↓</kbd> Move
+          <kbd class="kbd">↑↓</kbd> Move
           <span class="mx-2">•</span>
-          <kbd class="font-semibold text-secondary">Enter</kbd> Choose
+          <kbd class="kbd">Enter</kbd> Choose
           <span class="mx-2">•</span>
-          <kbd class="font-semibold text-secondary">Tab</kbd> Filter / list
+          <kbd class="kbd">Tab</kbd> Filter / list
           <span class="mx-2">•</span>
-          <kbd class="font-semibold text-secondary">Esc</kbd> Close
+          <kbd class="kbd">Esc</kbd> Close
         </Show>
       }
     >

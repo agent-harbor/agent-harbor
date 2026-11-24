@@ -108,16 +108,10 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
     >
       {/* Circular progress indicator */}
       <div class="relative w-12 h-12">
-        {/* The track: the ring track every pie uses (ProgressDot's), >= 3:1 */}
+        {/* The track: the large rings' quiet track (--ring-track), lighter
+            than the arc so the part used dominates. */}
         <svg class="w-12 h-12 transform -rotate-90" viewBox="0 0 36 36">
-          <circle
-            cx="18"
-            cy="18"
-            r="16"
-            fill="none"
-            stroke="var(--border-interactive)"
-            stroke-width="2"
-          />
+          <circle cx="18" cy="18" r="16" fill="none" stroke="var(--ring-track)" stroke-width="2" />
           {/* Progress circle (none at 0 %, so no round-cap dot at twelve) */}
           <Show when={viewModel().percentage > 0}>
             <circle

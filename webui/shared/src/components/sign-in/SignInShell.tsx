@@ -44,11 +44,11 @@ export function SignInShell(props: SignInShellProps): JSX.Element {
           </span>
         </div>
         <section
-          // The light theme's card (#f3f3f3) sits on a white page, where the
-          // default border (#e2e8f0) barely shows, so there the edge takes the
-          // interactive border and a deeper shadow. The dark theme keeps the
-          // dashboard panels' look.
-          class="rounded-lg border border-bdr bg-surface-card p-6 shadow-sm sm:p-8 [:root.light_&]:border-bdr-interactive [:root.light_&]:shadow-md"
+          // The raised card surface the session cards use (white in light),
+          // with a hairline and, in light, a shadow: not the grey
+          // `--surface-card` that read as an inverted layer on the white
+          // page. Its code and device details are the inset sections in it.
+          class="rounded-lg border border-bdr bg-surface-elevated p-6 shadow-sm sm:p-8 [:root.light_&]:shadow-md"
           aria-labelledby="sign-in-heading"
         >
           <h1 id="sign-in-heading" class="text-xl font-semibold text-text-heading">

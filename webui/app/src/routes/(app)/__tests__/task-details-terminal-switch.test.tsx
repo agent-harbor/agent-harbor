@@ -37,6 +37,8 @@ const apiClientMock = vi.hoisted(() => ({
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
   getSessionTerminalWsUrl: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 // xterm.js is a browser/canvas library; mock it so the panel mounts under jsdom.
@@ -520,13 +522,13 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
     expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false');
     const toggle = screen.getByTestId('terminal-watch-only-toggle');
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
 
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('true'),
     );
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
     expect(screen.queryByTestId('terminal-readonly-reason')).not.toBeNull();
     expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
       'implementation-session',

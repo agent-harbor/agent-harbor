@@ -326,6 +326,11 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
       props.selectedTtsEngineId ?? null,
       props.selectedTtsVoiceId ?? null,
     );
+  // The engine's full name and status, for a window narrow enough to cut it.
+  const selectedEngineTitle = () => {
+    const engine = ttsSelection().engineOptions.find(option => option.selected);
+    return engine ? `${engine.label} (${engine.statusLabel})` : undefined;
+  };
   const permissionPrompts = () =>
     buildVoicePermissionPrompts(microphonePermission(), screenContextPermission());
   const leaderPhrase = () => {
@@ -466,23 +471,39 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
         </div>
 
         <div class="rounded-lg border border-bdr bg-surface-card p-3" data-testid="tts-selection">
-          <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-secondary">TTS output</span>
-            <Show when={ttsSelection().degraded}>
-              <span
-                class="truncate text-xs font-medium text-status-warning-text"
-                data-testid="tts-degraded"
+          <div class="mb-2 text-xs font-medium text-secondary">TTS output</div>
+          {/* The warning on its own row, wrapping: its whole text is the remedy. */}
+          <Show when={ttsSelection().degraded}>
+            <p
+              class="mb-2 flex items-start gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/10 px-2.5 py-1.5 text-xs text-status-warning-text"
+              role="status"
+              data-testid="tts-degraded"
+            >
+              <svg
+                class="mt-px h-3.5 w-3.5 flex-none"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
               >
-                {ttsSelection().degradedReason}
-              </span>
-            </Show>
-          </div>
-          <div class="grid gap-2 sm:grid-cols-2">
+                <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+                <path d="M12 9v4" />
+                <path d="M12 17h.01" />
+              </svg>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{ttsSelection().degradedReason}</span>
+            </p>
+          </Show>
+          {/* Engine and Voice stacked: an engine's name and status fit in full. */}
+          <div class="grid gap-2">
             <label class="text-xs text-secondary">
               Engine
               <select
-                class="mt-1 h-8 w-full px-2 text-xs"
+                class="mt-1 w-full"
                 data-testid="tts-engine-select"
+                title={selectedEngineTitle()}
                 value={ttsSelection().selectedEngineId ?? ''}
                 onChange={event => props.onTtsEngineChange?.(event.currentTarget.value)}
               >
@@ -498,7 +519,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             <label class="text-xs text-secondary">
               Voice
               <select
-                class="mt-1 h-8 w-full px-2 text-xs"
+                class="mt-1 w-full"
                 data-testid="tts-voice-select"
                 value={ttsSelection().selectedVoiceId ?? ''}
                 onChange={event => props.onTtsVoiceChange?.(event.currentTarget.value)}
@@ -529,7 +550,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             </button>
             <Show when={props.ttsPreviewError}>
               <span
-                class="min-w-0 truncate text-xs font-medium text-status-error-text"
+                class="min-w-0 text-xs font-medium text-status-error-text [overflow-wrap:anywhere]"
                 data-testid="tts-preview-error"
               >
                 {props.ttsPreviewError}

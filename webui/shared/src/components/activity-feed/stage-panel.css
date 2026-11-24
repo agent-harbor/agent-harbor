@@ -206,7 +206,7 @@
   background: color-mix(in oklab, var(--status-success) 12%, transparent);
 }
 .af-pipe-chip[data-stage-status='failed'] {
-  color: var(--status-error);
+  color: var(--status-error-text);
   background: color-mix(in oklab, var(--status-error) 12%, transparent);
 }
 .af-pipe-chip[data-stage-status='running'] {
@@ -310,7 +310,7 @@
 }
 
 .af-pipe-cue[data-tone='fail'] {
-  color: var(--status-error);
+  color: var(--status-error-text);
 }
 
 .af-pipe-cue[data-tone='running'] {

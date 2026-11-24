@@ -236,6 +236,9 @@ modals are where they configure something larger. Top workflows:
   the input until cleared. Footer: Cancel, Apply (or "Schedule" when
   scheduling is on). The section headers use one style (today `text-sm
 font-bold uppercase` — use POP-22's label style); the title 16 px 600.
+  Deferred (design campaign, 2026-11-24): the Account, Fleet and Scheduling
+  sections are not built; the campaign's scope is craft; tracked as a
+  separate task ([WebUI-PRD.md](../../WebUI-PRD.md), WHOME-AREQ4).
 - **POP-30 Export dialog** (`ExportDialog`; not mounted by a route today —
   the Share popup's Download section took its place): if kept, a `sm` modal
   with the format choice (Markdown, PDF, JSON) as a radio list with

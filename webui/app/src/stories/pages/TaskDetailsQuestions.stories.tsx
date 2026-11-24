@@ -48,7 +48,7 @@ function inboxItemsFor(questions: readonly FeedbackResponseItem[]): InboxItem[] 
     priority: 'normal',
     effectivePriority: 'normal',
     position: index + 1,
-    explanation: 'Feedback requested',
+    explanation: 'Normal priority · agent still working',
     enteredAt: question.createdAt,
     question: question.question,
   }));

@@ -57,6 +57,18 @@
     if (context.theme === 'dark' || context.theme === 'light') {
       document.documentElement.setAttribute('data-theme', context.theme);
     }
+    // ... and its face: the parent hands over the font's bytes (this page's
+    // opaque origin cannot fetch the parent's font), the first of --ah-font.
+    var font = context.font;
+    if (font && font.family && font.data && typeof FontFace === 'function' && document.fonts) {
+      try {
+        document.fonts.add(
+          new FontFace(font.family, font.data, { weight: font.weight || 'normal' }),
+        );
+      } catch {
+        // A face the browser cannot read leaves the fallback sans.
+      }
+    }
     initHandlers.forEach(function (handler) {
       handler(context, event);
     });

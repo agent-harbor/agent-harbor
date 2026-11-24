@@ -122,7 +122,7 @@ export default function AdminDashboard() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-heading">Dashboard</h1>
+          <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">
             Overview of your Agent Harbor multi-tenant deployment.
           </p>

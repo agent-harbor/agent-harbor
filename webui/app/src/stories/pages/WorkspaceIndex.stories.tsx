@@ -25,7 +25,7 @@ import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../viewmodel/wor
 import { StorybookProviders } from '../MockProviders';
 import { FakeInboxProvider } from '../fixtures/inbox';
 import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../fixtures/workspace-index';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import { LOCAL_CAPABILITIES } from './task-details-mock-services';
 
 const meta = {
@@ -61,7 +61,10 @@ function page(opts: PageOptions) {
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
-      workspaceSwitcher: createFakeWorkspaceSwitcher(),
+      // The crumb names the page's workspace (WSI-47).
+      workspaceSwitcher: createFakeWorkspaceSwitcher({
+        current: STORY_WORKSPACES.find(w => w.id === (opts.workspaceId ?? 'ws-agent-harbor'))!,
+      }),
       sidebar: createStandInWorkspaceSidebarServices({
         tree: createFixtureHomeApi(),
         navigate,

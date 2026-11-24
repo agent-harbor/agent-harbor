@@ -161,6 +161,8 @@ export interface LaunchOptionsModalProps {
 export interface LaunchSendToChoice {
   value: string;
   label: string;
+  /** The segment's text when the label is long ("Auto"); the label is its tooltip. */
+  short?: string;
 }
 
 export interface LaunchSendToSource {
@@ -439,11 +441,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
         footerStart={
           <>
-            <kbd class="font-semibold text-secondary">Enter</kbd> Apply
+            <kbd class="kbd">Enter</kbd> Apply
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Esc</kbd> Cancel
+            <kbd class="kbd">Esc</kbd> Cancel
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Space</kbd> Edit Value
+            <kbd class="kbd">Space</kbd> Edit Value
           </>
         }
         footer={
@@ -469,14 +471,30 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             {source => (
               <OptionSection title="Send to">
                 <div class="space-y-3" data-testid="launch-send-to-section">
-                  <SelectOption
-                    label="Destination"
-                    value={sendTo()}
-                    options={source().choices.map(c => c.value)}
-                    labels={source().choices.map(c => c.label)}
-                    onChange={setSendTo}
-                    testId="launch-send-to"
-                  />
+                  {/* The destinations side by side, the shared segmented
+                      control (POP-29), the section's full width. */}
+                  <div
+                    class="segmented flex w-full"
+                    role="radiogroup"
+                    aria-label="Send to"
+                    data-testid="launch-send-to"
+                  >
+                    <For each={source().choices}>
+                      {choice => (
+                        <button
+                          type="button"
+                          role="radio"
+                          class="segmented-item"
+                          aria-checked={sendTo() === choice.value}
+                          title={choice.label}
+                          data-testid={`launch-send-to-${choice.value}`}
+                          onClick={() => setSendTo(choice.value)}
+                        >
+                          {choice.short ?? choice.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
                   <Show when={(source().models ?? []).length > 0}>
                     <SelectOption
                       label="Model"
@@ -735,7 +753,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               {shortcut => (
                 <div class="flex items-center justify-between py-1">
                   <span class="text-sm text-primary">{shortcut.label}</span>
-                  <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                  <kbd class="kbd">{shortcut.key}</kbd>
                 </div>
               )}
             </For>
@@ -754,7 +772,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                 {shortcut => (
                   <div class="flex items-center justify-between py-1">
                     <span class="text-sm text-primary">{shortcut.label}</span>
-                    <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                    <kbd class="kbd">{shortcut.key}</kbd>
                   </div>
                 )}
               </For>
@@ -765,10 +783,6 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     </Show>
   );
 }
-
-/** A key in the shortcut lists, a keycap with a >= 3:1 edge. */
-const KEYCAP =
-  'min-w-6 rounded border border-bdr-interactive bg-surface-input px-1.5 py-0.5 text-center font-mono text-xs text-primary';
 
 function OptionSection(props: { title: string; children: any }) {
   return (
