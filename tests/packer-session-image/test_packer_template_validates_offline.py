@@ -20,13 +20,36 @@ How the tags are checked: `packer console` evaluates the template's
 source block is checked to apply exactly that map as `tags` and
 `snapshot_tags`. Negative control: a copy of the template with one tag line
 removed fails the tag assertion, and a copy whose source applies another map
-fails it too.
+fails it too. The `extra_tags` variable is checked to reach both the
+image's and the build's tag maps, and to be refused when it names an
+`ah-*` tag.
+
+The agent pins: the template's `opencode_version` and its two archive
+checksums, as `packer console` evaluates them, must equal the entry for that
+version in the repository's agent pins (nix/agent-versions.nix,
+`opencode-sources`, read with `nix-instantiate`), whose archives the dev
+shell downloads, so the image cannot carry a checksum nobody verified
+against the real release (specs/Cloud-VM-Base-Images.md §3.0, "Agent
+CLIs"). Negative control: a copy of the template with one checksum changed
+fails the pin assertion.
+
+The provisioner environment: Packer hands a shell provisioner's
+`environment_vars` to its script only through the `{{ .Vars }}` placeholder
+of `execute_command` (or the `use_env_var_file` option); a custom
+`execute_command` without it runs the script with none of them set
+(https://developer.hashicorp.com/packer/docs/provisioners/shell#execute_command,
+and `provisioner/shell/provisioner.go` of Packer, which renders `Vars` into
+the command and has no other channel). `packer validate` does not catch it,
+so every shell provisioner of every template under infra/packer/ that sets
+`environment_vars` is checked, from the template text, to keep the
+placeholder. Negative control: a copy without it fails the check.
 
 No mocks: the real Packer binary and the real Amazon plugin evaluate the real
 template. Usage: tests/packer-session-image/run.sh (which builds the tools and
 passes their store path as the first argument).
 """
 
+import json
 import os
 import re
 import shutil
@@ -43,6 +66,18 @@ VERSION = "2026.11.15"
 
 class TagAssertionError(AssertionError):
     pass
+
+
+class PinAssertionError(AssertionError):
+    pass
+
+
+# Template variable -> the platform key of nix/agent-versions.nix's
+# opencode-sources entry whose sha256 it must equal.
+OPENCODE_SHA_VARS = {
+    "opencode_sha256_x86_64": "linux-x64",
+    "opencode_sha256_aarch64": "linux-arm64",
+}
 
 
 def packer_env(tools: Path, home: Path) -> dict:
@@ -129,6 +164,109 @@ def assert_tags(packer: Path, template: Path, env: dict, log) -> None:
                 raise TagAssertionError(f"arch={arch}: {key} is {tags[key]!r}, not {value!r}")
 
 
+def console_value(packer: Path, template: Path, env: dict, expr: str, log) -> str:
+    """One string expression of the template, as `packer console` prints it."""
+    out = run_offline(
+        [str(packer), "console", "-var", f"ah_version={VERSION}", template.name],
+        cwd=template.parent,
+        env=env,
+        stdin=expr + "\n",
+    )
+    log(f"packer console {expr} exit={out.returncode}\n{out.stdout}\n{out.stderr}")
+    if out.returncode != 0:
+        raise AssertionError(f"packer console failed on {expr}: {out.stderr}")
+    return out.stdout.strip().strip('"')
+
+
+def repository_opencode_pins(version: str, log) -> dict:
+    """nix/agent-versions.nix's opencode-sources entry for `version`."""
+    expr = (
+        f"let p = import {REPO / 'nix/agent-versions.nix'}; "
+        f'in p.opencode-sources."{version}" or null'
+    )
+    out = subprocess.run(
+        ["nix-instantiate", "--eval", "--strict", "--json", "-E", expr],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    log(f"nix-instantiate opencode-sources.{version} exit={out.returncode}\n{out.stdout}{out.stderr}")
+    if out.returncode != 0:
+        raise AssertionError(f"reading nix/agent-versions.nix failed: {out.stderr}")
+    return json.loads(out.stdout) or {}
+
+
+def assert_agent_pins(packer: Path, template: Path, env: dict, log) -> None:
+    """The pin assertion: raises PinAssertionError on a pin the repository
+    does not hold."""
+    version = console_value(packer, template, env, "var.opencode_version", log)
+    sources = repository_opencode_pins(version, log)
+    if not sources:
+        raise PinAssertionError(
+            f"opencode_version {version} has no entry in nix/agent-versions.nix opencode-sources"
+        )
+    for var, platform in OPENCODE_SHA_VARS.items():
+        pinned = console_value(packer, template, env, f"var.{var}", log)
+        expected = sources.get(platform, {}).get("sha256")
+        if pinned != expected:
+            raise PinAssertionError(
+                f"{var} is {pinned!r}; nix/agent-versions.nix pins {platform} of "
+                f"opencode {version} as {expected!r}"
+            )
+
+
+class EnvAssertionError(AssertionError):
+    pass
+
+
+def hcl_blocks(text: str, header: str):
+    """The bodies of the top-level-or-nested blocks opening with `header`
+    (e.g. `provisioner "shell" {`), matched brace by brace outside
+    double-quoted strings, so `${...}` and `{{ .Path }}` inside strings do
+    not count."""
+    start = 0
+    while (at := text.find(header, start)) >= 0:
+        i = at + len(header)
+        depth, in_string = 1, False
+        while depth:
+            c = text[i]
+            if in_string:
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    in_string = False
+            elif c == '"':
+                in_string = True
+            elif c == "#":
+                i = text.index("\n", i)
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        yield text[at:i]
+        start = i
+
+
+def assert_provisioner_env_reaches_scripts(text: str, where: str) -> int:
+    """Raises EnvAssertionError on a shell provisioner whose environment_vars
+    its execute_command drops; returns how many provisioners were checked."""
+    checked = 0
+    for block in hcl_blocks(text, 'provisioner "shell" {'):
+        if "environment_vars" not in block:
+            continue
+        checked += 1
+        command = re.search(r'^\s*execute_command\s*=\s*"(.*)"\s*$', block, re.M)
+        if command is None or re.search(r"^\s*use_env_var_file\s*=\s*true", block, re.M):
+            continue  # Packer's default command, or the env-file route.
+        if not re.search(r"\{\{\s*\.Vars\s*\}\}", command.group(1)):
+            raise EnvAssertionError(
+                f"{where}: execute_command {command.group(1)!r} drops the provisioner's "
+                f"environment_vars (no {{{{ .Vars }}}}):\n{block}"
+            )
+    return checked
+
+
 def copy_tree_with(template_edit, scratch: Path) -> Path:
     """A copy of the template's directory tree with the template edited."""
     for rel in ("infra/packer", "packaging/sc27-base-images/ubuntu"):
@@ -200,6 +338,55 @@ def main() -> int:
                     log(f"negative control `{name}`: tag assertion failed as expected: {err}")
                 else:
                     raise AssertionError(f"negative control `{name}`: the tag assertion passed")
+        # 2b. extra_tags reach the image's and the build's tag maps, and can
+        # replace no Name or ah-* tag.
+        for local_map in ("local.ah_image_tags", "local.build_tags"):
+            out = run_offline(
+                [str(packer), "console", "-var", f"ah_version={VERSION}",
+                 "-var", 'extra_tags={"ah:run"="nsp11-test"}', template.name],
+                cwd=template.parent, env=env, stdin=local_map + "\n",
+            )
+            log(f"packer console {local_map} with extra_tags exit={out.returncode}\n{out.stdout}{out.stderr}")
+            assert out.returncode == 0, out.stderr
+            assert '"ah:run" = "nsp11-test"' in out.stdout, f"{local_map} lacks the extra tag: {out.stdout}"
+        bad = run_offline(
+            [str(packer), "validate", "-var", f"ah_version={VERSION}",
+             "-var", 'extra_tags={"ah-channel"="stable"}', template.name],
+            cwd=template.parent, env=env,
+        )
+        log(f"packer validate (extra_tags overriding ah-channel) exit={bad.returncode}\n{bad.stdout}{bad.stderr}")
+        assert bad.returncode != 0, "extra_tags must not override an ah-* tag"
+
+        # 3. The agent pins equal the repository's audited pins.
+        assert_agent_pins(packer, template, env, log)
+        with tempfile.TemporaryDirectory(prefix="nsp10-packer-control-") as scratch:
+            edited = copy_tree_with(
+                lambda t: re.sub(r'(variable "opencode_sha256_x86_64" \{\n(?:.*\n)*?\s*default\s*=\s*")[0-9a-f]',
+                                 r"\g<1>f", t, count=1),
+                Path(scratch),
+            )
+            assert edited.read_text() != template.read_text(), "pin control: the edit changed nothing"
+            try:
+                assert_agent_pins(packer, edited, env, log)
+            except PinAssertionError as err:
+                log(f"negative control `checksum changed`: pin assertion failed as expected: {err}")
+            else:
+                raise AssertionError("negative control `checksum changed`: the pin assertion passed")
+
+        # 4. Every shell provisioner's environment_vars reach its script.
+        for path in sorted((REPO / "infra/packer").glob("*.pkr.hcl")):
+            n = assert_provisioner_env_reaches_scripts(path.read_text(), str(path.relative_to(REPO)))
+            log(f"environment_vars check: {path.name}: {n} provisioner(s) with environment_vars")
+            if path == template:
+                assert n >= 3, f"{path.name}: expected install-ah, install-agents and cleanup, found {n}"
+        dropped = template.read_text().replace("{{ .Vars }} sudo -E bash", "sudo -E bash")
+        assert dropped != template.read_text(), "env control: the edit changed nothing"
+        try:
+            assert_provisioner_env_reaches_scripts(dropped, "control")
+        except EnvAssertionError as err:
+            log(f"negative control `{{{{ .Vars }}}} dropped`: env check failed as expected: {err}")
+        else:
+            raise AssertionError("negative control `{{ .Vars }} dropped`: the env check passed")
         print("test_packer_template_validates_offline: PASS")
         return 0
     except AssertionError as err:

@@ -162,7 +162,7 @@ test.describe('Launch account picker (WPAR-AREQ4, ACCP-AREQ2)', () => {
     // `ah webui --open` signs it in, through the real login exchange.
     await signInWebUi(page.context(), baseURL!);
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 15_000,
     });

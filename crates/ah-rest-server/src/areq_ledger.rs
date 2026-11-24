@@ -28,7 +28,7 @@ use ah_areq_ledger::{
 };
 use ah_config_types::duration::parse_config_duration;
 use ah_rest_api_contract::areq_ledger::{
-    AreqLedgerError, AreqListResponse, InitiativeListResponse,
+    ActiveBranchListResponse, AreqLedgerError, AreqListResponse,
 };
 use chrono::Utc;
 use tokio::sync::RwLock;
@@ -271,9 +271,13 @@ impl AreqLedgerService {
         self.refresh().await
     }
 
-    /// The initiatives and their campaigns (`WHOME-AREQ2`), from the
-    /// workspace as the last ledger computation read it.
-    pub async fn initiatives(&self) -> ServerResult<InitiativeListResponse> {
+    /// The active branches and their campaigns (`FM-AREQ43`;
+    /// `specs/REST-Service/API.md` § Active branches), from the workspace as
+    /// the last ledger computation read it.
+    pub async fn active_branches(
+        &self,
+        states: ah_areq_ledger::active_branches::BranchStates,
+    ) -> ServerResult<ActiveBranchListResponse> {
         self.current().await?;
         let (ledger, input) = match self.latest.read().await.as_ref() {
             Some(latest) => (latest.ledger.clone(), latest.input.clone()),
@@ -283,10 +287,11 @@ impl AreqLedgerService {
                 ));
             }
         };
-        Ok(ah_areq_ledger::initiatives::initiatives(
+        Ok(ah_areq_ledger::active_branches::active_branches(
             &input,
             &ledger,
             Utc::now(),
+            states,
         ))
     }
 

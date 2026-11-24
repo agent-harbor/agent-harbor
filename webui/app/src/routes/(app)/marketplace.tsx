@@ -14,82 +14,17 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { createSignal, For, Match, Switch } from 'solid-js';
-import { MarketplaceFramework } from '~/components/marketplace/MarketplaceFramework';
-import { DepartmentConnectors } from '~/components/marketplace/DepartmentConnectors';
 
-type MarketplaceTab = 'extras' | 'department-connectors';
-
-const TABS: ReadonlyArray<{ id: MarketplaceTab; label: string }> = [
-  { id: 'extras', label: 'Extras' },
-  { id: 'department-connectors', label: 'Department Connectors' },
-];
+import { MarketplacePageView } from '../../pages/marketplace/MarketplacePageView';
+import { createMarketplacePageVM } from '../../pages/marketplace/marketplace-page-vm';
+import { useMarketplaceServices } from '../../pages/marketplace/services-context';
 
 export default function MarketplaceRoute() {
-  const [tab, setTab] = createSignal<MarketplaceTab>('extras');
-
-  /** Arrow keys move between tabs, as the WAI-ARIA tabs pattern specifies
-   *  (https://www.w3.org/WAI/ARIA/apg/patterns/tabs/). */
-  const onTabKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-    const index = TABS.findIndex(entry => entry.id === tab());
-    const step = event.key === 'ArrowRight' ? 1 : TABS.length - 1;
-    const next = TABS[(index + step) % TABS.length]!;
-    setTab(next.id);
-    document.getElementById(`marketplace-tab-${next.id}`)?.focus();
-    event.preventDefault();
-  };
-
+  const vm = createMarketplacePageVM(useMarketplaceServices());
   return (
     <>
       <Title>Marketplace — Agent Harbor</Title>
-      <div class="mx-auto max-w-5xl px-4 pt-4">
-        <div
-          role="tablist"
-          aria-label="Marketplace sections"
-          class="flex gap-1 border-b border-bdr-subtle"
-        >
-          <For each={TABS}>
-            {entry => (
-              <button
-                type="button"
-                role="tab"
-                id={`marketplace-tab-${entry.id}`}
-                aria-selected={tab() === entry.id}
-                aria-controls={`marketplace-panel-${entry.id}`}
-                tabIndex={tab() === entry.id ? 0 : -1}
-                onClick={() => setTab(entry.id)}
-                onKeyDown={onTabKeyDown}
-                class="tab -mb-px"
-              >
-                {entry.label}
-              </button>
-            )}
-          </For>
-        </div>
-      </div>
-      <Switch>
-        <Match when={tab() === 'extras'}>
-          <div
-            role="tabpanel"
-            id="marketplace-panel-extras"
-            aria-labelledby="marketplace-tab-extras"
-          >
-            <MarketplaceFramework />
-          </div>
-        </Match>
-        <Match when={tab() === 'department-connectors'}>
-          <div
-            role="tabpanel"
-            id="marketplace-panel-department-connectors"
-            aria-labelledby="marketplace-tab-department-connectors"
-            class="mx-auto max-w-5xl px-4 py-6"
-          >
-            <h1 class="mb-3 text-xl font-semibold text-heading">Department Connectors</h1>
-            <DepartmentConnectors />
-          </div>
-        </Match>
-      </Switch>
+      <MarketplacePageView vm={vm} />
     </>
   );
 }

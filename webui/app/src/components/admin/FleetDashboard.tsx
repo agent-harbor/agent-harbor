@@ -27,7 +27,7 @@ import {
   groupByOs,
   type FleetHost,
   type FleetStatus,
-} from '~/viewmodel/fleet-vm';
+} from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================

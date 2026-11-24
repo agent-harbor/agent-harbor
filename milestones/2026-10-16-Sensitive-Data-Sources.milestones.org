@@ -533,7 +533,8 @@ Manager decisions (fsa-mgr; reversible by the operator):
   open*, checked with an exclusive lock at daemon start. If a recorder
   still holds it, the file stays plaintext, the daemon logs why, and it
   retries at the next start. It is never converted under a live writer.
-- *(3c) Only the daemon loads the daemon key.* A process that opens
+- *(3c) Only the daemon loads the daemon key* (replaced by (3c'),
+  2026-11-24). A process that opens
   =daemon.sqlite= directly today reaches it through the daemon or is
   passed the key by it. The open sites (about 50) are listed and migrated
   step by step.
@@ -550,6 +551,18 @@ Manager decisions (fsa-mgr; reversible by the operator):
   contradict the spec's rule that SDS3 replaces the row-sealed store. On
   PostgreSQL the index is unchanged.
 
+*** Decision (2026-11-24, operator)
+
+- *(3c') Any non-sandboxed process of the user loads the daemon key
+  itself* (Zahary Karadjov, relayed by fsa-mgr; replaces (3c)). Any Agent
+  Harbor process of the user that does not run in an agent's sandbox may
+  load the daemon key from the OS keystore. A sandboxed process never gets
+  it and goes through the daemon. The 14 opener items are resolved with
+  it: items 8 (snapshots from agent hooks, when sandboxed) and 9 (readers
+  in the sandbox) go through daemon endpoints; the rest load the key
+  themselves. Spec: Encrypted-Chat-History-Database.md § "Who loads the
+  daemon key", with the plan to switch keying on in release builds.
+
 *** Outstanding Tasks
 
 - [ ] Wire the live seam: make the daemon construct =Fts5HistoryStore= over =history.sqlite= and have =EncryptedHistoryStore='s callers (=/api/v1/history/*=, =ah history=, =ah mcp history=, the history sync) read through it, then run the SDS6/SDS7/SDS8 REST and CLI regression suites to confirm observable behaviour is unchanged. — 2026-11-17: the store side is done (the whole seam, parity-tested); blocked by (a) and (b) below.
@@ -565,8 +578,8 @@ Manager decisions (fsa-mgr; reversible by the operator):
 - [ ] Key =daemon.sqlite= at startup: load the daemon key (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=) and key the runtime and migration pools in =connection::Database::open=; detect a still-plaintext =daemon.sqlite= (a keyed open fails) and run =encrypt_sqlite_in_place= once before keying. — 2026-11-17: the mechanism is built and tested (=Database::open_sqlite_path_keyed=, =daemon_database_key_loader=); switching it on waits for the three open questions in the spec (§ "Encrypting =daemon.sqlite= (SDS3)"): a safe conversion while other processes hold the file, which openers load the key, and a key injection for test harnesses. — 2026-11-19: the three are settled (3a, 3b, 3c below); keying at start is built and tested, and switched off in production until the opener items are decided.
   - [x] (3a) Test harnesses inject keys: =AH_TEST_INJECTED_KEYS_DIR= (debug builds only), and a test run without injected keys never reaches the OS store; guard =crates/ah-local-db/tests/sds3_test_key_custody_guard.rs= (2026-11-17).
   - [x] (3b) Step 4, 2026-11-19: the daemon keys =daemon.sqlite= at start (=daemon::runtime::key_daemon_database=, =Database::open_daemon_database=). A plaintext file is converted only under SQLite's exclusive lock, so a file another process holds stays plaintext, is served, and is retried at the next start; the replaced inode is overwritten with a non-database marker. Tests: =ah-local-db= =tests/sds3_daemon_db_keying.rs=, =ah-cli= =tests/sds3_daemon_db_keying.rs= (=ah server start= three times). Linux only; macOS and Windows not run.
-  - [-] (3c) Only the daemon loads the daemon key. Done 2026-11-19: the inventory of about 75 openers is in the spec (§ "Encrypting =daemon.sqlite= (SDS3)", "Openers outside the daemon"). The daemon process keys every open of the file through a process registry (=ah_local_db::daemon_db_key=), which covers its about 30 in-process opens and the notification store's connect hook. =ah vm starting-point= and the daemon-hosted =ah browser= helpers are handed the key on an inherited pipe (=AH_DAEMON_DB_KEY_FD=). An unkeyed opener of the keyed file fails with =Error::EncryptedWithoutKey= and changes nothing. The key is never handed into an agent's sandbox.
-  - [ ] Keying is switched off in production: =daemon_db_key::keying_enabled= is false in every release build, and only the debug-build test hook =AH_TEST_DAEMON_DB_KEYING= turns it on (manager decision 2026-11-19, no configuration key). Switching it on is a code change once the 14 open opener items in the spec are decided and migrated:
+  - [X] (3c) Only the daemon loads the daemon key; replaced 2026-11-24 by (3c'). Done 2026-11-19: the inventory of about 75 openers is in the spec (§ "Encrypting =daemon.sqlite= (SDS3)", "Openers outside the daemon"). The daemon process keys every open of the file through a process registry (=ah_local_db::daemon_db_key=), which covers its about 30 in-process opens and the notification store's connect hook. =ah vm starting-point= and the daemon-hosted =ah browser= helpers are handed the key on an inherited pipe (=AH_DAEMON_DB_KEY_FD=). An unkeyed opener of the keyed file fails with =Error::EncryptedWithoutKey= and changes nothing. The key is never handed into an agent's sandbox.
+  - [ ] Keying is switched off in production: =daemon_db_key::keying_enabled= is false in every release build, and only the debug-build test hook =AH_TEST_DAEMON_DB_KEYING= turns it on (manager decision 2026-11-19, no configuration key). Switching it on is a code change once the 14 open opener items in the spec are decided and migrated. Decided 2026-11-24 by (3c'); the steps to the switch are the spec's "Plan: switching keying on in release builds" (self-loading openers, the sandbox's reach, the endpoints of items 8 and 9, the fleet-hub backup, an end-to-end run, then the switch on Linux, macOS and Windows after their suites):
     1. configuration-time opens in every process;
     2. direct launches and the launch process (=RunSessions=, account affinity, prompt snapshot, parentage);
     3. offline fallbacks;
@@ -581,7 +594,7 @@ Manager decisions (fsa-mgr; reversible by the operator):
     12. the standalone =ah-rest-server=;
     13. TUI session lineage;
     14. the recorder's injection claimer.
-    Also still to wire: the key handoff to =ah branch create --branch-id=, the =ah sandbox= jobs and the executor's =ah agent record=.
+    Also still to wire: the key handoff to =ah branch create --branch-id=, the =ah sandbox= jobs and the executor's =ah agent record=. Under (3c') they load the key themselves instead, unless sandboxed.
 - [ ] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations. — 2026-11-17: paging done and tested with 2,050 conversations, cursors and adapter ids carried; invoking it waits for (a) above, because it drops =chat_sessions=, which the chat-history readers still use.
 - [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
 - [x] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file). — 2026-11-17: settled by the spec (page encryption drops the per-row AEAD envelope, and a sealed position is one): =history.sqlite= keeps positions in the clear; the sealing path stays only in the SDS8 store, which the migration reads, and is retired with it. Recorded in specs/Encrypted-Chat-History-Database.md.

@@ -25,7 +25,7 @@
  *     [--output <file>]          write JSON there instead of stdout
  *
  * Bare arguments are taken as story ids. Profiles are listed in
- * src/stories/stand-in-network.ts (instant, lan, broadband, 4g, slow-3g).
+ * src/stand-ins/network.ts (instant, lan, broadband, 4g, slow-3g).
  * Exit status: 0 when every run loaded (a story without marks reports an
  * empty `marks` array), 1 when a run failed to load, 2 on bad arguments.
  */
@@ -37,7 +37,7 @@ import {
   NETWORK_PROFILES,
   resolveNetworkProfile,
   type NetworkProfileId,
-} from '../src/stories/stand-in-network';
+} from '../src/stand-ins/network';
 
 interface Options {
   stories: string[];

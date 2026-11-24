@@ -135,6 +135,15 @@ runtime, which is what the session image gives it. Binding REST sessions to
 named starting points is milestone NSP12 ([What the fallback delivers for a
 REST session](#running-a-session-on-a-plain-base-instance-cva-areq3)).
 
+_Note on the session's agent (operator decision 2026-11-24, relayed by the
+manager; the requirement's wording above is unchanged):_ the agent CLIs are
+baked into the session image, pinned by version and SHA-256 ([Cloud VM Base
+Images §3.0, Agent CLIs](Cloud-VM-Base-Images.md#agent-clis)). The plain
+base image fallback installs **no** agent, so it serves only sessions whose
+agent is already on the plain base image or that need none ("The agent
+CLI" in [Running a session on a plain base
+instance](#running-a-session-on-a-plain-base-instance-cva-areq3)).
+
 ## Why external executables (not in-tree backends)
 
 Each cloud has its own SDK, auth model, and quirks. Embedding all of
@@ -580,7 +589,13 @@ operations worker calls `RunInstances` with the artifact's AMI as
 `ImageId` and the BI1 payload as `UserData`; the server waits for the
 guest to enroll and runs the session's agent and prompt there as a child
 VM session whose parent is the task's session, then tears the instance
-down. The task's session completes when the child's agent exits with 0
+down. The guest runs the session's agent from the agent CLIs the session
+image carries ([Cloud VM Base Images §3.0, Agent
+CLIs](Cloud-VM-Base-Images.md#agent-clis); OpenCode today). A session whose
+agent the image does not carry fails as "The agent CLI" in [Running a
+session on a plain base
+instance](#running-a-session-on-a-plain-base-instance-cva-areq3) describes.
+The task's session completes when the child's agent exits with 0
 and fails otherwise, with a delegation event naming the child; a launch
 that is refused, or whose guest does not enroll before its bootstrap
 token expires, fails the session with the reason. A cloud image cannot
@@ -831,6 +846,31 @@ path.
   shows that these scripts, run on this plain series, give a guest that
   enrolls and runs a session. A launch without the setting is refused before
   `RunInstances`, naming the setting.
+- **The agent CLI: none is installed** (operator decision of 2026-11-24,
+  relayed by the manager; amendment awaiting review). The plain path runs
+  `install-ah.sh` and the session services, not the session image's
+  `install-agents.sh` ([Cloud VM Base Images §3.0, Agent
+  CLIs](Cloud-VM-Base-Images.md#agent-clis)), and Canonical's image carries
+  none of the agent CLIs Agent Harbor runs. So the fallback serves only
+  sessions whose agent is already on the plain base image, or that need no
+  agent CLI. A session that needs one needs the session image published to
+  its account and region.
+  _Current behaviour_ when `ExecuteAgent` names an agent the guest does not
+  have, on either path (read from the code, not yet observed on a guest):
+  `resolve_agent_binary` finds no `/usr/local/bin/<agent>` and passes the
+  bare name, `ah server drop-privs-exec`'s `execvp` fails with `ENOENT`, the
+  helper exits 1, and the session fails with
+  `agent '<agent>' exited with status 1; PTY output tail:` followed by
+  `Error: execvp of '<agent>' failed: "ENOENT: No such file or directory"`.
+  The diagnostic names the binary but not that the guest has no such agent
+  CLI, and it arrives only after the instance was launched, provisioned and
+  enrolled, so the launch's cost is already spent. This is recorded as
+  `issues/2026-11-24-a-session-naming-an-agent-its-cloud-guest-lacks-fails-late-with-a-bare-execvp-error.org`
+  and not changed here.
+  _Possible follow-up, not started:_ install the session's agent during
+  provisioning, on both paths, pinned as the image's agents are (for
+  example through `reprobuild-llm-agent-packages`). It would need its own
+  spec amendment and a human's approval.
 - **The starting point.** When the session has a bundle (see the open
   question below), it is delivered next with `deliver`. The channel names the
   account the enrolled agent runs as (`agent`) as the session account, so the

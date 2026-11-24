@@ -99,6 +99,7 @@ pub mod session_continuation;
 pub mod session_import;
 pub mod session_lifecycle;
 pub mod session_llm_traffic;
+pub mod session_question_answer;
 pub mod session_search;
 pub mod site_pack_approvals;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).

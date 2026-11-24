@@ -731,6 +731,7 @@ impl PlanNewArgs {
             priority: None,
             description: None,
             name: None,
+            manager: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

@@ -19,7 +19,10 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { PlanCard, type PlanEntry } from './PlanCard';
+import {
+  PlanCard,
+  type PlanEntry,
+} from '@agent-harbor/webui-shared/components/task-details/cards/PlanCard';
 
 // =============================================================================
 // Meta

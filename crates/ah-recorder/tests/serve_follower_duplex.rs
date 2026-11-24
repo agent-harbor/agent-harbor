@@ -328,3 +328,64 @@ async fn serve_follower_delivers_frames_broadcast_during_backlog_replay() {
     drop(client_side);
     let _ = timeout(Duration::from_secs(2), server_task).await;
 }
+
+/// A command-only client's acknowledgement request is answered by the
+/// passthrough recorder too: applied for the input it takes, not applied (with
+/// the reason) for a stop, which a passthrough recording does not take over
+/// its session socket. The production client
+/// ([`ah_core::session_control::send_acknowledged`]) drives the real
+/// `serve_follower` over the same in-memory transport as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_follower_acknowledges_command_only_clients() {
+    use ah_core::session_control::{SessionControlOutcome, send_acknowledged};
+    use ah_core::task_manager_wire::TaskManagerMessage;
+
+    let (tx, _rx_seed) = broadcast::channel::<Vec<u8>>(64);
+    let backlog = Arc::new(Mutex::new(SessionBacklog::new(64, 64 * 1024)));
+    {
+        let mut bg = backlog.lock().expect("lock backlog");
+        bg.push(
+            ServerToFollower::PtyData(b"backlog-line\n".to_vec()).to_length_prefixed_bytes(),
+            b"backlog-line\n".len(),
+        );
+    }
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (resize_tx, _resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+    let hub = Arc::new(SessionHub {
+        tx: tx.clone(),
+        backlog: backlog.clone(),
+        inject_tx,
+        resize_tx,
+        send_timeout_ms: 1000,
+    });
+
+    let (server_side, mut client) = duplex(64 * 1024);
+    let server_task = tokio::spawn(serve_follower(server_side, hub.clone()));
+    let outcome = send_acknowledged(
+        &mut client,
+        &[TaskManagerMessage::InjectInput(b"typed".to_vec())],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("send input");
+    assert_eq!(outcome, SessionControlOutcome::Applied);
+    assert_eq!(inject_rx.try_recv().ok(), Some(b"typed".to_vec()));
+    drop(client);
+    let _ = timeout(Duration::from_secs(2), server_task).await;
+
+    let (server_side, mut client) = duplex(64 * 1024);
+    let server_task = tokio::spawn(serve_follower(server_side, hub.clone()));
+    let outcome = send_acknowledged(
+        &mut client,
+        &[TaskManagerMessage::Signal(15)],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("send stop");
+    assert!(
+        matches!(outcome, SessionControlOutcome::NotApplied(ref reason) if reason.contains("no signals")),
+        "a stop to a passthrough recording was acknowledged as {outcome:?}"
+    );
+    drop(client);
+    let _ = timeout(Duration::from_secs(2), server_task).await;
+}

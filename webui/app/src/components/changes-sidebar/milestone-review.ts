@@ -177,5 +177,7 @@ export function withMilestoneReviews(api: ChangesApi, reader: MilestoneFileReade
   return {
     ...api,
     milestoneReviews: branches => readMilestoneReviews(branches, reader),
+    // The Specs tab's renderers read their documents through the same route.
+    readFile: (sessionId, path) => reader.read(sessionId, path),
   };
 }
