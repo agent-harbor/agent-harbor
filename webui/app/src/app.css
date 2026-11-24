@@ -1261,6 +1261,8 @@ select option {
  * >= 3:1 interactive boundary, the muted placeholder, a 2 px brand edge on
  * focus (>= 3:1 in both themes) and the error edge when `aria-invalid`. 32 px
  * by default; a call site's height, width and padding utilities still apply.
+ * On a frame around an input (a search box with a mirror layer) it takes the
+ * focus edge from the input inside (`:focus-within`).
  */
 @layer components {
   .input {
@@ -1282,10 +1284,11 @@ select option {
     color: var(--text-muted);
     opacity: 1;
   }
-  .input:hover:not(:disabled, :focus) {
+  .input:hover:not(:disabled, :focus, :focus-within) {
     border-color: color-mix(in oklab, var(--border-interactive) 60%, var(--text-primary));
   }
-  .input:focus {
+  .input:focus,
+  .input:focus-within {
     border-color: var(--brand-primary);
     outline: 1px solid var(--brand-primary);
     outline-offset: 0;
