@@ -603,8 +603,9 @@ the milestone, and the decision to keep it is not the implementer's: a reason th
 to the operator, and until then no document, manifest row or launcher refers to such an image.
 _Amended 2026-11-23 (M6; technical decision fm-mgr, awaits the operator's review):_ the retirement
 stands. The candidates were checked and no hard reason to keep a separate PostgreSQL image was
-found, so the `-postgresql` image is retired and the configurations and packages named above are to
-be deleted by the implementation.
+found, so the `-postgresql` image is retired. _Amended 2026-11-24 (stage 7):_ the configurations and
+packages named above are deleted from the flake, and the evaluation test and a Rust contract test
+(`test_no_postgresql_image_variant_exists`) pin their absence.
 
 ### 8. Test obligations
 
@@ -1096,9 +1097,8 @@ beside it. Those statements become false when decision A lands and are replaced 
 There is **one image per architecture** (the two outputs above and nothing else). The image carries
 every TLS mode and both database profiles, and its selection unit reads `/etc/ah/hub-launcher.env`
 at first boot and chooses among them (§ Runtime Selection of TLS Mode and Database (Appliance
-Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section). Until the implementation
-lands the repository's image is still the one the earlier text described (milestone M6, Implementation
-Notes, RUNTIME TLS/DB SELECTOR).
+Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section) and the repository's flake
+no longer defines it (milestone M6, Implementation Notes, RUNTIME SELECTOR STAGE 7).
 
 `README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
 (AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and

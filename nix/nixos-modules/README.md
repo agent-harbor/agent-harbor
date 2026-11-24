@@ -188,8 +188,8 @@ default, pebble in the VM test); it is not a launcher key. A refused selection
 leaves sshd and cloud-init running; the hub, nginx, the certificate and token
 units and the payload consumer do not start, nothing listens on 80, 443 or
 9443, and the message is `journalctl -u ah-hub-selection`. The build-time
-PostgreSQL profile configuration keeps the old build-time path (it sets the
-option to `false`) until a later stage retires it.
+PostgreSQL profile configuration is gone: PostgreSQL is the runtime choice
+`AH_DATABASE_BACKEND=postgresql` of the one image.
 
 ## Quick Start
 

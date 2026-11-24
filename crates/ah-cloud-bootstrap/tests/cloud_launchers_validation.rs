@@ -5170,3 +5170,55 @@ fn test_cloud_launcher_image_ids_fill_manifest_and_template_defaults() {
 fn test_cloud_launcher_image_ids_round_trip_to_committed_files() {
     check_image_ids_round_trip();
 }
+
+/// One-Click-Cloud-Launchers § Runtime Selection, section 7 (decision A,
+/// stage 7): one image per architecture serves every launch, so the separate
+/// PostgreSQL image variant must not exist anywhere a launcher, the release
+/// job or the flake could reach it. The test reads the real committed files
+/// (no mock): the launcher templates and scripts, the release workflow and
+/// the flake module that defines the images.
+#[test]
+fn test_no_postgresql_image_variant_exists() {
+    fn files_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    files_under(&repo.join("packaging/cloud-launchers"), &mut files);
+    files.push(repo.join(".github/workflows/cloud-launcher-release.yml"));
+    files.push(repo.join("nix/ah-oss-hub-images.nix"));
+    let mut offenders = Vec::new();
+    for path in files {
+        // Generated or binary files cannot name the variant in a way that
+        // matters; skip what is not UTF-8 text.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("ah-oss-hub-postgresql")
+                || line.contains("ah-oss-hub-image-postgresql")
+            {
+                offenders.push(format!("{}:{}: {line}", path.display(), n + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the PostgreSQL image variant is retired (one image selects the database at boot):\n{}",
+        offenders.join("\n")
+    );
+    // The release manifest has one row per provider and architecture.
+    let manifest = json("image-manifest.json");
+    let text = manifest.to_string();
+    assert!(
+        !text.contains("postgres"),
+        "image-manifest.json names a PostgreSQL image"
+    );
+}
