@@ -121,9 +121,9 @@ describe('Task details live wiring', () => {
         `declares_sessionFilesError=${source.includes('const sessionFilesError = () => sessionFilesData.error')}`,
         `declares_diffError=${source.includes('const [diffError')}`,
         `uses_describeApiError=${source.includes('describeApiError(error')}`,
-        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
+        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())')}`,
         `declares_fileInspectionLoading=${source.includes('const fileInspectionLoading = createMemo')}`,
-        `passes_fileInspectionLoading=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
+        `passes_fileInspectionLoading=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())')}`,
         `passes_emptyMessage=${source.includes('emptyMessage={modifiedFilesEmptyState().message}')}`,
         `passes_emptyTone=${source.includes('emptyTone={modifiedFilesEmptyState().tone}')}`,
       ].join('\n'),
@@ -136,7 +136,7 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('describeApiError(error');
     expect(source, `log: ${logPath}`).toContain('const fileInspectionLoading = createMemo');
     expect(source, `log: ${logPath}`).toContain(
-      'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())',
+      'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())',
     );
     // The Files view's ChangedFilesPanel says why the list is empty (an error stays an error).
     expect(source, `log: ${logPath}`).toContain('modifiedFilesEmptyState().message');
@@ -153,14 +153,14 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `has_selector=${source.includes('data-testid="task-details-session-selector"')}`,
-        `uses_bounded_width=${source.includes('h-5 max-w-56 truncate rounded border border-bdr')}`,
+        `uses_bounded_width=${source.includes('h-6 max-w-56 truncate text-xs')}`,
         `uses_growing_selector=${source.includes('flex-[1_1_14rem]')}`,
       ].join('\n'),
     );
 
     // The selector lives in the page status bar, away from the breadcrumb, at a bounded width.
     expect(source, `log: ${logPath}`).toContain('data-testid="task-details-session-selector"');
-    expect(source, `log: ${logPath}`).toContain('h-5 max-w-56 truncate rounded border border-bdr');
+    expect(source, `log: ${logPath}`).toContain('h-6 max-w-56 truncate text-xs');
     expect(source, `log: ${logPath}`).not.toContain('flex-[1_1_14rem]');
   });
 
