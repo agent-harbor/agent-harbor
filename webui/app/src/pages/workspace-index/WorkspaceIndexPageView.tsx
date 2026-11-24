@@ -193,9 +193,13 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
 
 function Field(props: { label: string; children: JSX.Element }): JSX.Element {
   return (
-    <div class="flex min-w-0 gap-2 text-xs">
+    // Label beside the value, or over it in a narrow sidebar (under 10 rem
+    // for the value); a path breaks anywhere, not one segment per line (WSI-31).
+    <div class="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-xs">
       <dt class="w-24 flex-none text-muted">{props.label}</dt>
-      <dd class="min-w-0 break-words font-mono text-secondary">{props.children}</dd>
+      <dd class="min-w-0 flex-1 basis-40 font-mono text-secondary [overflow-wrap:anywhere]">
+        {props.children}
+      </dd>
     </div>
   );
 }
@@ -371,12 +375,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     onCleanup(() => document.removeEventListener('keydown', onKeyDown));
   });
 
-  // Keep the selected card in view as the keyboard moves it.
+  // Keep the selected card in view as the keyboard moves it, and bring a
+  // linked item (`?item=`) into view once the listing has loaded (WSI-28):
+  // after the loading skeletons have left and the cards are laid out (the
+  // next frame), so the scroll lands on the whole card, not mid-list.
   createEffect(() => {
     const key = vm.selected();
-    // Also once the listing has loaded, so a linked item is brought into view.
-    if (!key || !grid || vm.keys().length === 0) return;
-    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: 'nearest' });
+    if (!key || !grid || vm.loading() || vm.keys().length === 0) return;
+    const target = grid.querySelector(`#${cardId(key)}`);
+    const frame = requestAnimationFrame(() => target?.scrollIntoView?.({ block: 'nearest' }));
+    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
@@ -425,14 +433,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
               )}
             </For>
           </div>
-          {/* No count while the listing loads or failed (WSI-12): never `0 of 0`. */}
+          {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
+              Never truncated: below 1024 px the noun yields, the tab names it. */}
           <span
-            class="ml-auto truncate font-mono text-[11px] tabular-nums text-secondary"
+            class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()} {total() === 1 ? noun() : `${noun()}s`}
+              {shown()} of {total()}
+              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">

@@ -43,11 +43,11 @@ export interface NotificationPanelProps {
 // =============================================================================
 
 const TYPE_COLOR_CLASSES: Record<string, string> = {
-  green: 'text-green-400',
-  amber: 'text-amber-400',
-  orange: 'text-orange-400',
-  cyan: 'text-cyan-400',
-  red: 'text-red-400',
+  green: 'text-status-success',
+  amber: 'text-status-waiting',
+  orange: 'text-status-warning',
+  cyan: 'text-brand',
+  red: 'text-status-error',
 };
 
 const ICON_PATHS: Record<string, string> = {
@@ -76,7 +76,7 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
       {/* Backdrop */}
       <Show when={props.isOpen}>
         <div
-          class="fixed inset-0 z-40 bg-black/30 backdrop-blur-sm transition-opacity"
+          class="modal-backdrop fixed inset-0 z-40 backdrop-blur-sm transition-opacity"
           onClick={() => props.onClose?.()}
         />
       </Show>
@@ -167,7 +167,7 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
                             const color = getNotificationColor(notification.type);
                             const iconName = getNotificationIcon(notification.type);
                             const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS['alert-circle'];
-                            const colorClass = TYPE_COLOR_CLASSES[color] ?? 'text-gray-400';
+                            const colorClass = TYPE_COLOR_CLASSES[color] ?? 'text-secondary';
 
                             return (
                               <button

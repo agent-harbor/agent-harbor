@@ -30,6 +30,7 @@ import {
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { ProgressDot } from '../../components/task-details/ProgressDot';
 import { PriorityLight } from '../../components/task-details/PriorityLight';
+import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import {
   ActiveAgentsPill,
   SessionBreadcrumbs,
@@ -99,9 +100,8 @@ function Icon(props: { d: string; small?: boolean }): JSX.Element {
 }
 const SHARE_ICON =
   'M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z';
-const IDE_ICON = 'M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4';
 
-/** A 24 px icon of the crumbs, as share and open in IDE. */
+/** A 24 px icon of the crumbs, as share. */
 function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JSX.Element {
   return (
     <button
@@ -269,7 +269,15 @@ function TaskPageBar(props: {
                 d={SHARE_ICON}
                 onClick={() => setLast('Share')}
               />
-              <CrumbIcon label="Open in IDE" d={IDE_ICON} onClick={() => setLast('IDE')} />
+              <OpenInIdeButton
+                variant="icon"
+                small
+                controlId="story-open-ide-preference-top-bar"
+                taskId="task-story"
+                platformMode="local"
+                autoLoadPreference={false}
+                openExternal={() => setLast('IDE')}
+              />
             </div>
           </>
         }

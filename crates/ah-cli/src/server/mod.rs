@@ -89,6 +89,7 @@ pub mod service_activator;
 pub mod safety_controller;
 
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
+pub mod maintenance;
 pub mod set_password;
 
 pub mod bootstrap_token;
@@ -237,6 +238,9 @@ pub enum ServerCommands {
     /// an argument or an environment variable; stores only its hash.
     #[command(name = "set-password")]
     SetPassword(set_password::SetPasswordArgs),
+    /// Offline maintenance of `daemon.sqlite` (drop the migrated legacy
+    /// history tables, `VACUUM`), for a stopped server.
+    Maintenance(maintenance::MaintenanceArgs),
     /// Generate (`--init`) or show the one-time token with which a freshly
     /// booted self-hosted hub is claimed by its owner
     /// (`ah login --server <url> --bootstrap-token <token>`).
@@ -311,6 +315,7 @@ impl ServerArgs {
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
+            Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]

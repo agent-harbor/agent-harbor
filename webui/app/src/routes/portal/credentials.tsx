@@ -448,7 +448,7 @@ export default function PortalCredentialsPage() {
           </div>
           <button
             type="button"
-            class="shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+            class="btn btn-primary shrink-0"
             data-testid="add-account-button"
             disabled={adding() || activeLogin() !== null}
             onClick={() => setShowPicker(v => !v)}
@@ -484,7 +484,7 @@ export default function PortalCredentialsPage() {
         {/* Provider picker: choose which agent account to add. */}
         <Show when={showPicker()}>
           <div
-            class="rounded-lg border border-white/10 bg-white/5 p-4"
+            class="rounded-lg border border-bdr bg-surface-elevated p-4"
             data-testid="add-account-picker"
           >
             <p class="mb-3 text-sm font-medium text-heading">Choose a provider to sign into</p>
@@ -492,7 +492,7 @@ export default function PortalCredentialsPage() {
               {providers().map(p => (
                 <button
                   type="button"
-                  class="rounded-lg border border-white/15 bg-white/5 px-4 py-3 text-left hover:border-blue-500/60 hover:bg-blue-500/10 disabled:opacity-50"
+                  class="rounded-lg border border-bdr-interactive bg-surface-elevated px-4 py-3 text-left hover:border-brand-primary/60 hover:bg-brand-light disabled:opacity-50"
                   data-testid={`add-account-provider-${p.id}`}
                   disabled={adding()}
                   onClick={() => openConsent(p.id)}
@@ -508,7 +508,7 @@ export default function PortalCredentialsPage() {
         {/* Consent step: benefit headline + hard-credential grant checkboxes,
             rendered from the per-provider capability descriptor. */}
         <Show when={capsLoading()}>
-          <div class="rounded-lg border border-white/10 bg-white/5 p-4 text-sm text-secondary">
+          <div class="rounded-lg border border-bdr bg-surface-elevated p-4 text-sm text-secondary">
             Loading options…
           </div>
         </Show>
@@ -542,7 +542,7 @@ export default function PortalCredentialsPage() {
             }
             return (
               <div
-                class="space-y-4 rounded-lg border border-white/10 bg-white/5 p-4"
+                class="space-y-4 rounded-lg border border-bdr bg-surface-elevated p-4"
                 data-testid="add-account-consent"
               >
                 <div>
@@ -582,7 +582,7 @@ export default function PortalCredentialsPage() {
                       <span class="text-sm font-medium text-heading">
                         Keep this account signed in automatically
                       </span>
-                      <span class="ml-2 rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300">
+                      <span class="ml-2 rounded bg-brand-light px-1.5 py-0.5 text-[10px] font-semibold text-brand">
                         recommended
                       </span>
                       <span class="block text-xs text-secondary">
@@ -598,7 +598,7 @@ export default function PortalCredentialsPage() {
                     <div class="ml-7">
                       <button
                         type="button"
-                        class="text-xs text-blue-300 hover:underline"
+                        class="text-xs text-brand hover:underline"
                         data-testid="consent-advanced-toggle"
                         onClick={() => setShowAdvanced(v => !v)}
                       >
@@ -701,7 +701,7 @@ export default function PortalCredentialsPage() {
                     {showDetails() ? 'Hide details ▴' : "What's stored & how to revoke ▾"}
                   </button>
                   <Show when={showDetails()}>
-                    <div class="mt-2 rounded-md border border-white/10 bg-black/20 p-3 text-xs text-secondary">
+                    <div class="mt-2 rounded-md border border-bdr bg-surface-inset p-3 text-xs text-secondary">
                       <p>
                         Agent Harbor stores only what the selected method needs (a passkey it
                         controls, your 2FA code generator, or a private forwarding address), sealed
@@ -719,7 +719,7 @@ export default function PortalCredentialsPage() {
                 <div class="flex items-center gap-3">
                   <button
                     type="button"
-                    class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    class="btn btn-primary"
                     data-testid="consent-continue"
                     disabled={adding()}
                     onClick={confirmConsent}
@@ -728,7 +728,7 @@ export default function PortalCredentialsPage() {
                   </button>
                   <button
                     type="button"
-                    class="rounded-lg border border-white/15 px-3 py-2 text-xs font-medium text-secondary hover:bg-white/10"
+                    class="btn btn-secondary"
                     data-testid="consent-cancel"
                     onClick={cancelConsent}
                   >
@@ -744,7 +744,7 @@ export default function PortalCredentialsPage() {
         <Show when={activeLogin()}>
           {login => (
             <div
-              class="rounded-lg border border-blue-500/30 bg-blue-500/5 p-4"
+              class="rounded-lg border border-brand-primary/30 bg-brand-primary/5 p-4"
               data-testid="login-surface-panel"
             >
               <div class="mb-3 flex items-center justify-between gap-4">
@@ -759,7 +759,7 @@ export default function PortalCredentialsPage() {
                   <Show when={login().handle}>
                     <button
                       type="button"
-                      class="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                      class="btn btn-secondary btn-sm"
                       data-testid="login-surface-fullscreen"
                       title="Fullscreen the remote browser and capture keyboard shortcuts (Ctrl+W, Ctrl+T…) so they go to the remote session instead of this tab."
                       onClick={enterFullscreenCapture}
@@ -769,7 +769,7 @@ export default function PortalCredentialsPage() {
                   </Show>
                   <button
                     type="button"
-                    class="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                    class="btn btn-secondary btn-sm"
                     data-testid="login-surface-close"
                     onClick={closeLogin}
                   >
@@ -781,7 +781,7 @@ export default function PortalCredentialsPage() {
                 when={login().handle}
                 fallback={
                   <div
-                    class="flex h-64 items-center justify-center rounded-md border border-white/10 bg-black/20 text-sm text-secondary"
+                    class="flex h-64 items-center justify-center rounded-md border border-bdr bg-surface-inset text-sm text-secondary"
                     data-testid="login-surface-loading"
                   >
                     Starting a secure browser session…
@@ -797,7 +797,7 @@ export default function PortalCredentialsPage() {
                   ref={surfaceIframeRef}
                   src={login().handle}
                   title={`Login surface for ${login().provider}`}
-                  class="h-[70vh] w-full rounded-md border border-white/10 bg-black"
+                  class="h-[70vh] w-full rounded-md border border-bdr bg-surface-inset"
                   data-testid="login-surface-iframe"
                   allow="clipboard-read; clipboard-write; fullscreen"
                 />
@@ -813,7 +813,7 @@ export default function PortalCredentialsPage() {
             GET /login-requests/{id}/enrollment. Metadata only. */}
         <Show when={enrollmentModel().state !== 'none'}>
           <div
-            class="space-y-3 rounded-lg border border-blue-500/30 bg-blue-500/5 p-4"
+            class="space-y-3 rounded-lg border border-brand-primary/30 bg-brand-primary/5 p-4"
             data-testid="enrollment-step"
             data-state={enrollmentModel().state}
           >
@@ -832,7 +832,7 @@ export default function PortalCredentialsPage() {
               </div>
               <button
                 type="button"
-                class="shrink-0 rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                class="btn btn-secondary btn-sm shrink-0"
                 data-testid="enrollment-dismiss"
                 onClick={dismissEnrollment}
               >
@@ -843,14 +843,14 @@ export default function PortalCredentialsPage() {
               {command => (
                 <div class="flex items-center gap-2">
                   <code
-                    class="flex-1 overflow-x-auto rounded-md border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-primary"
+                    class="flex-1 overflow-x-auto rounded-md border border-bdr bg-surface-inset px-3 py-2 font-mono text-xs text-primary"
                     data-testid="enrollment-command"
                   >
                     {command()}
                   </code>
                   <button
                     type="button"
-                    class="shrink-0 rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                    class="btn btn-secondary btn-sm shrink-0"
                     data-testid="enrollment-copy"
                     onClick={() => void copyEnrollmentCommand(command())}
                   >
@@ -868,7 +868,7 @@ export default function PortalCredentialsPage() {
               <For each={enrollmentModel().rows}>
                 {row => (
                   <li
-                    class="flex items-center justify-between rounded-md border border-white/10 bg-black/20 px-3 py-2 text-xs"
+                    class="flex items-center justify-between rounded-md border border-bdr bg-surface-inset px-3 py-2 text-xs"
                     data-testid={`enrollment-factor-${row.factor}`}
                     data-status={row.status}
                   >

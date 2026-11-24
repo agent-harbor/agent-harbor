@@ -194,6 +194,8 @@ describe('M6: SSR Content Validation', () => {
       requestDraftsRefresh,
       setInitialDrafts,
       registerDraftCallbacks,
+      // The dashboard's fleet launch notices: none.
+      fleetLaunches: () => [],
     };
 
     // Mock FocusContext
@@ -228,6 +230,9 @@ describe('M6: SSR Content Validation', () => {
       submit: vi.fn(),
       removeDraft: vi.fn(),
       launchExtras: () => [],
+      // No fleet servers and no account choices in the launch dialog.
+      launchFleet: () => undefined,
+      launchAccounts: () => undefined,
       applyLaunchOptions: vi.fn(),
       isSelected: () => false,
       saveStatus: () => 'saved' as const,

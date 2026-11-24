@@ -416,7 +416,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       <Show when={error()}>
         {message => (
           <div
-            class="border-b border-bdr bg-red-500/10 px-3 py-1.5 text-xs text-red-400"
+            class="border-b border-bdr bg-status-error-bg px-3 py-1.5 text-xs text-status-error-text"
             role="alert"
           >
             Changes unavailable: {message()}

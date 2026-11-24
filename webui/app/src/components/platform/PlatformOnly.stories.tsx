@@ -99,7 +99,7 @@ export const PlatformEnabled: Story = {
     feature: 'teams',
     featureLabel: 'Team Management',
     children: (
-      <div class="rounded-lg border border-green-800 bg-green-900/20 p-6 text-center font-mono text-sm text-green-400">
+      <div class="rounded-lg border border-status-success/30 bg-status-success-bg p-6 text-center font-mono text-sm text-status-success-text">
         Platform feature content is visible
       </div>
     ) as any,
@@ -124,7 +124,7 @@ export const LocalFallback: Story = {
     feature: 'teams',
     featureLabel: 'Team Management',
     children: (
-      <div class="rounded-lg border border-green-800 bg-green-900/20 p-6 text-center font-mono text-sm text-green-400">
+      <div class="rounded-lg border border-status-success/30 bg-status-success-bg p-6 text-center font-mono text-sm text-status-success-text">
         This content should NOT be visible
       </div>
     ) as any,

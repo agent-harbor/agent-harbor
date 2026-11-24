@@ -174,7 +174,7 @@ export default function AdminDashboard() {
                       title="Total Storage"
                       value={formatBytes(dashboardData().summary.total_storage_bytes)}
                       icon="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"
-                      color="bg-purple-500"
+                      color="bg-status-queued"
                     />
                   </div>
 
@@ -226,7 +226,7 @@ export default function AdminDashboard() {
                           </div>
                         }
                       >
-                        <ul class="divide-y divide-gray-800">
+                        <ul class="divide-y divide-bdr">
                           <For each={dashboardData().recentTenants}>
                             {tenant => (
                               <li>

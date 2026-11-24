@@ -13,7 +13,7 @@
  * rendering and user interaction.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Dark surface backgrounds
  * - Status colors: gray (planned), blue (in_progress), green (completed), red (blocked)
  */
