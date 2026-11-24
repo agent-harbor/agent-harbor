@@ -112,7 +112,7 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
         class={`flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden text-[11px] [scrollbar-width:none] ${
           inFooter
             ? 'h-full flex-1 justify-end'
-            : 'h-8 flex-none border-t border-bdr-subtle bg-surface-section px-2 sm:px-3'
+            : 'h-8 flex-none border-t border-bdr-subtle bg-surface-chrome px-2 sm:px-3'
         } ${props.class ?? ''}`}
         role="group"
         aria-label={props.label ?? 'Status'}

@@ -45,7 +45,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 
 import { AppFrame } from '../../components/layout/AppFrame';
 import { StorybookProviders } from '../../stories/MockProviders';
-import { FakeInboxProvider } from '../../stories/fixtures/inbox';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
 import { DashboardPageView } from '../dashboard/DashboardPageView';
 import { createDashboardPageVM } from '../dashboard/dashboard-page-vm';
 import type { DashboardServices } from '../dashboard/services';

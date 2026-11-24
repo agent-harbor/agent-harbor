@@ -30,7 +30,11 @@ import { FleetDialog } from '../fleet-pulse/FleetDialog';
 import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
-import { SESSION_CARD_FRAME, SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
+import {
+  CARD_GRID,
+  SESSION_CARD_FRAME,
+  SESSION_CARD_SURFACE,
+} from '../task-feed/session/SessionCardView';
 import { HistorySearch } from '../task-details/HistorySearch';
 import {
   PROGRESS_DOT_TRACK,
@@ -67,15 +71,11 @@ import {
 const INDENT_PX = 14;
 
 /**
- * A group's blocks: a list of rows, then (from a 600 px sidebar) cards on the
- * dashboard's card grid (`CARD_GRID_COLUMNS`: as many 20 rem columns as fit,
- * so a wide sidebar gets a further column instead of an empty band at its
- * right; the cards top-aligned). Gutters of 8 px, the changes sidebar's. Rows
- * sit flush, so every row kind has the same 32 px pitch (LSB-38). The sidebar
- * is the CSS container.
+ * A group's blocks: a list of rows, then (from a 600 px sidebar, `vm.cards()`)
+ * cards on the dashboard's masonry card grid (`CARD_GRID`). Rows sit flush,
+ * so every row kind has the same 32 px pitch (LSB-38).
  */
-const GRID =
-  'px-2 @min-[600px]:grid @min-[600px]:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] @min-[600px]:items-start @min-[600px]:gap-2';
+const gridClass = (vm: WorkspaceSidebarVM) => (vm.cards() ? `px-2 ${CARD_GRID}` : 'px-2');
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -998,12 +998,12 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               <p class="px-4 text-xs text-muted">
                 {vm.error()?.failed.has('conversations')
                   ? 'Unavailable.'
-                  : 'No conversations yet. Start one with New Conversation above.'}
+                  : 'No conversations yet. Start one with New above.'}
               </p>
             </Show>
             {/* Widened, the conversations are one card of rows (not a card per
                 one-line conversation). */}
-            <div class={GRID}>
+            <div class={gridClass(vm)}>
               <Show when={conversationCount() > 0}>
                 <Block vm={vm} kind="conversation" id="conversations">
                   <For
@@ -1035,7 +1035,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 </Show>
               }
             >
-              <div class={GRID}>
+              <div class={gridClass(vm)}>
                 <For each={shownInitiatives()}>{i => <InitiativeBlock node={i} vm={vm} />}</For>
               </div>
               <Show when={vm.tree().initiatives.length > vm.initiativesShown}>
@@ -1071,7 +1071,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             </button>
             <Show when={vm.historyOpen()}>
               <HistoryNotices vm={vm} />
-              <div class={GRID}>
+              <div class={gridClass(vm)}>
                 <For each={vm.historyRows()}>
                   {row => (
                     <Switch>

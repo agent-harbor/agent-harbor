@@ -580,7 +580,7 @@ a simple, task-focused design with two main areas:
     play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
-    Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
+    The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
     - **Specs and milestones**: Specification documents and milestone progress
     - **Task titles**: All task/session titles (current and historical)
     - **Session contents**: Full coding session content (when indexing is enabled)
@@ -1372,6 +1372,7 @@ in this section differs from them, they win.
           - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
+          - ☐ Superseded: the context pie in the card's indicator group (TDP-AREQ24, above) replaced this indicator; its component was removed (2026-11-24)
           - **Visual Indicator**: Circular progress indicator with percentage display
           - **Color Coding**: Green (0-60%), Yellow (60-80%), Red (80-100%)
           - **Detailed Tooltip**: Hover shows breakdown (input/output tokens, remaining capacity, cost estimates)
@@ -1433,8 +1434,10 @@ in this section differs from them, they win.
           - **Response Branching**: Create alternative responses from any point
         - **Search & Navigation**: Advanced chat exploration tools
           - **Message Search**: Full-text search across chat history
+            - ☐ Superseded: the feed's timeline search and the top bar's search completion (TDP-AREQ20); the standalone conversation search was removed (2026-11-24)
           - **Thread Navigation**: Jump between conversation threads
           - **Export Options**: Export conversations as markdown/PDF
+            - ☐ Superseded: the Share popup's Download section (Markdown, HTML, PDF); the separate export dialog was removed (2026-11-24)
         - **Accessibility & UX**: Comprehensive accessibility and user experience
           - **Keyboard Navigation**: Full keyboard control of chat interface
           - **Screen Reader Support**: Proper ARIA labels and announcements
@@ -2661,7 +2664,7 @@ scope always a host.
   (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
   without a handle). End to end against a real hub: open a session whose
   `GET /sessions/{id}` carries `handle` and read the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).

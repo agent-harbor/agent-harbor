@@ -11,13 +11,16 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { Show } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createStandInWorkspaceSidebarServices } from '../../sidebar/stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../../sidebar/workspace-sidebar-vm';
 import { FleetDialog } from '../FleetDialog';
 import { FleetPulseStrip } from '../FleetPulseStrip';
 import { createFleetPulseVM, type FleetPulseVM } from '../fleet-pulse-vm';
-import { createStandInFleetPulseServices, type StandInScenario } from '../stand-in';
+import {
+  createStandInFleetPulseServices,
+  type StandInScenario,
+} from '../../../stand-ins/fleet-pulse';
 
 afterEach(() => cleanup());
 

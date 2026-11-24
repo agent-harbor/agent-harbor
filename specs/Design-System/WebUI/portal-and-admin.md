@@ -17,8 +17,6 @@ Surfaces (code checked 2026-11-21):
 | Portal shell                  | `routes/portal.tsx`, `lib/nav-registry.ts`      | `/portal/*`                                 | `Pages/Portal API Keys`, `Pages` (`pages--portal-*`)                             |
 | API keys                      | `PortalApiKeyManager`                           | `/portal/api-keys`                          | `Pages/Portal API Keys`                                                          |
 | Credentials & sessions        | `CredentialsManager`                            | `/portal/credentials`                       | `Components/Portal/CredentialsManager`                                           |
-| Browser profiles              | `BrowserProfileManager`                         | not routed                                  | `Components/Portal/BrowserProfileManager`                                        |
-| Configuration panel           | `ConfigurationPanel`                            | not routed                                  | `Portal/ConfigurationPanel`                                                      |
 | Fleet dashboard               | `components/admin/FleetDashboard`               | not routed                                  | `Admin/FleetDashboard`                                                           |
 | Admin shell                   | `routes/admin.tsx` (hosted only)                | `/admin/*`                                  | `Pages` (`pages--admin-*`)                                                       |
 | Marketplace (OSS framework)   | `MarketplaceFramework`                          | `/marketplace` (tab), `/portal/marketplace` | `Components/Marketplace/MarketplaceFramework`                                    |
@@ -80,20 +78,31 @@ Harbor" link and mobile menu button are gone).
 requireAdmin`); the portal keeps `HostedAuthGate`.
 - **PORT-2 Title.** The current section's name (the nav-registry entry: "API
   Keys", "Tenants") is the top bar's title and the page's one `h1`. A page's
-  own heading in the content is an `h2`.
+  own heading in the content is an `h2` that says what the page is for
+  ("Your API keys", "Tenant overview", "Security and admin events"), never
+  the top bar's title again word for word.
 - **PORT-3 Section tabs.** Below the top bar, the same header as Settings,
   Arena and Leaderboard (SET-1): the area's label ("Portal", "Admin") as the
   12 px uppercase `--text-secondary` `h2`, then a row of the app's underline
   tabs (`.tab`), one link per nav-registry item filtered by capability, the
   current one with `aria-current="page"` (brand underline, heading text). A
   titled section (Organization, Billing, Compute, Platform) follows a 1 px
-  `--border` divider and its title in 12 px `--text-muted`. One component,
+  × 16 px `--border-interactive` divider with 12 px on both sides and its
+  title as an eyebrow: 11 px semibold uppercase `--text-muted` with letter
+  spacing, not selectable, never underlined, so it cannot read as a tab. No
+  label repeats in the row: the invoices page is the Billing group's
+  "Invoices" tab, and the org roster is "Members" next to "Teams". One component,
   `SectionTabsPage` (`components/layout/SectionTabsPage.tsx`), renders both
   areas; no icon per item, no area-specific accent colour.
 - **PORT-4 Narrow.** The tab row scrolls horizontally when it does not fit;
   no drawer and no menu button (the app menu stays in the top bar).
 - **PORT-5 Content.** The page scrolls below the tabs with `p-6`
-  (`#portal-main` / `#admin-main`), its header per SET-2 with an `h2`.
+  (`#portal-main` / `#admin-main`), its header per SET-2 with an `h2`. The
+  width is SET-3's, for the whole secondary family (Settings, Arena, Portal,
+  Admin, Org): left-aligned at the 24 px gutter, never centred; forms and
+  notices (Support, Settings, a no-organization notice) in a `max-w-2xl`
+  column, reading surfaces (Arena) at most `max-w-6xl`, and tables and
+  dashboards at the full content width.
   Stories render the same pieces: `stories/portal-admin-layouts.tsx` is
   `AppPageFrame` around `SectionTabsPage` with the hosted nav-registry items
   (the route's `<A>` links; a story names its current section).
@@ -170,51 +179,19 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   < 2:1), needs-attention (critical rows first, a summary line "2 accounts need
   attention"), loading, sign-in-required notice (as Account limits SET-86).
 
-### 2.4 Browser profiles (`Components/Portal/BrowserProfileManager`)
+### 2.4 Browser profiles
 
-- **PORT-30 Header.** Title (sans), description, "Add profile" primary
-  button.
-- **PORT-31 Add form.** Inline panel (one bordered level) with labelled
-  fields: agent type select, profile name (example "Work account"), login URL
-  (example "https://…", `type="url"`, validation per SET-13), Add (primary)
-  and Cancel (secondary) at one height; the form pushes the table down
-  without overlap.
-- **PORT-32 Table.** Grouped by agent type (group header row 32 px,
-  `--text-secondary` 12 px 600); columns name, status (dot + word: Authenticated
-  / Expired / Unknown; the `green-400` / `red-400` palette fails in light),
-  last checked, actions (Check, Log in, Delete). Delete asks for an inline
-  confirmation (the second click turns the button into a filled danger
-  "Confirm delete"; today `bg-red-500/20 text-red-300`, which fails in
-  light).
-- **PORT-33 States.** Empty (SET-6 with Add), all authenticated, with
-  expired (expired rows sorted first with a "Log in" primary action), add
-  form open.
+- **PORT-30..PORT-33** retired (2026-11-24): the standalone
+  `BrowserProfileManager` was removed. Browser profiles are the
+  "Browser Sessions" tab of `CredentialsManager` (`/portal/credentials`,
+  [Credential-Automation.md](../../Credential-Automation.md) § Credentials &
+  Sessions page), judged with section 2.3.
 
-### 2.5 Configuration panel (`Portal/ConfigurationPanel`)
+### 2.5 Configuration panel
 
-- **PORT-40 Search.** A search input (SET-10/11) with a leading 16 px icon
-  and a clear button, full width of the panel, filtering live; a result count
-  ("12 of 140 keys").
-- **PORT-41 Sections.** Collapsible section headers (14 px 600, count chip)
-  grouping keys.
-- **PORT-42 Rows.** Key in mono 13 px `--text-primary` (≤ 280 px, truncated
-  with tooltip), description 12 px `--text-secondary` (not `text-[10px]
-text-muted`), value (mono 13 px) as a click-to-edit control that looks
-  editable (dotted underline or a pencil on hover **and** focus), source
-  badge (default / user / repo / admin-enforced as SET-35 chips with words;
-  `text-[10px]` today), lock icon with "Admin-enforced" for read-only values
-  (SET-23). Row 40–48 px.
-- **PORT-43 Editing.** Inline input or select at SET-10 compact height on the
-  shared input surface (not `bg-black/20 border-cyan-400/30`), Save and
-  Cancel as 24 px icon buttons with names (today a green ✓ text and a muted
-  ×), Enter saves, Escape cancels, an error under the field per SET-13 (12
-  px, not 10 px).
-- **PORT-44 Reset to default.** Visible at rest for overridden values (or on
-  row focus as well as hover); today `opacity-0 group-hover:opacity-100`
-  hides it from keyboard and touch users.
-- **PORT-45 States.** Default, filtered (matches highlighted), read-only
-  (every row locked, a banner saying why), enum values (select), no results
-  ("No keys match "…"" per SET-6 compact).
+- **PORT-40..PORT-45** retired (2026-11-24): the unrouted
+  `ConfigurationPanel` was removed; no spec gives the WebUI a configuration
+  page ([Configuration.md](../../Configuration.md) has no WebUI section).
 
 ### 2.6 Fleet dashboard (`Admin/FleetDashboard`)
 
@@ -341,9 +318,9 @@ SET-1–SET-35.
 - **PORT-121** Keyboard: section tabs are links in a `nav` (Tab moves between
   them, `aria-current="page"` on the current one); in-page tabs per SET-34;
   modals trap focus, Escape closes and returns focus to the opener; inline
-  edits per PORT-43; destructive confirmations default focus to Cancel.
+  edits save on Enter and cancel on Escape; destructive confirmations default focus to Cancel.
 - **PORT-122** Hover and focus-visible on every action (SET-21, SET-14); no
-  action visible only on hover (PORT-44, SET-31).
+  action visible only on hover (SET-31).
 - **PORT-123** Busy states on every network action (Create, Revoke, Refresh,
   Install, Approve), with the verb in progress and no double submit.
 - **PORT-124** Motion: modal fade/scale ≤ 150 ms, none under reduced motion;
@@ -375,25 +352,16 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### `states-portal`
 
-| Story id                                                     | Sizes                 | Notes          |
-| ------------------------------------------------------------ | --------------------- | -------------- |
-| `pages-portal-api-keys--default`                             | 900, 1280, 1600, 1920 | stand-in shell |
-| `components-portal-credentialsmanager--default`              | 900, 1280             |                |
-| `components-portal-credentialsmanager--empty`                | 1280                  |                |
-| `components-portal-credentialsmanager--needs-attention`      | 1280                  |                |
-| `components-portal-browserprofilemanager--default`           | 900, 1280             |                |
-| `components-portal-browserprofilemanager--empty`             | 1280                  |                |
-| `components-portal-browserprofilemanager--with-expired`      | 1280                  |                |
-| `components-portal-browserprofilemanager--all-authenticated` | 1280                  |                |
-| `components-portal-browserprofilemanager--add-profile-form`  | 1280                  |                |
-| `portal-configurationpanel--default`                         | 900, 1280             |                |
-| `portal-configurationpanel--filtered`                        | 1280                  |                |
-| `portal-configurationpanel--read-only`                       | 1280                  |                |
-| `portal-configurationpanel--with-enum-values`                | 1280                  |                |
-| `admin-fleetdashboard--healthy-fleet`                        | 900, 1280, 1920       |                |
-| `admin-fleetdashboard--partially-offline`                    | 1280                  |                |
-| `admin-fleetdashboard--syncing`                              | 1280                  |                |
-| `admin-fleetdashboard--single-host`                          | 1280                  |                |
+| Story id                                                | Sizes                 | Notes          |
+| ------------------------------------------------------- | --------------------- | -------------- |
+| `pages-portal-api-keys--default`                        | 900, 1280, 1600, 1920 | stand-in shell |
+| `components-portal-credentialsmanager--default`         | 900, 1280             |                |
+| `components-portal-credentialsmanager--empty`           | 1280                  |                |
+| `components-portal-credentialsmanager--needs-attention` | 1280                  |                |
+| `admin-fleetdashboard--healthy-fleet`                   | 900, 1280, 1920       |                |
+| `admin-fleetdashboard--partially-offline`               | 1280                  |                |
+| `admin-fleetdashboard--syncing`                         | 1280                  |                |
+| `admin-fleetdashboard--single-host`                     | 1280                  |                |
 
 ### `states-marketplace`
 
@@ -422,8 +390,6 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
   (play clicks Revoke on the first active key);
 - `components-portal-credentialsmanager--two-factor-tab` and
   `--browser-sessions-tab` (play clicks the tab), `--sign-in-required`;
-- `portal-configurationpanel--editing` (play clicks a value),
-  `--edit-error`, `--no-results`;
 - `components-marketplace-marketplaceframework--catalog-error` and
   `--capability-approval-open` (once PORT-62 exists);
 - a `Pages/Marketplace` story rendering `routes/(app)/marketplace.tsx` with

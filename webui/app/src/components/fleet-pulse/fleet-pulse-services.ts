@@ -7,7 +7,7 @@
  * (specs/Fleet-Balance/Fleet-Summary.md § Data sources and gaps), each one
  * the source that section names for it, and navigation. Production builds
  * them in `live-services.ts` over the REST API; Storybook and tests in
- * `stand-in.ts`. A read the server does not serve answers
+ * `stand-ins/fleet-pulse.ts`. A read the server does not serve answers
  * `{ state: 'unavailable', gap }` and the View shows the designed
  * unavailable state: no service invents a number.
  *

@@ -2840,16 +2840,25 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
-- ☐ **Capabilities (proposed, approval pending, 2026-11-16).** A held call
-  needs one capability, which the server selects from the rule in its own
-  Extension store and the trusted option values (a `capability` in the request
-  is ignored). The `Proposal` gains `capability`, `capability_selection` and
+- ☐ **Capabilities (proposed, approval pending, 2026-11-16; revised
+  2026-11-24 to APR-AREQ7 to APR-AREQ11 of Interactive-Login-Requests.md).** A
+  held call needs one capability, which the server selects from the rule in its
+  own Extension store and the trusted option values (a `capability` in the
+  request is ignored). The server resolves the call's effect for its capability
+  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  `unattended` within the entry's limits settles the proposal by the policy
+  (`decision.kind = policy`); `approval` holds it for a person or a covering
+  session grant. The route also accepts a read-tier tool whose effect is
+  `approval` (today `422`). The `Proposal` gains `capability`,
+  `capability_selection`, `tier`, `context`, `origin`, `operation`,
+  `decision.kind`, `decision.policy`, `runs_at`, `cancelled` and
   `routing.chain_key`, and keeps `approval_category` as the capability's
-  bundle. A person who holds the capability decides it. A session's capability
-  grant of a `draft` capability settles it, and the answer is then
-  `proposal_granted` with `grant_id` and `runs_at`, carrying the tool's result
-  when the cancel window is `0`. `GET /api/v1/proposals` gains `?capability=`,
-  and a new read-only `GET /api/v1/capabilities` serves the registry. See
+  bundle; `session_id` is absent on a trigger-origin proposal. A client that
+  lists the server capability `proposals.policy-settlement` gets
+  `proposal_executed` (with the tool's result, for a window of `0`),
+  `proposal_executing` or `proposal_scheduled` beside `proposal_queued`.
+  `GET /api/v1/proposals` gains `?capability=`, `?context=` and
+  `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Send Prompt to Existing Session

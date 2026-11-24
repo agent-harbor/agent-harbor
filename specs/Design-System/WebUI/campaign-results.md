@@ -94,6 +94,47 @@ pies count deliverables, with both ratios in tooltips and popups.
 - `platform/` (submodule) changes listed for its owners: page `<h1>` to `<h2>`
   without mono in the hosted pages, `withPageLayout` rendering the app's
   Portal/Admin layout.
+- `platform/` light-theme regression after the remap deletion: palette
+  classes in the hosted pages (status and plan badges about 1.3:1 in light).
+  Migration to the semantic tokens, line by line, in
+  `~/.cache/claude-tmp/design-campaign/platform-migration.md` (hue → role:
+  red → error, yellow/orange → warning, amber → waiting, green → success,
+  cyan/blue → active or brand, purple → queued; grays → text and surface
+  tokens; badges → `.chip .chip-<tone>`). Waiting on the operator's
+  permission to edit `platform/`. Files and line counts:
+  - `platform/src/admin/BreakageGroupDetailPage.tsx` (4 lines)
+  - `platform/src/admin/BreakageGroupsPage.tsx` (1 lines)
+  - `platform/src/admin/BreakageStatusBadge.tsx` (4 lines)
+  - `platform/src/admin/CustomerDetailPage.tsx` (8 lines)
+  - `platform/src/admin/CustomersPage.tsx` (3 lines)
+  - `platform/src/admin/FleetPage.tsx` (3 lines)
+  - `platform/src/admin/RevenuePage.tsx` (1 lines)
+  - `platform/src/auth/InviteAcceptPage.tsx` (2 lines)
+  - `platform/src/auth/LoginPage.tsx` (1 lines)
+  - `platform/src/auth/ResetPasswordPage.tsx` (3 lines)
+  - `platform/src/auth/SignupPage.tsx` (5 lines)
+  - `platform/src/auth/VerifyEmailPage.tsx` (2 lines)
+  - `platform/src/billing/BillingPage.tsx` (4 lines)
+  - `platform/src/billing/InvoiceTable.tsx` (3 lines)
+  - `platform/src/executors/ExecutorTable.tsx` (5 lines)
+  - `platform/src/executors/ExecutorsPage.tsx` (2 lines)
+  - `platform/src/executors/ProvisionExecutorModal.tsx` (1 lines)
+  - `platform/src/marketplace/MarketplacePage.tsx` (4 lines)
+  - `platform/src/onboarding/OnboardingWizard.tsx` (1 lines)
+  - `platform/src/settings/DangerZone.tsx` (7 lines)
+  - `platform/src/settings/OrgConfigEditorPage.tsx` (4 lines)
+  - `platform/src/settings/OrgSettingsPage.tsx` (4 lines)
+  - `platform/src/stories/onboarding/OnboardingWizard.stories.tsx` (1 lines)
+  - `platform/src/stories/portal/UsagePage.stories.tsx` (2 lines)
+  - `platform/src/subscription/PaymentMethodForm.tsx` (1 lines)
+  - `platform/src/subscription/PlanComparison.tsx` (2 lines)
+  - `platform/src/subscription/SubscriptionPage.tsx` (6 lines)
+  - `platform/src/team/ConfirmDialog.tsx` (2 lines)
+  - `platform/src/team/InviteModal.tsx` (1 lines)
+  - `platform/src/team/MembersTable.tsx` (4 lines)
+  - `platform/src/team/TeamManagementPage.tsx` (5 lines)
+  - `platform/src/team/TeamPage.tsx` (6 lines)
+  - `platform/src/usage/EnhancedUsagePage.tsx` (3 lines)
 - Verify later: the re-skipped e2e ModelsDropdown block in
   `tom-select-components.spec.ts` and the rewritten
   `model-selection-task-payload.spec.ts` (not yet run against mock_server).
