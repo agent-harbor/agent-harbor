@@ -423,6 +423,15 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   return <DraftContext.Provider value={value}>{props.children}</DraftContext.Provider>;
 };
 
+/** A new, empty draft: what "New conversation" (Ctrl+N) and the empty dashboard's button create. */
+export const BLANK_DRAFT: DraftCreate = {
+  prompt: '',
+  repo: { mode: 'none' },
+  agents: [],
+  runtime: { type: 'local' },
+  delivery: { mode: 'patch' },
+};
+
 export const useDrafts = () => {
   const context = useContext(DraftContext);
   if (!context) {

@@ -71,7 +71,9 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
       <div class="border-b border-bdr px-6">
-        <h1 class="py-4 text-xl font-semibold text-heading">Leaderboard</h1>
+        <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+          Leaderboard
+        </h2>
         <nav class="flex gap-0" aria-label="Leaderboard category tabs" role="tablist">
           <For each={LEADERBOARD_CATEGORIES}>
             {cat => (
@@ -138,9 +140,10 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
             </div>
           }
         >
-          <table class="mx-auto w-full max-w-[1200px] text-left text-sm">
+          {/* Left-aligned at the page's 24 px edge, with the title, tabs and filters above. */}
+          <table class="w-full max-w-[1200px] text-left text-sm">
             <thead class="sticky top-0 bg-surface-page">
-              <tr class="border-b border-bdr text-xs font-medium text-secondary">
+              <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-secondary">
                 <th class="w-16 px-3 py-3 text-center">Rank</th>
                 <th class="px-3 py-3">Model</th>
                 <th class="px-3 py-3">Provider</th>

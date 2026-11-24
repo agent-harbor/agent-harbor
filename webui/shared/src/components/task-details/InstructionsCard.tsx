@@ -266,11 +266,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         ${
           props.isForkMode
             ? props.flush
-              ? 'ring-1 ring-inset ring-yellow-500/40'
-              : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
+              ? 'ring-1 ring-inset ring-status-waiting/40'
+              : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
             : props.flush
               ? ''
-              : 'border-bdr'
+              : // The card frame: the >= 3:1 boundary of the session cards, in
+                // both themes (border-bdr vanished on the dark surface).
+                'border-bdr-interactive'
         }
       `}
       data-testid="instructions-card"
@@ -281,7 +283,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       {/* Fork mode indicator */}
       <Show when={props.isForkMode}>
         <div
-          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-yellow-500/50 text-xs font-medium text-yellow-400"
+          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-status-waiting/50 text-xs font-medium text-status-waiting-text"
           data-testid="fork-indicator"
         >
           <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -579,13 +581,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     <rect x="6" y="6" width="12" height="12" rx="1" />
                   </svg>
                 </Show>
-                <Show when={!props.isProcessing && isSending()}>
-                  <span
-                    class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
-                    aria-hidden="true"
-                    data-testid="submit-spinner"
-                  />
-                </Show>
+                {/* While sending, the shared busy primary (.btn-primary[aria-busy])
+                    draws its spinner before the label. */}
                 <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
               </button>
               {/* Remove this draft (draft cards): a 28 px icon button at the

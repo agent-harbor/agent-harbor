@@ -265,7 +265,7 @@ const noop = () => {};
 function LeaderboardStory(props: LeaderboardStoryProps) {
   return (
     <StorybookProviders>
-      <AppPageFrame>
+      <AppPageFrame title="Leaderboard">
         <LeaderboardPageView
           category={props.category}
           language={props.selectedLanguage ?? 'all'}

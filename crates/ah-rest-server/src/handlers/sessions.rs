@@ -22740,7 +22740,12 @@ mod tests {
             let state = hub.state.clone();
             let org = org.clone();
             async move {
-                let store = crate::session_index::index_store(&state).await.expect("index store");
+                let store = crate::session_index::index_store_when_ready(
+                    &state,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .expect("index store");
                 let mut tx = state.db.begin_tenant_tx(&org).await.expect("tx");
                 let entry = store.session_index_entry(tx.as_mut(), &org, id).await.expect("entry");
                 tx.commit().await.expect("commit");

@@ -43,12 +43,12 @@ export const OrgChartView = (props: OrgChartViewProps) => {
     <div class="flex h-full flex-col overflow-hidden lg:flex-row" data-testid="org-chart-view">
       <div class="min-w-0 flex-1 space-y-6 overflow-y-auto p-6">
         <header class="space-y-2">
-          <h1 class="text-2xl font-bold text-heading">Org &amp; Heartbeat</h1>
+          <h1 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h1>
           <Show when={state().workspaces.length > 1}>
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace
               <select
-                class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+                class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
                 value={state().workspaceId}
                 data-testid="workspace-select"
                 onChange={event => void props.vm.selectWorkspace(event.currentTarget.value)}

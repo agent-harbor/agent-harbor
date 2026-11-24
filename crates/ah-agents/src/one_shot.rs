@@ -138,6 +138,22 @@ const ONE_SHOT_ARGS: &[OneShotArgs] = &[
         subcommands: &["exec"],
         options: &[],
     },
+    // `zcode --prompt` runs one headless turn; `--target` without a prompt
+    // runs the goal headlessly too (`run.ts`).
+    OneShotArgs {
+        agent: AgentSoftware::Zcode,
+        subcommands: &[],
+        options: &[
+            OptionSpelling {
+                long: "prompt",
+                short: Some('p'),
+            },
+            OptionSpelling {
+                long: "target",
+                short: None,
+            },
+        ],
+    },
     OneShotArgs {
         agent: AgentSoftware::Amp,
         subcommands: &[],
@@ -362,6 +378,12 @@ mod tests {
                 AgentSoftware::Muse,
                 &["--trust-workspace", "exec", "hi"][..],
             ),
+            (AgentSoftware::Zcode, &["-p", "hi"][..]),
+            (
+                AgentSoftware::Zcode,
+                &["--mode", "yolo", "--prompt", "hi"][..],
+            ),
+            (AgentSoftware::Zcode, &["--target=ship it"][..]),
         ];
         for (agent, list) in one_shot {
             assert!(
@@ -374,6 +396,8 @@ mod tests {
             (AgentSoftware::Codex, &["--", "exec"][..]),
             (AgentSoftware::Muse, &["--", "exec"][..]),
             (AgentSoftware::Muse, &["resume", "a-session"][..]),
+            (AgentSoftware::Zcode, &["--resume", "sess_1"][..]),
+            (AgentSoftware::Zcode, &["--", "--prompt"][..]),
             (AgentSoftware::Opencode, &["--model", "x/y"][..]),
             (
                 AgentSoftware::Claude,

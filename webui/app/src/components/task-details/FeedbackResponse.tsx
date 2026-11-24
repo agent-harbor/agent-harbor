@@ -446,15 +446,14 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             <For each={props.options}>
               {opt => (
                 <div class="py-1">
-                  <label class="block cursor-pointer text-sm text-primary">
+                  <label class="flex cursor-pointer items-center gap-2 text-sm text-primary">
                     <input
                       type="radio"
                       name={`feedback-${props.feedbackId}`}
                       value={opt.id}
                       checked={selectedOption() === opt.id}
                       onChange={() => setSelectedOption(opt.id)}
-                      class="mr-1 h-4 w-4 align-[-3px] accent-[var(--brand-primary)]"
-                    />{' '}
+                    />
                     {opt.label}
                   </label>
                   <Show when={opt.description}>

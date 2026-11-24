@@ -57,13 +57,16 @@ const fraction = (completed: number, total: number) => (total > 0 ? completed / 
 const INDENT_PX = 14;
 
 /**
- * A group's blocks: a list of rows, then (as the sidebar widens) cards in two,
- * three and four masonry columns (CSS columns: a short card sits under the
- * card above it, so no row of the grid leaves a void beside a tall card). The
- * sidebar is the CSS container.
+ * A group's blocks: a list of rows, then (from a 600 px sidebar) cards in
+ * masonry columns of at least 20 rem, as many as fit (CSS `columns`: a short
+ * card sits under the card above it, so no row of the grid leaves a void
+ * beside a tall card, and a wide sidebar gets a further column instead of an
+ * empty band at its right). Gutters of 8 px, the changes sidebar's. Rows sit
+ * flush, so every row kind has the same 32 px pitch (LSB-38). The sidebar is
+ * the CSS container.
  */
 const GRID =
-  'space-y-0.5 px-2 @min-[600px]:columns-2 @min-[600px]:gap-3 @min-[600px]:space-y-0 @min-[600px]:px-3 @min-[600px]:*:mb-3 @min-[600px]:*:break-inside-avoid @min-[900px]:columns-3 @min-[1200px]:columns-4';
+  'px-2 @min-[600px]:columns-[20rem] @min-[600px]:gap-2 @min-[600px]:*:mb-2 @min-[600px]:*:break-inside-avoid';
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -143,7 +146,9 @@ function Row(props: {
 }): JSX.Element {
   return (
     <div
-      class={`relative w-full min-w-0 rounded-lg px-3 py-2 transition-colors duration-150 ${
+      // One row height for every kind (LSB-38): 32 px, whatever its trailing
+      // control (a count pill, a pie, a date), unless it has a second line.
+      class={`relative flex min-h-8 w-full min-w-0 flex-col justify-center rounded-lg px-3 py-1.5 transition-colors duration-150 ${
         props.selected
           ? ROW_SELECTED
           : props.holdsSelection
@@ -1094,7 +1099,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           </section>
 
           <Show when={vm.mocked().length > 0}>
-            <p class="px-4 pt-4 text-[10px] text-amber-300/80" data-testid="sidebar-mocked">
+            <p class="px-4 pt-4 text-[10px] text-status-waiting-text" data-testid="sidebar-mocked">
               Fixture data (the server has no route yet): {vm.mocked().join(', ')}
             </p>
           </Show>

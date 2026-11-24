@@ -5828,6 +5828,12 @@ async fn run_proxy_server(
         guard.set_exchange_monitors(monitors);
     }
 
+    // `llm_proxy_request_completed` / `llm_proxy_upstream_failed`: each
+    // request is logged once its handler has chosen the client's status.
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
+
     // HD-AREQ5 and HD-AREQ2: observe every exchange — capture it, redacted,
     // for the session's AHR file, and watch for the session going silent.
     let monitors = proxy.read().await.exchange_monitors().clone();
@@ -6184,6 +6190,9 @@ async fn run_test_server(
         request_log_path.as_deref(),
         &notification_event_tx,
     );
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -12989,6 +12998,7 @@ timeline:
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
                 usage_headers: Default::default(),
+                local_answer: false,
             })
             .expect("capture receiver must be live");
 

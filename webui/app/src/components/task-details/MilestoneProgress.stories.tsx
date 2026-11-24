@@ -11,6 +11,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { MilestoneProgressResponse } from '~/lib/api';
 import { MilestoneProgressBar, MilestoneDetailView } from './MilestoneProgress';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 
 // =============================================================================
 // Mock Data Fixtures
@@ -192,8 +193,12 @@ const blockedMilestoneResponse: MilestoneProgressResponse = {
 // Progress Bar Stories
 // =============================================================================
 
-/** The one card the bar and the list sit in (a session card), in the theme's tokens. */
-const CARD = 'w-96 rounded-lg border border-bdr bg-surface-card p-4';
+/**
+ * The one card the bar and the list sit in: a session card's surface (the
+ * shared card surface, white in light with its rows as sections), not the
+ * grey `--surface-card` that read as an inverted layer on a light page.
+ */
+const CARD = `w-96 rounded-lg border p-4 ${SESSION_CARD_SURFACE}`;
 
 export default {
   title: 'Components/TaskDetails/MilestoneProgressBar',

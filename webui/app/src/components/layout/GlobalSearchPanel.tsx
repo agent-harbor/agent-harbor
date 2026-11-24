@@ -51,18 +51,13 @@ export interface GlobalSearchPanelProps {
 // Constants
 // =============================================================================
 
-const _TYPE_ICON_CLASSES: Record<string, string> = {
-  blue: 'text-blue-400',
-  green: 'text-green-400',
-  amber: 'text-amber-400',
-  purple: 'text-purple-400',
-};
-
+/** A result type's badge: its decorative hue (the theme's categorical
+ *  `--lane-*` set and the command line's `--cmd-op`) over a tint of it. */
 const TYPE_BADGE_CLASSES: Record<string, string> = {
-  blue: 'bg-blue-500/10 text-blue-400',
-  green: 'bg-green-500/10 text-green-400',
-  amber: 'bg-amber-500/10 text-amber-400',
-  purple: 'bg-purple-500/10 text-purple-400',
+  blue: 'bg-[color-mix(in_oklab,var(--lane-5)_10%,transparent)] text-[var(--lane-5)]',
+  green: 'bg-[color-mix(in_oklab,var(--lane-4)_10%,transparent)] text-[var(--lane-4)]',
+  amber: 'bg-[color-mix(in_oklab,var(--lane-3)_10%,transparent)] text-[var(--lane-3)]',
+  purple: 'bg-[color-mix(in_oklab,var(--cmd-op)_10%,transparent)] text-cmd-op',
 };
 
 // =============================================================================
@@ -301,16 +296,16 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
           <Show when={props.results.length > 0}>
             <div class="flex items-center gap-4 border-t border-bdr-subtle px-4 py-2 text-xs text-muted">
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↑↓</kbd>
-                navigate
+                <kbd class="kbd">↑↓</kbd>
+                Navigate
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↵</kbd>
-                select
+                <kbd class="kbd">Enter</kbd>
+                Select
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">esc</kbd>
-                close
+                <kbd class="kbd">Esc</kbd>
+                Close
               </span>
             </div>
           </Show>

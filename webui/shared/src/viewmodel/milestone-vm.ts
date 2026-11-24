@@ -124,10 +124,7 @@ export function getMilestoneStatusColor(status: MilestoneStatus): string {
 }
 
 /**
- * Calculates overall progress as a percentage (0-100): each milestone counts
- * equally, a completed one in full and any other by the share of its
- * deliverables done, so the figure agrees with the deliverable counts the
- * tracker lists under it (9 of 19 done is never "0 %").
+ * Calculates overall progress as a percentage (0-100) based on completed milestones.
  *
  * @param milestones - Array of milestones
  * @returns Progress percentage (0-100)
@@ -137,12 +134,8 @@ export function calculateProgress(milestones: Milestone[]): number {
     return 0;
   }
 
-  const done = milestones.reduce((sum, m) => {
-    if (m.status === 'completed') return sum + 1;
-    const total = m.deliverables.length;
-    return total === 0 ? sum : sum + m.deliverables.filter(d => d.done).length / total;
-  }, 0);
-  return Math.round((done / milestones.length) * 100);
+  const completed = milestones.filter(m => m.status === 'completed').length;
+  return Math.round((completed / milestones.length) * 100);
 }
 
 /**

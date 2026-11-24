@@ -87,7 +87,9 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
         >
           <div class="flex items-center justify-between px-3 pb-1 pt-0.5 text-[11px] uppercase tracking-wide text-muted">
             <span>GUI style</span>
-            <kbd class="font-mono normal-case">{verbosityKeyLabel()} cycles</kbd>
+            <span class="flex items-center gap-1 normal-case tracking-normal">
+              <kbd class="kbd">{verbosityKeyLabel()}</kbd> cycles
+            </span>
           </div>
           <For each={GUI_STYLE_IDS}>
             {id => {

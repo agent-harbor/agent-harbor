@@ -802,7 +802,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     >
       <div
         ref={setScroller}
-        class="min-h-0 flex-1 overflow-y-auto text-primary"
+        class="center-column min-h-0 flex-1 overflow-y-auto bg-surface-section text-primary"
         data-testid="activity-timeline-scroll-container"
         data-activity-feed
         role="feed"
@@ -890,7 +890,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
       <Show when={error()}>
         {err => (
           <div
-            class="absolute right-2 top-2 z-10 rounded bg-red-900/50 px-2 py-1 text-xs text-red-400"
+            class="absolute right-2 top-2 z-10 rounded bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
             role="status"
             data-testid="connection-status-badge"
           >

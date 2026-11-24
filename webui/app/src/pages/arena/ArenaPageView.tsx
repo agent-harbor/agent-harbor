@@ -138,7 +138,9 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
       <div class="border-b border-bdr px-6">
-        <h1 class="py-4 text-xl font-semibold text-heading">Arena</h1>
+        <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+          Arena
+        </h2>
         <nav class="flex gap-0" aria-label="Arena category tabs" role="tablist">
           <For each={ARENA_CATEGORIES}>
             {cat => (

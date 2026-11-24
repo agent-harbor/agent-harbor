@@ -1446,7 +1446,8 @@ export function createTaskDetailsPageVM(
   /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
   // The pie popup's copy-branch button (the operator, 2026-11-19), over the
-  // injected clipboard; its outcome shows for a moment.
+  // injected clipboard; "Copied" shows for a moment, a failure stays until
+  // the next try (a refusal must not vanish before it is read).
   const [branchCopy, setBranchCopy] = createSignal<'idle' | 'copied' | 'failed'>('idle');
   let branchCopyTimer: ReturnType<typeof setTimeout> | undefined;
   const copyBranchName = async () => {
@@ -1461,7 +1462,7 @@ export function createTaskDetailsPageVM(
     }
     setBranchCopy(outcome);
     if (branchCopyTimer) clearTimeout(branchCopyTimer);
-    branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
+    if (outcome === 'copied') branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
   };
   onCleanup(() => {
     if (branchCopyTimer) clearTimeout(branchCopyTimer);

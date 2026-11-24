@@ -9,9 +9,13 @@
  * pressed (on) state and one focus ring.
  */
 
-/** Colour, hover, press and focus ring, without a size (for buttons sized by their content). */
+/**
+ * Colour, hover, press and focus ring, without a size (for buttons sized by
+ * their content). An open trigger shows its pressed fill alone: the ring is
+ * not drawn on top of it (it would read as a second, focus-like state).
+ */
 export const BAR_ICON_TONE_CLASS =
-  'transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent';
+  'transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 aria-expanded:focus-visible:ring-0 disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent';
 
 /** At rest (off). */
 const REST =
