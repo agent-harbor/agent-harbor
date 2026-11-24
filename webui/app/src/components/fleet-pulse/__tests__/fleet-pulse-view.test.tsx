@@ -134,7 +134,7 @@ describe('offline executors', () => {
     expect(profile.querySelector('[data-ideal]')).toBeTruthy();
   });
 
-  it('draw an all-offline fleet as offline ends only, with no line', async () => {
+  it('draw an all-offline fleet as the offline span only, with no line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -212,6 +212,18 @@ describe('the dialog', () => {
       ),
     );
     expect(screen.getByTestId('fleet-machine-multiples')).toBeTruthy();
+  });
+
+  it("opens on a tile's factor: sessions on the operator, tok/s on inference, cpu on compute", async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    const tile = (cell: string) => strip().querySelector<HTMLElement>(`[data-cell="${cell}"]`)!;
+    expect(tile('sessions').tagName).toBe('BUTTON');
+    expect(tile('sessions').getAttribute('aria-label')).toMatch(/Show the operator details$/);
+    fireEvent.click(tile('cpu'));
+    await screen.findByTestId('fleet-chart-compute-supply');
+    fireEvent.click(screen.getByTestId('fleet-back'));
+    expect(screen.getByTestId('fleet-balance')).toBeTruthy();
   });
 
   it('runs a remedy: its page, the dialog closed', async () => {

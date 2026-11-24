@@ -15,7 +15,7 @@
  * the app lays it out, with stand-in controls drawn over it. The play
  * function measures the two VISIBLE gaps (the toggle's fill or glyph to the
  * menu's glyph, the menu's glyph to the ▾) and fails when they differ by more
- * than a pixel, and checks no control of a bar sits under the window controls.
+ * than a pixel or either leaves 17–20 px, and checks no control of a bar sits under the window controls.
  */
 
 import { For } from 'solid-js';
@@ -158,6 +158,11 @@ export const LeadingGaps: Story = {
         Math.abs(g.toggleToMenu - g.menuToChevron),
         `${g.bar}: ${JSON.stringify(g)}`,
       ).toBeLessThanOrEqual(1);
+      // TOP-68: both about 18 px (17–20 px), wider than the first fix's 14 px.
+      for (const gap of [g.toggleToMenu, g.menuToChevron]) {
+        await expect(gap, `${g.bar}: ${JSON.stringify(g)}`).toBeGreaterThanOrEqual(17);
+        await expect(gap, `${g.bar}: ${JSON.stringify(g)}`).toBeLessThanOrEqual(20);
+      }
     }
     await expect(controlsUnderWindowControls(canvasElement)).toEqual([]);
   },
