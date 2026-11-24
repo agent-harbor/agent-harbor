@@ -177,9 +177,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
               />
             </svg>
             <p class="text-sm text-muted">No channels configured</p>
-            <p class="mt-1 text-xs text-muted opacity-60">
-              Add a channel to receive agent notifications
-            </p>
+            <p class="mt-1 text-xs text-secondary">Add a channel to receive agent notifications</p>
           </div>
         }
       >

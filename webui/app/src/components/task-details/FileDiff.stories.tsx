@@ -23,7 +23,8 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="max-w-5xl w-full bg-surface-card rounded-xl border border-bdr overflow-hidden">
+      // A definite width: in the centered layout a `w-full` box shrinks to its content.
+      <div class="w-[48rem] max-w-[calc(100vw-2rem)] bg-surface-card rounded-xl border border-bdr overflow-hidden">
         <Story />
       </div>
     ),

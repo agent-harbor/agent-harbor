@@ -13,6 +13,7 @@ import type { JSX } from 'solid-js';
 import { Show } from 'solid-js';
 
 import {
+  InlineCodeText,
   SIGN_IN_INPUT_CLASS,
   SignInButton,
   SignInMessage,
@@ -50,20 +51,40 @@ function groupFingerprint(fingerprint: string): string {
   return [prefix, ...groups].filter(Boolean).join(' ');
 }
 
-const OUTCOME_TONE: Partial<Record<DeviceVerificationViewState, SignInTone>> = {
-  approved: 'success',
-  denied: 'info',
-  expired: 'error',
+/** A decided request: the page's heading and its one message (AUTH-34). */
+const OUTCOME: Partial<
+  Record<
+    DeviceVerificationViewState,
+    { heading: string; tone: SignInTone; title?: string; text: string }
+  >
+> = {
+  approved: {
+    heading: 'Device approved',
+    tone: 'success',
+    text: 'The device is signed in. You can return to it and close this window.',
+  },
+  denied: {
+    heading: 'Device denied',
+    tone: 'info',
+    text: 'The sign-in request was rejected. The device is not signed in.',
+  },
+  expired: {
+    heading: 'Code expired',
+    tone: 'error',
+    title: 'This code has expired or was already used.',
+    text: 'Run `ah login` again on the device for a new code.',
+  },
 };
 
 export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.Element {
   const deciding = () =>
     props.state === 'idle' || props.state === 'submitting' || props.state === 'error';
   const busy = () => props.state === 'submitting';
+  const outcome = () => OUTCOME[props.state];
   return (
     <SignInShell
-      heading="Approve a device"
-      context="A device is asking to sign in to your account."
+      heading={outcome()?.heading ?? 'Approve a device'}
+      {...(deciding() ? { context: 'A device is asking to sign in to your account.' } : {})}
       testId="device-verification"
     >
       <Show
@@ -71,10 +92,11 @@ export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.
         fallback={
           <>
             <SignInMessage
-              tone={OUTCOME_TONE[props.state] ?? 'info'}
+              tone={outcome()?.tone ?? 'info'}
               role={props.state === 'expired' ? 'alert' : 'status'}
+              title={outcome()?.title}
             >
-              {props.message}
+              <InlineCodeText text={outcome()?.text ?? props.message} />
             </SignInMessage>
             <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
               Back to dashboard

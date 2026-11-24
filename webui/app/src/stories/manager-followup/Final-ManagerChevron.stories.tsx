@@ -564,7 +564,6 @@ export default {
   title: 'Prototypes/Manager Followup/Final — Chevron + Popup + Ctrl+M',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:

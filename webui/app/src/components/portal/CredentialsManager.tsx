@@ -171,7 +171,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       data-testid={`credentials-tab-${id}`}
       class={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
         tab() === id
-          ? 'bg-brand-primary text-black'
+          ? 'bg-brand-primary text-inverse'
           : 'text-secondary hover:bg-surface-hover hover:text-heading'
       }`}
       onClick={() => setTab(id)}

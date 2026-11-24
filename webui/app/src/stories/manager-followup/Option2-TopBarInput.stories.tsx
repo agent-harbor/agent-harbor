@@ -180,7 +180,6 @@ export default {
   title: 'Prototypes/Manager Followup/Option 2 — Top-bar Manager Input',
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
     docs: {
       description: {
         component:

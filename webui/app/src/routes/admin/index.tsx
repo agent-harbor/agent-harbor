@@ -97,7 +97,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
       class="group relative flex items-center space-x-3 rounded-lg border border-bdr bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
     >
       <div class="flex-shrink-0">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-black group-hover:bg-brand-hover">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-inverse group-hover:bg-brand-hover">
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>

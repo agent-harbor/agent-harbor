@@ -72,8 +72,8 @@ let
       }
     );
   # The build-time PostgreSQL profile (retired by the runtime selection spec,
-  # which realises PostgreSQL at boot in a later stage): it keeps the
-  # build-time path, because the runtime selection realises SQLite only so far.
+  # whose stage 7 deletes it; the appliance now chooses PostgreSQL at boot): it
+  # keeps the build-time path, with runtime selection off.
   postgresqlProfile = {
     services.agent-harbor.fleet-hub = {
       database.backend = "postgresql";

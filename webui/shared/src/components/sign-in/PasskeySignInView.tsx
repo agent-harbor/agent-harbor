@@ -28,6 +28,9 @@ import { SIGN_IN_CONTEXT } from './PasswordSignInView.js';
 export const PASSKEY_INSECURE_WARNING =
   'A passkey needs this page to be opened over HTTPS, or on this computer at localhost. Open the hub over HTTPS to use a passkey.';
 
+/** The insecure-origin warning's id: the disabled button names it as its reason. */
+const INSECURE_ID = 'sign-in-insecure-origin';
+
 export interface PasskeySignInViewProps {
   /** The page is in a secure context, so WebAuthn can run. */
   secure: boolean;
@@ -61,7 +64,7 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
   return (
     <SignInShell heading="Sign in with a passkey" context={props.context ?? SIGN_IN_CONTEXT}>
       <Show when={!props.secure}>
-        <SignInMessage tone="warning" testId="sign-in-insecure-origin">
+        <SignInMessage id={INSECURE_ID} tone="warning" testId="sign-in-insecure-origin">
           {PASSKEY_INSECURE_WARNING}
         </SignInMessage>
       </Show>
@@ -75,15 +78,20 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
         </SignInMessage>
       </Show>
       <Show when={props.bothFactors}>
-        <SignInMessage tone="info" role="status">
-          This hub requires your password and a passkey.{' '}
-          <a href={props.passwordHref ?? '/auth/password'} class={SIGN_IN_LINK_CLASS}>
-            Sign in with your password
-          </a>
-          , then confirm with your passkey.
+        <SignInMessage
+          tone="info"
+          role="status"
+          title="This hub requires your password and a passkey."
+        >
+          Sign in with your password first, then confirm with your passkey.
         </SignInMessage>
+        <a href={props.passwordHref ?? '/auth/password'} class="btn btn-primary h-10 w-full">
+          Sign in with your password
+        </a>
       </Show>
-      <Show when={props.secure && props.passkeyOffered && !props.bothFactors}>
+      {/* On an insecure origin the button stays, disabled, and names the
+          warning above as the reason (AUTH-21). */}
+      <Show when={props.passkeyOffered && !props.bothFactors}>
         <div class="flex flex-col gap-4">
           <KeepSignedInCheckbox
             checked={props.keepSignedIn}
@@ -95,7 +103,8 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
             label="Sign in with a passkey"
             busyLabel="Waiting for your passkey…"
             busy={props.busy}
-            disabled={waiting()}
+            disabled={waiting() || !props.secure}
+            {...(props.secure ? {} : { describedBy: INSECURE_ID })}
             onClick={() => props.onSignIn()}
           />
         </div>
@@ -142,7 +151,7 @@ export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
           <button
             type="submit"
             disabled={props.busy}
-            class="h-10 w-full rounded-lg border border-bdr-interactive bg-surface-elevated px-4 text-sm font-medium text-text-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-60"
+            class="btn btn-secondary h-10 w-full rounded-lg"
           >
             Add a passkey
           </button>

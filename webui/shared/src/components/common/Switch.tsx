@@ -5,7 +5,9 @@
  * Switch -- the one on/off toggle of the WebUI (POP-29: a recognizable switch
  * of at least 32 x 18 px; WUI-HF-5: its boundary reads at >= 3:1 in both
  * themes). Off: an input-coloured track inside a `--border-interactive` edge
- * with a secondary-text thumb; on: a brand track with an inverse thumb. A
+ * with a thumb in the same edge colour (one mid-tone recipe in both themes,
+ * so the light off state is not a dark knob that reads as "on"); on: a brand
+ * track with an inverse thumb. A
  * `button` with `role="switch"` and `aria-checked`, so Space and Enter toggle
  * it and the focus ring is the brand ring.
  */
@@ -42,7 +44,7 @@ export function Switch(props: SwitchProps): JSX.Element {
         class="absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-[left] duration-150"
         classList={{
           'left-[18px] bg-[var(--text-inverse)]': props.checked,
-          'left-[2px] bg-[var(--text-secondary)]': !props.checked,
+          'left-[2px] bg-[var(--border-interactive)]': !props.checked,
         }}
       />
     </button>

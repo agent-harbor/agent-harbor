@@ -13,7 +13,11 @@
 
 import { Show, type JSX } from 'solid-js';
 
-import { BAR_ICON_TONE_CLASS, barIconToneClass } from '../task-details/bar-icon-button.js';
+import {
+  BAR_ICON_ON_FILL_CLASS,
+  BAR_ICON_TONE_CLASS,
+  barIconToneClass,
+} from '../task-details/bar-icon-button.js';
 
 // =============================================================================
 // Types
@@ -40,21 +44,21 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   const totalCount = () => props.blockedCount + props.feedbackCount;
   const hasBlocked = () => props.blockedCount > 0;
 
+  // Open shows as the pressed fill; the glyph keeps its urgency tone in
+  // every state (STAT-10), so opening the list never hides what waits.
   const tone = () =>
-    props.open
-      ? barIconToneClass(true)
-      : hasBlocked()
-        ? `${BAR_ICON_TONE_CLASS} text-status-waiting hover:bg-status-waiting-bg`
-        : totalCount() > 0
-          ? `${BAR_ICON_TONE_CLASS} text-brand hover:bg-brand-subtle`
-          : barIconToneClass();
+    hasBlocked()
+      ? `${BAR_ICON_TONE_CLASS} text-status-waiting ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-status-waiting-bg'}`
+      : totalCount() > 0
+        ? `${BAR_ICON_TONE_CLASS} text-brand ${props.open ? BAR_ICON_ON_FILL_CLASS : 'hover:bg-brand-subtle'}`
+        : barIconToneClass(props.open);
   const title = () =>
     totalCount() > 0
       ? `${totalCount()} task${totalCount() > 1 ? 's' : ''} need${totalCount() === 1 ? 's' : ''} input`
       : 'No input required';
   const bell = () => (
     <svg
-      class={props.compact ? 'h-3.5 w-3.5 flex-none' : 'w-4 h-4'}
+      class="h-4 w-4 flex-none"
       fill="none"
       stroke="currentColor"
       viewBox="0 0 24 24"
@@ -68,8 +72,11 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
       />
     </svg>
   );
+  // The pill takes the glyph's own tone (one amber, one brand; light used two
+  // ambers). Its numeral: dark on the amber in both themes, the inverse text
+  // on the brand fill.
   const countClass = () =>
-    `rounded-full font-bold text-surface-page ${hasBlocked() ? 'bg-status-waiting-text' : 'bg-brand'}`;
+    `rounded-full font-bold ${hasBlocked() ? 'bg-status-waiting text-on-waiting' : 'bg-brand text-on-brand'}`;
 
   return (
     <div class="flex items-center gap-1" data-testid="input-required-indicator">

@@ -497,6 +497,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       <Show when={props.layout.isTaskListVisible}>
         <aside
           class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-section`}
+          // Collapsed to 0 px while the right sidebar is maximized: its border
+          // would stay as a stray 1 px line at the window's edge.
+          classList={{ 'border-r-0': props.expanded === 'right' }}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
