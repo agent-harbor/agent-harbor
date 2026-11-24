@@ -100,8 +100,15 @@ its vital signs at a glance. Top workflows:
   Design-System.md, "Borders"). Collapsed to its bottom row (CARD-4), where
   there is no field, one subtle 1 px rule separates it from the view above. In the
   standalone contexts (dashboard draft, new-task page, the fork point in
-  the feed) it is a bordered card with the shared radius. The two looks are
-  intentional and documented, not accidents of two code paths.
+  the feed) the card itself is the input: one frame with the shared radius,
+  the input fill and the ≥ 3:1 control edge (brand with the focus ring while
+  typing, the error edge with a validation error), and nothing inside it
+  draws a second edge — the text area has no frame of its own and the agent
+  picker (`ModelsDropdown` `compact`) and the toolbar selects and buttons
+  are ghosts with a hover fill (Design-System.md, "Borders": three strong
+  frames 8–13 px apart before). In both looks exactly one control edge
+  surrounds the text. The two looks are intentional and documented, not
+  accidents of two code paths.
 - **CARD-2** The text area is visibly an input in both themes: either a
   field boundary of ≥ 3:1 against its surroundings, or a clear focus state
   (CARD-40) plus a placeholder that reads as an instruction ("Message the
