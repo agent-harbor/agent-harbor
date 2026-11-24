@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * What the dashboard's ViewModel may reach (specs/WebUI-Testing-Architecture.md,
- * WTA-AREQ9). The dashboard has three routes (`index.csr.tsx`, which the CSR
- * build promotes to `index.tsx`, `index.tsx` and `index.ssr.tsx`) that share one
+ * WTA-AREQ9). The dashboard has three routes (`dashboard.csr.tsx`, which the CSR
+ * build promotes to `dashboard.tsx`, `dashboard.tsx` and `dashboard.ssr.tsx`) that share one
  * page and differ in where the data comes from, how a team is chosen and whether
  * the plugin inbox exists. All of that is in the services a route supplies; the
  * ViewModel and the View are the same for all three, and a Storybook story

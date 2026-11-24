@@ -85,9 +85,16 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   (TDP-AREQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
-  Current: `HomePageView` has no strip, and
-  `pages-home--conversation-started-by-an-event` ("a feedback request
-  waiting") shows none — a defect this brief fails.
+  Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
+  strip and form (one component, `OpenQuestions`) over the conversation's
+  questions (`GET /api/v1/manager/conversations/{id}/feedback`, ☐ planned on
+  the server, [API.md](../../REST-Service/API.md); the stories' stand-in serves
+  it). A server without the route gets one line where the strip would be:
+  how many questions wait (`waiting.feedbackRequests`), that they cannot be
+  listed here, and to answer from the inbox. Stories:
+  `pages-home--conversation-started-by-an-event`,
+  `…--conversation-question-open`, `…--conversation-answer-not-accepted`
+  (FB-6 with `accepted: false`), `…--conversation-questions-unavailable`.
 
 ### 2.2 The open form (`FeedbackResponse`, `feedback-request-form-<id>`)
 
@@ -112,7 +119,10 @@ session" (12 px, amber-300 semibold kind), the title 16 px semibold.
     "Acknowledged" reads as a state, not an action — fails);
   - `custom_form`: the agent's HTML in the sandboxed frame
     (`FeedbackFormFrame`), its own buttons, sized by `ah.feedback.resize`
-    (120–1200 px), with a **Full screen** link under it.
+    (120–1200 px), with a **Full screen** link under it. The frame has no
+    border of its own (the popover is the container), and the kit's
+    `fieldset` is a legend and spacing without a box, so the form adds at
+    most one inner frame (a mockup) inside the popover.
 - **FB-11** Attachments
   ([Viewport behaviour](../../Agent-Feedback.md#viewport-behaviour)): image,
   video and `url` items side by side when they fit at their reference width,
@@ -265,8 +275,12 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - **FB-39** The chip text and the row text reach 4.5:1 against what is
   behind them in both themes. Current light: `amber-300` (#fcd34d) on the
   amber tint over white ≈ 1.3–1.4:1 — fails.
-- **FB-40** A row's boundary (border or fill step) reaches 3:1 against the
-  page, or the row carries a 3 px accent edge that does; focus rings 3:1.
+- **FB-40** A row is the question tint with a 3 px accent edge
+  (`--question-edge`, ≥ 3:1) on its left and no other border: stacked rows
+  with a full frame each drew seven parallel lines in about 100 px (the
+  operator, 2026-11-24: "too heavy on high-contrast borders"; Design-System.md,
+  "Borders"). The open row is the stronger tint (`--question-bg-open`);
+  focus rings 3:1.
 - **FB-41** Errors use `--status-error` derived tokens; "Not sent: …" ≥ 4.5:1
   in both themes (current light: `red-300` on the red tint ≈ 1.7:1 —
   fails).

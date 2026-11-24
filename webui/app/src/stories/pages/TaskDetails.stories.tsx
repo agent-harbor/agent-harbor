@@ -24,7 +24,11 @@ import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
-import { defaultTaskDetailsFixture, type TaskDetailsFixture } from '../../stand-ins/task-details';
+import {
+  agentsTaskDetailsFixture,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stand-ins/task-details';
 import {
   createFakeWorkspaceSwitcher,
   EMPTY_INDEX_SUMMARY,
@@ -60,39 +64,8 @@ type Story = StoryObj<typeof meta>;
 /** A story over a recording, with the scenario picker. */
 type RecordedStory = StoryObj<ScenarioArgs>;
 
-/**
- * A task with `count` live agents (the live-agents pill): the implementation
- * agent, then a Manager, then reviewers, a researcher and a planner.
- */
-function agentsFixture(count: number): TaskDetailsFixture {
-  const base = defaultTaskDetailsFixture();
-  const session = (id: string, role: string, status: string) => ({
-    id,
-    role,
-    status,
-    started_at: '2026-01-26T10:22:00Z',
-    prompt: base.session.prompt,
-  });
-  const all = [
-    session(base.session.id, 'implementation', 'running'),
-    session('mgr-1', 'manager', 'running'),
-    session('rev-sec', 'reviewer', 'running'),
-    session('rev-perf', 'reviewer', 'paused'),
-    session('research-1', 'research', 'running'),
-    session('plan-1', 'planning', 'running'),
-  ].slice(0, count);
-  return {
-    ...base,
-    sessions: {
-      task_id: base.taskId,
-      total: all.length,
-      sessions: all,
-    } as TaskDetailsFixture['sessions'],
-  };
-}
-
 /** A Manager, an implementation agent and two reviewers running. */
-const manyAgentsFixture = () => agentsFixture(4);
+const manyAgentsFixture = () => agentsTaskDetailsFixture(4);
 
 /**
  * The task details page as the operator reviews it: header, left sidebar,
@@ -320,10 +293,22 @@ export const PiePopupClipboardRefuses: Story = {
  * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
  * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
  * the scrollbar) and it stays where you are; scroll back to the very bottom
- * and it follows again.
+ * and it follows again. The play scrolls up and waits for new events: Jump to
+ * latest, the small round button in the feed's bottom-right corner, with the
+ * count of events since (FEED-51); a click on it follows again.
  */
 export const StreamingFeed: Story = {
   render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const scroller = await canvas.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() => expect(scroller.scrollHeight).toBeGreaterThan(0));
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true }));
+    scroller.scrollBy({ top: -400 });
+    const jump = await canvas.findByTestId('jump-to-latest-button');
+    await canvas.findByTestId('unseen-event-count', undefined, { timeout: 5000 });
+    await expect(jump.getAttribute('aria-label')).toMatch(/^Jump to latest \(\d+ new\)$/);
+  },
 };
 
 /**
@@ -376,16 +361,16 @@ export const CenterOnly: Story = {
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
 /** One live agent: the pill's single avatar. */
-export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+export const OneAgent: Story = { render: () => page(agentsTaskDetailsFixture(1)) };
 
 /** Two live agents: the implementation agent and the Manager with its chevron. */
-export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+export const TwoAgents: Story = { render: () => page(agentsTaskDetailsFixture(2)) };
 
 /** Three live agents: the avatars overlap slightly. */
-export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+export const ThreeAgents: Story = { render: () => page(agentsTaskDetailsFixture(3)) };
 
 /** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
-export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+export const SixAgents: Story = { render: () => page(agentsTaskDetailsFixture(6)) };
 
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {

@@ -259,9 +259,13 @@ them go to the platform owner.
   move to `--text-inverse` with a light brand fill that passes.
 - **AUTH-102** Message tones from `--status-*` tokens, never dark-only
   Tailwind shades; colour always paired with an icon and words.
-- **AUTH-103** In light, the card has a visible boundary (`border-bdr-interactive`
-  plus `shadow-md`, as `SignInShell` does); in dark, the card is a quiet step
-  above the page (`#0a101f` on `#05070d`) plus a border.
+- **AUTH-103** The card is the shared card surface (`SESSION_CARD_SURFACE`:
+  the structural hairline `border-bdr` on `bg-surface-elevated`) plus
+  `shadow-md` in light, as `SignInShell` does; the fields inside it carry the
+  only strong (≥ 3:1) edges (the device code is an editable field, so it
+  keeps its edge). An info box on the card (the requesting device and its
+  key fingerprint) is a tonal inset without an edge (Design-System.md,
+  "Borders").
 
 ## 6. Interaction states
 

@@ -5,9 +5,12 @@
  * The WebUI's user settings that the browser keeps: the user layer of
  * `ui.activity.verbosity` (specs/Activity-Feed-Presentation.md, AFP-AREQ4) and
  * `ui.timeline.scrub` (specs/WebUI-Task-Details-Page.md, TDP-AREQ7) and
- * `ui.theme` (specs/Design-System/Themes.md). The URL is the environment
- * layer: `?verbosity=2`, `?scrub=hover` or `?theme=fjord` overrides the saved
- * value for that page. A missing or unreadable store gives the default.
+ * `ui.theme` (specs/Design-System/Themes.md), and `ui.sidebar.left` /
+ * `ui.sidebar.right`, whether the user keeps each sidebar open on every page
+ * (specs/Design-System/WebUI-Design-Brief.md, WUI-SH-10/WUI-SH-11). The URL
+ * is the environment layer: `?verbosity=2`, `?scrub=hover` or `?theme=fjord`
+ * overrides the saved value for that page. A missing or unreadable store
+ * gives the default.
  */
 
 import { DEFAULT_VERBOSITY, parseVerbosity, type Verbosity } from './activity-presentation.js';
@@ -19,6 +22,8 @@ const KEYS = {
   'ui.activity.verbosity': 'ah.ui.activity.verbosity',
   'ui.timeline.scrub': 'ah.ui.timeline.scrub',
   'ui.theme': 'ah.ui.theme',
+  'ui.sidebar.left': 'ah.ui.sidebar.left',
+  'ui.sidebar.right': 'ah.ui.sidebar.right',
 } as const;
 
 /** Where the theme was kept before it became `ui.theme` (dark or light only). */
@@ -28,6 +33,8 @@ const URL_PARAMS = {
   'ui.activity.verbosity': 'verbosity',
   'ui.timeline.scrub': 'scrub',
   'ui.theme': 'theme',
+  'ui.sidebar.left': 'leftSidebar',
+  'ui.sidebar.right': 'rightSidebar',
 } as const;
 
 type SettingName = keyof typeof KEYS;
@@ -77,6 +84,25 @@ export function readScrubSetting(): ScrubMode {
 /** Saves the user's `ui.timeline.scrub`. */
 export function saveScrubSetting(mode: ScrubMode): void {
   save('ui.timeline.scrub', mode);
+}
+
+/** A page's sidebar: the left one (the workspace tree) or the right one (its side panel). */
+export type SidebarSide = 'left' | 'right';
+
+/**
+ * `ui.sidebar.left` / `ui.sidebar.right`: whether the user keeps that sidebar
+ * open, on every page (`?leftSidebar=0` / `?rightSidebar=0` override it). Open by default
+ * (WUI-SH-10).
+ */
+export function readSidebarSetting(side: SidebarSide): boolean {
+  const name = side === 'left' ? 'ui.sidebar.left' : 'ui.sidebar.right';
+  const value = fromUrl(name) ?? stored(name);
+  return !(value === '0' || value === 'false' || value === 'closed');
+}
+
+/** Saves the user's open or closed choice for that sidebar. */
+export function saveSidebarSetting(side: SidebarSide, open: boolean): void {
+  save(side === 'left' ? 'ui.sidebar.left' : 'ui.sidebar.right', open ? 'open' : 'closed');
 }
 
 function legacyTheme(): string | null {

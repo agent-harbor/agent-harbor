@@ -135,8 +135,12 @@ own. The two original themes keep their own files,
   when `ui.theme` is unset.
 - It is picked in the top bar's hamburger menu ([top-bar.md TOP-64](WebUI/top-bar.md):
   a submenu with a live preview of each theme) and on the Settings page's
-  General tab (the same list, a select). Both show the
-  choice in effect: the saved one, unless the theme on screen is not the one
+  General tab ([settings.md SET-51](WebUI/settings.md): the same list as a
+  grid of preview cards). Both are one component, `ThemeList`
+  (`webui/app/src/components/common/ThemeList.tsx`, a `menu` and a `page`
+  layout) reading and writing the one state (`useTheme`), so a choice in one
+  is checked in the other at once; there is no second chooser and no select.
+  Both show the choice in effect: the saved one, unless the theme on screen is not the one
   it gives (the root was themed from outside the setting, e.g. Storybook's
   toolbar), then the theme on screen.
 - The document's head applies the saved choice before the first paint (an
@@ -178,6 +182,10 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
   ring `--brand-primary`) >= 3:1 on page, section, chrome, card, popup and
   input, and the control edge (`--border-interactive`) also on the hover
   fill (a control inside a hovered or selected row);
+- the structural hairline (`--border-default`: cards, panels, tables,
+  section rules; Design-System.md, "Borders") between 1.2:1 and 1.7:1 on the
+  section and elevated fills: visible, and well under the control edge's
+  3:1, so a container never reads as a control;
 - a row divider (`--border-default`) >= 1.1:1 against the hover fill, so a
   hovered row keeps its rules;
 - the diff rows (`--diff-add-bg`, `--diff-del-bg` over the section): every
@@ -206,7 +214,7 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 | `--text-muted`           | `#8190b5`     | `#626b79`             | `#a4a8c0`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`             | `#59636e`             |
 | `--text-heading`         | `#f7f5fd`     | `#000000`             | `#ffffff`     | `#eceff4`     | `#e6e8ec`     | `#fdf6e3`     | `#002b36`             | `#1f2328`             |
 | `--text-inverse`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             |
-| `--border-default`       | `#243049`     | `#e2e8f0`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`             | `#d1d9e0`             |
+| `--border-default`       | `#243049`     | `#d9dfe8`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`             | `#d1d9e0`             |
 | `--border-interactive`   | `#5f73a0`     | `#7f8a9c`             | `#7c87bb`     | `#8792ab`     | `#7a839b`     | `#5f7f87`     | `#74868a`             | `#818b98`             |
 | `--border-popup`         | `#5a6e9a`     | `#7f8a9c`             | `#7f8ac0`     | `#8590a8`     | `#7a8396`     | `#6b8a91`     | `#74868a`             | `#818b98`             |
 | `--brand-primary`        | `#8ff5ff`     | `#1a66d9`             | `#bd93f9`     | `#88c0d0`     | `#61afef`     | `#6cb4ea`     | `#1b6aa6`             | `#0969da`             |

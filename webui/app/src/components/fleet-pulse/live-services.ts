@@ -18,7 +18,7 @@
  *   its own.
  */
 
-import type { AccountLimitHistory, AccountLimitsList } from '@agent-harbor/rest-client';
+import type { AccountLimitHistory, AccountLimitsList, InboxItem } from '@agent-harbor/rest-client';
 import {
   bindingWindow,
   limitedSpans,
@@ -39,8 +39,12 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
+import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+
 import { useInbox } from '../../contexts/InboxContext';
-import type { ActivitySink, FleetPulseServices } from './fleet-pulse-services';
+import { usePlatform } from '../../contexts/PlatformContext';
+import { readExecutorSummary } from '../../services/executor-summary';
+import type { ActivitySink, FleetPulseServices, WaitingNow } from './fleet-pulse-services';
 
 /** The balance and the remedies are re-read once a minute while on screen. */
 export const FLEET_POLL_MS = 60_000;
@@ -150,6 +154,56 @@ export function acceptExecutors(body: unknown): ExecutorCpuSeries[] | null {
 }
 
 /** Accepts the offered remedies; one without its summary line is not listed. */
+/**
+ * The sessions waiting for input: the inbox's distinct sessions, and when the
+ * longest-waiting item entered it (Fleet-Summary.md § Vital signs).
+ */
+export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
+  const sessions = new Set<string>();
+  let oldest: number | null = null;
+  for (const item of items) {
+    sessions.add(item.session.id);
+    const t = Date.parse(item.enteredAt);
+    if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;
+  }
+  return { sessions: sessions.size, oldestEnteredAt: oldest };
+}
+
+/** Accepts the response-time statistic (Fleet-Summary.md G6). */
+export function acceptResponseTimes(body: unknown) {
+  if (!isObject(body) || typeof body['count'] !== 'number') return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    window_seconds: num(body['window_seconds']) ?? 86_400,
+    count: body['count'],
+    median_seconds: num(body['median_seconds']),
+    p90_seconds: num(body['p90_seconds']),
+  };
+}
+
+/** Accepts the executors' latest CPU samples (Fleet-Summary.md G4). */
+export function acceptExecutorCpu(body: unknown): ExecutorCpu[] | null {
+  if (!isObject(body) || !Array.isArray(body['executors'])) return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return (body['executors'] as unknown[]).filter(isObject).flatMap(e => {
+    const cores = num(e['cores']);
+    const util = num(e['cpu_util']);
+    // A row without its cores or utilization says nothing about the fleet's CPU.
+    if (cores === null || util === null || typeof e['executor'] !== 'string') return [];
+    return [
+      {
+        executor: e['executor'],
+        cores,
+        cpu_util: util,
+        load1: num(e['load1']),
+        psi_cpu_some: num(e['psi_cpu_some']),
+        steal: num(e['steal']),
+        online: e['online'] !== false,
+      },
+    ];
+  });
+}
+
 export function acceptRemedies(body: unknown): RemedySummary[] | null {
   const items =
     isObject(body) && Array.isArray(body['items'])
@@ -247,6 +301,8 @@ export function createLiveFleetPulseServices(navigate: (path: string) => void): 
   const fetchImpl: Fetch = (...args) => window.fetch(...args);
   // Read in the route component, where the app's InboxContext is.
   const inbox = useInbox();
+  // The active team, as the navbar's executor badge reads it.
+  const platform = usePlatform();
   const iso = (t: number) => new Date(t).toISOString();
   const historyPath = (range: SummaryRange, detail?: string) => {
     const to = Date.now();
@@ -339,7 +395,29 @@ export function createLiveFleetPulseServices(navigate: (path: string) => void): 
         return { state: 'unavailable', gap: 'account-history' };
       return { state: 'ready', value: series, asOf: to };
     },
-    waitingOnYou: () => (inbox ? inbox.items().length : null),
+    waiting: () => (inbox ? waitingFromInbox(inbox.items()) : null),
+    responseTimes: () =>
+      readJson(
+        fetchImpl,
+        '/api/v1/inbox/response-times?window=24h',
+        'response-times',
+        acceptResponseTimes,
+      ),
+    executorCount: async () => {
+      if (!hasWindow()) return { state: 'loading' };
+      try {
+        const summary = await readExecutorSummary(platform.activeTeam());
+        return {
+          state: 'ready',
+          value: { available: summary.available, total: summary.total },
+          asOf: Date.now(),
+        };
+      } catch (error) {
+        return { state: 'error', message: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    executorCpu: () =>
+      readJson(fetchImpl, '/api/v1/fleet/executors/cpu', 'executor-cpu', acceptExecutorCpu),
     navigate,
     pollMs: FLEET_POLL_MS,
   };
