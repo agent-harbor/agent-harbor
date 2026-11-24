@@ -204,16 +204,8 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/FeedbackBadge', () => ({
-  FeedbackBadge: () => <button data-testid="feedback-badge" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
-}));
-
-vi.mock('../../../components/task-details/SemanticSearchPanel', () => ({
-  SemanticSearchPanel: () => <div data-testid="semantic-search-panel" />,
 }));
 
 vi.mock('../../../components/task-details/ContextFilesPanel', () => ({

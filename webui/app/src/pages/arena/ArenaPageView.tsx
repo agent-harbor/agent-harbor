@@ -160,7 +160,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
 
       {/* Main content */}
       <div class="flex-1 overflow-y-auto p-6">
-        <div class="mx-auto max-w-6xl space-y-4">
+        <div class="max-w-6xl space-y-4">
           <textarea
             value={props.prompt}
             onInput={e => props.onPromptInput(e.currentTarget.value)}
@@ -168,9 +168,11 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               props.category === 'research' ? 'Enter your research brief…' : 'Enter your question…'
             }
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
-            class="input w-full p-4 text-sm disabled:text-primary"
+            class="input w-full p-4 text-sm"
             rows={4}
-            disabled={props.battle.phase !== 'idle'}
+            // Read-only while a battle runs: the asked prompt stays the same
+            // input (fill, edge, text) as the page's other fields.
+            readOnly={props.battle.phase !== 'idle'}
           />
 
           {/* Controls row: one 32 px height */}

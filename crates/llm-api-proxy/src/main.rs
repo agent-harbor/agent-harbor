@@ -2345,12 +2345,21 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         // Account Limits AL17, sink (c): the limit windows of every response
         // this proxy serves go to the same server, with the same service
         // token, which needs the `account-limits:write` scope for them.
-        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(
-            llm_api_proxy::account_limits::IngestBufferSink::with_poster(
-                client.clone(),
-                llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
-            ),
+        // Milestone EWS10: the same batches carry the latest binding per
+        // account that this host records in its store (`account-bindings.json`)
+        // and the server has not acknowledged.
+        let mut sink = llm_api_proxy::account_limits::IngestBufferSink::with_poster(
+            client.clone(),
+            llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
         );
+        match credentials_config.storage_dir() {
+            Ok(dir) => sink = sink.with_binding_store(dir),
+            Err(error) => tracing::warn!(
+                %error,
+                "serve-remote has no credentials store; its bindings are not reported"
+            ),
+        }
+        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(sink);
         server.set_limit_reporter(reporter);
         // LOSS-AREQ1: the unspent-limits-loss counters are computed from the
         // hub's stored limit history, read with the same service token.

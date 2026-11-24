@@ -19,6 +19,11 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import VerifyEmailRoute from '../../routes/auth/verify-email';
 import { PlatformProvider } from '../../contexts/PlatformContext';
+// The auth route shells are gated behind `PlatformOnly feature="auth"`, so
+// these stories answer /api/v1/platform/capabilities with the hosted
+// capabilities (the commercial rendering path); the local-mode degradation is
+// covered by the unit tests.
+import { HOSTED_CAPABILITIES } from '../../stand-ins/capabilities';
 
 // =============================================================================
 // Helpers
@@ -30,21 +35,6 @@ function historyAt(path: string) {
   h.set({ value: path, scroll: false, replace: true });
   return h;
 }
-
-/**
- * Auth-enabled capabilities payload. The auth route shells are gated behind
- * `PlatformOnly feature="auth"`, so these stories run with a PlatformProvider
- * whose /api/v1/platform/capabilities response enables auth (the commercial
- * rendering path). The local-mode degradation is covered by the unit tests.
- */
-const AUTH_ENABLED_CAPABILITIES = {
-  mode: 'hosted',
-  auth: true,
-  billing: true,
-  teams: true,
-  managedExecutors: true,
-  pdfExport: true,
-};
 
 /**
  * Decorator that provides a MemoryRouter at a given URL and mocks fetch()
@@ -59,7 +49,7 @@ function withVerifyEmail(opts: {
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.includes('/api/v1/platform/capabilities')) {
-        return new Response(JSON.stringify(AUTH_ENABLED_CAPABILITIES), {
+        return new Response(JSON.stringify(HOSTED_CAPABILITIES), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });

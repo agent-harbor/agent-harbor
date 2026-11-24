@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ChangesScope } from '../changes-api';
 
-import { createBranchSessionFixture, createMockChangesApi } from '../changes-mock';
+import { createBranchSessionFixture, createMockChangesApi } from '../../../stand-ins/changes';
 import { ChangesSidebar } from '../ChangesSidebar';
 
 const PROPOSED_A = 'proposal:operator-notified-on-stuck-plans';

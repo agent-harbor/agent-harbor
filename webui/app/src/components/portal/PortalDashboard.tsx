@@ -57,7 +57,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-surface-overlay px-4 py-5 hover:bg-surface-hover/30 transition-all duration-200 sm:p-6">
+    <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-5 sm:p-6`}>
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-heading" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -123,7 +123,7 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+      <div class="h-2 w-full overflow-hidden rounded-full bg-[var(--ring-track)]">
         <Show when={!isUnlimited()}>
           <div
             class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
@@ -131,7 +131,7 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
           />
         </Show>
         <Show when={isUnlimited()}>
-          <div class="h-full w-full bg-surface-hover" />
+          <div class="h-full w-full bg-[var(--ring-track)]" />
         </Show>
       </div>
     </div>
@@ -163,7 +163,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
+        <h2 class="text-xl font-semibold text-heading">Tenant overview</h2>
         <p class="mt-1 text-sm text-secondary">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 

@@ -1465,7 +1465,6 @@
           pkgs.shfmt # Shell script formatting
           pkgs.taplo # TOML formatting
           pkgs.addlicense # SPDX license header insertion
-          pkgs.commitlint # Commit message linting
           pkgs.cargo-sort # Cargo.toml dependency sorting
           pkgs.ripgrep # Used by check-merge-conflict hook
         ];

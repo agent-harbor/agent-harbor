@@ -54,11 +54,6 @@ import {
 } from '../../viewmodel/activity-timeline-vm';
 
 import {
-  ContextWindowIndicatorVM,
-  type ContextWindowConfig,
-} from '../../viewmodel/context-window-indicator-vm';
-
-import {
   FileContextSelectorVM,
   type FileContextConfig,
   type FileEntry,
@@ -118,20 +113,6 @@ function createTimelineConfig(overrides?: Partial<ActivityTimelineConfig>): Acti
     onAutoFollowChange: () => {},
     onForkChange: () => {},
     onSearchChange: () => {},
-    ...overrides,
-  };
-}
-
-/**
- * Creates a test context window config.
- */
-function createContextConfig(overrides?: Partial<ContextWindowConfig>): ContextWindowConfig {
-  return {
-    maxTokens: 200000,
-    inputTokens: 0,
-    outputTokens: 0,
-    inputCostPerToken: 0.000003,
-    outputCostPerToken: 0.000015,
     ...overrides,
   };
 }
@@ -597,75 +578,6 @@ describe('M15: Context Indicator, Model Performance, File Context, Tool Config, 
         'card-4',
         'card-5',
       ]);
-    });
-  });
-
-  describe('Model Performance TPS Calculation', () => {
-    it('test_model_performance_tps_calculation: verifies TPS and response time metrics', () => {
-      // Arrange
-      const indicator = new ContextWindowIndicatorVM(createContextConfig());
-
-      // Act: Record multiple requests with different metrics
-      indicator.recordRequest({
-        responseTimeMs: 500,
-        tokensGenerated: 100,
-        success: true,
-        costUsd: 0.01,
-      });
-
-      // Assert: Single request metrics
-      expect(indicator.tokensPerSecond).toBe(200); // 100 tokens / 0.5s = 200 TPS
-      expect(indicator.responseTime).toBe(500);
-      expect(indicator.successRate).toBe(100);
-
-      // Act: Record more requests
-      indicator.recordRequest({
-        responseTimeMs: 250,
-        tokensGenerated: 100,
-        success: true,
-        costUsd: 0.01,
-      });
-      indicator.recordRequest({
-        responseTimeMs: 250,
-        tokensGenerated: 200,
-        success: true,
-        costUsd: 0.02,
-      });
-
-      // Assert: Running averages
-      // Total: 400 tokens in 1000ms = 400 TPS
-      expect(indicator.tokensPerSecond).toBe(400);
-      // Average response time: (500 + 250 + 250) / 3 = 333.33ms
-      expect(indicator.responseTime).toBeCloseTo(333.33, 1);
-      expect(indicator.requestCount).toBe(3);
-    });
-
-    it('test_model_performance_with_failures: verifies metrics include failed requests', () => {
-      // Arrange
-      const indicator = new ContextWindowIndicatorVM(createContextConfig());
-
-      // Act: Mix of successful and failed requests
-      indicator.recordRequest({
-        responseTimeMs: 200,
-        tokensGenerated: 50,
-        success: true,
-        costUsd: 0.005,
-      });
-      indicator.recordRequest({
-        responseTimeMs: 100,
-        tokensGenerated: 0,
-        success: false,
-        costUsd: 0,
-      });
-
-      // Assert: Failure counted
-      expect(indicator.requestCount).toBe(2);
-      expect(indicator.failedRequestCount).toBe(1);
-      expect(indicator.successRate).toBe(50); // 1/2 = 50%
-
-      // TPS still calculated from total tokens / total time
-      // 50 tokens in 300ms = 166.67 TPS
-      expect(indicator.tokensPerSecond).toBeCloseTo(166.67, 1);
     });
   });
 

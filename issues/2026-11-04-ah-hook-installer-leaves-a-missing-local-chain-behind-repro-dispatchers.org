@@ -179,11 +179,10 @@
 
     Still as recorded: when every configured stage is chained, an explicit
     =--hook-type= for a stage the config does not install (=commit-msg=) is
-    ignored, because that branch only prepares environments. Note too that
-    the =commitlint= hook declares =stages: [commit-msg]=, but
-    =default_install_hook_types= does not list =commit-msg=, so nothing
-    installs it and it has never run on a commit. Turning it on is a policy
-    decision, not part of this fix.
+    ignored, because that branch only prepares environments. The one
+    configured hook of a stage no config installed, =commitlint=
+    (=commit-msg=), was removed on 2026-11-24 by the operator's decision;
+    see issues/2026-11-17-no-commit-msg-hook-is-installed-so-commitlint-never-runs-on-a-local-commit-and-agents-takes-subjects-it-rejects.org.
 
   - *Dispatcher.* reprobuild's =run_local_hook= will refuse, instead of
     returning 0, when =<hook>.repro-local= is absent or not executable and

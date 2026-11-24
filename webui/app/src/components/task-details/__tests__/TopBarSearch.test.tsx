@@ -11,7 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { TopBarSearch } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { createStandInSearch } from '../../../stories/fixtures/search';
+import { createStandInSearch } from '../../../stand-ins/search';
 
 afterEach(cleanup);
 

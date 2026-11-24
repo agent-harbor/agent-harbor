@@ -819,6 +819,13 @@ used, so actually, it should probably not be the leftmost item. I don't
 want to have the status bar items be reshuffled too much when changing
 modes".
 
+☐ Planned, not built: no `gui-style` widget, picker, `keys:pick-gui-style`
+or `keys:cycle-gui-style` exists in the code yet, and the status row's
+default templates do not name the widget
+([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
+Today `Alt+V` is `keys:cycle-verbosity`, a key of the Agent Activity view
+that cycles the verbosity levels of AFP-AREQ4.
+
 - **Only in the Agent Harbor TUI.** A new status-row widget, `gui-style`,
   is shown only in the Agent Activity view, the one view a GUI style
   applies to. The native live recorder, the native post-record viewer and

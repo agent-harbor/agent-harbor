@@ -37,8 +37,9 @@ import {
   networkProfileId,
   setNetworkProfile,
   storyNetworkDefault,
-} from '../src/stories/stand-in-network';
+} from '../src/stand-ins/network';
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
+import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -70,26 +71,23 @@ const withMetaProvider = (Story: () => any) => (
 );
 
 /**
- * Theme decorator that applies the selected theme class to the story container.
- * Reads from the Storybook theme toolbar global.
+ * Theme decorator: every story in the theme the toolbar's `theme` global
+ * names (specs/Design-System/Themes.md): the root's `data-theme`, plus the
+ * `light` class for a light-based theme, exactly as the app sets them
+ * (applyTheme). `dark` and `light` are Neon Cyan and Figma Clean, so the
+ * capture script's `theme:dark` / `theme:light` keep working; an unknown
+ * value falls back to dark.
  */
 const withTheme = (Story: () => any, context: any) => {
-  const theme = context.globals.theme || 'dark';
-  // Apply theme class to document root for CSS custom properties
-  if (typeof document !== 'undefined') {
-    if (theme === 'light') {
-      document.documentElement.classList.add('light');
-    } else {
-      document.documentElement.classList.remove('light');
-    }
-  }
+  const theme = context.globals.theme;
+  applyTheme(isThemeId(theme) ? theme : 'dark');
   return <Story />;
 };
 
 /**
  * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
- * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
+ * network wrapper (`withNetwork` in src/stand-ins/network.ts), which
  * reads it at each call. A story (or its meta) may declare a default profile
  * with `parameters: { network: { default: 'slow-3g' } }`: on arrival at the
  * story the toolbar's "Network" item is set to it and shows it, and the
@@ -195,10 +193,14 @@ export const globalTypes = {
     defaultValue: 'dark',
     toolbar: {
       icon: 'paintbrush',
-      items: [
-        { value: 'dark', title: 'Dark (Neon Cyan)' },
-        { value: 'light', title: 'Light (Figma Clean)' },
-      ],
+      dynamicTitle: true,
+      // Every theme of the registry, its id as the value (`dark`, `light`,
+      // `fjord`, ...), so a story URL's `globals=theme:<id>` selects it.
+      items: THEMES.map(theme => ({
+        value: theme.id,
+        title: themeLabel(theme),
+        right: theme.base,
+      })),
     },
   },
   // The macOS app's traffic lights over a full-page story, with the production

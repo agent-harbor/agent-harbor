@@ -204,7 +204,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-xl font-semibold text-heading">API Keys</h1>
+          <h2 class="text-xl font-semibold text-heading">Your API keys</h2>
           <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
@@ -502,7 +502,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:underline"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>

@@ -7,7 +7,7 @@
  * index, with navigation captured the way the route's router would apply it.
  *
  * Mock justification: the page's API is the stand-in over the generated data
- * (`stories/fixtures/workspace-index.ts`), because the REST endpoints are not
+ * (`stand-ins/workspace-index.ts`), because the REST endpoints are not
  * implemented yet (Workspace-Index.md § Implementation Status); the client's
  * request construction is tested in js-libs/rest-client.
  */
@@ -17,15 +17,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
-import { createFixtureHomeApi } from '../../home/fixture-api';
+import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
 import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import type { WorkspaceIndexApi } from '../services';
-import {
-  AGENT_HARBOR_INDEX,
-  standInWorkspaceIndexApi,
-} from '../../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../../stand-ins/workspace-index';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
 
 function renderPage(

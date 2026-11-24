@@ -14,7 +14,13 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
-import { useTheme, type Theme } from '~/contexts/ThemeContext';
+import { useTheme } from '~/contexts/ThemeContext';
+import {
+  parseThemeSetting,
+  SYSTEM_THEME_LABEL,
+  THEMES,
+  themeLabel,
+} from '@agent-harbor/webui-shared/lib/themes';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
@@ -902,16 +908,7 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
-  const { theme, setTheme } = useTheme();
-  // The theme on screen: the root's class is the truth (the provider's signal
-  // starts dark until it reads the stored choice), so the select never says
-  // Dark on a light page.
-  const shownTheme = (): Theme => {
-    const chosen = theme(); // tracked: a change re-reads the root's class
-    return typeof document !== 'undefined' && document.documentElement.classList.contains('light')
-      ? 'light'
-      : chosen;
-  };
+  const { selection, setSetting } = useTheme();
   return (
     <div class="max-w-2xl space-y-6">
       <div>
@@ -921,16 +918,20 @@ function GeneralSettings() {
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
           <select
-            value={shownTheme()}
-            onChange={event => setTheme(event.currentTarget.value as Theme)}
+            value={selection()}
+            onChange={event => setSetting(parseThemeSetting(event.currentTarget.value))}
             data-testid="settings-theme-select"
           >
-            <option value="dark" selected={shownTheme() === 'dark'}>
-              Dark
+            <option value="system" selected={selection() === 'system'}>
+              {SYSTEM_THEME_LABEL}
             </option>
-            <option value="light" selected={shownTheme() === 'light'}>
-              Light
-            </option>
+            <For each={THEMES}>
+              {theme => (
+                <option value={theme.id} selected={selection() === theme.id}>
+                  {themeLabel(theme)}
+                </option>
+              )}
+            </For>
           </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
