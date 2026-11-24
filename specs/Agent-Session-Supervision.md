@@ -1101,8 +1101,12 @@ A `TargetExecutionProfile` contains:
   integration/backend, and selected `RecoveryCapability` revision;
 - exact model and provider/account references, with no silent model fallback;
 - sandbox, approval, tool, network, filesystem, secret, and resource policy;
-- target executor selector: `current`, `specific`, or `schedule`, resolved to a
-  durable executor id before the mutation commits; and
+- target executor selector: `current`, `specific`, `schedule`, or `new` (a
+  devcontainer started for this request;
+  [Devcontainer-Forking.md](Devcontainer-Forking.md)), resolved to a durable
+  executor id before the mutation commits, or, for `new`, to a committed
+  container-creation intent whose executor id is bound when the container
+  enrolls; and
 - an AHR import mode and context policy.
 
 Every agent/version advertised as a continuation target has a tested
@@ -1402,6 +1406,12 @@ returns the same child session and operation; it cannot create sibling forks.
 The child becomes authoritative only for its own session epoch. No child
 failure, cancellation, or cleanup changes the parent's obligation.
 
+A fork whose target executor is a devcontainer started for it is specified in
+[Devcontainer-Forking.md](Devcontainer-Forking.md). Its workspace is synced the way
+`switch-os` syncs one
+([Session-Leadership-Migration.md § Migration Flow](Session-Leadership-Migration.md#migration-flow),
+steps 1 and 5).
+
 ### 7.7 Executor-assignment obligations
 
 Assigning an open session generation to an executor creates a durable
@@ -1420,6 +1430,9 @@ Removing an executor route from the session is not proof that its assignment
 resources are absent. Unreachable source assignments remain durable cleanup
 obligations and block unsafe reuse/publication as required by §4 and
 [Task & Branch Resource Management](Task-Resource-Management.md).
+
+For a fork into a new devcontainer, the container is the child's assignment resource
+([Devcontainer-Forking.md § Lifetime and cleanup](Devcontainer-Forking.md#lifetime-and-cleanup)).
 
 ### 7.8 Durable operation, races, and observability
 

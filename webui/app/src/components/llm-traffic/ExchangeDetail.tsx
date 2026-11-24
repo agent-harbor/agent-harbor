@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The selected exchange (specs/LLM-Traffic-Visualizer.md LTV-AREQ4): a
- * header line with the facts of the call and its GUI, TUI and Copy buttons,
- * `◀ ▶` within its thread, and the tabs Turn (the default), Conversation,
- * Request, Response, Timing and Diff, keyed 1–6. The Terminal tab is gone:
- * the TUI button switches the centre view to the terminal at this moment.
+ * header line with the facts of the call and its Copy menu, `◀ ▶` within its
+ * thread, and the tabs Turn (the default), Conversation, Request, Response,
+ * Timing and Diff, keyed 1–6. The header has no GUI or TUI buttons (the
+ * operator, 2026-11-21: they duplicate the view switch); this moment in the
+ * GUI or the TUI is the row's context menu and the `g` / `T` keys.
  */
 
 import { createMemo, For, Show, Switch, Match, type JSX } from 'solid-js';
@@ -62,8 +63,6 @@ export interface ExchangeDetailProps {
   onTab: (tab: DetailTab) => void;
   utc: boolean;
   onOpenExchange: (id: string) => void;
-  onGui?: (() => void) | undefined;
-  onTui?: (() => void) | undefined;
   onCopy: (kind: CopyKind) => void;
   copyOpen: boolean;
   onCopyOpen: (open: boolean) => void;
@@ -78,6 +77,9 @@ const TAB_SELECTED = 'bg-brand/15 text-brand shadow-sm';
 const TAB_IDLE = 'text-secondary hover:bg-surface-hover hover:text-primary';
 const ICON_BUTTON =
   'rounded-md px-1.5 py-0.5 text-[11px] text-secondary hover:bg-surface-hover hover:text-primary disabled:opacity-40';
+/** `◀ ▶`: a disabled one looks it (faint, no hover, no pointer). */
+const STEP_BUTTON =
+  'rounded-md px-1.5 py-0.5 text-[11px] text-secondary enabled:hover:bg-surface-hover enabled:hover:text-primary disabled:cursor-default disabled:text-muted disabled:opacity-30';
 
 export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
   let copyButton: HTMLButtonElement | undefined;
@@ -143,8 +145,9 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
         >
           <button
             type="button"
-            class={ICON_BUTTON}
+            class={STEP_BUTTON}
             aria-label="Previous exchange (k)"
+            disabled={props.position.index <= 0}
             onClick={() => props.onStep(-1)}
           >
             ◀
@@ -154,8 +157,9 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
           </span>
           <button
             type="button"
-            class={ICON_BUTTON}
+            class={STEP_BUTTON}
             aria-label="Next exchange (j)"
+            disabled={props.position.index >= props.position.count - 1}
             onClick={() => props.onStep(1)}
           >
             ▶
@@ -193,9 +197,15 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
               <span class="flex items-center gap-0.5">
                 <button
                   type="button"
-                  class={ICON_BUTTON}
+                  class={STEP_BUTTON}
                   disabled={!sameThread(-1)}
                   aria-label="Previous exchange of the thread (K)"
+                  title={
+                    sameThread(-1)
+                      ? `Previous exchange of the thread: ${nameOf(sameThread(-1)!)} (K)`
+                      : 'The first exchange of the thread'
+                  }
+                  data-testid="detail-previous"
                   onClick={() => sameThread(-1) && props.onOpenExchange(sameThread(-1)!)}
                 >
                   ◀
@@ -203,9 +213,15 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                 <span class="font-mono font-semibold">#{d().summary.seq}</span>
                 <button
                   type="button"
-                  class={ICON_BUTTON}
+                  class={STEP_BUTTON}
                   disabled={!sameThread(1)}
                   aria-label="Next exchange of the thread (J)"
+                  title={
+                    sameThread(1)
+                      ? `Next exchange of the thread: ${nameOf(sameThread(1)!)} (J)`
+                      : 'The last exchange of the thread'
+                  }
+                  data-testid="detail-next"
                   onClick={() => sameThread(1) && props.onOpenExchange(sameThread(1)!)}
                 >
                   ▶
@@ -228,28 +244,6 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                 {header().join(' · ')}
               </span>
               <span class="ml-auto flex items-center gap-0.5">
-                <Show when={props.onGui}>
-                  <button
-                    type="button"
-                    class={ICON_BUTTON}
-                    title="The feed at this moment (g)"
-                    data-testid="detail-gui"
-                    onClick={() => props.onGui?.()}
-                  >
-                    GUI
-                  </button>
-                </Show>
-                <Show when={props.onTui}>
-                  <button
-                    type="button"
-                    class={ICON_BUTTON}
-                    title="The terminal at this moment (T)"
-                    data-testid="detail-tui"
-                    onClick={() => props.onTui?.()}
-                  >
-                    TUI
-                  </button>
-                </Show>
                 <button
                   ref={copyButton}
                   type="button"

@@ -3721,14 +3721,8 @@ fn query_chat_service_once(
     // (e.g. no managed chromium profile) fails fast before spawning Electron.
     let engine = engine_directive_for(browser_engine, profile_path)?;
 
-    let electron_config = find_electron_for_automation().map_err(|e| {
-        anyhow!(
-            "Could not find Electron: {}\n\
-             The command requires the Agent Harbor GUI to be installed,\n\
-             or to be run from a dev workspace with a built electron-app.",
-            e
-        )
-    })?;
+    let electron_config = find_electron_for_automation()
+        .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
     let ready_timeout = Duration::from_secs(
@@ -3800,14 +3794,8 @@ fn with_ready_electron_client<T>(
     display_session: &crate::display_session::DisplaySession,
     f: impl FnOnce(&mut ElectronRpcClient) -> Result<T>,
 ) -> Result<T> {
-    let electron_config = find_electron_for_automation().map_err(|e| {
-        anyhow!(
-            "Could not find Electron: {}\n\
-             The command requires the Agent Harbor GUI to be installed,\n\
-             or to be run from a dev workspace with a built electron-app.",
-            e
-        )
-    })?;
+    let electron_config = find_electron_for_automation()
+        .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
     let ready_timeout = Duration::from_secs(
@@ -3890,11 +3878,7 @@ fn run_backfill_host(
     let electron_config = find_electron_for_automation().map_err(|e| {
         failure(
             HostFailureKind::Start,
-            anyhow!(
-                "Could not find Electron: {e}\n\
-                 The command requires the Agent Harbor GUI to be installed,\n\
-                 or to be run from a dev workspace with a built electron-app."
-            ),
+            anyhow!("The browser automation host cannot start: {e}"),
             None,
         )
     })?;
@@ -4246,14 +4230,8 @@ pub(crate) fn verify_chat_service_login_with_display_session(
     engine: Option<&BrowserEngineDirective>,
     display_session: Option<&crate::display_session::DisplaySession>,
 ) -> Result<crate::login_acquisition::LoginCheck> {
-    let electron_config = find_electron_for_automation().map_err(|e| {
-        anyhow!(
-            "Could not find Electron: {}\n\
-             The command requires the Agent Harbor GUI to be installed,\n\
-             or to be run from a dev workspace with a built electron-app.",
-            e
-        )
-    })?;
+    let electron_config = find_electron_for_automation()
+        .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
     let display_session = resolve_verify_display_session(
         display_session,
         crate::display_session::DisplaySession::ensure,
@@ -4952,14 +4930,8 @@ impl AskExpertArgs {
         }
 
         // Find Electron binary
-        let electron_config = find_electron_for_automation().map_err(|e| {
-            anyhow!(
-                "Could not find Electron: {}\n\n\
-                 The ask-expert command requires the Agent Harbor GUI to be installed,\n\
-                 or to be run from a dev workspace with a built electron-app.",
-                e
-            )
-        })?;
+        let electron_config = find_electron_for_automation()
+            .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
         debug!(electron_path = %electron_config.binary_path.display(), "Found Electron binary");
 

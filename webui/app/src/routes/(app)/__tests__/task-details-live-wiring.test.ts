@@ -4,7 +4,7 @@
  *
  * Task details live-data wiring tests.
  *
- * The production task details route renders the connected ActivityTimeline
+ * The production task details route renders the connected ActivityFeed
  * component, which owns the activity SSE subscription. The route should only
  * subscribe to modified-file events for its files panel. Keeping this contract
  * explicit prevents duplicate timeline subscribers in live WebUI sessions.
@@ -214,7 +214,9 @@ describe('Task details live wiring', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
     // Storybook renders the production page View (WTA-AREQ5), not a layout of its own.
+    // The stories render through their shared `page()` helper, which mounts the View.
     const storiesPath = resolve(testDir, '../../../stories/pages/TaskDetails.stories.tsx');
+    const storyPagePath = resolve(testDir, '../../../stories/pages/task-details-page.tsx');
     const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
     // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
     const route = readFileSync(
@@ -222,21 +224,25 @@ describe('Task details live wiring', () => {
       'utf8',
     );
     const stories = readFileSync(storiesPath, 'utf8');
+    const storyPage = readFileSync(storyPagePath, 'utf8');
     const appShell = readFileSync(appShellPath, 'utf8');
     const logPath = writeTestLog(
       'task-details-shared-production-storybook-shell',
       [
         `route=${routePath}`,
         `stories=${storiesPath}`,
+        `story_page=${storyPagePath}`,
         `app_shell=${appShellPath}`,
         `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
-        `storybook_uses_page_view=${stories.includes('<TaskDetailsPageView')}`,
+        `stories_use_page_helper=${stories.includes("from './task-details-page'")}`,
+        `storybook_uses_page_view=${storyPage.includes('<TaskDetailsPageView')}`,
         `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
       ].join('\n'),
     );
 
     expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
-    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsPageView');
+    expect(stories, `log: ${logPath}`).toContain("import { page } from './task-details-page'");
+    expect(storyPage, `log: ${logPath}`).toContain('<TaskDetailsPageView');
     expect(appShell, `log: ${logPath}`).toContain(
       '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
     );

@@ -3343,6 +3343,115 @@ async fn hosted_server_refuses_drifted_vault_relations() {
     );
 }
 
+/// Public-Telemetry-Badges M6 on the real-hosted plane: the write
+/// `POST /api/v1/user/badge-observations` makes
+/// (`BadgeLedgerStore::record_session_less_merges` on the badge service
+/// pool, `AppState::badge_store_pool`) applies a session-less merge
+/// observation to the caller's own row only, under forced row-level
+/// security: alice's observation of a request alice and bob both have rows
+/// of marks only alice's row merged and drops only alice's rollup; a request
+/// alice has no row of inserts nothing; a repeat changes nothing. The
+/// route's caller rule, limits and answers are those of
+/// `tests/badge_observations_route.rs`, which runs the same handler over the
+/// single-database plane.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_badge_observations_change_only_the_callers_rows() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+        BadgePullRequestStatus, BadgeSessionLessMerge,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
+    };
+
+    let mut log = FailureLog::new("badge-observations-hosted");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badgeobs_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, _worker_url, _maintenance_url) =
+        prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    let org = uuid::Uuid::new_v4().to_string();
+    let none = BadgeOrgExclusions::default();
+    let head = "1".repeat(40);
+    for (user, number) in [("alice", 7), ("bob", 7), ("bob", 8)] {
+        ledger
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: &org,
+                    exclusions: &none,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{user}-{number}"),
+                    repo_fingerprint: "a".repeat(64),
+                    forge_kind: "github".to_string(),
+                    pr_number: number,
+                    head_sha: Some(head.clone()),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: 100,
+                },
+            )
+            .await
+            .expect("opened");
+    }
+    for user in ["alice", "bob"] {
+        rollups
+            .put(
+                user,
+                &MaterializedBadgeRollup {
+                    bucket_start: 300,
+                    config_revision: 0,
+                    rollup: "{}".into(),
+                },
+            )
+            .await
+            .expect("materialize");
+    }
+    let merge = |number: u64| BadgeSessionLessMerge {
+        repo_fingerprint: "a".repeat(64),
+        forge_kind: "github".to_string(),
+        pr_number: number,
+        head_sha: head.clone(),
+        observed_at: 500,
+    };
+    let changed = ledger.record_session_less_merges("alice", &[merge(7)]).await.expect("apply");
+    let repeat = ledger.record_session_less_merges("alice", &[merge(7)]).await.expect("repeat");
+    let not_hers = ledger.record_session_less_merges("alice", &[merge(8)]).await.expect("other");
+    let alice = ledger.pull_requests("alice").await.expect("alice's rows");
+    let bob = ledger.pull_requests("bob").await.expect("bob's rows");
+    let alice_rollup = rollups.get("alice").await.expect("alice's rollup");
+    let bob_rollup = rollups.get("bob").await.expect("bob's rollup");
+    log.record(format!(
+        "changed={changed} repeat={repeat} not_hers={not_hers} alice={alice:?} bob={bob:?}"
+    ));
+    badge_pool.close().await;
+    fixture.release().await;
+
+    assert_eq!((changed, repeat, not_hers), (1, 0, 0));
+    assert_eq!(alice.len(), 1, "nothing inserted for alice");
+    assert_eq!(alice[0].status, BadgePullRequestStatus::Merged);
+    assert_eq!(alice[0].merged_at, Some(500));
+    assert!(!alice[0].forge_verified);
+    assert!(
+        bob.iter().all(|row| row.status == BadgePullRequestStatus::Opened),
+        "bob's rows are untouched: {bob:?}"
+    );
+    assert!(alice_rollup.is_none(), "a change drops the caller's rollup");
+    assert!(bob_rollup.is_some(), "and no one else's");
+}
+
 /// The public telemetry badge relations (`specs/Hosted-Tenant-Isolation.md`
 /// class B, `specs/Public-Telemetry-Badges.md` § "Badge Scope Across
 /// Organizations") on the real `full-current` catalog:

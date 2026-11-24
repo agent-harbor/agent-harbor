@@ -54,7 +54,7 @@
 use ah_domain_types::telemetry_badge::{
     BadgeCommitObservation, BadgeForgeMerge, BadgeLedgerCommit, BadgeLedgerPullRequest,
     BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
-    BadgePullRequestStatus, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
+    BadgePullRequestStatus, BadgeSessionLessMerge, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
     TelemetryBadgeVisibility,
 };
 use sha2::{Digest, Sha256};
@@ -1062,13 +1062,8 @@ impl<'a> BadgeLedgerStore<'a> {
     }
 
     /// The `merge_observed` branch of [`Self::record_pull_request`]: one
-    /// guarded `UPDATE` of `user_id`'s row of the request, so the guard on
-    /// the current state makes a repeat a no-op and the row count says
-    /// whether anything changed. The head must be one the user's sessions
-    /// produced or last saw on the request, as for a forge confirmation
-    /// ([`Self::confirm_forge_merge`]), so an observation of another head
-    /// (another request reusing the number, a head no session of the user
-    /// saw) changes nothing.
+    /// guarded `UPDATE` of `user_id`'s row of the request
+    /// ([`Self::merge_observation_on`]).
     async fn record_merge_observation(
         &self,
         user_id: &str,
@@ -1077,8 +1072,46 @@ impl<'a> BadgeLedgerStore<'a> {
         head: &str,
         observed_at: i64,
     ) -> Result<PullRequestLedgerOutcome> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        let changed = Self::merge_observation_on(
+            &mut conn,
+            user_id,
+            &request.repo_fingerprint,
+            &request.forge_kind,
+            number,
+            head,
+            observed_at,
+        )
+        .await?;
+        Ok(if changed {
+            PullRequestLedgerOutcome::MergeObserved
+        } else {
+            PullRequestLedgerOutcome::Ignored
+        })
+    }
+
+    /// The update-only merge-observation rule (§2 item 2, "Merge
+    /// observations"), on `conn`: one guarded `UPDATE` of `user_id`'s row of
+    /// the request, so the guard on the current state makes a repeat a no-op
+    /// and the row count says whether anything changed. The head must be one
+    /// the user's sessions produced or last saw on the request, as for a
+    /// forge confirmation ([`Self::confirm_forge_merge`]), so an observation
+    /// of another head (another request reusing the number, a head no session
+    /// of the user saw) changes nothing. It sets `merged` and keeps the
+    /// earlier merge time; it leaves `forge_verified`, the head and the
+    /// organization as they are, and never inserts. Answers whether the row
+    /// changed.
+    async fn merge_observation_on(
+        conn: &mut sqlx::AnyConnection,
+        user_id: &str,
+        repo_fingerprint: &str,
+        forge_kind: &str,
+        number: i64,
+        head: &str,
+        observed_at: i64,
+    ) -> Result<bool> {
+        let sql = portable_conn(
+            conn,
             r#"
             UPDATE badge_attributed_prs SET
                 status = 'merged',
@@ -1094,25 +1127,94 @@ impl<'a> BadgeLedgerStore<'a> {
                          AND commits.repo_fingerprint = badge_attributed_prs.repo_fingerprint
                          AND commits.commit_sha = ?))
             "#,
-        )
-        .await?;
+        );
         let updated = sqlx::query(&sql)
             .bind(observed_at)
             .bind(observed_at)
             .bind(user_id)
-            .bind(&request.repo_fingerprint)
-            .bind(&request.forge_kind)
+            .bind(repo_fingerprint)
+            .bind(forge_kind)
             .bind(number)
             .bind(observed_at)
             .bind(head)
             .bind(head)
-            .execute(self.pool)
+            .execute(&mut *conn)
             .await?;
-        Ok(if updated.rows_affected() > 0 {
-            PullRequestLedgerOutcome::MergeObserved
-        } else {
-            PullRequestLedgerOutcome::Ignored
-        })
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Apply session-less merge observations (§2 item 2, "Session-less merge
+    /// observations": the periodic detector's, on the daemon's own ledger or
+    /// delivered to a server's with `POST /api/v1/user/badge-observations`)
+    /// to `user_id`'s own rows, through the update-only rule of
+    /// [`Self::record_pull_request`]'s `merge_observed`
+    /// ([`Self::merge_observation_on`]): never another user's row, never an
+    /// insert, the earlier merge time kept, `forge_verified`, the head and
+    /// the organization left as they are; a repeat changes nothing.
+    ///
+    /// All in one transaction, which also drops `user_id`'s materialized
+    /// rollup when a row changed, so the next read counts the merges.
+    /// Answers how many rows changed.
+    pub async fn record_session_less_merges(
+        &self,
+        user_id: &str,
+        merges: &[BadgeSessionLessMerge],
+    ) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let mut changed = 0;
+        for merge in merges {
+            let number = to_i64(merge.pr_number, "request number")?;
+            let observed_at = to_i64(merge.observed_at, "observation time")?;
+            if merge.head_sha.is_empty() {
+                continue;
+            }
+            if Self::merge_observation_on(
+                &mut tx,
+                user_id,
+                &merge.repo_fingerprint,
+                &merge.forge_kind,
+                number,
+                &merge.head_sha,
+                observed_at,
+            )
+            .await?
+            {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            BadgeUserRollupStore::invalidate_on(&mut tx, user_id).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// The badge owners of the sessions this database records (§2 item 2,
+    /// "Who the user is"): the distinct non-blank creators of the tasks that
+    /// have a session, sorted, and whether a session's task records no
+    /// creator (whose sessions are the local owner's on a single-user
+    /// installation). What the periodic detector's candidates are folded
+    /// for (§1 item 5, "Periodic detection"). It reads `sessions` and
+    /// `tasks`: a local deployment's one database, never the hosted badge
+    /// service pool.
+    pub async fn session_owner_ids(&self) -> Result<(Vec<String>, bool)> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT TRIM(t.created_by_user_id) AS user_id \
+             FROM sessions s JOIN tasks t ON t.id = s.task_id",
+        )
+        .fetch_all(self.pool)
+        .await?;
+        let mut owners = Vec::new();
+        let mut unattributed = false;
+        for row in rows {
+            match row.try_get::<Option<String>, _>("user_id")? {
+                Some(user) if !user.is_empty() => owners.push(user),
+                _ => unattributed = true,
+            }
+        }
+        owners.sort();
+        owners.dedup();
+        Ok((owners, unattributed))
     }
 
     /// Apply a forge's signed merge confirmation (§ "Optional Forge Webhook

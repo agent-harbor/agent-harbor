@@ -296,9 +296,9 @@ def write_common_proof(root: Path, family: str, ai_tools: bool = False) -> None:
     write_text(root / "versions.txt", f"version_n={VERSION_N}\nversion_n_plus_one={VERSION_N_PLUS_ONE}\nfault_mode=after-successor-before-publication\n")
     for label in ["cleanup-refusal", "cleanup-success"]:
         log_pair(root, label)
-    packages = ["agent-harbor-fs", "agent-harbor-cli"]
-    if ai_tools:
-        packages.append("agent-harbor-ai-tools")
+    # agent-harbor depends on both components at its own version, so
+    # every harness builds the three (BPP-M2p, PKG-AREQ10).
+    packages = ["agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor"]
     for package in packages:
         for version in [VERSION_N, VERSION_N_PLUS_ONE]:
             write_text(root / f"build-{package}-{version}.log", f"build {package} {version}\n")
@@ -373,10 +373,10 @@ def write_common_proof(root: Path, family: str, ai_tools: bool = False) -> None:
         write_text(root / "new-runner-after-repair.proc-exe.txt", f"{NEW_ROOT}/bin/ah\n")
     if family == "pacman":
         for rel in [
-            "agent-harbor-cli-n.INSTALL",
-            "agent-harbor-cli-n-plus-one.INSTALL",
-            "agent-harbor-cli-n.pkg-files.txt",
-            "agent-harbor-cli-n-plus-one.pkg-files.txt",
+            "agent-harbor-n.INSTALL",
+            "agent-harbor-n-plus-one.INSTALL",
+            "agent-harbor-n.pkg-files.txt",
+            "agent-harbor-n-plus-one.pkg-files.txt",
         ]:
             write_text(root / rel, f"{rel}\n")
         if ai_tools:

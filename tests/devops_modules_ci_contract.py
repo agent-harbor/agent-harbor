@@ -50,7 +50,10 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # 57 since the end-user Docker image was discontinued (19179fda70c3): release.yml
 # lost build-docker-amd64 and build-docker-arm64, one setup-nix call each.
 # Removing calls narrows the reviewed surface; nothing new needs review.
-EXPECTED_SETUP_CALLS = 57
+# 58 since BPP-M4 (a): fleet-pin-sign-macos.yml (PKG-AREQ9) sets up Nix once,
+# with the read-only attic inputs, nix-github-token and devshell, as
+# release.yml's build-macos does.
+EXPECTED_SETUP_CALLS = 58
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when

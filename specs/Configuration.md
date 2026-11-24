@@ -612,11 +612,13 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
-  - every `[repository-fetcher]` key (☐ planned, RSF-M1) — honoured only from
+  - every `[repository-fetcher]` key (✓ RSF-M1 stage 4) — honoured only from
     trusted scopes (`TrustedScopesOnly`). A repository could otherwise switch
     the user's background fetching off, make it fetch other remotes or point
     its mirrors at another location; an untrusted value is ignored and
     reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
+    The daemon goes further and reads the section only from the system,
+    managed and user files.
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -2190,15 +2192,26 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 
 ### `[repository-fetcher]` Section
 
-☐ Planned (RSF-M1). The [repository state fetcher](Repository-State-Fetcher.md)
+✓ Implemented (RSF-M1 stage 4). The [repository state fetcher](Repository-State-Fetcher.md)
 of the daemon and of a server (`RepositoryFetcherConfig` in `ah-config-types`).
-The daemon reads it from the user and system scopes; every key is
+Every key is
 [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
-with the `TrustedScopesOnly` rule, so a value in a repository or workspace
-scope is ignored and reported by `ah config --explain-security`. The REST
-server reads the same section from its own TOML file (`deny_unknown_fields`,
-as [`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
-when an entry is malformed.
+with the `TrustedScopesOnly` rule, so a value in a repository scope or an
+un-enrolled workspace file is ignored and reported by
+`ah config --explain-security`. The daemon (and `ah server start`) reads the
+section only from the system file, the account's managed file and the user's
+own file: a value in any other layer (a repository's `.agents/config.toml`, a
+workspace file even at its enrolled revision, a database layer, the
+environment, the command line) is ignored and logged with its scope, because
+the daemon is a machine-wide background job, not a per-workspace process. A
+malformed or out-of-range value in those files turns the daemon's fetcher off
+(logged with the key; `ah workspace repos` shows the model as not being
+refreshed) and the rest of the daemon runs; so does one of those files that
+does not load at all, which the loader would otherwise drop whole, its
+`exclude` with it. The REST server reads the same
+section from its own TOML file (`deny_unknown_fields`, as
+[`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
+when an entry is malformed or out of range.
 
 | Key                                         | Type                            | Purpose                                                                                                                                             | Default                               |
 | ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
@@ -2226,7 +2239,13 @@ mirror-location = "reprobuild-clones"
 ```
 
 - Durations use the duration-string form [`[starting-point]`](#starting-point-section)
-  uses (`15m`, `1h`, `7d`).
+  uses (`15m`, `1h`, `7d`; a bare number is seconds) and are written as
+  strings (`interval = 300` is refused). Every duration must be positive,
+  `max-concurrent` and `max-per-host` at least 1, every `exclude` entry a
+  non-empty glob that compiles, and `reprobuild-clones-root` an absolute path.
+- A key the section does not set keeps the reader's built-in default: the
+  daemon's (5 minutes, blob-less mirrors) on a device daemon, a server's
+  (one minute, full mirrors) on `ah-rest-server` and `ah server start`.
 - Background fetching on by default, with the 5-minute and hourly intervals,
   is the operator's decision of 2026-11-19. Each round is an authenticated
   access to the remote that the forge logs and counts against its rate
@@ -2239,7 +2258,8 @@ mirror-location = "reprobuild-clones"
   the daemon's environment (`REPRO_WORKSPACE_CLONES`, then
   `$XDG_CACHE_HOME/reprobuild/clones`, then `%LOCALAPPDATA%\reprobuild\clones`
   on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
-  refuses to start with `reprobuild-clones`.
+  refuses to start with `reprobuild-clones`, checked when its TOML file is
+  loaded and again at boot.
 - On the server, `interval` replaces the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
 

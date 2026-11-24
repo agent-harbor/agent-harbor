@@ -131,33 +131,17 @@ function readSourceFile(filePath: string): string {
 
 describe('M0.6: storybook_all_card_variants', () => {
   /**
-   * List of all card types that should have Storybook stories.
-   * Based on the card components in task-details/cards/
+   * The card types the activity feed still draws as cards (activity-feed-gui.md
+   * FST-B-54) that have their own stories; the others are the feed's rows.
    */
-  const REQUIRED_CARD_STORIES = [
-    'ThoughtCard',
-    'RanCard',
-    'EditedCard',
-    'ReadCard',
-    'DeletedCard',
-    'UserCard',
-    'PlanCard',
-    'TaskCompletedCard',
-  ] as const;
+  const REQUIRED_CARD_STORIES = ['PlanCard'] as const;
 
   /**
    * Minimum required story variants for each card type.
    * These ensure comprehensive visual coverage.
    */
   const REQUIRED_STORY_VARIANTS: Record<string, string[]> = {
-    ThoughtCard: ['SimpleText', 'WithBulletPoints', 'WithCodeBlock', 'Dimmed'],
-    RanCard: ['Success', 'Failure', 'Running', 'Pipeline', 'Dimmed'],
-    EditedCard: ['AdditionsOnly', 'DeletionsOnly', 'MixedChanges', 'MultipleFiles', 'Dimmed'],
-    ReadCard: ['SingleFile', 'WithLineRange', 'MultipleFiles', 'Dimmed'],
-    DeletedCard: ['SingleFile', 'MultipleFiles', 'Dimmed'],
-    UserCard: ['TextConfirmed', 'TextUnconfirmed', 'AudioConfirmed', 'Dimmed'],
     PlanCard: ['AllPending', 'InProgress', 'AllCompleted', 'WithHighPriority', 'Dimmed'],
-    TaskCompletedCard: ['SimpleSummary', 'WithBulletPoints', 'Dimmed'],
   };
 
   it('verifies all card types have Storybook story files', () => {
@@ -495,39 +479,27 @@ describe('M0.6: verify_canonical_terms_in_docstrings', () => {
     ).toBe(true);
   });
 
-  it('verifies canonical card type names in ActivityTimeline', () => {
+  it('verifies the card types the activity feed draws as cards', () => {
     const srcDir = getSharedSrcDir();
-    const timelinePath = path.join(srcDir, 'components', 'task-details', 'ActivityTimeline.tsx');
+    const renderPath = path.join(srcDir, 'components', 'task-details', 'cards', 'render-card.tsx');
 
     expect(
-      sourceFileExists(timelinePath),
-      `Shared ActivityTimeline component should exist at ${timelinePath}`,
+      sourceFileExists(renderPath),
+      `The activity feed's card renderer should exist at ${renderPath}`,
     ).toBe(true);
 
-    const content = readSourceFile(timelinePath);
-
-    // Check for canonical card type imports/usage
+    const content = readSourceFile(renderPath);
     const cardTypes = [
-      'ThoughtCard',
-      'RanCard',
-      'EditedCard',
-      'ReadCard',
-      'DeletedCard',
-      'UserCard',
-      'TaskCompletedCard',
       'PlanCard',
+      'AgentQuestionCard',
+      'SubAgentActivityCard',
+      'DelegationActivityCard',
     ];
-    const missingCardTypes: string[] = [];
-
-    for (const cardType of cardTypes) {
-      if (!content.includes(cardType)) {
-        missingCardTypes.push(cardType);
-      }
-    }
+    const missingCardTypes = cardTypes.filter(cardType => !content.includes(cardType));
 
     expect(
       missingCardTypes,
-      `Shared ActivityTimeline should import all card types: ${missingCardTypes.join(', ')}`,
+      `The feed's card renderer should draw: ${missingCardTypes.join(', ')}`,
     ).toHaveLength(0);
   });
 });

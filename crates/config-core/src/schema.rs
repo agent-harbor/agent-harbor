@@ -240,6 +240,16 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
     pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
 
+    /// `[repository-fetcher]`: the repository state fetcher of the daemon
+    /// (`specs/Repository-State-Fetcher.md` § "Configuration"). Every key is
+    /// security-critical (`TrustedScopesOnly`), and the daemon reads the
+    /// section only from the system, managed and user files; see
+    /// `ah_config_types::repository_fetcher`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "repository-fetcher")]
+    #[schemars(with = "ah_config_types::repository_fetcher::RepositoryFetcherConfig")]
+    pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

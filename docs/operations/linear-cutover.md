@@ -120,7 +120,7 @@ echo "<oauth_client_secret>" | age -r $(<../recipients.txt) > linear_oauth_clien
 
 The AH server's `secrets-loader` decrypts these at boot and points the
 matching `ServerConfig` fields at the resulting values. Verify by
-inspecting the server's `/api/v1/health` response once it's
+inspecting the server's `/api/v1/healthz` response once it's
 redeployed with the new secret bundle (the health endpoint includes
 a `linear_enabled: bool` field — `true` iff the OAuth pair is loaded).
 

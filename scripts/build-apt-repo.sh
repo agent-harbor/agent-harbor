@@ -10,39 +10,29 @@
 # GPG for package authenticity verification.
 #
 # =============================================================================
-# PACKAGE MODEL (Nix Bundler Approach)
+# PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
 # =============================================================================
 #
-# Agent Harbor uses NixOS bundlers to create self-contained .deb packages.
-# Each package bundles ALL dependencies from the Nix store, making them
-# fully portable across Linux distributions without requiring system packages.
+# The repository serves the release's nFPM packages, each declaring its
+# Debian dependencies (Depends):
 #
-# This differs from traditional Debian packaging where packages declare
-# dependencies (e.g., "Depends: fuse3") that must be installed separately.
-# With Nix bundlers, fuse3 and all other dependencies are bundled INTO
-# the package itself.
+#   Package                | Contents
+#   -----------------------|---------------------------------------------------
+#   agent-harbor           | The one Agent Harbor package: ah, oq, the snapshot
+#                          | daemon, llm-api-proxy, ah-lib and the Electron app.
+#                          | Depends on the two below at its own version.
+#   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
+#   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
 #
-# Available Packages:
+#   The desktop-automation stack (sway, wtype, grim, wf-recorder, ffmpeg,
+#   tesseract-ocr), nodejs and chromium are Recommends: apt installs them
+#   unless --no-install-recommends is given.
 #
-#   Package                | Description                              | Contents
-#   -----------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs        | FUSE filesystem host only                | agentharborfs-fuse binary (self-contained)
-#   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
-#   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
-#   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools
-#   agent-harbor-gui       | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
-#
-# Installation Recommendations:
-#
-#   - Just filesystem operations: Install agent-harbor-fs
-#   - CLI tools for development: Install agent-harbor-cli
-#   - AI coding assistants only: Install agent-harbor-ai-tools
-#   - Complete CLI suite: Install agent-harbor (includes ai-tools)
-#   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
-#
-# Note: Unlike traditional meta packages (empty packages with just Depends),
-# the agent-harbor package is a COMBINED package that physically includes
-# all binaries. This is because Nix bundlers create self-contained archives.
+# The CLI-only agent-harbor-cli (up to v0.6.17) is retired, and electron-builder
+# builds no Linux package besides the AppImage (BPP-M2p, PKG-AREQ10): the
+# release's scripts/check-repo-package-names.py refuses an input that holds a
+# package no packaging/nfpm/*.yaml declares, or two files of one name, version
+# and architecture, before this script runs.
 #
 # =============================================================================
 #
@@ -90,13 +80,11 @@
 #             Packages.gz
 #     pool/
 #       main/
-#         a/agent-harbor/          Combined CLI package
+#         a/agent-harbor/          Agent Harbor (CLI core and desktop app)
 #           *.deb
-#         a/agent-harbor-fs/       FUSE filesystem host package
+#         a/agent-harbor-fs/       AgentHarborFS
 #           *.deb
-#         a/agent-harbor-cli/      CLI tools package
-#           *.deb
-#         a/agent-harbor-gui/      Desktop GUI package
+#         a/agent-harbor-ai-tools/ The bundled AI coding agents
 #           *.deb
 #     gpg-key.asc               public GPG key for users to import
 #
@@ -343,45 +331,26 @@ sudo apt install agent-harbor
 
 ## Available Packages
 
-Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
-bundles ALL dependencies internally (including fuse3, glibc, etc.), making them
-portable across Linux distributions without requiring system packages.
+| Package | Contents | Use Case |
+|---------|----------|----------|
+| `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
+| `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
 
-### CLI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | Development and automation |
-| `agent-harbor-ai-tools` | AI coding agents (codex, codex-acp, claude-code-acp) | AI-assisted development |
-| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
-
-### GUI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
-
-> **Note:** The `agent-harbor` package depends on `agent-harbor-ai-tools`.
-> Other packages can be installed independently.
+`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
+v0.6.17 and earlier is retired.
 
 ### Install Options
 
 ```bash
-# Complete CLI suite with AI tools (recommended for most users)
+# Agent Harbor (recommended)
 sudo apt install agent-harbor
 
-# Just CLI tools (without AI agents)
-sudo apt install agent-harbor-cli
+# On a host without a display, without the recommended desktop stack
+sudo apt install --no-install-recommends agent-harbor
 
-# Just AI coding agents
-sudo apt install agent-harbor-ai-tools
-
-# Just FUSE filesystem host
+# AgentHarborFS alone
 sudo apt install agent-harbor-fs
-
-# Desktop GUI application
-sudo apt install agent-harbor-gui
 ```
 
 ## Manual GPG Key Installation

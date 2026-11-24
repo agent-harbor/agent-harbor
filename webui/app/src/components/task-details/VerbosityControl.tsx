@@ -2,16 +2,14 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The activity feed's verbosity knob (specs/Activity-Feed-Presentation.md,
- * AFP-AREQ4): Summary, Default, Detailed, Everything. `Alt+V` (`⌥V`) cycles
- * it. A change holds for this session's view; "Save as default" makes it the
+ * The activity feed's level key (specs/Activity-Feed-Presentation.md,
+ * AFP-AREQ4): the GUI style control (GuiStyleControl.tsx, activity-feed-gui.md
+ * FST-B-25) sets the level a style maps to; `Alt+V` (`⌥V`) cycles it. A
+ * change holds for this session's view; "Save as default" makes it the
  * user's `ui.activity.verbosity`.
  */
 
-import { For, Show, type JSX } from 'solid-js';
-
 import {
-  VERBOSITY_LEVELS,
   nextVerbosity,
   type Verbosity,
 } from '@agent-harbor/webui-shared/lib/activity-presentation';
@@ -29,42 +27,16 @@ export const isVerbosityKey = (event: KeyboardEvent): boolean =>
 
 export { nextVerbosity };
 
-export function VerbosityControl(props: {
+/** The GUI style control's props (the page's level, its saved default, the view). */
+export interface VerbosityMenuButtonProps {
   level: Verbosity;
   /** The user's saved level (`ui.activity.verbosity`). */
   saved: Verbosity;
   onChange: (level: Verbosity) => void;
   onSave: () => void;
-}): JSX.Element {
-  return (
-    <div class="flex flex-none items-center gap-1" data-testid="activity-verbosity">
-      <label class="sr-only" for="activity-verbosity-select">
-        Activity verbosity
-      </label>
-      <select
-        id="activity-verbosity-select"
-        class="h-6 rounded-md border border-bdr-subtle bg-surface-page/70 px-1 text-xs text-secondary hover:text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50"
-        title={`How much of the agent's activity the feed shows (${verbosityKeyLabel()} cycles)`}
-        aria-keyshortcuts="Alt+V"
-        data-testid="activity-verbosity-select"
-        value={String(props.level)}
-        onChange={event => props.onChange(Number(event.currentTarget.value) as Verbosity)}
-      >
-        <For each={VERBOSITY_LEVELS}>
-          {level => <option value={String(level.level)}>{level.name}</option>}
-        </For>
-      </select>
-      <Show when={props.level !== props.saved}>
-        <button
-          type="button"
-          class="rounded px-1 text-[11px] text-muted hover:text-brand-primary focus:outline-none focus-visible:underline"
-          data-testid="activity-verbosity-save"
-          title="Use this level for every session (ui.activity.verbosity)"
-          onClick={() => props.onSave()}
-        >
-          Save as default
-        </button>
-      </Show>
-    </div>
-  );
+  /** Whether GUI is the view shown (choosing a level otherwise switches to it). */
+  guiShown: boolean;
+  onShowGui: () => void;
+  /** The look of the switch's segment, as selected or not. */
+  class?: string;
 }

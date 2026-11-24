@@ -9,7 +9,15 @@
 @import './styles/tom-select.css';
 /* Global, not imported by the component: the CSR build only links the client
  * entry's stylesheet, so CSS imported from a route-level chunk never loads. */
-@import './components/markdown/markdown.css';
+@import '../../shared/src/components/markdown/markdown.css';
+/* The activity feed (activity-feed-gui.md), global for the same reason. */
+@import '../../shared/src/components/activity-feed/tokens.css';
+@import '../../shared/src/components/activity-feed/feed-detail.css';
+@import '../../shared/src/components/activity-feed/code-lines.css';
+@import '../../shared/src/components/activity-feed/stage-panel.css';
+@import '../../shared/src/components/activity-feed/activity-feed.css';
+@import '../../shared/src/components/activity-feed/sticky-message.css';
+@import './components/task-details/gui-style-control.css';
 
 /* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
@@ -53,6 +61,25 @@
   --status-warning: #facc15;
   --status-error: #ff716c;
   --status-neutral: #6b7280;
+
+  /* The command line (CommandLine.tsx, FST-B-32/33): shell syntax, the
+     stage statuses on command names, the pipe's inlay byte counter and the
+     stop button. Each text colour is >= 4.5:1 on the feed's surfaces. */
+  --cmd-flag: #facc15;
+  --cmd-string: #4ade80;
+  --cmd-path: #60a5fa;
+  --cmd-op: #c084fc;
+  --cmd-var: #fb923c;
+  --cmd-redir: #f472b6;
+  --cmd-running: #22d3ee;
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
 
   /* Extended surfaces */
   --surface-elevated: #131b2e;
@@ -134,6 +161,23 @@
   --status-warning: #ca8a04;
   --status-error: #dc2626;
   --status-neutral: #9ca3af;
+
+  /* The command line: the dark theme's hues at AA on white (>= 4.5:1). */
+  --cmd-flag: #a16207;
+  --cmd-string: #15803d;
+  --cmd-path: #1d4ed8;
+  --cmd-op: #7e22ce;
+  --cmd-var: #c2410c;
+  --cmd-redir: #be185d;
+  --cmd-running: #0e7490;
+  --cmd-ok: #15803d;
+  --cmd-fail: #b91c1c;
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
+  --cmd-inlay: var(--text-secondary);
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 5%, transparent);
+  --cmd-stop: #b91c1c;
+  --cmd-stop-bg: color-mix(in oklab, #b91c1c 8%, transparent);
+  --cmd-stop-border: color-mix(in oklab, #b91c1c 30%, transparent);
 
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
@@ -223,6 +267,21 @@
   --color-status-active: var(--status-active);
   --color-status-warning: var(--status-warning);
   --color-status-error: var(--status-error);
+  --color-cmd-flag: var(--cmd-flag);
+  --color-cmd-string: var(--cmd-string);
+  --color-cmd-path: var(--cmd-path);
+  --color-cmd-op: var(--cmd-op);
+  --color-cmd-var: var(--cmd-var);
+  --color-cmd-redir: var(--cmd-redir);
+  --color-cmd-running: var(--cmd-running);
+  --color-cmd-ok: var(--cmd-ok);
+  --color-cmd-fail: var(--cmd-fail);
+  --color-cmd-skipped: var(--cmd-skipped);
+  --color-cmd-inlay: var(--cmd-inlay);
+  --color-cmd-inlay-bg: var(--cmd-inlay-bg);
+  --color-cmd-stop: var(--cmd-stop);
+  --color-cmd-stop-bg: var(--cmd-stop-bg);
+  --color-cmd-stop-border: var(--cmd-stop-border);
   --color-status-neutral: var(--status-neutral);
 
   /* Keep existing brand colors for backward compat during migration */
@@ -373,6 +432,22 @@
 
 .shadow-brand-glow-lg {
   box-shadow: 0 0 40px var(--brand-glow);
+}
+
+/* =============================================================================
+ * Content type scale (activity-feed-gui.md FST-B-45/46)
+ * =============================================================================
+ * One prose size and one code size for every CONTENT area of the task page:
+ * the activity feed (prose, code blocks, file and command output), the
+ * instruction composer's text, the changes pane's diffs and the AREQ card
+ * bodies. Chrome (headers, badges, counters, labels) may stay smaller.
+ */
+
+:root {
+  --content-prose-size: 14px;
+  --content-prose-line: 1.55;
+  --content-code-size: 12.5px;
+  --content-code-line: 1.5;
 }
 
 /* =============================================================================
@@ -659,5 +734,104 @@ h3 {
     .prose-card-grid {
       grid-template-columns: minmax(0, 1fr);
     }
+  }
+}
+
+/* =============================================================================
+ * Window-controls safe area (WUI-SH-9; specs/Design-System/WebUI/top-bar.md
+ * TOP-57..TOP-59)
+ * =============================================================================
+ * In the Electron app on macOS the window has no title bar (`hiddenInset`):
+ * the OS window controls (the traffic lights) are drawn over the WebUI's
+ * top-left corner and the WebUI provides the window's drag area. Client start
+ * marks the document `<html data-window-controls="macos-inset">`
+ * (src/lib/window-controls.ts); Storybook sets the same attribute from its
+ * `windowControls` toolbar global. Nothing here applies without it, so the
+ * browser and the Windows/Linux app (native frame) are unaffected.
+ *
+ * The values are the CSS twin of `TRAFFIC_LIGHT_POSITION` in
+ * electron-app/src/main/index.ts ({ x: 16, y: 25 }): three 12 px lights whose
+ * centres are at x = 23, 43, 63 and y = 32, so the cluster ends at x ~= 70.
+ *   --window-controls-inset-start  where a top bar's first control may start:
+ *                                  the cluster's end and a 10 px gap.
+ *   --window-controls-center-y     the lights' vertical centre, which is the
+ *                                  centre of the top bar's control row (the
+ *                                  shared top bar: a 10 px edge strip, then a
+ *                                  44 px row, so 10 + 22 = 32).
+ *   --window-titlebar-height       the height of the blank drag band a frame
+ *                                  without a top bar draws (the shared top
+ *                                  bar's height, so the lights sit as they do
+ *                                  over a bar).
+ * The window does not use `titleBarOverlay`, so the `titlebar-area-*` env()
+ * variables are undefined and the values are fixed here rather than read from
+ * env(): the lights' position is ours (trafficLightPosition), not the OS's.
+ *
+ * A top bar carries `.window-titlebar`: it becomes the drag area, and every
+ * interactive element in it stays clickable (`no-drag`). The bar itself
+ * reserves the inset with the `window-inset:` variant on its first row, e.g.
+ * `window-inset:pl-[var(--window-controls-inset-start)]`.
+ */
+@custom-variant window-inset (&:where([data-window-controls='macos-inset'] *));
+
+:root {
+  --window-controls-inset-start: 0px;
+  --window-controls-center-y: 0px;
+  --window-titlebar-height: 0px;
+}
+
+:root[data-window-controls='macos-inset'] {
+  --window-controls-inset-start: 80px;
+  --window-controls-center-y: 32px;
+  --window-titlebar-height: 54px;
+}
+
+@layer components {
+  /* The blank drag band of a frame that has no top bar (AppFrame): the lights
+     sit in it instead of over the page's first row. */
+  .window-titlebar-band {
+    display: none;
+  }
+  :root[data-window-controls='macos-inset']
+    .app-frame:not(:has(.window-titlebar))
+    > .window-titlebar-band {
+    display: block;
+    flex: none;
+    height: var(--window-titlebar-height);
+    -webkit-app-region: drag;
+  }
+
+  :root[data-window-controls='macos-inset'] .window-titlebar {
+    -webkit-app-region: drag;
+  }
+  /* Everything one can click, type in or hover for a popup stays a control,
+     inside a top bar and wherever an overlay (a menu, a dialog, a popup)
+     covers one. `.window-no-drag` marks the rest (the activity strip). */
+  :root[data-window-controls='macos-inset']
+    .window-titlebar
+    :is(
+      a,
+      button,
+      input,
+      select,
+      textarea,
+      label,
+      summary,
+      [tabindex],
+      [contenteditable],
+      [role='button'],
+      [role='link'],
+      [role='menu'],
+      [role='menuitem'],
+      [role='listbox'],
+      [role='option'],
+      [role='combobox'],
+      [role='tab'],
+      [role='tablist'],
+      [role='switch'],
+      [role='slider'],
+      [role='tooltip']
+    ),
+  :root[data-window-controls='macos-inset'] :is(.window-no-drag, .popup-surface, [role='dialog']) {
+    -webkit-app-region: no-drag;
   }
 }

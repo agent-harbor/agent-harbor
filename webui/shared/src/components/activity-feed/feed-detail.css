@@ -1,0 +1,258 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The shared building blocks of the feed styles' round 3 (activity-feed-gui.md
+ * §0, FST-21..28): the time slot and the disclosure (the details panel,
+ * the raw event and the stage table left with the document style, round 4;
+ * command lines are the shared CommandLine, FST-B-32). Tokens only, both themes. A style restyles
+ * them by overriding the `--af-d-*` variables on its scroller
+ * (`[data-feed-style="feed"] { --af-d-radius: 10px; }`) or by wrapping them.
+ *
+ * Flat by default (round 3, iteration 2): the details, the raw event and
+ * the pipeline's stage table are hairline-separated sections with no card
+ * of their own. A style re-adds a surface with the block hooks:
+ *   --af-d-block-surface  background of DetailPanel / RawEvent / stage table (transparent)
+ *   --af-d-block-border   a 1 px frame around them (transparent)
+ *   --af-d-block-radius   their radius (0)
+ *   --af-d-block-pad      their padding (6px 0 0 for panels; the table keeps its cell padding)
+ *   --af-d-rule           the hairline above a panel and between stage rows (--af-d-border)
+ *   --af-d-pre-surface    a long fact value's (tool input JSON) background (transparent)
+ * `--af-d-surface` / `--af-d-border` keep their meaning (code / output surfaces,
+ * hairlines) and feed the hooks' defaults.
+ *
+ * Row contract (styles.ts): every row carries `data-feed-row`; its time
+ * (`.af-d-time`) is visible while the row is hovered or has focus inside it.
+ * A row must be focusable or contain a focusable element (the disclosure
+ * button is one), so `:focus-within` reveals it from the keyboard.
+ */
+
+[data-activity-feed] {
+  /* Type */
+  --af-d-font-mono: var(--font-jetbrains-mono);
+  --af-d-time-size: 11px;
+  --af-d-label-size: 11px;
+  --af-d-value-size: 12px;
+  --af-d-code-size: 12px;
+  --af-d-code-line: 1.5;
+
+  /* Colour */
+  --af-d-time-fg: var(--text-secondary);
+  --af-d-label-fg: var(--text-muted);
+  --af-d-value-fg: var(--text-primary);
+  --af-d-muted-fg: var(--text-muted);
+  --af-d-surface: var(--surface-inset);
+  --af-d-surface-raised: var(--surface-card);
+  --af-d-border: var(--border-subtle);
+  --af-d-border-strong: var(--border-default);
+  --af-d-focus: var(--brand-primary);
+  --af-d-ok: var(--status-success);
+  --af-d-fail: var(--status-error);
+  --af-d-running: var(--status-active);
+  --af-d-skipped: var(--text-muted);
+  --af-d-unknown: var(--text-secondary);
+  --af-d-pipe: oklch(0.72 0.12 300);
+  --af-d-stderr: var(--status-error);
+  --af-d-stderr-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --af-d-json-key: oklch(0.78 0.1 250);
+  --af-d-json-string: oklch(0.8 0.11 150);
+  --af-d-json-number: oklch(0.8 0.11 70);
+  --af-d-json-literal: oklch(0.76 0.12 320);
+  --af-d-json-punct: var(--text-muted);
+
+  /* Block hooks (flat by default; a style may re-add a surface) */
+  --af-d-block-surface: transparent;
+  --af-d-block-border: transparent;
+  --af-d-block-radius: 0;
+  --af-d-block-pad: 6px 0 0;
+  --af-d-rule: var(--af-d-border);
+  --af-d-pre-surface: transparent;
+  --af-d-link: var(--brand-primary);
+
+  /* Shape and spacing */
+  --af-d-radius: 6px;
+  --af-d-radius-sm: 4px;
+  --af-d-gap: 8px;
+  --af-d-pad: 8px 10px;
+  --af-d-details-max: 320px;
+  --af-d-raw-max: 420px;
+  --af-d-disclosure-size: 24px;
+  --af-d-fade: 120ms;
+}
+
+:root.light [data-activity-feed] {
+  --af-d-pipe: oklch(0.48 0.15 300);
+  --af-d-json-key: oklch(0.45 0.13 250);
+  --af-d-json-string: oklch(0.45 0.13 150);
+  --af-d-json-number: oklch(0.5 0.13 60);
+  --af-d-json-literal: oklch(0.45 0.15 320);
+}
+
+/* ---- Time (FST-21/22): a fixed slot, faded until hover / focus ---------- */
+
+.af-d-time {
+  font-size: var(--af-d-time-size);
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--af-d-time-fg);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--af-d-fade) ease-out;
+  user-select: none;
+}
+
+.af-d-time[data-newest] {
+  opacity: 1;
+}
+
+[data-feed-row]:hover .af-d-time,
+[data-feed-row]:focus-within .af-d-time {
+  opacity: 1;
+}
+
+/* A nested row's hover reveals its own time, not its parent's. */
+[data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .af-d-time:not([data-newest]) {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-d-time {
+    transition: none;
+  }
+}
+
+/* ---- Disclosure (FST-24) ------------------------------------------------ */
+
+.af-d-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: var(--af-d-disclosure-size);
+  height: var(--af-d-disclosure-size);
+  padding: 0 4px;
+  border-radius: var(--af-d-radius-sm);
+  color: var(--af-d-muted-fg);
+  background: transparent;
+  cursor: pointer;
+}
+
+.af-d-disclosure:hover {
+  color: var(--af-d-value-fg);
+  background: var(--surface-hover);
+}
+
+.af-d-disclosure:focus-visible,
+.af-d-action:focus-visible,
+[data-feed-row]:focus-visible {
+  outline: 2px solid var(--af-d-focus);
+  outline-offset: 1px;
+}
+
+.af-d-disclosure svg {
+  transition: transform var(--af-d-fade) ease-out;
+}
+
+.af-d-disclosure[data-level='1'] svg {
+  transform: rotate(90deg);
+}
+
+.af-d-disclosure[data-level='2'] svg,
+.af-d-disclosure[data-level='3'] svg {
+  transform: rotate(90deg);
+  color: var(--af-d-focus);
+}
+
+/* The neutral slot of the time and the disclosure at a row's right. */
+.af-d-row-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  height: var(--af-d-disclosure-size);
+  margin-left: 6px;
+}
+
+/* ---- Shared sections: flat, hairline-separated ------------------------ */
+
+.af-d-panel {
+  margin-top: var(--af-d-gap);
+  padding: var(--af-d-block-pad);
+  border-top: 1px solid var(--af-d-rule);
+  border-radius: var(--af-d-block-radius);
+  background: var(--af-d-block-surface);
+  box-shadow: inset 0 0 0 1px var(--af-d-block-border);
+  min-width: 0;
+}
+
+.af-d-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: var(--af-d-label-size);
+  color: var(--af-d-label-fg);
+  letter-spacing: 0.02em;
+}
+
+.af-d-panel-title {
+  flex: 1;
+  min-width: 0;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+/* A quiet text button: Copy beside a heading or under a fact's label. */
+.af-d-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--af-d-radius-sm);
+  background: none;
+  font-size: var(--af-d-label-size);
+  line-height: 16px;
+  color: var(--af-d-muted-fg);
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.af-d-link:hover {
+  color: var(--af-d-value-fg);
+  text-decoration-color: currentColor;
+}
+
+.af-d-link:focus-visible {
+  outline: 2px solid var(--af-d-focus);
+  outline-offset: 1px;
+}
+
+.af-d-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--af-d-radius-sm);
+  border: 1px solid var(--af-d-border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--af-d-label-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.af-d-action:hover {
+  color: var(--af-d-value-fg);
+  border-color: var(--af-d-border-strong);
+  background: var(--surface-hover);
+}
+
+.af-d-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
