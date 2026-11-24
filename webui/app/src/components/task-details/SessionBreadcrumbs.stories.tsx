@@ -733,11 +733,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {

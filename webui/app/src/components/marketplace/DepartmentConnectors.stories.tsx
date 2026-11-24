@@ -55,11 +55,7 @@ const never = <T,>() => new Promise<T>(() => {});
 export default {
   title: 'Components/Marketplace/DepartmentConnectors',
   component: DepartmentConnectors,
-  parameters: {
-    backgrounds: {
-      options: { dark: { name: 'dark', value: '#030712' } },
-    },
-  },
+  parameters: {},
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof DepartmentConnectors>;
 

@@ -113,18 +113,26 @@ export const StorybookProviders: Component<{
   children: JSX.Element;
   sessions?: readonly unknown[];
   drafts?: readonly unknown[];
+  /** The status filter the story starts with (default: none, "All Sessions"). */
+  statusFilter?: string;
 }> = props => {
+  // A story that starts filtered gets a status filter of its own.
+  const [status, setStatus] = createSignal(props.statusFilter ?? '');
+  const filtered =
+    props.statusFilter !== undefined
+      ? { ...mockSessionValue, statusFilter: status, setStatusFilter: setStatus }
+      : mockSessionValue;
   const sessionValue = () =>
     props.sessions
       ? {
-          ...mockSessionValue,
+          ...filtered,
           sessionsData: () => ({
             items: [...props.sessions!] as never[],
             total: props.sessions!.length,
           }),
           filteredSessions: () => [...props.sessions!] as never[],
         }
-      : mockSessionValue;
+      : filtered;
   const draftValue = () =>
     props.drafts
       ? { ...mockDraftValue, drafts: () => [...props.drafts!] as never[] }

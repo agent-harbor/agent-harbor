@@ -222,8 +222,9 @@ modals are where they configure something larger. Top workflows:
 
 ### 2.8 The modals and named overlays
 
-- **POP-29 Advanced Launch** (`LaunchOptionsModal`, "Advanced Launch
-  Options"; from the home input's settings icon "Advanced Launch Task"): a
+- **POP-29 Advanced Launch** (`LaunchOptionsModal`, titled "Advanced
+  Launch Options" on every entry point, the home input's settings icon
+  included): a
   `md` modal; sections in this order — **Send to** (Auto / Manager
   conversation / Web chat / Coding task, with each one's settings, WHOME-
   AREQ4; absent on the dashboard's draft cards), Sandbox & Environment,

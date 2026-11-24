@@ -77,6 +77,25 @@ export function sessionCardSurface(state: {
 }
 
 /**
+ * A card's status glyph, shared with the `TaskCard` (one card family, DASH-20):
+ * the shared status ring (ProgressDot), 12 px in a 16 px slot so every title
+ * starts at the same x, pulsing while the session runs.
+ */
+export function CardStatusGlyph(props: { status: string; running?: boolean }): JSX.Element {
+  return (
+    <span class="flex h-[18px] w-4 flex-shrink-0 items-center justify-center">
+      <ProgressDot
+        tone={progressDotTone(props.status)}
+        size={12}
+        pulse={Boolean(props.running)}
+        title={`Status: ${props.status}`}
+        testId="session-status-dot"
+      />
+    </span>
+  );
+}
+
+/**
  * Pure presentational view for a session card.
  */
 /**
@@ -143,17 +162,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
     >
       {/* Title row: the status glyph and the prompt */}
       <div class="mb-1.5 flex items-start gap-2">
-        {/* The shared status ring (ProgressDot), 12 px in a 16 px slot so every
-            title starts at the same x, pulsing while the session runs. */}
-        <span class="flex h-[18px] w-4 flex-shrink-0 items-center justify-center">
-          <ProgressDot
-            tone={progressDotTone(props.sessionStatus)}
-            size={12}
-            pulse={isRunning()}
-            title={`Status: ${props.sessionStatus}`}
-            testId="session-status-dot"
-          />
-        </span>
+        <CardStatusGlyph status={props.sessionStatus} running={isRunning()} />
         <h3
           id={`session-heading-${props.sessionId}`}
           class="line-clamp-2 flex-1 text-[13px] font-semibold leading-snug text-primary/90"

@@ -11,6 +11,7 @@
  */
 
 import { Switch } from '../../common/Switch.js';
+import { FieldRow, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 
 import type { SchedulingVM, SchedulingState } from '../../../viewmodel/scheduling-vm.js';
@@ -32,40 +33,38 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
 
   return (
     <div data-testid="scheduling-section">
-      <div class="flex items-center justify-between">
-        <h3 class="text-sm font-bold text-secondary uppercase tracking-wide">Scheduling</h3>
-        <ToggleOption
-          label="Enable"
+      <h3 class={`${SECTION_LABEL} mb-3`}>Scheduling</h3>
+      <FieldRow label="Schedule">
+        <Switch
           checked={state().enabled}
+          label="Enable scheduling"
           onChange={v => props.vm.setEnabled(v)}
+          testId="scheduling-enable-toggle"
         />
-      </div>
+      </FieldRow>
       <Show when={state().enabled}>
         <div class="mt-3 space-y-3">
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-primary">Cron Expression</span>
+          <FieldRow label="Cron Expression">
             <input
               type="text"
               data-testid="scheduling-cron-input"
               value={state().cronExpression}
               placeholder="0 * * * *"
               onInput={e => props.vm.setCronExpression(e.currentTarget.value)}
-              class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+              class={`${TEXT_INPUT} font-mono`}
             />
-          </div>
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-primary">Timezone</span>
+          </FieldRow>
+          <FieldRow label="Timezone">
             <input
               type="text"
               data-testid="scheduling-timezone-input"
               value={state().timezone}
               placeholder="UTC"
               onInput={e => props.vm.setTimezone(e.currentTarget.value)}
-              class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+              class={TEXT_INPUT}
             />
-          </div>
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-primary">Jitter (seconds)</span>
+          </FieldRow>
+          <FieldRow label="Jitter (seconds)">
             <input
               type="number"
               min={0}
@@ -75,11 +74,10 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                 const parsed = parseInt(e.currentTarget.value, 10);
                 props.vm.setJitterSecs(Number.isNaN(parsed) ? 0 : parsed);
               }}
-              class="w-24 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-right text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+              class={`${TEXT_INPUT} text-right`}
             />
-          </div>
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-primary">Concurrency</span>
+          </FieldRow>
+          <FieldRow label="Concurrency">
             <select
               data-testid="scheduling-concurrency-select"
               value={state().concurrencyPolicy}
@@ -88,15 +86,14 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                   e.currentTarget.value as 'Allow' | 'Forbid' | 'Replace',
                 )
               }
-              class="appearance-none rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none cursor-pointer"
+              class={SELECT}
             >
               <option value="Allow">Allow overlap</option>
               <option value="Forbid">Forbid overlap</option>
               <option value="Replace">Replace previous</option>
             </select>
-          </div>
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-primary">Misfire</span>
+          </FieldRow>
+          <FieldRow label="Misfire">
             <select
               data-testid="scheduling-misfire-select"
               value={state().misfirePolicy.kind}
@@ -111,12 +108,12 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                   });
                 }
               }}
-              class="appearance-none rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none cursor-pointer"
+              class={SELECT}
             >
               <option value="RunOnce">Run once (drop catch-up)</option>
               <option value="RunAll">Run all (catch up)</option>
             </select>
-          </div>
+          </FieldRow>
 
           {/* Preview block */}
           <div class="mt-4" data-testid="scheduling-preview">
@@ -180,18 +177,4 @@ function formatFire(iso: string, timezone: string): string {
   } catch {
     return iso;
   }
-}
-
-function ToggleOption(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <div class="flex items-center gap-2">
-      <span class="text-sm text-primary">{props.label}</span>
-      <Switch
-        checked={props.checked}
-        label={props.label}
-        onChange={props.onChange}
-        testId="scheduling-enable-toggle"
-      />
-    </div>
-  );
 }

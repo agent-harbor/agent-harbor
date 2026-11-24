@@ -29,7 +29,12 @@ import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import { SESSION_CARD_FRAME, SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 import { HistorySearch } from '../task-details/HistorySearch';
-import { ProgressDot, progressDotTone, type ProgressDotTone } from '../task-details/ProgressDot';
+import {
+  PROGRESS_DOT_TRACK,
+  ProgressDot,
+  progressDotTone,
+  type ProgressDotTone,
+} from '../task-details/ProgressDot';
 import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
@@ -52,11 +57,13 @@ const fraction = (completed: number, total: number) => (total > 0 ? completed / 
 const INDENT_PX = 14;
 
 /**
- * A group's blocks: a list of rows, then (as the sidebar widens) a grid of
- * cards in two, three and four columns. The sidebar is the CSS container.
+ * A group's blocks: a list of rows, then (as the sidebar widens) cards in two,
+ * three and four masonry columns (CSS columns: a short card sits under the
+ * card above it, so no row of the grid leaves a void beside a tall card). The
+ * sidebar is the CSS container.
  */
 const GRID =
-  'space-y-0.5 px-2 @min-[600px]:grid @min-[600px]:grid-cols-2 @min-[600px]:items-start @min-[600px]:gap-3 @min-[600px]:space-y-0 @min-[600px]:px-3 @min-[900px]:grid-cols-3 @min-[1200px]:grid-cols-4';
+  'space-y-0.5 px-2 @min-[600px]:columns-2 @min-[600px]:gap-3 @min-[600px]:space-y-0 @min-[600px]:px-3 @min-[600px]:*:mb-3 @min-[600px]:*:break-inside-avoid @min-[900px]:columns-3 @min-[1200px]:columns-4';
 
 /**
  * A card that is not a session's (a conversation, an initiative, a history
@@ -65,7 +72,7 @@ const GRID =
 function CardFrame(props: { kind: string; id: string; children: JSX.Element }): JSX.Element {
   return (
     <div
-      class={`${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!`}
+      class={`${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} space-y-0.5 p-1!`}
       data-testid="sidebar-card"
       data-card={props.kind}
       data-id={props.id}
@@ -102,6 +109,14 @@ const ROW_BAR =
   'before:absolute before:top-1.5 before:bottom-1.5 before:left-0 before:w-[3px] before:rounded-full';
 
 /**
+ * The selected row. In the card grid (the sidebar's `data-cards`) a selected
+ * row looks as a selected card does (`sessionCardSurface`): a 2 px brand edge
+ * round a faint brand tint, without the bar, so the grid has one selection
+ * style for its cards and the rows inside them.
+ */
+const ROW_SELECTED = `${ROW_BAR} bg-brand/12 before:bg-brand in-data-cards:bg-brand/[0.06] in-data-cards:ring-2 in-data-cards:ring-brand in-data-cards:ring-inset in-data-cards:before:hidden`;
+
+/**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
  * over the row (its `::after` covers it), so a click anywhere opens it; the
  * pie and the count pill sit above it as buttons of their own.
@@ -130,7 +145,7 @@ function Row(props: {
     <div
       class={`relative w-full min-w-0 rounded-lg px-3 py-2 transition-colors duration-150 ${
         props.selected
-          ? `${ROW_BAR} bg-brand/12 before:bg-brand`
+          ? ROW_SELECTED
           : props.holdsSelection
             ? `${ROW_BAR} before:border before:border-brand hover:bg-surface-hover`
             : 'hover:bg-surface-hover'
@@ -203,28 +218,44 @@ function ProgressPie(props: {
  * sub-tree (the operator, 2026-11-19).
  */
 function SubSessionCount(props: { count: number; open: boolean; onToggle: () => void }) {
-  // A 24 px target round a 16 px pill (LSB-15; `-my-1` keeps the row's
-  // height): filled while the sub-tree is collapsed, an outline while it is
-  // shown.
+  // A 24 px target (LSB-15, WUI-HF-7; `-my-1` keeps the row's height) that
+  // shows its extent on hover, round a 20 px pill: an 11 px numeral and a
+  // chevron, filled and pointing right while the sub-tree is collapsed, an
+  // outline pointing down while it is shown.
   return (
     <button
       type="button"
-      class="group relative z-10 -my-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+      class="group relative z-10 -my-1 -mr-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-md px-0.5 hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
       aria-expanded={props.open}
       aria-label={`${props.count} sub-session${props.count === 1 ? '' : 's'}`}
       title={props.open ? 'Collapse the sub-tree' : 'Expand the sub-tree'}
       data-testid="sidebar-subsession-count"
+      data-open={props.open ? 'true' : 'false'}
       onClick={event => {
         event.stopPropagation();
         props.onToggle();
       }}
     >
       <span
-        class={`flex h-4 min-w-4 items-center justify-center rounded-full border border-bdr-interactive px-1 font-mono text-[11px] leading-none tabular-nums transition-colors group-hover:border-brand ${
-          props.open ? 'text-secondary' : 'bg-bdr-interactive text-primary'
+        class={`flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none font-semibold tabular-nums transition-colors group-hover:border-brand ${
+          props.open
+            ? 'border-bdr-interactive text-secondary'
+            : 'border-bdr-interactive bg-bdr-interactive text-heading'
         }`}
       >
         {props.count}
+        <svg
+          class={`h-2.5 w-2.5 transition-transform ${props.open ? 'rotate-90' : ''}`}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 4l4 4-4 4" />
+        </svg>
       </span>
     </button>
   );
@@ -565,9 +596,12 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const sessionProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
-  // In cards the sessions are cards of their own beside the block.
   const open = () => subtreeShown(vm, subtreeKey(), count());
   const holds = () => !open() && forestHas(initiativeSessions(props.node), vm.selectedSessionId());
+  // Widened, a branch with no plan and one session is that session's card
+  // alone (the card names its branch): no branch-only box beside it.
+  const lone = () =>
+    vm.cards() && !hasPlan() && sessions().length === 1 ? sessions()[0] : undefined;
   const pie = (p: { completed: number; total: number }) => (
     <ProgressPie
       tone={progressDotTone(state())}
@@ -579,9 +613,14 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
     />
   );
   return (
-    <>
+    <Show
+      when={!lone()}
+      fallback={
+        <Present when={lone()}>{node => <SessionCardBlock node={node()} vm={vm} />}</Present>
+      }
+    >
       <div
-        class={vm.cards() ? `${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} p-1!` : ''}
+        class={vm.cards() ? `${SESSION_CARD_FRAME} ${SESSION_CARD_SURFACE} space-y-0.5 p-1!` : ''}
         data-block="initiative"
         data-kind={kind()}
         data-id={props.node.id}
@@ -607,7 +646,8 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
                   when={sessionProgress()}
                   fallback={
                     <span
-                      class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px] border-bdr-interactive"
+                      class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px]"
+                      style={{ 'border-color': PROGRESS_DOT_TRACK }}
                       aria-hidden="true"
                     />
                   }
@@ -634,16 +674,23 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
           <For each={props.node.campaigns}>
             {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
           </For>
-          <Show when={!vm.cards()}>
-            <For each={sessions()}>{node => <SessionRow node={node} depth={1} vm={vm} />}</For>
+          {/* Widened, the branch's sessions are the dashboard's cards inside
+              its card (LSB-31), else its rows. */}
+          <Show
+            when={vm.cards()}
+            fallback={
+              <For each={sessions()}>{node => <SessionRow node={node} depth={1} vm={vm} />}</For>
+            }
+          >
+            <Show when={sessions().length > 0}>
+              <div class="space-y-2 p-1 pt-1.5">
+                <For each={sessions()}>{node => <SessionCardBlock node={node} vm={vm} />}</For>
+              </div>
+            </Show>
           </Show>
         </Show>
       </div>
-      {/* Widened, the branch's sessions are the dashboard's cards beside it. */}
-      <Show when={vm.cards()}>
-        <For each={sessions()}>{node => <SessionCardBlock node={node} vm={vm} />}</For>
-      </Show>
-    </>
+    </Show>
   );
 }
 
@@ -782,7 +829,7 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
         <div
           role="status"
           data-testid="history-sign-in-required"
-          class="rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} px-3 py-2 text-xs text-secondary`}
         >
           <p class="font-medium text-primary">Sign in to see your history</p>
           <p class="mt-1">
@@ -797,7 +844,7 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
           <div
             role="status"
             data-testid="sessions-list-stale"
-            class="flex items-center justify-between gap-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+            class={`flex items-center justify-between gap-2 rounded-lg border ${SESSION_CARD_SURFACE} px-3 py-2 text-xs text-secondary`}
           >
             <span>{text()}</span>
             <button
@@ -921,9 +968,12 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           <Present when={vm.error()}>
             {error => (
               <div class={`${NOTICE} ${NOTICE_ERROR}`} role="alert" data-testid="sidebar-error">
-                <div class="min-w-0 flex-1">
-                  <p class="font-medium">Couldn't load the sidebar</p>
-                  <p class="mt-0.5 font-mono text-[11px] break-words text-secondary">{error()}</p>
+                {/* What failed in words; the request and its status in the tooltip. */}
+                <div class="min-w-0 flex-1" title={error().detail}>
+                  <p class="font-medium">{error().title}</p>
+                  <p class="mt-0.5 text-xs text-secondary" data-testid="sidebar-error-summary">
+                    {error().summary}
+                  </p>
                 </div>
                 <button
                   type="button"
@@ -944,17 +994,21 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
               <p class="px-4 text-xs text-muted">
-                {vm.error() ? 'Unavailable.' : 'No conversations yet.'}
+                {vm.error()?.failed.has('conversations') ? 'Unavailable.' : 'No conversations yet.'}
               </p>
             </Show>
+            {/* Widened, the conversations are one card of rows (not a card per
+                one-line conversation). */}
             <div class={GRID}>
-              <For each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}>
-                {c => (
-                  <Block vm={vm} kind="conversation" id={c.id}>
-                    <ConversationRow node={c} vm={vm} />
-                  </Block>
-                )}
-              </For>
+              <Show when={conversationCount() > 0}>
+                <Block vm={vm} kind="conversation" id="conversations">
+                  <For
+                    each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}
+                  >
+                    {c => <ConversationRow node={c} vm={vm} />}
+                  </For>
+                </Block>
+              </Show>
             </div>
           </section>
 
@@ -967,7 +1021,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                   when={!vm.loaded()}
                   fallback={
                     <p class="px-4 text-xs text-muted">
-                      {vm.error() ? 'Unavailable.' : 'No active branches.'}
+                      {vm.error()?.failed.has('initiatives')
+                        ? 'Unavailable.'
+                        : 'No active branches.'}
                     </p>
                   }
                 >

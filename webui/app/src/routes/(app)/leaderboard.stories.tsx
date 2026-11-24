@@ -10,6 +10,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
+import { AppPageFrame } from '../../stories/app-page-frame';
 import { StorybookProviders } from '../../stories/MockProviders';
 import { LeaderboardPageView } from '../../pages/leaderboard/LeaderboardPageView';
 
@@ -260,11 +261,11 @@ interface LeaderboardStoryProps {
 
 const noop = () => {};
 
-/** The page View with the story's data, filling the viewport like the app's content area. */
+/** The page View with the story's data, in the app frame with the Navbar, as routes/(app).tsx renders it. */
 function LeaderboardStory(props: LeaderboardStoryProps) {
   return (
     <StorybookProviders>
-      <div class="h-screen">
+      <AppPageFrame>
         <LeaderboardPageView
           category={props.category}
           language={props.selectedLanguage ?? 'all'}
@@ -276,7 +277,7 @@ function LeaderboardStory(props: LeaderboardStoryProps) {
           onLanguageChange={noop}
           onTimeRangeChange={noop}
         />
-      </div>
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

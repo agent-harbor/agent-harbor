@@ -42,7 +42,7 @@ export const getStatusIcon = (status: string): string => {
 };
 
 /**
- * Returns a Tailwind border color class for a milestone status.
+ * Returns the border colour class (a theme token) for a milestone status.
  *
  * @param status - Milestone status string
  * @returns Tailwind CSS border color class
@@ -50,15 +50,15 @@ export const getStatusIcon = (status: string): string => {
 export const getStatusColor = (status: string): string => {
   switch (status) {
     case 'completed':
-      return 'border-green-500';
+      return 'border-status-success';
     case 'in_progress':
-      return 'border-cyan-400';
+      return 'border-brand-primary';
     case 'planned':
-      return 'border-gray-600';
+      return 'border-bdr-interactive';
     case 'blocked':
-      return 'border-red-500';
+      return 'border-status-error';
     default:
-      return 'border-gray-600';
+      return 'border-bdr-interactive';
   }
 };
 
@@ -160,6 +160,14 @@ export class MilestoneProgressVM {
     const file = this.primaryFile;
     if (!file) return 0;
     return file.summary.progressPercent;
+  }
+
+  /** The bar's state: blocked when a milestone is, done at 100 %, else active. */
+  get barState(): 'blocked' | 'done' | 'active' {
+    const file = this.primaryFile;
+    if (file?.status === 'blocked' || file?.milestones.some(m => m.status === 'blocked'))
+      return 'blocked';
+    return this.progressPercent >= 100 ? 'done' : 'active';
   }
 
   /**
