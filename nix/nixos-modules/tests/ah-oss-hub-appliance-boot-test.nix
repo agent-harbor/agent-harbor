@@ -101,11 +101,13 @@
 #   unit refuses after the selector.
 #
 # PostgreSQL as a runtime choice (spec § 8 scenario postgresql, § 2 and § 6 for
-# the other database's data; stage 4a of the selector; the launcher parameter
-# that writes `AH_DATABASE_BACKEND` is stage 4b, so the documents here carry the
-# key themselves). Four more machines:
+# the other database's data; stage 4a of the selector). The launcher's
+# `database_backend` parameter (stage 4b) writes `AH_DATABASE_BACKEND` into
+# every document, so these machines take their value from the real template's
+# `${database_backend}` placeholder, as the launcher's parameter does, and no
+# helper edits the document. Four more machines:
 #
-# * `pgsql`: the AWS document plus `AH_DATABASE_BACKEND=postgresql` (internal
+# * `pgsql`: the AWS document with `database_backend` = `postgresql` (internal
 #   CA). The record names PostgreSQL, the `db-postgresql` marker exists and
 #   `db-sqlite` does not, the cluster is on the volume
 #   (`postgresql/16/PG_VERSION`, `0700` `postgres`), PostgreSQL, its
@@ -119,7 +121,7 @@
 #   PostgreSQL): nginx serves the operator's chain and the hub runs on
 #   PostgreSQL;
 # * `pgvolsqlite`: a retained volume that holds a PostgreSQL cluster, asked for
-#   SQLite (the key absent) by the document: the selection is refused, naming
+#   SQLite (the parameter's default) by the document: the selection is refused, naming
 #   the database key; nothing starts, and the cluster is neither migrated nor
 #   touched;
 # * `sqlitevolpg`: a retained volume that holds SQLite hub state, asked for
@@ -206,6 +208,7 @@ let
         "__AH_ACME_EMAIL__"
         "__AH_CUSTOM_CERTIFICATE_FILE__"
         "__AH_CUSTOM_KEY_FILE__"
+        "__AH_DATABASE_BACKEND__"
       ]
       [
         "ah-hub-hetzner"
@@ -217,6 +220,7 @@ let
         ""
         ""
         ""
+        "sqlite"
       ]
       (builtins.readFile (launcherDir + "/hetzner/cloud-init.yaml"));
 
@@ -228,6 +232,7 @@ let
       email ? "",
       certificateFile ? "",
       keyFile ? "",
+      databaseBackend ? "sqlite",
     }:
     builtins.replaceStrings
       [
@@ -240,6 +245,7 @@ let
         "\${acme_email}"
         "\${custom_certificate_file}"
         "\${custom_key_file}"
+        "\${database_backend}"
       ]
       [
         vmId
@@ -251,6 +257,7 @@ let
         email
         certificateFile
         keyFile
+        databaseBackend
       ]
       (builtins.readFile (launcherDir + "/terraform/aws/user-data.yaml.tftpl"));
   awsDocument = awsDocumentWith { };
@@ -323,25 +330,19 @@ let
       [ "path: /etc/ah/hub-launcher.env.not-here" ]
       awsDocument;
 
-  # The launcher's database key (stage 4b gives the launcher the parameter that
-  # writes it; the document of this repository does not write it yet).
-  withDatabase =
-    backend: document:
-    builtins.replaceStrings
-      [ "      AH_TLS_MODE=auto" ]
-      [ "      AH_TLS_MODE=auto\n      AH_DATABASE_BACKEND=${backend}" ]
-      document;
-  awsDocumentPostgres = withDatabase "postgresql" (awsDocumentWith {
+  # The PostgreSQL documents: the launcher's `database_backend` parameter, set
+  # to `postgresql`, through the real template.
+  awsDocumentPostgres = awsDocumentWith {
     vmId = "ah-hub-pgsql";
+    databaseBackend = "postgresql";
+  };
+  customPostgresDocument = withOperatorFiles (awsDocumentWith {
+    vmId = "ah-hub-pgcustom";
+    domain = "hub.example.test";
+    certificateFile = "${tlsDir}/server-chain.crt";
+    keyFile = "${tlsDir}/server.key";
+    databaseBackend = "postgresql";
   });
-  customPostgresDocument = withDatabase "postgresql" (
-    withOperatorFiles (awsDocumentWith {
-      vmId = "ah-hub-pgcustom";
-      domain = "hub.example.test";
-      certificateFile = "${tlsDir}/server-chain.crt";
-      keyFile = "${tlsDir}/server.key";
-    })
-  );
 
   # A NoCloud seed (https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html):
   # a file system labelled `cidata` holding user-data and meta-data.
@@ -619,9 +620,10 @@ pkgs.testers.runNixOSTest {
     };
     sqlitevolpg = mkNode {
       name = "sqlitevolpg";
-      seed = mkSeed "sqlitevolpg" (withDatabase "postgresql" (awsDocumentWith {
+      seed = mkSeed "sqlitevolpg" (awsDocumentWith {
         vmId = "ah-hub-sqlitevolpg";
-      })) [ ];
+        databaseBackend = "postgresql";
+      }) [ ];
       volume = retainedSqliteVolume;
       vendor = "AWS";
       sdfLink = true;
@@ -1145,6 +1147,7 @@ pkgs.testers.runNixOSTest {
     check_polish(aws)
     check_admin(aws)
     check_services(aws)
+    expect(aws, "the launcher document carries the database parameter's default", "grep -qx 'AH_DATABASE_BACKEND=sqlite' /etc/ah/hub-launcher.env")
     check_selection(aws)
     check_token(aws, root=f"{VOL}/identity/tls-internal/root-ca.crt")
     check_tls_chain(aws)
@@ -1338,7 +1341,7 @@ pkgs.testers.runNixOSTest {
     boot(pgvolsqlite)
     check_volume(pgvolsqlite)
     pg_version_before = pgvolsqlite.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1]
-    expect(pgvolsqlite, "the document leaves the database to the default (sqlite)", "! grep -q AH_DATABASE_BACKEND /etc/ah/hub-launcher.env")
+    expect(pgvolsqlite, "the document asks for the parameter's default (sqlite)", "grep -qx 'AH_DATABASE_BACKEND=sqlite' /etc/ah/hub-launcher.env")
     check_refused(pgvolsqlite, "AH_DATABASE_BACKEND", "holds a PostgreSQL cluster (postgresql/16/PG_VERSION), but SQLite is requested", ssh=False, retained=("postgresql/16/PG_VERSION",))
     if pgvolsqlite.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1] != pg_version_before:
         problems.append("[pgvolsqlite] the refused boot touched the PostgreSQL cluster")
