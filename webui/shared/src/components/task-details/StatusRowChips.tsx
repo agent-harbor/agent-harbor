@@ -553,15 +553,7 @@ function ContextPie(props: { fraction: number }) {
       data-testid="context-pie"
       data-fraction={props.fraction.toFixed(2)}
     >
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        stroke-opacity="0.25"
-        stroke-width="2"
-      />
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--border-interactive)" stroke-width="2" />
       <circle
         cx="7"
         cy="7"
