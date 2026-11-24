@@ -14,6 +14,7 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { useTheme, type Theme } from '~/contexts/ThemeContext';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
@@ -911,6 +912,16 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
+  const { theme, setTheme } = useTheme();
+  // The theme on screen: the root's class is the truth (the provider's signal
+  // starts dark until it reads the stored choice), so the select never says
+  // Dark on a light page.
+  const shownTheme = (): Theme => {
+    const chosen = theme(); // tracked: a change re-reads the root's class
+    return typeof document !== 'undefined' && document.documentElement.classList.contains('light')
+      ? 'light'
+      : chosen;
+  };
   return (
     <div class="max-w-2xl space-y-6">
       <div>
@@ -919,9 +930,18 @@ function GeneralSettings() {
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select class={SETTING_SELECT_CLASS}>
-            <option>Dark (Default)</option>
-            <option>Light</option>
+          <select
+            class={SETTING_SELECT_CLASS}
+            value={shownTheme()}
+            onChange={event => setTheme(event.currentTarget.value as Theme)}
+            data-testid="settings-theme-select"
+          >
+            <option value="dark" selected={shownTheme() === 'dark'}>
+              Dark
+            </option>
+            <option value="light" selected={shownTheme() === 'light'}>
+              Light
+            </option>
           </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
