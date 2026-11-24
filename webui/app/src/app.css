@@ -138,6 +138,20 @@
      boundaries were hard to see): a surface above the page's blues, a
      brighter border and a soft shadow (.popup-surface). */
   --surface-popup: #16213a;
+  /* The TUI view's terminal (center-views.md VIEW-4/5, lib/terminal-theme.ts):
+     a slightly recessed panel close to the centre column, in a subtle frame. */
+  --terminal-bg: #0b1222;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #24314f;
+  /* The LLM view's thread lanes (llm-traffic/TrafficTable.tsx): one
+     categorical set, each >= 3:1 on the section (VIEW-51, VIEW-52). */
+  --lane-1: #22d3ee;
+  --lane-2: #e879f9;
+  --lane-3: #facc15;
+  --lane-4: #4ade80;
+  --lane-5: #60a5fa;
+  --lane-6: #f87171;
   /* >= 3:1 against the chrome (#111a2e) and the popup fill (WUI-HF-5). */
   --border-popup: #5a6e9a;
   --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
@@ -266,6 +280,18 @@
   --surface-input: #f8fafc;
   --surface-popup: #ffffff;
   --border-popup: #8b95a5;
+  /* The terminal stays dark in light (the agents' TUIs pick colours for a
+     dark background): a deliberately framed dark panel in the light shell. */
+  --terminal-bg: #151a24;
+  --terminal-fg: #e6e9f2;
+  --terminal-selection: rgba(129, 144, 181, 0.45);
+  --terminal-frame: #8b95a5;
+  --lane-1: #0e7490;
+  --lane-2: #c026d3;
+  --lane-3: #a16207;
+  --lane-4: #15803d;
+  --lane-5: #2563eb;
+  --lane-6: #dc2626;
   --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders (>= 3:1 on white, WUI-HF-5) */
@@ -410,6 +436,8 @@
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
   --color-surface-popup: var(--surface-popup);
+  --color-terminal: var(--terminal-bg);
+  --color-terminal-frame: var(--terminal-frame);
   --color-bdr-popup: var(--border-popup);
 
   --color-text-primary: var(--text-primary);

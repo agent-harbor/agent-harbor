@@ -14,39 +14,46 @@ export interface AgentAvatarProps {
   /** Highlights the avatar when its session is the current message target. */
   isSelected?: boolean;
   /**
-   * "xs" = 16px, the top bar's live-agents pill: a flat circle with the role's
-   * initial, a thin ring when selected and a small liveness dot (the operator,
-   * 2026-11-18: "make their graphic a bit simpler and make them a bit smaller");
-   * "sm" = 22px chip, "md" = 28px (default), "lg" = 36px.
+   * "xs" = 20px, the top bar's live-agents pill, with the role's initial (the
+   * operator, 2026-11-18: "make their graphic a bit simpler and make them a
+   * bit smaller"); "sm" = 24px, "md" = 28px (default), "lg" = 36px, with the
+   * role's 2-letter glyph. Every size is the same flat disc.
    */
   size?: 'xs' | 'sm' | 'md' | 'lg';
-  /** Hide the pulsing status dot. */
+  /** Hide the status dot. */
   hideStatus?: boolean;
   onClick?: () => void;
 }
 
-const SIZE_PX: Record<NonNullable<AgentAvatarProps['size']>, number> = {
-  xs: 16,
-  sm: 22,
-  md: 28,
-  lg: 36,
+/** The disc's diameter and its letters' size: never under 11 px (WUI-HF-2). */
+const SIZE_PX: Record<NonNullable<AgentAvatarProps['size']>, { box: number; text: number }> = {
+  xs: { box: 20, text: 11 },
+  sm: { box: 24, text: 11 },
+  md: { box: 28, text: 12 },
+  lg: { box: 36, text: 14 },
 };
 
-/** The status dot's colour. */
+/** The status dot's colour, the shared status tokens. */
 const statusColor = (status: ActiveAgent['status']) =>
   status === 'failed'
-    ? '#f87171'
+    ? 'var(--status-error)'
     : status === 'paused'
-      ? '#facc15'
+      ? 'var(--status-waiting)'
       : status === 'running'
-        ? '#22d3ee'
-        : '#4ade80';
+        ? 'var(--status-active)'
+        : 'var(--status-success)';
 
+/**
+ * The one avatar of an agent: a flat disc in the role's colour with its
+ * letter(s) in --text-inverse (AA on the disc in both themes; see ROLE_COLOR),
+ * a 2 px gap ring in the page colour so overlapping discs in a stack stay
+ * apart, and the brand ring (in the gap's place) when it is the focused agent.
+ */
 export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
   const size = () => props.size ?? 'md';
-  const px = () => SIZE_PX[size()];
+  const metrics = () => SIZE_PX[size()];
   const compact = () => size() === 'xs';
-  const color = () => ROLE_COLOR[props.agent.role as SessionRole] ?? '#6b7280';
+  const color = () => ROLE_COLOR[props.agent.role as SessionRole] ?? 'var(--status-neutral)';
   const label = () => ROLE_LABEL[props.agent.role as SessionRole] ?? props.agent.role;
   // The compact avatar shows the role's initial; the larger ones its glyph.
   const glyph = () =>
@@ -59,7 +66,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
   const showStatus = () =>
     !props.hideStatus &&
     (!compact() || ['running', 'failed', 'paused'].includes(props.agent.status));
-  const dotPx = () => (compact() ? 5 : Math.max(6, Math.round(px() * 0.28)));
+  const dotPx = () => Math.max(6, Math.round(metrics().box * 0.28));
 
   return (
     <button
@@ -67,26 +74,16 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       onClick={() => props.onClick?.()}
       class={`
         relative inline-flex flex-none items-center justify-center
-        rounded-full font-mono font-bold cursor-pointer
-        transition-all duration-150
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-        ${
-          compact()
-            ? props.isSelected
-              ? 'ring-1 ring-brand'
-              : 'ring-1 ring-surface-card'
-            : props.isSelected
-              ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-surface-page scale-105'
-              : 'hover:scale-105'
-        }
+        rounded-full font-sans font-semibold text-inverse cursor-pointer
+        transition-shadow duration-150
+        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
+        ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
       style={{
-        width: `${px()}px`,
-        height: `${px()}px`,
-        'background-color': compact() ? `${color()}33` : `${color()}1f`,
-        color: color(),
-        ...(compact() ? {} : { border: `1px solid ${color()}66` }),
-        'font-size': `${compact() ? 9 : Math.round(px() * 0.36)}px`,
+        width: `${metrics().box}px`,
+        height: `${metrics().box}px`,
+        'background-color': color(),
+        'font-size': `${metrics().text}px`,
         'line-height': '1',
       }}
       title={`${label()} - ${props.agent.label}`}
@@ -100,9 +97,8 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       <Show when={showStatus()}>
         <span
           class={`
-            absolute rounded-full
-            ${compact() ? '-right-px -bottom-px' : '-bottom-0.5 -right-0.5 border border-surface-page'}
-            ${isRunning() ? `animate-pulse motion-running ${compact() ? '[animation-duration:3s]' : ''}` : ''}
+            absolute -right-0.5 -bottom-0.5 rounded-full ring-2 ring-surface-page
+            ${isRunning() ? 'animate-pulse motion-running [animation-duration:3s]' : ''}
           `}
           style={{
             width: `${dotPx()}px`,
