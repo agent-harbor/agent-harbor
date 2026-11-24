@@ -458,9 +458,10 @@ describe('M8: Draft Card Component Tests', () => {
 
       fireEvent(textarea, enterEvent);
 
-      // Enter submission handled by onPromptKeyDown in DraftCardState
-      // Verification: onPromptKeyDown should be called (mocked)
-      expect(mocks.onPromptKeyDown).toHaveBeenCalled();
+      // The composer's one field (ComposerField) launches on Enter
+      // (WAC-AREQ1): the draft's submit, not a keydown handler of its own.
+      expect(mocks.submit).toHaveBeenCalled();
+      expect(mocks.onPromptKeyDown).not.toHaveBeenCalled();
     });
 
     it('test_draft_card_shift_enter_new_line', () => {

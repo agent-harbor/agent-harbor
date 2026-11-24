@@ -81,6 +81,43 @@ export const Default: RecordedStory = {
   ),
 };
 
+/** Types into the task page's composer and waits for its completion menu. */
+const typeInTaskComposer =
+  (text: string) =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const input = await canvas.findByTestId('instructions-input', {}, { timeout: 10_000 });
+    await userEvent.click(input);
+    await userEvent.type(input, text);
+    await expect(await canvas.findByTestId('autocomplete-list')).toBeVisible();
+  };
+
+/**
+ * The task page's composer completing in the running session
+ * (WAC-AREQ2): `@` lists the session workspace's files, the agent's
+ * additions marked "added in this session".
+ */
+export const ComposerAutocompleteFiles: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('Check @compl'),
+};
+
+/** `/` in the running session: the agent's commands, then the workflows. */
+export const ComposerAutocompleteCommands: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('/'),
+};
+
 /**
  * The top bar pie's popup open under the pie: the [Milestones | Sessions]
  * switch and the branch with its copy button (the stand-in clipboard records
