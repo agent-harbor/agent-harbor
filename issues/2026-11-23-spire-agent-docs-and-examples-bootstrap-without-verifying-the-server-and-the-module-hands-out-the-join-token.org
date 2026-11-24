@@ -1,0 +1,60 @@
+#+TITLE: The SPIRE agent docs and example bootstrap without verifying the server, and the module's join-token handling does not match its text
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 3414b0166b (=cloud-launchers=)
+  :area: nix/nixos-modules/spire-agent.nix, examples/enrollment/nixos-spire.nix, apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-spiffe/page.mdx
+  :END:
+
+* Observed
+
+  1. The public walk-through's "3. Deploy SPIRE Agent" writes
+     =insecure_bootstrap = true  # Remove in production= into /etc/spire/agent.conf
+     (page.mdx:188) and has no step that obtains or distributes a trust bundle.
+     examples/enrollment/nixos-spire.nix:146 sets =insecureBootstrap = true=.
+     The module's assertion message (spire-agent.nix:408-410) tells the reader
+     "For development/testing, set insecureBootstrap=true".
+  2. =insecureBootstrap= means the agent connects to the SPIRE server without
+     verifying its identity and keeps the bundle it is given (the module text:
+     "accept any server certificate on first connection (TOFU)"). With the
+     =join_token= attestor the agent sends its join token to that unverified
+     server, and an attacker as the server chooses the CA the node trusts.
+  3. The module writes =join_token= into the agent configuration with
+     =pkgs.writeText= (spire-agent.nix:30-43), a world-readable Nix store path,
+     while the =joinToken= option text says it "will not appear in nix-store
+     paths". The =joinTokenFile= route exports =SPIRE_JOIN_TOKEN= inside
+     =preStart= (:447-450), which does not reach the service's main process.
+
+  No shipped configuration sets the option: the OSS Hub appliance, ah-fleet-hub.nix
+  and the executor images have no SPIRE configuration in this repo; only
+  tests/spire-test.nix, process-compose.identity.yaml (loopback), the example and
+  the docs do.
+
+* Expected
+
+  specs/Executor-Enrollment.md section 3.2-3.3 (SPIRE deployment, mTLS policy,
+  "aw-agent validates to prevent MITM") requires peers to be authenticated, but
+  says nothing about how an agent first obtains the trust bundle; line 3427 leaves
+  the "production SPIRE rollout" open. The spec needs a bootstrap-trust section
+  (an amendment for the owner to approve): production agents bootstrap with
+  =trust_bundle_path= (or =trust_bundle_url= with a pinned fingerprint of the
+  server certificate) and never =insecure_bootstrap=; the join token is read from a
+  file, never the Nix store. The docs and the example then show the verified path.
+
+* Notes
+
+  Evidence and its limits. Code and doc facts: the quoted lines and options.
+  Reading, not tested: the upstream meaning of =insecure_bootstrap= (taken from the
+  SPIRE agent configuration reference, not fetched in this audit), that the
+  =preStart= export is lost (not run), and whether upstream rejects
+  =insecure_bootstrap= together with =trust_bundle_path= (the assertion allows
+  both). The attack needs a position on the path at the agent's first connection
+  and a join token still unused.
+
+  Minimal fix: replace page.mdx:188 and the example with the =trust_bundle_path=
+  form plus the command that exports the bundle (=spire-server bundle show=),
+  render the token from =joinTokenFile= through a systemd =LoadCredential= or
+  =EnvironmentFile=, keep the assertion but reword its message, and add the spec
+  section.

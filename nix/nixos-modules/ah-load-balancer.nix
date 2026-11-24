@@ -13,7 +13,9 @@
 # - TLS in three modes (`tls.mode`, specs/One-Click-Cloud-Launchers.md
 #   § Automatic TLS Provisioning): ACME/Let's Encrypt for a public domain,
 #   the hub's internal CA for a raw IP or tailnet name, or an
-#   operator-supplied certificate
+#   operator-supplied certificate; plus a fourth, `runtime`, for a host that
+#   chooses among them at boot (the OSS Hub appliance, which reads its
+#   certificate from a slot a unit of the host fills)
 # - Security headers (HSTS, X-Frame-Options, etc.)
 # - Prometheus metrics via nginx-prometheus-exporter
 # - SSL/TLS best practices (TLS 1.2+, strong ciphers)
@@ -45,6 +47,16 @@ let
 
   acmeMode = cfg.tls.mode == "acme";
 
+  # The runtime mode (the OSS Hub appliance, specs/One-Click-Cloud-Launchers.md
+  # § Runtime Selection of TLS Mode and Database): neither the domain nor the
+  # certificate is known when the configuration is evaluated, so nginx is
+  # configured once for any of them. It reads its certificate from a fixed
+  # directory (the "slot") that a unit of the host fills at boot, and the one
+  # thing that depends on the domain, where port 80 redirects to, is a
+  # fragment the same unit generates.
+  runtimeMode = cfg.tls.enable && cfg.tls.mode == "runtime";
+  runtimeSlot = cfg.tls.runtime.slotDirectory;
+
   # The nginx virtual host's name. Without a domain (internal-ca / custom on a
   # raw IP) it is nginx's catch-all `_`, made the default server so a request
   # addressed to the IP reaches it.
@@ -60,6 +72,11 @@ let
       {
         certificate = "${cfg.tls.internalCa.directory}/server-chain.crt";
         key = "${cfg.tls.internalCa.directory}/server.key";
+      }
+    else if cfg.tls.mode == "runtime" then
+      {
+        certificate = "${runtimeSlot}/fullchain.pem";
+        key = "${runtimeSlot}/key.pem";
       }
     else
       {
@@ -551,6 +568,7 @@ in
           "acme"
           "internal-ca"
           "custom"
+          "runtime"
         ];
         default = "acme";
         example = "internal-ca";
@@ -567,6 +585,14 @@ in
             pinned in the bootstrap token.
           - `custom`: the operator's own certificate and key
             (`custom.certificateFile`, `custom.keyFile`).
+          - `runtime`: the mode, the domain and the certificate are chosen at
+            boot by the host, not by this configuration (the OSS Hub appliance
+            image). nginx is the catch-all default server, reads the
+            certificate and key as credentials from `runtime.slotDirectory`
+            (`fullchain.pem`, `key.pem`), which the unit named by
+            `runtime.provisionUnit` fills before nginx starts, and answers
+            port 80 with whatever redirect that unit wrote to
+            `runtime.slotDirectory/redirect.conf`.
 
           Only meaningful with `tls.enable = true`.
         '';
@@ -601,6 +627,58 @@ in
         description = ''
           Mount points that must be mounted before nginx starts, when
           `internalCa.directory` lives on one (the appliance's data volume).
+        '';
+      };
+
+      runtime.slotDirectory = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/ah-hub/tls";
+        description = ''
+          The directory nginx reads its certificate from in `runtime` mode:
+          `fullchain.pem` and `key.pem` (the certificate chain and its key,
+          usually symbolic links to wherever the selected mode keeps them) and
+          `redirect.conf`, a single `return 308 https://...;` statement that
+          answers every port-80 request but the ones a mode serves itself. The
+          provisioning unit writes all three; nginx reads the first two as
+          systemd credentials (so as root, at each start) and includes the
+          third.
+        '';
+      };
+
+      runtime.provisionUnit = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "ah-hub-tls-slot.service";
+        description = ''
+          The systemd unit that fills `runtime.slotDirectory`. nginx starts
+          after it and requires it, so nginx never runs without a certificate
+          or its redirect fragment. Required in `runtime` mode.
+        '';
+      };
+
+      runtime.acmeChallengeRoot = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/ah-hub/acme-challenge";
+        description = ''
+          Webroot of the ACME HTTP-01 challenge in `runtime` mode. When set,
+          the port-80 host answers `/.well-known/acme-challenge/<token>` from
+          `<root>/.well-known/acme-challenge/<token>` (the layout lego's and
+          certbot's webroot solvers write) and keeps the `308` redirect for
+          every other path. The ACME client is the host's own unit (the
+          `runtime` mode has no `security.acme` certificate); the directory
+          must be readable by the `nginx` user. `null` serves no challenge,
+          which is what a mode without ACME wants.
+        '';
+      };
+
+      runtime.requiresMountsFor = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = ''
+          Mount points that must be mounted before nginx starts in `runtime`
+          mode, when the slot links to files on one (the appliance's data
+          volume).
         '';
       };
 
@@ -879,6 +957,17 @@ in
         '';
       }
       {
+        assertion =
+          !cfg.tls.enable
+          || cfg.tls.mode != "runtime"
+          || (cfg.tls.runtime.provisionUnit != null && lib.hasPrefix "/" cfg.tls.runtime.slotDirectory);
+        message = ''
+          tls.mode = "runtime" needs tls.runtime.provisionUnit (the unit that
+          fills the slot nginx reads its certificate from) and an absolute
+          tls.runtime.slotDirectory.
+        '';
+      }
+      {
         assertion = cfg.rateLimit.requestsPerSecond > 0;
         message = ''
           Rate limit requests per second must be positive.
@@ -935,7 +1024,10 @@ in
       virtualHosts.${hostName} = {
         # ACME certificate (acme mode), or the files the other modes name.
         enableACME = cfg.tls.enable && acmeMode;
-        forceSSL = cfg.tls.enable;
+        forceSSL = cfg.tls.enable && !runtimeMode;
+        # The runtime mode serves port 443 only here; port 80 is the host
+        # below, whose redirect target depends on the domain, known at boot.
+        onlySSL = runtimeMode;
         # Port 80 redirects everything but the ACME challenge with 308
         # (specs/One-Click-Cloud-Launchers.md, Mode 1): unlike 301, a POST
         # keeps its method and body across it.
@@ -1040,23 +1132,60 @@ in
       recommendedTlsSettings = true;
     };
 
+    # Port 80 in the runtime mode (spec § Runtime Selection, section 3: `308`
+    # to HTTPS in every mode that does not answer an ACME challenge). The target
+    # is `https://<AH_PUBLIC_DOMAIN>` when a domain was given and the request's
+    # own host otherwise; both are decided at boot, so the statement is the
+    # `redirect.conf` the provisioning unit generates, included here. A 308
+    # (unlike a 301) keeps a POST's method and body across the redirect. When
+    # the host runs an ACME client (`runtime.acmeChallengeRoot`), the HTTP-01
+    # challenge path is the one thing port 80 answers itself: `^~` makes this
+    # prefix win over every regex location and `/`, and `try_files` answers
+    # 404 for a token that is not there instead of redirecting a CA's
+    # validation request to HTTPS (RFC 8555 section 8.3: the CA fetches
+    # `http://<domain>/.well-known/acme-challenge/<token>`).
+    services.nginx.virtualHosts."ah-load-balancer-http" = lib.mkIf runtimeMode {
+      serverName = hostName;
+      default = cfg.domain == "";
+      locations = {
+        "/".extraConfig = ''
+          include ${runtimeSlot}/redirect.conf;
+        '';
+      }
+      // lib.optionalAttrs (cfg.tls.runtime.acmeChallengeRoot != null) {
+        "^~ /.well-known/acme-challenge/".extraConfig = ''
+          root ${cfg.tls.runtime.acmeChallengeRoot};
+          default_type text/plain;
+          try_files $uri =404;
+        '';
+      };
+    };
+
     # The non-ACME modes' certificate and key, read by systemd as root (see
     # `externalCertificate`), and nginx held back until the files exist.
-    systemd.services.nginx = lib.mkIf (cfg.tls.enable && !acmeMode) {
-      serviceConfig.LoadCredential = [
-        "tls.crt:${externalCertificate.certificate}"
-        "tls.key:${externalCertificate.key}"
-      ];
-      after = lib.optional (
-        cfg.tls.mode == "internal-ca" && cfg.tls.internalCa.provisionUnit != null
-      ) cfg.tls.internalCa.provisionUnit;
-      requires = lib.optional (
-        cfg.tls.mode == "internal-ca" && cfg.tls.internalCa.provisionUnit != null
-      ) cfg.tls.internalCa.provisionUnit;
-      unitConfig.RequiresMountsFor = lib.optionals (cfg.tls.mode == "internal-ca") (
-        cfg.tls.internalCa.requiresMountsFor
-      );
-    };
+    systemd.services.nginx = lib.mkIf (cfg.tls.enable && !acmeMode) (
+      let
+        # The unit that makes the files nginx reads, when something does.
+        provisionUnit =
+          if cfg.tls.mode == "internal-ca" then
+            cfg.tls.internalCa.provisionUnit
+          else if cfg.tls.mode == "runtime" then
+            cfg.tls.runtime.provisionUnit
+          else
+            null;
+      in
+      {
+        serviceConfig.LoadCredential = [
+          "tls.crt:${externalCertificate.certificate}"
+          "tls.key:${externalCertificate.key}"
+        ];
+        after = lib.optional (provisionUnit != null) provisionUnit;
+        requires = lib.optional (provisionUnit != null) provisionUnit;
+        unitConfig.RequiresMountsFor =
+          lib.optionals (cfg.tls.mode == "internal-ca") cfg.tls.internalCa.requiresMountsFor
+          ++ lib.optionals runtimeMode cfg.tls.runtime.requiresMountsFor;
+      }
+    );
 
     # nginx-prometheus-exporter service (if monitoring enabled)
     systemd.services.nginx-prometheus-exporter = lib.mkIf cfg.monitoring.enable {

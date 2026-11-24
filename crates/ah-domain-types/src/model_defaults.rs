@@ -25,6 +25,11 @@ pub const ANTIGRAVITY: &str = "gemini-3.1-pro-high";
 pub const XAI: &str = "grok-4.7";
 /// Qwen's flagship agent model.
 pub const QWEN: &str = "qwen3.7-max";
+/// Z.ai's current GLM coding model, the default family ZCode 4.0.0 ships
+/// (`GLM-5.3`). ZCode has no `--model` flag, so Agent Harbor selects this in
+/// the provider file it writes only when it must name a model for an
+/// endpoint it routes ZCode to (specs/3rd-Party-Agents/Zai-ZCode.md).
+pub const ZAI: &str = "glm-5.3";
 
 /// The smallest current Claude model, for the one-token requests Agent
 /// Harbor sends only to learn something about a Claude credential: the
@@ -48,6 +53,7 @@ pub fn provider_model(provider: &str) -> String {
         "antigravity" => ("ANTIGRAVITY", ANTIGRAVITY),
         "xai" | "grok" => ("XAI", XAI),
         "qwen" => ("QWEN", QWEN),
+        "zai" | "zcode" => ("ZAI", ZAI),
         "github" | "copilot" => ("GITHUB", OPENAI),
         "cursor" => ("CURSOR", OPENAI),
         "openrouter" => ("OPENROUTER", OPENAI),
@@ -77,6 +83,7 @@ pub fn agent_model(agent: AgentSoftware) -> Option<String> {
         AgentSoftware::Gemini => "google",
         AgentSoftware::AntiGravity => "antigravity",
         AgentSoftware::Grok => "xai",
+        AgentSoftware::Zcode => "zai",
         AgentSoftware::Copilot => "github",
         AgentSoftware::Cursor | AgentSoftware::CursorCli => "cursor",
         AgentSoftware::Opencode => "openrouter",

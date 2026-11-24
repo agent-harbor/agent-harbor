@@ -1,0 +1,40 @@
+#+TITLE: Homebrew tap staging takes GitHub's SSH host key from ssh-keyscan in the same run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ 3414b0166b (=cloud-launchers=)
+  :area: scripts/stage-homebrew-tap-release-assets.sh (SSH tap remote setup), .github/workflows/release.yml (stage-homebrew-tap-release-assets), publish-release.yml
+  :END:
+
+* Observed
+
+  Lines 174-176 run =ssh-keyscan github.com >> ~/.ssh/known_hosts= and then
+  =GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o UserKnownHostsFile=<that file>
+  -o StrictHostKeyChecking=yes"=. The strict check therefore trusts whatever
+  answered the scan on the runner's network in the same job: trust on first use,
+  repeated every run. The job then pushes the release's tap update with the
+  =HOMEBREW_TAP_SSH_KEY= deploy key.
+
+* Expected
+
+  The host key of the remote that receives a release push is pinned from a source
+  that does not travel over the connection being protected: GitHub's published
+  host keys (documented fingerprints, or the =ssh_keys= list of the meta API
+  fetched over HTTPS), committed or checked against fixed values. No spec governs
+  this script's host-key handling (searched specs/ for the script, release, tap);
+  the closest rule is the cloud adapter's "pinned, never trusted on first use"
+  (specs/Cloud-VM-Adapters.md, NSP10 channel bullet).
+
+* Notes
+
+  Evidence and its limits. Code fact: the two lines. Reading of the flow: that an
+  attacker on a self-hosted or cloud runner's path could answer the scan (low
+  likelihood), that the deploy key is not exposed by public-key authentication
+  (the signature is bound to the session), and that the impact is a forged or
+  swallowed push of public release content. Which runner pools run the job was
+  not checked.
+
+  Minimal fix: replace =ssh-keyscan= with pinned GitHub key lines (or verify the
+  scanned keys' fingerprints against the documented ones) and fail if they differ.

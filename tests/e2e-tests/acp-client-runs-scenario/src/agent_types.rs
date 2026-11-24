@@ -237,10 +237,11 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CursorCli | AgentSoftware::Cursor => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
             // (Muse joins the matrix with its own test type in its campaign's
-            // M14.)
-            AgentSoftware::Acp | AgentSoftware::Antigravity | AgentSoftware::Muse => {
-                AgentType::OpenCode
-            }
+            // M14, ZCode in its campaign's M13/M14.)
+            AgentSoftware::Acp
+            | AgentSoftware::Antigravity
+            | AgentSoftware::Muse
+            | AgentSoftware::Zcode => AgentType::OpenCode,
         }
     }
 }
