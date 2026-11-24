@@ -164,7 +164,7 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
         </div>
         <button
           type="button"
-          class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+          class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
           aria-label="Close inspection drawer"
           data-testid="drawer-close"
           onClick={() => props.onClose()}

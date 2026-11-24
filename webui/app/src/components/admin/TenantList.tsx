@@ -225,7 +225,7 @@ export function TenantList(props: TenantListProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}

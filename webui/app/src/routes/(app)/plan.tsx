@@ -262,7 +262,7 @@ export default function PlanPage(): JSX.Element {
 
           <Show when={submitError()}>
             <div
-              class="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300"
+              class="rounded border border-status-error/40 bg-status-error-bg px-3 py-2 text-sm text-status-error-text"
               data-testid="plan-submit-error"
             >
               {submitError()}

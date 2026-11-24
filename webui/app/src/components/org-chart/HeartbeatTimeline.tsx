@@ -161,7 +161,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                 <div class="mt-2 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    class="rounded border border-bdr-subtle px-3 py-1 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    class="rounded border border-bdr-subtle px-3 py-1 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-brand-primary disabled:cursor-not-allowed disabled:opacity-50"
                     disabled={blocked() !== undefined || pending()}
                     title={blocked()}
                     aria-describedby={blocked() ? `run-now-reason-${heartbeat.id}` : undefined}
@@ -179,7 +179,7 @@ export const HeartbeatTimeline = (props: HeartbeatTimelineProps) => (
                     {sessionId => (
                       <A
                         href={`/tasks/${encodeURIComponent(sessionId())}`}
-                        class="text-xs text-cyan-400 underline hover:text-cyan-300"
+                        class="text-xs text-brand underline hover:text-brand-hover"
                         data-testid={`session-link-${heartbeat.id}`}
                       >
                         Session transcript
