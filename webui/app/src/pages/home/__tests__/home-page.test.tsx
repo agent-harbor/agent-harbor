@@ -308,7 +308,9 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
     settle();
     await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
-    expect(screen.getByTestId('left-sidebar').textContent).toContain('No conversations yet.');
+    expect(screen.getByTestId('left-sidebar').textContent).toContain(
+      'No conversations yet. Start one',
+    );
   });
 
   it('stops showing the tree loading when the conversation list fails', async () => {
@@ -468,6 +470,9 @@ describe('robustness (review of increment 1)', () => {
     setup({ conversationId: 'conv-missing' });
     expect(await screen.findByTestId('home-conversation-missing')).toBeTruthy();
     expect(screen.queryByTestId('home-conversation-settle')).toBeNull();
+    // Nothing to reply to: no composer; the way on is a new conversation.
+    expect(screen.queryByTestId('home-instructions-host')).toBeNull();
+    expect(screen.getByTestId('home-conversation-missing-new')).toBeTruthy();
   });
 
   it('switches to another conversation', async () => {
