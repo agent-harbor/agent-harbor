@@ -76,8 +76,8 @@ A closing phrase counts only when all of these hold; otherwise its words are dic
 text:
 
 1. It stands alone at the end of the utterance.
-2. It follows a pause of at least `end_command_pause_ms` (400 ms).
-3. No speech follows it for `end_command_hold_ms` (800 ms).
+2. It follows a pause of at least `end_command_pause_ms` (200 ms).
+3. No speech follows it for `end_command_hold_ms` (1200 ms).
 
 A phrase may also be said with "it" or "this" at its end: "ask me before sending it"
 counts as "ask me before sending". Only a trailing "it" or "this" is allowed; any other
@@ -87,7 +87,7 @@ So "let's go ahead with option B" does not end the dictation.
 
 **Precedence.** Several phrases start with the same words: "go ahead" is an end command
 and the start of "go ahead right away". Nothing is decided until the hold has passed, so
-"go ahead" followed within 800 ms by "right away" is never taken as the plain end command.
+"go ahead" followed within the hold by "right away" is never taken as the plain end command.
 The longest phrase that matches the closing words wins: "go ahead right away" and "go
 ahead without confirmation" (go ahead now) over "go ahead" (end) over "go" (end). The
 confirm-first phrases begin with "ask" or "confirm", which no other phrase begins with, so
@@ -95,9 +95,22 @@ they need no precedence. The phrase lists are checked on load: no
 phrase may appear in two lists. A phrase that starts another one is allowed, because the
 longest match settles it.
 
-The pause and the hold are guesses, to be measured. The measurement counts false ends on
-dictations whose text contains these words ("go", "go ahead", "right away", "without confirmation", "ask for confirmation", "before sending"),
-and missed ends.
+The pause and the hold come from VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5
+re-checks on the operator's speech. VUC-R6 counted false ends on dictations whose text
+contains these words ("go", "go ahead", "right away", "without confirmation", "ask for
+confirmation", "before sending"), and missed ends: 200 / 1200 ms had none of either in 70
+dictations, where 400 / 800 ms had 2 false ends and 8 missed.
+
+**Timing rules.**
+
+- Pauses and holds are measured on the speech/silence detector's decisions, net of its own
+  confirmation delay, so a configured hold is the silence the user actually leaves.
+- The start of a dictation counts as a pause: a dictation that is only "done" ends, with no
+  text.
+- Once a hold passes with no closing phrase, the words before it are dictated text; a later
+  phrase is looked for only after that silence.
+- The wait after a closing phrase includes the transcription of the audio so far; the
+  measurement reports it as part of the extra wait.
 
 The read-back shows the text without its closing phrase. If a phrase was taken as text,
 or text as a phrase, the user corrects it in the read-back, or by keyboard.
@@ -106,7 +119,8 @@ or text as a phrase, the user corrects it in the read-back, or by keyboard.
 withdraws that read-back and keeps appending to the input. If a withdrawn read-back proves
 cheap enough, a dictation may also end on a silence.
 
-_Approved 2026-11-24 by Zahary Karadjov._
+_Approved 2026-11-24 by Zahary Karadjov. The pause and hold values and the timing rules
+approved 2026-11-24 by Zahary Karadjov (VUC-R6)._
 
 ## Going Ahead or Waiting for OK
 
@@ -188,7 +202,7 @@ What is measured so far, in the voice prototypes:
 - Turn end: 0.62 s.
 - STT: 0.26 s.
 - End of input (VUC-R2): 1500 ms for short inputs; a dictation ends on an explicit end or a
-  closing phrase (its pause and hold to be measured).
+  closing phrase (pause 200 ms, hold 1200 ms; VUC-R6, synthetic speech).
 
 Correction, the read-back shown and the read-back spoken are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
@@ -209,8 +223,8 @@ end_silence_ms = 1500          # calls and short inputs only (VUC-R2); no silenc
 end_commands = ["go", "go ahead", "done", "that's it"]
 immediate_phrases = ["go ahead right away", "go ahead without confirmation", "go ahead without confirming", "do it right away", "no need to confirm"]
 review_phrases = ["ask for confirmation before sending", "ask for confirmation before executing", "ask for confirmation first", "ask me before sending", "confirm with me first"]
-end_command_pause_ms = 400     # a guess; to be measured
-end_command_hold_ms = 800      # a guess; to be measured
+end_command_pause_ms = 200     # VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5 re-checks
+end_command_hold_ms = 1200     # VUC-R6 (m1-mini, synthetic speech, 2026-11-24); R5 re-checks
 auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once
 override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit
 ```
