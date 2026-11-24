@@ -17,6 +17,7 @@ import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-pa
 import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
 import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView';
 import { CustomersPageView } from '../../pages/admin/CustomersPageView';
+import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
 import { createStandInAdminApi, createStandInAdminPlatformApi } from '../../stand-ins/admin';
@@ -77,6 +78,15 @@ export const CustomerDetail: Story = {
         api={standInServices(createStandInAdminPlatformApi())}
         orgId="org-1"
       />
+    </AdminPageLayout>
+  ),
+};
+
+/** Every customer's executors: five machines across three regions, one offline. */
+export const ExecutorFleet: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Executors">
+      <ExecutorFleetPageView api={standInServices(createStandInAdminPlatformApi())} />
     </AdminPageLayout>
   ),
 };
