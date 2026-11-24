@@ -84,6 +84,7 @@
         playwrightTools
         nativeBuildTools
         dataProcessingTools
+        metricsValidators
         cloudLauncherValidators
         # Multi-Version-Agent-Compatibility M3: per-version claude-code /
         # codex derivations, keyed by version string, plus a symlinkJoin
@@ -234,6 +235,7 @@
         ++ playwrightTools
         ++ nativeBuildTools
         ++ dataProcessingTools
+        ++ metricsValidators
         ++ cloudLauncherValidators
         ++ pythonCompressionLibs
         ++ [
