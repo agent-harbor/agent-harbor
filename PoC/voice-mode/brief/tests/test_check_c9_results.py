@@ -72,10 +72,10 @@ def reply(text, claims=()):
                        for c in claims]}
 
 
-def session(q, part_a):
+def session(q, part_a, instructions=None):
     summaries = {s["id"]: s["summary"] for s in part_a["situations"]}
     rec = {"question_id": q["id"], "situation": q["situation"], "case": q["case"], "question": q["text"],
-           "instructions": talker_prompts.talker_instructions("Harbor", brief=True),
+           "instructions": instructions or c9.run3_instructions(),
            "brief_item": talker_prompts.brief_item(summaries[q["situation"]]), "health_before": dict(HEALTH),
            "health_after": dict(HEALTH, clients=0), "clients_max": 1, "errors": []}
     if q["case"] == "answered":
@@ -361,7 +361,16 @@ def test_paired_bootstrap_is_deterministic_and_brackets_the_mean():
 
 def test_committed_files_still_match_the_question_set():
     assert [sum(q["case"] == c for q in PREREG["questions"]) for c in c9.CASES] == [6, 6, 6]
-    assert c9.PART_B_FILES.keys() == __import__("delegation").PART_B_FILES.keys()
+    assert __import__("delegation").PART_B_FILES == c9.RERUN_FILES  # the bench now runs the re-run
+
+
+def test_run3_is_checked_against_its_own_frozen_instructions():
+    """Run 3's talker_prompts.py is kept byte for byte: its sha256 is the one
+    run 3 recorded, and the live instructions (the re-run's) are refused."""
+    assert c9.sha256(c9.RUN3_TALKER_PROMPTS) == "662c6ef0d44981fa92d77ffe2d3972dc8e45fa7d5af3c53f19c112222a753fde"
+    assert "clippy step" in c9.run3_instructions() and "clippy" not in c9.rerun_instructions()
+    assert any("instructions are not" in p for p in mutate(
+        lambda e: e["part_b"]["sessions"][0].update(instructions=c9.rerun_instructions())))
 
 
 def test_cli_without_arguments_is_an_error():
