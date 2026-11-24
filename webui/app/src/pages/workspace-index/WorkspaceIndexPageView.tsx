@@ -41,6 +41,7 @@ import {
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
@@ -102,11 +103,12 @@ const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')
 const SORT_CLASS =
   'h-7 rounded-md border border-bdr-interactive bg-surface-input px-1.5 text-xs text-primary disabled:opacity-50';
 
+/** An item card: the one card surface (the session cards'), in both themes. */
 const CARD_CLASS = (selected: boolean) =>
   `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
     selected
       ? 'border-brand-primary bg-surface-hover'
-      : 'border-bdr-subtle bg-surface-card hover:border-bdr hover:bg-surface-hover/50'
+      : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
   }`;
 
 // -----------------------------------------------------------------------------
@@ -174,10 +176,7 @@ function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () 
         </span>
         <For each={props.areq.milestones}>
           {m => (
-            <span
-              class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-muted"
-              title={`${m.title} (${m.file})`}
-            >
+            <span class="chip chip-neutral" title={`${m.title} (${m.file})`}>
               {m.id} · {m.status}
             </span>
           )}
