@@ -265,7 +265,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     <div
       class={`
         @container relative
-        ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
+        ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
         transition-all duration-200
         ${
@@ -275,9 +275,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
             : props.flush
               ? ''
-              : // The card frame: the >= 3:1 boundary of the session cards, in
-                // both themes (border-bdr vanished on the dark surface).
-                'border-bdr-interactive'
+              : // The card is the input (one frame, Design-System.md "Borders"):
+                // the >= 3:1 control edge, brand while typing, the error edge
+                // with a validation error; the field and the picker inside it
+                // draw no edge of their own.
+                hasValidationErrors()
+                ? 'border-status-error'
+                : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
         }
       `}
       data-testid="instructions-card"
@@ -309,8 +313,12 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             its content up to 40 % of the viewport, then scrolls (CARD-3). */}
         <div class="relative px-3 pt-2 pb-2">
           <div
-            class={`rounded-md border bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
-              hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+            class={`rounded-md px-2.5 py-1.5 transition-colors ${
+              props.flush
+                ? `border bg-surface-input focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+                    hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+                  }`
+                : ''
             } ${isDisabled() ? 'cursor-not-allowed opacity-60' : ''}`}
             data-testid="instructions-field"
           >
