@@ -20,6 +20,13 @@ import {
   type NeedsYouItem,
   type ReviewRecord,
 } from './changes-api';
+import {
+  CATALOG_DIR,
+  MILESTONES_PATH,
+  OVERVIEW_PATH,
+  whiteboardChangedFiles,
+  whiteboardHeads,
+} from './spec-renderers/fixtures/whiteboard-session';
 
 const DAY = 24 * 3600 * 1000;
 
@@ -155,6 +162,12 @@ export interface MockChangesFixture {
   milestones?: MilestoneReview[];
   /** The operator turns range comments sent to the Manager (`sendToManager`). */
   sentToManager?: (ManagerCommentInput & { conversationId: string })[];
+  /**
+   * The sessions' workspace files by session id, then path (what the session
+   * file route serves; the Specs tab's renderers read them). Absent: `readFile`
+   * is not offered and documents show what the patches carry.
+   */
+  files?: Record<string, Record<string, string>>;
 }
 
 export function createMockFixture(now: number = Date.now()): MockChangesFixture {
@@ -914,6 +927,67 @@ export function createRecordedBranchFixture(input: {
   };
 }
 
+/**
+ * A research session that produced a feature catalog
+ * (specs/Specialized-Spec-Renderers.md SSR-AREQ8): `specs/Whiteboard/features/`
+ * in the real file format with three features added, two changed, one
+ * removed and the index rebuilt; the milestones file advanced; an overview
+ * added. Its workspace files are served by `readFile`.
+ */
+export function createFeatureCatalogSessionFixture(
+  input: { sessionId?: string; now?: number } = {},
+): MockChangesFixture {
+  const sessionId = input.sessionId ?? 'wb-research';
+  const base = createMockFixture(input.now ?? Date.now());
+  const changed = whiteboardChangedFiles().map(f => file(f.path, 'spec', f.status, f.patch));
+  const catalog = changed.filter(f => f.path.startsWith(`${CATALOG_DIR}/`));
+  const plan = changed.filter(f => f.path === MILESTONES_PATH);
+  const overview = changed.filter(f => f.path === OVERVIEW_PATH);
+  const branch: BranchChanges = {
+    repo: 'whiteboard',
+    branch: 'research/whiteboard-catalog',
+    sessionId,
+    sessionAlias: 'wb-research',
+    stage: 'waiting_for_review',
+    record: record({ spec_files: changed }),
+    byMilestone: [
+      {
+        key: 'M1',
+        label: 'Accounts and the canvas',
+        kind: 'milestone',
+        record: record({ spec_files: [...plan, ...overview] }),
+      },
+      {
+        key: 'M2',
+        label: 'Drawing tools',
+        kind: 'milestone',
+        record: record({ spec_files: catalog }),
+      },
+    ],
+    byCommit: [
+      {
+        key: '4be1c0d9a2f3',
+        label: 'research: discovery sweep over the whiteboard catalog',
+        kind: 'commit',
+        record: record({ spec_files: [...catalog, ...overview] }),
+      },
+      {
+        key: '91aa07c3d4e5',
+        label: 'plan: advance M1, add M4',
+        kind: 'commit',
+        record: record({ spec_files: plan }),
+      },
+    ],
+  };
+  return {
+    areqs: base.areqs.filter(a => a.stage !== 'proposed'),
+    branches: [branch],
+    needsYou: [],
+    milestones: [],
+    files: { [sessionId]: whiteboardHeads() },
+  };
+}
+
 export interface MockChangesOptions {
   fixture?: MockChangesFixture;
   /** Simulated latency per call, in ms (default 0). */
@@ -1006,6 +1080,14 @@ export function createMockChangesApi(options?: MockChangesOptions): ChangesApi &
         ? delay(structuredClone(found.record))
         : Promise.reject(new Error(`no record for ${taskId}`));
     },
+    ...(state.files
+      ? {
+          readFile: (sessionId: string, path: string) => {
+            const text = state.files?.[sessionId]?.[path];
+            return text === undefined ? Promise.reject(new Error(`404: ${path}`)) : delay(text);
+          },
+        }
+      : {}),
     sendToManager: input => {
       const conversationId = input.conversationId || `conv-mock-${++conversations}`;
       sent.push({ ...input, conversationId });
