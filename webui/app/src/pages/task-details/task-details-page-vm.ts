@@ -35,6 +35,7 @@ import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import {
   ACCOUNT_REFRESH_INTERVAL_MS,
@@ -90,9 +91,12 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
   readScrubSetting,
+  readSidebarSetting,
   saveScrubSetting,
+  saveSidebarSetting,
   type ScrubMode,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
+import { createSidebarPreference } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
@@ -324,12 +328,13 @@ export interface TaskDetailsViewerState {
  */
 export function createTaskDetailsViewerState(
   services: Pick<TaskDetailsServices, 'preferences'>,
-  taskListVisible = true,
+  taskListVisible?: boolean,
   storage?: SidebarStateStorage | undefined,
 ): TaskDetailsViewerState {
   return {
     centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
-    taskListVisible: createSignal(taskListVisible),
+    // As the user keeps it on every page (TOP-66, `ui.sidebar.left`).
+    taskListVisible: createSidebarPreference('left', taskListVisible),
     sidebars: createSidebarStateStore(storage),
   };
 }
@@ -430,7 +435,7 @@ export function createTaskDetailsPageVM(
    */
   const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
   const [isTaskListVisible, setTaskListVisible] =
-    options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
+    options.viewer?.taskListVisible ?? createSidebarPreference('left', options.taskListVisible);
   // The files sidebar is per session and lives in the store the viewer owns, above
   // the page (PLB-AREQ8): a remount or a task switch keeps it. The page option is
   // only the answer for a session the store has never seen.
@@ -441,13 +446,18 @@ export function createTaskDetailsPageVM(
   const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
   const isFilesVisible = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
-    return stored ? stored.filesVisible : (unkeyedFilesVisible() ?? options.filesVisible ?? true);
+    // A session the store has never seen: the user's choice on every page
+    // (TOP-66, `ui.sidebar.right`).
+    return stored
+      ? stored.filesVisible
+      : (unkeyedFilesVisible() ?? options.filesVisible ?? readSidebarSetting('right'));
   };
   const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
     const key = sidebarSessionKey();
     const value = typeof next === 'function' ? next(isFilesVisible()) : next;
     if (key) sidebars.update(key, { filesVisible: value });
     else setUnkeyedFilesVisible(value);
+    saveSidebarSetting('right', value);
   };
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
@@ -2225,6 +2235,33 @@ export function createTaskDetailsPageVM(
   });
 
   const sessionGraph = createMemo(() => buildSessionGraph(sessionInfos()));
+
+  /**
+   * The composers' autocomplete (WAC-AREQ2): a running session's, completing
+   * against the focused session's own workspace (its agent's commands, no
+   * shell palette); the Manager popup's against the Manager's session.
+   */
+  const sessionAutocomplete = (sessionId: () => string | undefined) =>
+    services.autocomplete
+      ? new AutocompleteVM({
+          service: services.autocomplete,
+          context: () => {
+            const id = sessionId();
+            const repoUrl = task()?.vcs?.repo_url;
+            return {
+              mode: 'session' as const,
+              ...(id ? { sessionId: id } : {}),
+              ...(repoUrl ? { repositoryUrl: repoUrl } : {}),
+            };
+          },
+        })
+      : undefined;
+  const composerAutocomplete = sessionAutocomplete(() => focusedSessionId() ?? undefined);
+  const managerAutocomplete = sessionAutocomplete(() => managerFollowup.managerAgent()?.id);
+  onCleanup(() => {
+    composerAutocomplete?.dispose();
+    managerAutocomplete?.dispose();
+  });
   const focusedTaskSession = createMemo(() => {
     const focused = focusedSessionId();
     if (!focused) return undefined;
@@ -2517,6 +2554,8 @@ export function createTaskDetailsPageVM(
   });
 
   return {
+    composerAutocomplete,
+    managerAutocomplete,
     answerQuestion,
     /** The left sidebar, the same as the home page's. */
     sidebar,

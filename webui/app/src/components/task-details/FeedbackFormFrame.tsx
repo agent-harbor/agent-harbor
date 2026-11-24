@@ -129,7 +129,9 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
           title={props.title}
           sandbox="allow-scripts"
           style={{ height: `${height()}px` }}
-          class="mt-3 block min-h-[120px] w-full shrink rounded-md border border-bdr bg-surface-popup"
+          // No frame of its own: the popover around it is the container (one
+          // boundary per separation, Design-System.md "Borders").
+          class="mt-3 block min-h-[120px] w-full shrink border-0 bg-surface-popup"
           data-testid={props.testId}
         />
       }

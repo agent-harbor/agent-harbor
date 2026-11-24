@@ -12,8 +12,10 @@
  * an error with the server's problem detail.
  */
 
+import { assertDeliveryAccepted, type FeedbackResponseItem } from '@agent-harbor/rest-client';
+
 import type { HomeApi } from './services';
-import { HomeNotFoundError, HomeProblemError } from './types';
+import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type {
   Conversation,
   ConversationList,
@@ -94,5 +96,33 @@ export function createRestHomeApi(opts: RestHomeApiOptions): RestHomeApi {
     listInitiatives: async () =>
       (await call<InitiativeList>('/initiatives', undefined, true)).items,
     listSessions: () => opts.listSessions(),
+    // FB-8: the conversation's open questions. A server without the route
+    // says so (HomeQuestionsUnavailable, the strip's designed state) rather
+    // than showing made-up questions.
+    listConversationQuestions: async id => {
+      try {
+        const list = await call<{ items: FeedbackResponseItem[] }>(
+          `${conv(id)}/feedback?status=pending`,
+          undefined,
+          true,
+        );
+        return (list?.items ?? []).filter(item => item.status === 'pending');
+      } catch (error) {
+        if (error instanceof HomeProblemError && MISSING_ROUTE.has(error.status)) {
+          throw new HomeQuestionsUnavailable(
+            "This server cannot list a conversation's questions yet.",
+          );
+        }
+        throw error;
+      }
+    },
+    answerQuestion: async (item, response) => {
+      const body = await call<unknown>(
+        `/tasks/${encodeURIComponent(item.taskId)}/feedback/${encodeURIComponent(item.id)}/respond`,
+        post({ response }),
+      );
+      // A 200 with `accepted: false` is a refusal with the server's reason.
+      assertDeliveryAccepted(body);
+    },
   };
 }

@@ -127,7 +127,8 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
         // Counted inside the one-time initializer: this is the unlock.
         KEYSTORE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut keys = Vec::new();
-        let env_pw = std::env::var(SAFE_STORAGE_PASSWORD_ENV).unwrap_or_default();
+        let env_pw =
+            ah_proc_contain::server_secrets::var(SAFE_STORAGE_PASSWORD_ENV).unwrap_or_default();
         let env_pw = env_pw.trim();
         // Only the macOS branch below consults a keychain; elsewhere the flag is moot.
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]

@@ -250,6 +250,42 @@ where
     on_ah_main_stack(move || Cli::try_parse_from(argv))
 }
 
+/// The command line `main` parsed before the async runtime started, for
+/// [`take_preparsed_matches`].
+static PREPARSED_MATCHES: std::sync::Mutex<Option<clap::ArgMatches>> = std::sync::Mutex::new(None);
+
+/// Parse `arguments` while `main` still has a single thread (the parse itself
+/// runs on [`on_ah_main_stack`]'s thread, joined before this returns), keep the
+/// result for [`take_preparsed_matches`], and say whether the command runs the
+/// daemon ([`runs_the_daemon`]).
+///
+/// A daemon takes its secrets out of its environment right after this
+/// (`ah_proc_contain::server_secrets::take_at_server_start`), so the parse that
+/// reads the clap `env` attributes (`AH_GATEWAY_DATABASE_URL`,
+/// `AH_FLEET_CONNECT_TOKEN`, ...) has to happen first, and `run` uses its
+/// result instead of parsing again. A command line that does not parse keeps
+/// nothing and is no daemon: `run` parses it again and reports the error as it
+/// always did.
+pub fn preparse_command_line(arguments: &[std::ffi::OsString]) -> bool {
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    let argv = arguments.to_vec();
+    let parsed = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-parse", move || {
+        let matches = Cli::command().try_get_matches_from(argv).ok()?;
+        let runs = runs_the_daemon(&Cli::from_arg_matches(&matches).ok()?.command);
+        Some((matches, runs))
+    });
+    let Ok(Some((matches, runs))) = parsed else {
+        return false;
+    };
+    *PREPARSED_MATCHES.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(matches);
+    runs
+}
+
+/// The matches [`preparse_command_line`] kept, once.
+pub fn take_preparsed_matches() -> Option<clap::ArgMatches> {
+    PREPARSED_MATCHES.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+}
+
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
     fn to_config_json(&self) -> serde_json::Value;
@@ -1238,5 +1274,23 @@ mod daemon_entry_point_tests {
         for argv in ordinary {
             assert!(!runs_the_daemon(argv), "{argv:?} does not run the daemon");
         }
+    }
+
+    /// `main`'s parse before the runtime (`preparse_command_line`) decides
+    /// whether this process takes its secrets out of its environment: it says
+    /// so for a daemon's command line only, and keeps the parse for `run`. A
+    /// command line that does not parse keeps nothing, so `run` reports it.
+    #[test]
+    fn the_parse_before_the_runtime_names_the_daemon_and_keeps_its_matches() {
+        let preparse = |argv: &[&str]| {
+            let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let runs = super::preparse_command_line(&argv);
+            (runs, super::take_preparsed_matches().is_some())
+        };
+        assert_eq!(preparse(&["ah", "daemon", "serve"]), (true, true));
+        assert_eq!(preparse(&["ah", "server", "start"]), (true, true));
+        assert_eq!(preparse(&["ah", "tui"]), (false, true));
+        assert_eq!(preparse(&["ah", "--no-such-flag-anywhere"]), (false, false));
+        assert!(super::take_preparsed_matches().is_none(), "kept once");
     }
 }

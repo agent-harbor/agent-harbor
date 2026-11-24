@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
+<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
 
 # The activity feed (the central column's GUI view) — design brief
 
@@ -21,7 +21,7 @@ human-factors rules, evaluation criteria),
 adopted from Claude Code and Grok),
 [TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (question rows at the top),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (cardless feed, model-family avatar, one background, quiet scrollbars),
 [TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)
 (follow mode, Jump to latest), the model names note under
@@ -397,9 +397,23 @@ Requirements per kind (all styles):
   `prefers-reduced-motion` (a static "running" glyph remains).
 - **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
-  of paused follow is **Jump to latest** at the bottom centre with the
-  unseen count, opaque on the popup surface, ≥ 32 px high, using tokens
-  (today hard-coded `cyan-400`).
+  of paused follow is **Jump to latest**: a 32 px round icon button (a
+  down arrow, no text label) in the feed's bottom-right corner, 12 px above
+  the feed's bottom edge (the composer and the bottom dock are below the
+  feed, never under the button) and 20 px from its right edge (clear of the
+  scrollbar), so it covers as little of the rows as possible. The operator
+  (2026-11-23): "The Jump to latest button is currently too long and
+  obscrures too much of the content. Making it smaller would be
+  apprecaited." It is opaque on the popup surface (`--surface-popup`,
+  `--border-popup`, `--shadow-popup`), the arrow in `--brand-primary`, the
+  border `--brand-primary` on hover, a 2 px `--brand-primary` focus ring;
+  it is a real button, reached with Tab and activated with Enter or Space.
+  When events arrived since the reader scrolled up, a badge on its top-right
+  corner counts them (`--brand-primary` fill, `--text-inverse` text, 11 px,
+  "99+" above 99). Its tooltip (`title`) and accessible name are "Jump to
+  latest (N new)", or "Jump to latest" when nothing arrived. A click scrolls
+  to the bottom and follows again; the button then goes (`.af-jump`,
+  `.af-jump-count`; `jump-to-latest-button`, `unseen-event-count`).
 - **FEED-52** Reconnecting and stream errors show a small connection badge
   ("Reconnecting…", "Disconnected — Retry") that does not cover rows'
   text and uses the status tokens.
@@ -408,7 +422,7 @@ Requirements per kind (all styles):
 
 - **FEED-53** At most these are sticky in the column: the question rows at
   the top (TDP-AREQ22, at most three rows ≤ 32 px each, plus the paging
-  header), Jump to latest at the bottom, and the instruction card below the
+  header), Jump to latest in the bottom-right corner, and the instruction card below the
   column. No row header, author label or date divider is sticky unless a
   style documents it and it is ≤ 24 px.
 - **FEED-54** Sticky elements never hide the first or last row
@@ -652,8 +666,8 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
-- Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
-  wait 3 s, capture; Jump to latest with a count).
+- Live behaviour: `pages-taskdetails--streaming-feed` (its play scrolls
+  up and waits for new events: Jump to latest with a count, FEED-51).
 
 ### `activity-feed-gui`
 
@@ -691,8 +705,6 @@ The three GUI stories at 1600, dark vs light side by side.
   fork point with the Fork Point separator (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
   LLM's GUI button (FEED-48).
-- `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
-  with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
   vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 

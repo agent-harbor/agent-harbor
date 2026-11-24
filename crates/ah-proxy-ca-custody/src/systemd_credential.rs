@@ -135,7 +135,9 @@ impl SystemdCredential {
     /// the variable is set and not empty (the service manager sets it only
     /// for a unit that loads credentials).
     pub fn from_env() -> Option<Self> {
-        Self::from_env_value(std::env::var_os(CREDENTIALS_DIRECTORY_ENV))
+        Self::from_env_value(ah_proc_contain::server_secrets::var_os(
+            CREDENTIALS_DIRECTORY_ENV,
+        ))
     }
 
     /// [`Self::from_env`] for an explicit value of the variable.

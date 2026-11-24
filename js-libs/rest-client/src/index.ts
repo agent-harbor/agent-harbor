@@ -57,6 +57,8 @@ export {
   readAccountSwitchFailure,
   readContextBreakdownRefusal,
   readSpendApprovalRefusal,
+  AnswerNotAcceptedError,
+  assertDeliveryAccepted,
 } from './errors.js';
 export type { SpendApprovalRefusal } from './errors.js';
 export type { ApiError } from './errors.js';
@@ -206,6 +208,15 @@ export type {
   RepositoriesListResponse,
   BranchInfo,
   RepositoryBranchesResponse,
+  RepositoryAutocompleteQuery,
+  RepositoryAutocompleteResponse,
+  ComposerAutocompleteTrigger,
+  ComposerAutocompleteQuery,
+  ComposerAutocompleteItemKind,
+  ComposerAutocompleteItem,
+  ComposerAutocompleteResponse,
+  PromptHistoryQuery,
+  PromptHistoryResponse,
   // Draft types
   DraftCreate,
   DraftTask,

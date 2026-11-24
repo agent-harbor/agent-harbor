@@ -16,6 +16,7 @@ import { spendByModelFromSummary, type SessionModelsService } from './session-mo
 import { usePlatform } from '../../contexts/PlatformContext';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
+import { createRestComposerAutocomplete } from '../../lib/composer-autocomplete';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import { detailWatchHandlers } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
@@ -103,6 +104,8 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   const { capabilities, webSession } = usePlatform();
   return {
     api: apiClient,
+    // The composer's completion over the REST routes (WAC-AREQ6).
+    autocomplete: createRestComposerAutocomplete(apiClient),
     events: subscribeToSession,
     history: { detail: fetchChatHistorySessionDetail },
     // The left sidebar, built as the home page builds it.

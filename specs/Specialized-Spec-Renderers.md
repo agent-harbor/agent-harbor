@@ -1,6 +1,6 @@
 ---
 title: Specialized Spec Renderers
-status: Draft
+status: Implemented
 last_updated: 2026-11-24
 ---
 
@@ -8,7 +8,7 @@ last_updated: 2026-11-24
 
 # Specialized Spec Renderers
 
-> **Status:** ☐ Proposed (2026-11-24). The registry, the Feature Catalog
+> **Status:** ✓ Implemented in the WebUI (2026-11-24). The registry, the Feature Catalog
 > renderer and the Milestones renderer are built in the WebUI's right sidebar
 > (`webui/app/src/components/changes-sidebar/spec-renderers/`, the shared
 > `FeatureCatalog` and `MilestoneTracker`). The REST server serves what they

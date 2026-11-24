@@ -491,3 +491,53 @@ export class NetworkError extends Error {
     }
   }
 }
+
+/**
+ * A delivery the server answered with `200 { accepted: false, ... }`: the
+ * request was well-formed but the answer did not reach the agent (a native
+ * TUI session with no recorder to take it, a question no longer held, an
+ * answer the recorder could not drive). It is a failure, never a success:
+ * the caller shows the server's `message` and keeps the answer for a retry
+ * (specs/Agent-Question-Automation.md § Human Fallback; the WebUI's
+ * FB-6 "Not sent: <reason>").
+ */
+export class AnswerNotAcceptedError extends Error {
+  override readonly name = 'AnswerNotAcceptedError';
+
+  constructor(
+    message: string,
+    /** The server's machine-readable reason (`reason`, else `stopReason`); absent when it sent none. */
+    public readonly reason: string | undefined,
+    /** The response body as the server sent it. */
+    public readonly body: Record<string, unknown>,
+  ) {
+    super(message);
+    if (Error.captureStackTrace) {
+      Error.captureStackTrace(this, AnswerNotAcceptedError);
+    }
+  }
+}
+
+/**
+ * Throws {@link AnswerNotAcceptedError} when a 2xx delivery body says
+ * `accepted: false`; any other body (no `accepted` field, `accepted: true`,
+ * no body) is a delivery the server took. The message is the server's
+ * `message` (or `detail`), else a sentence naming the reason.
+ */
+export function assertDeliveryAccepted(body: unknown, what = 'The answer'): void {
+  if (body === null || typeof body !== 'object') return;
+  const record = body as Record<string, unknown>;
+  if (record['accepted'] !== false) return;
+  const text = (key: string) => {
+    const value = record[key];
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+  };
+  const reason = text('reason') ?? text('stopReason');
+  const said = text('message') ?? text('detail');
+  const message =
+    said ??
+    (reason
+      ? `${what} was not accepted (${reason.replace(/_/g, ' ')}).`
+      : `${what} was not accepted by the server.`);
+  throw new AnswerNotAcceptedError(message, reason, record);
+}

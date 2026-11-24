@@ -95,8 +95,11 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-8** Contextual hints per focus state, as the PRD lists them (task
   feed: `↑↓ Navigate • Enter Select Task`; draft text area: `Enter Launch
 Agent(s) • Shift+Enter New Line • Tab Next Field`; task page:
-  `Ctrl+M Message manager`; modal open: `Esc Cancel • Tab Next •
-Shift+Tab Previous`; the LLM and terminal keys of LTV-AREQ6). "Agent(s)"
+  `Ctrl+M Message manager`; an instructions composer: `Enter Send •
+Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
+open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
+  modal open: `Esc Cancel • Tab Next • Shift+Tab Previous`; the LLM and
+  terminal keys of LTV-AREQ6). "Agent(s)"
   follows the selected count. Hints change without the row's height or the
   left group moving.
 
@@ -164,8 +167,9 @@ Shift+Tab Previous`; the LLM and terminal keys of LTV-AREQ6). "Agent(s)"
   labelled "All shortcuts". Today it is fixed at `left-2 bottom-9` rather
   than anchored to its trigger — acceptable only if the trigger is the
   leftmost hint at that width.
-- **STAT-20** Groups (Global, Inbox — including Alt+[ Prev —, Task page,
-  LLM view, …) with 11 px 600 uppercase group labels; rows as a two-
+- **STAT-20** Groups (Global, Inbox — including Alt+[ Prev —, Composer
+  (the send keys, send and stay, the completion keys of WAC-AREQ4), Task
+  page, LLM view, …) with 11 px 600 uppercase group labels; rows as a two-
   column grid: the keys as `kbd` keycaps (11 px mono, 16 px tall, 1 px
   border at ≥ 3:1) right-aligned in a ≥ 112 px column, the action label at
   13 px. Every row ≥ 24 px. The keys named are the user's bindings, never

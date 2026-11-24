@@ -81,7 +81,7 @@ fn environment(config: &ServerConfig) -> impl Fn(&str) -> Option<String> + Send 
     let fixed: Option<BTreeMap<String, String>> = config.telemetry_environment.clone();
     move |name: &str| match &fixed {
         Some(map) => map.get(name).cloned(),
-        None => std::env::var(name).ok(),
+        None => ah_proc_contain::server_secrets::var(name).ok(),
     }
 }
 

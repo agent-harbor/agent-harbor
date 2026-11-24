@@ -125,6 +125,7 @@ const DraftTaskCardContent = (props: {
       launchExtras: state.launchExtras(),
       ...(state.launchFleet() !== undefined ? { launchFleet: state.launchFleet()! } : {}),
       ...(state.launchAccounts() !== undefined ? { launchAccounts: state.launchAccounts()! } : {}),
+      ...(state.launchScheduling !== undefined ? { launchScheduling: state.launchScheduling } : {}),
       onApplyLaunchOptions: state.applyLaunchOptions,
       specSuggestions: state.specSuggestionsProps(),
     });
@@ -135,5 +136,11 @@ const DraftTaskCardContent = (props: {
   // a reactive object spread. Solid's optimized CSR build can briefly expose
   // the newly recomputed spread without this nested property, which crashes
   // the dashboard before first paint when DraftTaskCardView reads it.
-  return <DraftTaskCardView {...viewProps()} specSuggestions={state.specSuggestionsProps()} />;
+  return (
+    <DraftTaskCardView
+      {...viewProps()}
+      specSuggestions={state.specSuggestionsProps()}
+      autocomplete={state.autocomplete}
+    />
+  );
 };

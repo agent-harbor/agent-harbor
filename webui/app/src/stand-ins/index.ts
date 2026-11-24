@@ -23,6 +23,7 @@ import { withNetwork } from './network';
 
 export { HOSTED_CAPABILITIES, LOCAL_CAPABILITIES } from './capabilities';
 export { createMockChangesApi } from './changes';
+export { createStandInComposerAutocomplete } from './composer-autocomplete';
 export { createMockDashboardServices, defaultDashboardFixture } from './dashboard';
 export { createFixtureHomeApi } from './home';
 export { createFakeInbox, FakeInboxProvider, storyInboxItems } from './inbox';

@@ -11,14 +11,18 @@
  * the Tailwind colour utilities are resolved on the root.
  *
  * It shows the page and a card, a primary button, an input, chips in four
- * status tones, a code line in the syntax colours and an added diff line. It
- * is a picture: no focusable controls (it sits inside menu items), hidden
- * from assistive technology (the item names the theme).
+ * status tones, a code line in the syntax colours and an added diff line,
+ * as fills: no frame of its own and none around the card (the item that
+ * holds it is the one frame, settings.md SET-51). It fills its item's width
+ * (the menu item's inset: THEME_PREVIEW_WIDTH_PX; a page card: full bleed),
+ * and the item rounds it (`class`). It is a picture: no focusable controls (it sits inside ThemeList's menu items
+ * and radio cards), hidden from assistive technology (the item names the
+ * theme).
  */
 
 import { themeInfo, type ThemeId } from '@agent-harbor/webui-shared/lib/themes';
 
-/** The sample's width in px (the menu's grid columns are sized from it). */
+/** The sample's width in a menu item, px (the menu's grid columns are sized from it). */
 export const THEME_PREVIEW_WIDTH_PX = 176;
 
 const CHIPS = [
@@ -37,22 +41,17 @@ export function ThemePreview(props: { theme: ThemeId; class?: string }) {
   return (
     <div
       data-theme={props.theme}
-      class={`${themeInfo(props.theme).base === 'light' ? 'light ' : ''}pointer-events-none flex select-none flex-col gap-1 overflow-hidden rounded-md p-1.5 ${props.class ?? ''}`}
+      class={`${themeInfo(props.theme).base === 'light' ? 'light ' : ''}pointer-events-none flex w-full select-none flex-col gap-1 overflow-hidden p-1.5 ${props.class ?? ''}`}
       style={{
-        width: `${THEME_PREVIEW_WIDTH_PX}px`,
         'background-color': 'var(--surface-page)',
         color: 'var(--text-primary)',
-        border: '1px solid var(--border-default)',
       }}
       aria-hidden="true"
       data-testid={`theme-preview-${props.theme}`}
     >
       <div
         class="flex flex-col gap-1 rounded p-1"
-        style={{
-          'background-color': 'var(--surface-card)',
-          border: '1px solid var(--border-default)',
-        }}
+        style={{ 'background-color': 'var(--surface-card)' }}
       >
         <div class="flex items-center gap-1">
           <span

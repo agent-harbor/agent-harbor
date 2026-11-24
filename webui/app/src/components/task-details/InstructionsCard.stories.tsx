@@ -14,7 +14,18 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { createSignal, For } from 'solid-js';
+import { expect, userEvent, within } from 'storybook/test';
+import {
+  AutocompleteVM,
+  type ComposerMode,
+} from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { InstructionsCard } from './InstructionsCard';
+import {
+  createStandInComposerAutocomplete,
+  type StandInComposerAutocompleteOptions,
+} from '../../stand-ins/composer-autocomplete';
+import { withNetwork } from '../../stand-ins/network';
 import { mockAvailableModels } from '../../stories/fixtures/task-details';
 
 const noop = () => {};
@@ -378,5 +389,140 @@ export const NewTaskPage: Story = {
     selectedModels: [],
     onModelsChange: noop,
     placeholder: 'Describe your task...',
+  },
+};
+
+// =============================================================================
+// Autocomplete (WAC-AREQ1..WAC-AREQ8; CARD-56..CARD-59): the one menu, by mode
+// =============================================================================
+
+/** A card whose composer completes in `mode` over the stand-in workspace. */
+function completing(
+  mode: ComposerMode,
+  options: StandInComposerAutocompleteOptions = {},
+  placeholder = mode === 'session' ? 'Send follow-up instructions…' : 'Message the Manager…',
+) {
+  return () => {
+    const vm = new AutocompleteVM({
+      service: withNetwork(createStandInComposerAutocomplete(options)),
+      context: () => (mode === 'session' ? { mode, sessionId: 'sess-story' } : { mode }),
+    });
+    return (
+      <div class="pt-72">
+        <InstructionsCard
+          flush
+          onSubmit={log}
+          autocomplete={vm}
+          showModelSelector={false}
+          placeholder={placeholder}
+        />
+      </div>
+    );
+  };
+}
+
+/** Types `text` into the composer, then waits for the menu in `state`. */
+const typing =
+  (text: string, state: string = 'ready') =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const input = await canvas.findByTestId('instructions-input');
+    await userEvent.click(input);
+    await userEvent.type(input, text);
+    const menu = await canvas.findByTestId('autocomplete-menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.dataset['status']).toBe(state);
+  };
+
+/** New task, `@`: the repository's files. */
+export const AutocompleteFiles: Story = {
+  render: completing('new-task'),
+  play: typing('Review @autoc'),
+};
+
+/** New task, `/`: the repository's workflows. */
+export const AutocompleteWorkflows: Story = {
+  render: completing('new-task'),
+  play: typing('/'),
+};
+
+/** New task, `` ` ``: the shell palette (a new task's only). */
+export const AutocompleteShellCommands: Story = {
+  render: completing('new-task'),
+  play: typing('Run `'),
+};
+
+/** Running session, `@`: the session's workspace, the agent's additions marked. */
+export const AutocompleteSessionFiles: Story = {
+  render: completing('session'),
+  play: typing('Look at @compl'),
+};
+
+/** Running session, `/`: the agent's commands, then the workflows. */
+export const AutocompleteSessionCommands: Story = {
+  render: completing('session'),
+  play: typing('/'),
+};
+
+/** The first answer awaited: "Searching…". */
+export const AutocompleteLoading: Story = {
+  render: completing('new-task', { delayMs: 60_000 }),
+  play: typing('@main', 'loading'),
+};
+
+/** Nothing matches. */
+export const AutocompleteEmpty: Story = {
+  render: completing('new-task'),
+  play: typing('@qqqzz', 'empty'),
+};
+
+/** The server cannot complete here, and the menu says why (WAC-AREQ7). */
+export const AutocompleteUnavailable: Story = {
+  render: completing('session', {
+    unavailable:
+      "This session's repository is not indexed on the server, and the server has no session completion yet.",
+  }),
+  play: typing('@x', 'unavailable'),
+};
+
+/** The ghost text: the shared continuation, then the shortest's rest (CARD-59). */
+export const AutocompleteGhost: Story = {
+  render: completing('new-task'),
+  play: typing('Read @crates/ah-'),
+};
+
+/**
+ * Send and stay (WHOME-AREQ10): Ctrl+Enter / ⌘+Enter sends and clears the
+ * field for the next one; the list under it is the page's (here: a log of
+ * what was sent).
+ */
+export const SendAndStay: Story = {
+  render: () => {
+    const [sent, setSent] = createSignal<string[]>([]);
+    return (
+      <div>
+        <InstructionsCard
+          flush
+          onSubmit={log}
+          onSubmitAndStay={text => setSent(list => [text, ...list])}
+          showModelSelector={false}
+          placeholder="Message the Manager…"
+        />
+        <ul class="mt-2 space-y-1 px-3 text-xs text-secondary" data-testid="story-sent">
+          <For each={sent()}>{text => <li>Sent: {text}</li>}</For>
+        </ul>
+      </div>
+    );
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const input = (await canvas.findByTestId('instructions-input')) as HTMLTextAreaElement;
+    await userEvent.click(input);
+    for (const text of ['First task', 'Second task']) {
+      await userEvent.type(input, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+      await expect(input.value).toBe('');
+    }
+    await expect(canvas.getByTestId('story-sent').children.length).toBe(2);
   },
 };

@@ -75,7 +75,9 @@ fn bearer_token(action: &RegisteredIntegrationAction) -> Result<Option<String>, 
     let Some(variable) = action.bearer_token_env.as_deref() else {
         return Ok(None);
     };
-    match std::env::var(variable) {
+    // Through `server_secrets::var`: a daemon took its secrets out of its
+    // environment at start-up, and the named variable is usually one.
+    match ah_proc_contain::server_secrets::var(variable) {
         Ok(token) if !token.is_empty() => Ok(Some(token)),
         _ => Err(format!(
             "the action's credential variable {variable} is not set in the server's environment"

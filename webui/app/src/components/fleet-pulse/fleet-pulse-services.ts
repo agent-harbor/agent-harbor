@@ -15,6 +15,7 @@
  */
 
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
+import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import type {
   ActivityFrame,
   ActivitySample,
@@ -24,8 +25,17 @@ import type {
   ExecutorCpuSeries,
   Feed,
   RemedySummary,
+  OperatorHistory,
+  ResponseTimes,
   SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+
+/** The sessions waiting for input now. */
+export interface WaitingNow {
+  sessions: number;
+  /** When the longest-waiting item entered the inbox (ms), `null` with none. */
+  oldestEnteredAt: number | null;
+}
 
 /** Where the activity stream delivers. */
 export interface ActivitySink {
@@ -48,14 +58,29 @@ export interface FleetPulseServices {
   remedies(): Promise<Feed<RemedySummary[]>>;
   /** The pool `any`'s balance history over the range (`GET /api/v1/fleet/balance/history`). */
   balanceHistory(range: SummaryRange): Promise<Feed<BalanceHistory>>;
-  /** Each executor's CPU utilisation over the range (`?detail=executors`). */
+  /** Each executor's CPU utilization over the range (`?detail=executors`). */
   executorHistory(range: SummaryRange): Promise<Feed<ExecutorCpuSeries[]>>;
+  /** The operator response latency and who answered over the range (gap G7). */
+  operatorHistory(range: SummaryRange): Promise<Feed<OperatorHistory>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */
   accountHistory(range: SummaryRange): Promise<Feed<AccountUsageSeries[]>>;
-  /** Work waiting on the operator: the inbox's item count (`GET /api/v1/inbox`); reactive, `null` unknown. */
-  waitingOnYou(): number | null;
+  /**
+   * Sessions waiting for the operator's input now: the inbox's distinct
+   * sessions and when the longest-waiting one entered it (`GET /api/v1/inbox`,
+   * the app's InboxContext); reactive, `null` unknown.
+   */
+  waiting(): WaitingNow | null;
+  /** How quickly the operator answers (`GET /api/v1/inbox/response-times?window=24h`, gap G6). */
+  responseTimes(): Promise<Feed<ResponseTimes>>;
+  /**
+   * The executors available and in all (`GET /api/v1/executors/summary`, the
+   * read the navbar's "N/M executors" badge shares: services/executor-summary.ts).
+   */
+  executorCount(): Promise<Feed<{ available: number; total: number }>>;
+  /** Each executor's latest CPU sample (`GET /api/v1/fleet/executors/cpu`, gap G4). */
+  executorCpu(): Promise<Feed<ExecutorCpu[]>>;
   navigate(path: string): void;
   /** The clock; default `Date.now`. */
   now?: () => number;

@@ -12,6 +12,7 @@ import { useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
+import { createRestComposerAutocomplete } from '../../lib/composer-autocomplete';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import {
@@ -23,11 +24,93 @@ import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
 import { createHomeChangesApi } from './changes-slot';
 import type { RestHomeApi } from './rest-api';
-import type { HomeServices } from './services';
+import type { HomeLaunchServices, HomeServices } from './services';
+import type { AgentType, FleetServer, RepositoryItem } from '@agent-harbor/rest-client';
+import { ScheduledTasksClient } from '../../services/scheduled-tasks-client';
+import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
 
 interface Shared {
   api: RestHomeApi;
   models: () => string[];
+  autocomplete: ReturnType<typeof createRestComposerAutocomplete>;
+  launch: HomeLaunchServices;
+}
+
+/**
+ * The coding task's launch over the real routes (WHOME-AREQ4, POP-29): the
+ * agent catalog (`GET /agents`) and repositories (`GET /repos`), the
+ * account picker (`GET /account-picker`), the connected servers (`GET
+ * /fleet/servers`), and the create routes (`POST /tasks`, `POST
+ * /scheduled-tasks` with its `validate-schedule` preview).
+ */
+function liveLaunch(agentsRead: Promise<{ items: AgentType[] }>): HomeLaunchServices {
+  const [agents, setAgents] = createSignal<AgentType[]>();
+  const [repos, setRepos] = createSignal<RepositoryItem[]>([]);
+  const [servers, setServers] = createSignal<FleetServer[]>();
+  const [serversError, setServersError] = createSignal<string>();
+  if (typeof window !== 'undefined') {
+    agentsRead.then(
+      read => setAgents(read.items ?? []),
+      () => setAgents([]),
+    );
+    apiClient.listRepositories({ perPage: 200 }).then(
+      read => setRepos(read.items ?? []),
+      () => setRepos([]),
+    );
+    apiClient.listFleetServers().then(
+      read => setServers(read.servers ?? []),
+      (error: unknown) => {
+        const status = (error as { status?: unknown } | null)?.status;
+        // An older server without the route: this machine is the only target.
+        if (status !== 404 && status !== 405 && status !== 501) {
+          setServersError(error instanceof Error ? error.message : String(error));
+        }
+        setServers([]);
+      },
+    );
+  }
+  const scheduled = new ScheduledTasksClient({ baseUrl: API_BASE_URL });
+  return {
+    catalog: () => {
+      const list = agents();
+      if (!list) return undefined;
+      return {
+        source: {
+          agents: list.map(agent => agent.type),
+          repositories: repos().map(repo => {
+            const url = repo.remoteUrl || repo.url;
+            const defaultBranch = repo.defaultBranch || repo.branch;
+            return {
+              id: repo.id,
+              name: repo.displayName || repo.name,
+              ...(url ? { url } : {}),
+              ...(defaultBranch ? { defaultBranch } : {}),
+            };
+          }),
+          loadAccounts: (agent, repoUrl) =>
+            apiClient.getAccountPicker({ agent, ...(repoUrl ? { repo: repoUrl } : {}) }),
+        },
+        versions: Object.fromEntries(
+          list.map(agent => [agent.type, agent.versions[0] ?? 'latest']),
+        ),
+      };
+    },
+    fleet: () => {
+      const list = servers();
+      if (!list) return undefined;
+      const error = serversError();
+      return {
+        servers: list,
+        loadExecutors: async server =>
+          (await apiClient.listFleetServerExecutors(server)).items ?? [],
+        ...(error ? { error } : {}),
+      };
+    },
+    createTask: request => apiClient.createTask(request),
+    validateSchedule: (request, signal) => scheduled.validateSchedule(request, signal),
+    createScheduledTask: body =>
+      scheduled.createScheduledTask(body as unknown as Record<string, unknown>),
+  };
 }
 
 /**
@@ -41,13 +124,14 @@ function sharedServices(): Shared {
   // The same API the sidebar reads, so a conversation started here is in its tree.
   const api = sharedHomeApi();
   const [models, setModels] = createRoot(() => createSignal<string[]>([]));
-  if (typeof window !== 'undefined') {
-    apiClient.listAgents().then(
-      agents => setModels(modelNames(agents)),
-      () => setModels([]),
-    );
-  }
-  const built = { api, models };
+  const agentsRead =
+    typeof window !== 'undefined' ? apiClient.listAgents() : Promise.resolve({ items: [] });
+  agentsRead.then(
+    agents => setModels(modelNames(agents)),
+    () => setModels([]),
+  );
+  const launch = createRoot(() => liveLaunch(agentsRead));
+  const built = { api, models, launch, autocomplete: createRestComposerAutocomplete(apiClient) };
   // On the server every request would share it; build one per render there.
   if (typeof window !== 'undefined') shared = built;
   return built;
@@ -59,7 +143,7 @@ const DEPLOYMENT_NOTE = (import.meta.env['VITE_HOME_DEMO_NOTE'] as string | unde
 export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
-  const { api, models } = sharedServices();
+  const { api, models, launch, autocomplete } = sharedServices();
   // The same app menu the task page's top bar builds from the platform's capabilities.
   const { capabilities, webSession } = usePlatform();
   // The sidebar's history search is mirrored in `?q=`, as on the task page.
@@ -81,6 +165,9 @@ export function createLiveHomeServices(
     ),
     pollMs: HOME_POLL_MS,
     models,
+    // The composer's completion over the REST routes (WAC-AREQ6).
+    autocomplete,
+    launch,
     changes,
     // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
     menuSections: () =>
