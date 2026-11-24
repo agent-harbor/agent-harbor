@@ -2374,8 +2374,10 @@ export function createTaskDetailsPageVM(
     return sessionFilesData.loading || diffData.loading;
   });
 
+  // Whether any file changed at all: an empty list is then the filters' doing.
+  const anyChangedFiles = () => hasLiveFiles() || (diffModifiedFiles()?.length ?? 0) > 0;
   const modifiedFilesEmptyState = createMemo(() =>
-    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading()),
+    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles()),
   );
 
   const handleFileClick = (filePath: string) => {

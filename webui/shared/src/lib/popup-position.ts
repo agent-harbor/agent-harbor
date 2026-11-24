@@ -8,8 +8,9 @@
  * bottom half of the viewport (the status bar, the instruction card's bottom
  * row) — and clamped 8 px inside the viewport; a trigger inside a
  * `[data-popup-boundary]` container (the instruction card, which spans the
- * centre column) also keeps the popup inside that container's width when it
- * fits there, so it never overhangs a sidebar. The popup is `position: fixed`
+ * centre column) also keeps the popup inside that container's content
+ * edges (its 12 px gutter) when it fits there, so it never overhangs the
+ * column's gutter or a sidebar. The popup is `position: fixed`
  * and rendered outside any container that would offset or clip it (a portal).
  */
 
@@ -17,6 +18,8 @@
 export const POPUP_GAP_PX = 4;
 /** The gap kept between a popup and the viewport's edge. */
 export const POPUP_EDGE_PX = 8;
+/** The gutter a `[data-popup-boundary]` container keeps its content in (the card's px-3). */
+export const POPUP_BOUNDARY_INSET_PX = 12;
 /** The least height a popup keeps, even with little room beside its trigger. */
 const MIN_HEIGHT_PX = 120;
 
@@ -65,10 +68,18 @@ export function anchoredPopupPosition(
         ? rect.right - clampedWidth
         : rect.left;
   const boundary = anchor.closest?.('[data-popup-boundary]')?.getBoundingClientRect();
+  // Inside the boundary's content edges when the popup fits there, else
+  // inside the boundary itself, else only inside the viewport.
+  const inset =
+    boundary === undefined
+      ? 0
+      : boundary.width >= clampedWidth + 2 * POPUP_BOUNDARY_INSET_PX
+        ? POPUP_BOUNDARY_INSET_PX
+        : 0;
   const fitsBoundary = boundary !== undefined && boundary.width >= clampedWidth;
-  const minLeft = fitsBoundary ? Math.max(POPUP_EDGE_PX, boundary.left) : POPUP_EDGE_PX;
+  const minLeft = fitsBoundary ? Math.max(POPUP_EDGE_PX, boundary.left + inset) : POPUP_EDGE_PX;
   const maxLeft = fitsBoundary
-    ? Math.min(viewportWidth - POPUP_EDGE_PX, boundary.right) - clampedWidth
+    ? Math.min(viewportWidth - POPUP_EDGE_PX, boundary.right - inset) - clampedWidth
     : viewportWidth - clampedWidth - POPUP_EDGE_PX;
   const left = Math.max(minLeft, Math.min(preferred, maxLeft));
   // POP-8: at most 70 vh, and never squeezed below a few rows.

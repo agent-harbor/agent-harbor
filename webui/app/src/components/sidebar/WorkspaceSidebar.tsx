@@ -999,7 +999,9 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
               <p class="px-4 text-xs text-muted">
-                {vm.error()?.failed.has('conversations') ? 'Unavailable.' : 'No conversations yet.'}
+                {vm.error()?.failed.has('conversations')
+                  ? 'Unavailable.'
+                  : 'No conversations yet. Start one with New Conversation above.'}
               </p>
             </Show>
             {/* Widened, the conversations are one card of rows (not a card per
@@ -1028,7 +1030,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                     <p class="px-4 text-xs text-muted">
                       {vm.error()?.failed.has('initiatives')
                         ? 'Unavailable.'
-                        : 'No active branches.'}
+                        : 'No active branches yet. They appear here once the Manager starts work.'}
                     </p>
                   }
                 >

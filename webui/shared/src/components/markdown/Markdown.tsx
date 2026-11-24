@@ -27,6 +27,8 @@ export interface MarkdownProps {
   source: string;
   /** Extra classes for the container. */
   class?: string;
+  /** Reflow hard-wrapped paragraphs (a single line break is a space); default false. */
+  reflow?: boolean;
   /** Test id for the container (defaults to `markdown`). */
   testId?: string;
 }
@@ -106,7 +108,9 @@ function scrollToFragment(root: HTMLElement, href: string): void {
 export function Markdown(props: MarkdownProps): JSX.Element {
   // Footnote ids must be unique per document on a page with many turns.
   const idPrefix = `md${createUniqueId()}-`.replace(/[^\w-]/g, '');
-  const html = createMemo(() => renderMarkdownToSafeHtml(props.source, { idPrefix }));
+  const html = createMemo(() =>
+    renderMarkdownToSafeHtml(props.source, { idPrefix, reflow: props.reflow ?? false }),
+  );
   let container: HTMLDivElement | undefined;
   let generation = 0;
 
