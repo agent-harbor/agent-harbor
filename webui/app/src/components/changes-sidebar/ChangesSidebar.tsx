@@ -74,6 +74,9 @@ import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
+// One card surface for both sidebars (the left card grid's): raised above
+// the section, inside a >= 3:1 boundary, never the page's near-black.
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 import {
   areqFilterItem,
   areqsInScope,
@@ -632,7 +635,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
           <For each={rows()}>
             {({ group, summary }) => (
               <li
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1.5"
+                class={`min-w-0 rounded-md border ${SESSION_CARD_SURFACE} px-2 py-1.5`}
                 data-testid={`spec-summary-${group.key}-${summary.file.path}`}
               >
                 <div class="flex items-center gap-2">
@@ -689,7 +692,7 @@ function TestsByMilestone(props: {
           <For each={withTests()}>
             {m => (
               <div
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                class={`min-w-0 rounded-md border ${SESSION_CARD_SURFACE} p-2`}
                 data-testid={`tests-milestone-${m.id}`}
               >
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
@@ -750,7 +753,7 @@ function ImplementationByMilestone(props: {
           <For each={described()}>
             {m => (
               <article
-                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                class={`min-w-0 rounded-md border ${SESSION_CARD_SURFACE} p-2`}
                 data-testid={`implementation-milestone-${m.id}`}
               >
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
@@ -935,7 +938,7 @@ function AreqsTab(props: {
             <For each={inScope()}>
               {({ group, scoped }) => (
                 <li
-                  class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1"
+                  class={`min-w-0 rounded-md border ${SESSION_CARD_SURFACE} px-2 py-1`}
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">

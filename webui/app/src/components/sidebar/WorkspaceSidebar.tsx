@@ -829,7 +829,7 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
         <div
           role="status"
           data-testid="history-sign-in-required"
-          class="rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} px-3 py-2 text-xs text-secondary`}
         >
           <p class="font-medium text-primary">Sign in to see your history</p>
           <p class="mt-1">
@@ -844,7 +844,7 @@ function HistoryNotices(props: { vm: WorkspaceSidebarVM }) {
           <div
             role="status"
             data-testid="sessions-list-stale"
-            class="flex items-center justify-between gap-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+            class={`flex items-center justify-between gap-2 rounded-lg border ${SESSION_CARD_SURFACE} px-3 py-2 text-xs text-secondary`}
           >
             <span>{text()}</span>
             <button

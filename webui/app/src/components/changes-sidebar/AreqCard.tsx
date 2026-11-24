@@ -30,6 +30,7 @@ import {
   stageLabel,
 } from './changes-vm';
 import { SelectionComment, type SelectedRange } from './SelectionComment';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView';
 
 export type AreqField = 'title' | 'text';
 
@@ -330,11 +331,11 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
 
   return (
     <article
-      class="flex min-w-0 flex-col gap-1 rounded-lg border bg-surface-page p-2.5"
-      classList={{
-        'border-brand/60': a().stage === 'proposed',
-        'border-bdr-subtle': a().stage !== 'proposed',
-      }}
+      // The sidebars' one card surface (SESSION_CARD_SURFACE: raised, a
+      // >= 3:1 edge); a proposed AREQ keeps its brand edge.
+      class={`flex min-w-0 flex-col gap-1 rounded-lg border p-2.5 ${
+        a().stage === 'proposed' ? 'border-brand/60 bg-surface-elevated' : SESSION_CARD_SURFACE
+      }`}
       data-testid={`areq-card-${key()}`}
       data-stage={a().stage}
     >
