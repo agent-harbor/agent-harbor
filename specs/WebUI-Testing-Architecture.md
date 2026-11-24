@@ -312,7 +312,12 @@ are page Views over the `@agent-harbor/platform-contract/admin` pages, given
 the admin calls through `useAdminPlatformApi`
 (`pages/admin/platform-services-context.tsx`); a story gives them
 `createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
-platform submodule they show the contract's notice.
+platform submodule they show the contract's notice. The hosted account
+forms (sign-in, sign-up, password reset) are one page View,
+`AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
+behind the `@agent-harbor/platform-contract/auth` seam, given the account
+calls through the auth page services (`api`, `stand-ins/auth.ts` in
+stories).
 
 ### Components Needing ViewModel Extraction
 
