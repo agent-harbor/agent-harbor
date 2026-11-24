@@ -1,7 +1,6 @@
 {
   "route": [
     "routes/admin/settings.tsx",
-    "routes/admin/tenants/[id]/api-keys.tsx",
     "routes/admin/tenants/[id]/quotas.tsx",
     "routes/admin/tenants/[id]/usage.tsx",
     "routes/admin/tenants/new.tsx",

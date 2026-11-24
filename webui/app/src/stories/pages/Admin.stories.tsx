@@ -20,6 +20,11 @@ import { CustomersPageView } from '../../pages/admin/CustomersPageView';
 import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
 import { RevenuePageView } from '../../pages/admin/RevenuePageView';
 import { TenantDetailPageView } from '../../pages/admin/TenantDetailPageView';
+import { TenantSectionPageView } from '../../pages/admin/TenantSectionPageView';
+import {
+  createTenantSectionPageVM,
+  type TenantSection,
+} from '../../pages/admin/tenant-section-page-vm';
 import { TenantsPageView } from '../../pages/admin/TenantsPageView';
 import { standInServices } from '../../stand-ins';
 import {
@@ -116,3 +121,18 @@ export const TenantDetail: Story = {
     </AdminPageLayout>
   ),
 };
+
+function tenantSection(section: TenantSection) {
+  const vm = createTenantSectionPageVM(standInServices(createStandInAdminApi()), {
+    tenantId: () => ACME,
+    section,
+  });
+  return (
+    <AdminPageLayout activeNav="Tenants">
+      <TenantSectionPageView vm={vm} />
+    </AdminPageLayout>
+  );
+}
+
+/** Acme's API keys: list, create, revoke. */
+export const TenantApiKeys: Story = { render: () => tenantSection('api-keys') };
