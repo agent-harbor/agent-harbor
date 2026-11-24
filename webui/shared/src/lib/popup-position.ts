@@ -143,3 +143,57 @@ export function followAnchor(anchor: () => HTMLElement | undefined, place: () =>
   check();
   return () => window.cancelAnimationFrame(frame);
 }
+
+export interface SubmenuPosition {
+  /** Which side of the parent menu the submenu opens on. */
+  side: 'right' | 'left';
+  /** From the viewport's left edge. */
+  left: number;
+  /** From the viewport's top edge. */
+  top: number;
+  /** The room below `top`, at most 70 % of the viewport (POP-8). */
+  maxHeight: number;
+}
+
+/**
+ * Where a cascading submenu sits (a menu's "Theme ▸"): beside its parent
+ * `menu`, `POPUP_GAP_PX` from its edge, on the right when it fits there, else
+ * on the left, with its first row level with the parent `item` (`inset` above
+ * it: the list's own padding) and moved up as far as needed to keep a
+ * `height`-tall submenu inside the viewport. `undefined` when the submenu fits
+ * on neither side: a narrow screen, where the caller shows it in place instead.
+ */
+export function submenuPosition(
+  item: HTMLElement,
+  menu: HTMLElement,
+  width: number,
+  options: { height?: number; inset?: number } = {},
+): SubmenuPosition | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const menuRect = menu.getBoundingClientRect();
+  const itemRect = item.getBoundingClientRect();
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const right = menuRect.right + POPUP_GAP_PX;
+  const left = menuRect.left - POPUP_GAP_PX - width;
+  let side: SubmenuPosition['side'];
+  if (right + width <= viewportWidth - POPUP_EDGE_PX) side = 'right';
+  else if (left >= POPUP_EDGE_PX) side = 'left';
+  else return undefined;
+  const maxHeight = Math.max(
+    MIN_HEIGHT_PX,
+    Math.min(Math.round(viewportHeight * 0.7), viewportHeight - 2 * POPUP_EDGE_PX),
+  );
+  const height = Math.min(options.height ?? 0, maxHeight);
+  const preferredTop = itemRect.top - (options.inset ?? 0);
+  const top = Math.max(
+    POPUP_EDGE_PX,
+    Math.min(preferredTop, viewportHeight - POPUP_EDGE_PX - height),
+  );
+  return {
+    side,
+    left: side === 'right' ? right : left,
+    top,
+    maxHeight: Math.min(maxHeight, Math.max(MIN_HEIGHT_PX, viewportHeight - POPUP_EDGE_PX - top)),
+  };
+}

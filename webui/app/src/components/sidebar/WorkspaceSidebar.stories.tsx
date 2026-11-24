@@ -5,7 +5,7 @@
  * The left sidebar on its own (specs/WebUI-PRD.md, WHOME-AREQ2), in the width
  * the pages give it: the production `WorkspaceSidebar` driven by the
  * production `createWorkspaceSidebarVM` over its stand-in services
- * (`stand-in.ts`, WTA-AREQ10), the same ones the home page's and the task
+ * (`stand-ins/sidebar.ts`, WTA-AREQ10), the same ones the home page's and the task
  * page's stories inject. A story is a selection, a width, or what the
  * services answer.
  *

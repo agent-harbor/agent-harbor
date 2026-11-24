@@ -19,9 +19,10 @@ export const LOCAL_CAPABILITIES: PlatformCapabilities = {
 };
 
 /**
- * The hosted platform with every commercial capability on: what
- * `GET /api/v1/platform/capabilities` answers on the platform, so the auth
- * pages take their commercial rendering path.
+ * The hosted platform with every commercial capability on, as a tenant or
+ * operator of the platform sees it: what `GET /api/v1/platform/capabilities`
+ * answers there, so the auth pages take their commercial rendering path and
+ * the Portal and Admin areas show every section.
  */
 export const HOSTED_CAPABILITIES: PlatformCapabilities = {
   mode: 'hosted',
@@ -29,5 +30,12 @@ export const HOSTED_CAPABILITIES: PlatformCapabilities = {
   billing: true,
   teams: true,
   managedExecutors: true,
+  byoExecutors: true,
+  orgAccess: true,
   pdfExport: true,
+  commercialAnalytics: true,
+  promptFeed: true,
+  sessionSharingPolicy: true,
+  thirdPartyGrants: true,
+  experimentalPlugins: true,
 };

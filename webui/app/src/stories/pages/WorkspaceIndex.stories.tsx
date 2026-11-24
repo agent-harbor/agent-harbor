@@ -14,7 +14,6 @@ import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../stand-ins/home';
 import { getAppMenuSections } from '../../lib/nav-registry';
@@ -23,8 +22,8 @@ import { WorkspaceIndexPageView } from '../../pages/workspace-index/WorkspaceInd
 import type { WorkspaceIndexApi } from '../../pages/workspace-index/services';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../viewmodel/workspace-index-vm';
 import { standInServices } from '../../stand-ins';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../../stand-ins/inbox';
 import { AGENT_HARBOR_INDEX, standInWorkspaceIndexApi } from '../../stand-ins/workspace-index';
 import { STORY_WORKSPACES, createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
@@ -81,11 +80,9 @@ function page(opts: PageOptions) {
   );
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
-        <AppFrame>
-          <WorkspaceIndexPageView vm={vm} />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false}>
+        <WorkspaceIndexPageView vm={vm} />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

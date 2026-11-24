@@ -23,7 +23,7 @@ import {
   BEFORE_FEATURES,
   CATALOG_DIR,
   featureOrg,
-} from '../changes-sidebar/spec-renderers/fixtures/whiteboard-session';
+} from '../../stand-ins/whiteboard-session';
 
 const parse = (specs: typeof AFTER_FEATURES): FeatureEntry[] =>
   specs.map(s => parseFeatureFile(`${CATALOG_DIR}/${s.id}.org`, featureOrg(s))!);

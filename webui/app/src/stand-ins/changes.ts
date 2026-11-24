@@ -26,7 +26,7 @@ import {
   OVERVIEW_PATH,
   whiteboardChangedFiles,
   whiteboardHeads,
-} from '../components/changes-sidebar/spec-renderers/fixtures/whiteboard-session';
+} from './whiteboard-session';
 
 const DAY = 24 * 3600 * 1000;
 

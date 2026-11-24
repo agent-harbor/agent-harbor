@@ -5,7 +5,7 @@
  * The fleet pulse (specs/Fleet-Balance/Fleet-Summary.md § WebUI
  * presentation): the production sidebar with its top row (the strip and
  * + New) and the production fleet dialog, driven by the production ViewModel
- * over the stand-in services (`stand-in.ts`, WTA-AREQ10). A story is a
+ * over the stand-in services (`stand-ins/fleet-pulse.ts`, WTA-AREQ10). A story is a
  * scenario, a sidebar width, or the dialog open on a view.
  *
  * Scenarios: on target and limited by backlog (the approved popup's example);
@@ -26,7 +26,7 @@ import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
 import type { DialogView } from './fleet-pulse-vm';
 import { FleetPulseStrip } from './FleetPulseStrip';
-import type { StandInScenario } from './stand-in';
+import type { StandInScenario } from '../../stand-ins/fleet-pulse';
 
 const meta = {
   title: 'Components/FleetPulse',

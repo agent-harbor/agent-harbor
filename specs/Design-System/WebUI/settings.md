@@ -68,7 +68,9 @@ Top workflows the surfaces must make fast:
 - **SET-3 Content width.** Form content is left-aligned in a column of
   640–720 px (`max-w-2xl`); data pages (tables, dashboards) use the full
   content width minus 24 px gutters. At 1920 px no form row stretches wider
-  than 720 px, and no table cell's prose exceeds 75 ch.
+  than 720 px, and no table cell's prose exceeds 75 ch. The rule holds for
+  the whole secondary family (Arena, Portal, Admin, Org; PORT-5): content
+  starts at the 24 px gutter, never centred.
 - **SET-4 Section rhythm.** Sections 24 px apart, a section heading 14–16 px
   600 with 8–12 px to its content; rows inside a section 8–12 px apart. No
   section is a card inside a card inside a card: at most one bordered
@@ -116,16 +118,15 @@ Top workflows the surfaces must make fast:
   one `--border-input` token.
 - **SET-12 Label.** Every control has a visible label (above for stacked
   forms, left for setting rows), 13–14 px, 500. Placeholder text is an
-  example, never the label (the Extras "Extra name to add" input and the
-  BrowserProfileManager inputs rely on placeholder + `aria-label` only).
+  example, never the label (the Extras "Extra name to add" input relies on placeholder + `aria-label`
+  only).
   Placeholder colour ≥ 4.5:1 is not required, but ≥ 3:1 is, and it must look
   different from a value.
 - **SET-13 Helper and error text.** Helper text 12 px `--text-secondary`
   directly under the control (4 px). A validation error replaces the helper:
   12 px, `--status-error` at ≥ 4.5:1 on its background, with a 14 px error
   icon, linked by `aria-describedby`, and the control's border turns
-  `--status-error` (≥ 3:1). Never 10 px error text (ConfigurationPanel uses
-  `text-[10px] text-red-400`).
+  `--status-error` (≥ 3:1). Never 10 px error text.
 - **SET-14 Focus.** Every control shows a 2 px focus ring at ≥ 3:1 against
   both the control and the page (`--border-active` dark is 50 % cyan: verify
   ≥ 3:1 on `#111a2e`, else use solid `--brand-primary`), offset 1–2 px, on
@@ -444,8 +445,8 @@ proposed stories are in §9.
 
 - **SET-110** Manrope for UI; JetBrains Mono only for code, key caps,
   commands, ids, endpoints, numbers in dense tables. Headings and labels are
-  not mono (ChannelSettings and BrowserProfileManager titles are
-  `font-mono`: fails consistency with the Settings headings).
+  not mono (the ChannelSettings title is `font-mono`: fails consistency with
+  the Settings headings).
 - **SET-111 Sizes.** Page title 20–24 px / 1.3; section heading 14–16 px 600;
   label 14 px 500; body and values 14 px / 1.45; descriptions and helper
   12–13 px; table header 11–12 px; badges 11–12 px; minimum anywhere 11 px,

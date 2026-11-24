@@ -17,7 +17,10 @@ import { createWorkspaceSidebarVM } from '../../sidebar/workspace-sidebar-vm';
 import { FleetDialog } from '../FleetDialog';
 import { FleetPulseStrip } from '../FleetPulseStrip';
 import { createFleetPulseVM, type FleetPulseVM } from '../fleet-pulse-vm';
-import { createStandInFleetPulseServices, type StandInScenario } from '../stand-in';
+import {
+  createStandInFleetPulseServices,
+  type StandInScenario,
+} from '../../../stand-ins/fleet-pulse';
 
 afterEach(() => cleanup());
 

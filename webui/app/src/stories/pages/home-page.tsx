@@ -8,7 +8,6 @@
 
 import { createSignal } from 'solid-js';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import { createMockChangesApi } from '../../stand-ins/changes';
@@ -20,8 +19,8 @@ import type { HomeApi } from '../../pages/home/services';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { standInServices } from '../../stand-ins';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../../stand-ins/inbox';
 import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
 
@@ -80,11 +79,9 @@ export function page(opts: HomePageOptions = {}) {
   );
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
-        <AppFrame>
-          <HomePageView vm={vm} />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false}>
+        <HomePageView vm={vm} />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

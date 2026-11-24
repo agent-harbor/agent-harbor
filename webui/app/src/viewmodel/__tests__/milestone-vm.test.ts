@@ -334,7 +334,7 @@ describe('getDeliverableProgress', () => {
         { text: 'B', done: false },
       ],
     });
-    expect(getDeliverableProgress(milestone)).toBe('0/2');
+    expect(getDeliverableProgress(milestone)).toBe('0 of 2 deliverables');
   });
 
   it('shows all done', () => {
@@ -344,17 +344,17 @@ describe('getDeliverableProgress', () => {
         { text: 'B', done: true },
       ],
     });
-    expect(getDeliverableProgress(milestone)).toBe('2/2');
+    expect(getDeliverableProgress(milestone)).toBe('2 of 2 deliverables');
   });
 
   it('shows partial progress', () => {
     const milestone = platformMilestones[3]!; // Platform Shell: 2/4
-    expect(getDeliverableProgress(milestone)).toBe('2/4');
+    expect(getDeliverableProgress(milestone)).toBe('2 of 4 deliverables');
   });
 
   it('handles empty deliverables', () => {
     const milestone = createMilestone({ deliverables: [] });
-    expect(getDeliverableProgress(milestone)).toBe('0/0');
+    expect(getDeliverableProgress(milestone)).toBe('0 of 0 deliverables');
   });
 });
 

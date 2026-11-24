@@ -16,24 +16,8 @@ import type { JSX } from 'solid-js';
 import { StorybookProviders } from './MockProviders';
 import { AppPageFrame } from './app-page-frame';
 import { SectionTabsPage } from '../components/layout/SectionTabsPage';
-import type { PlatformCapabilities } from '../contexts/PlatformContext';
 import { getAdminNavSections, getPortalNavSections, type NavSection } from '../lib/nav-registry';
-
-const HOSTED_CAPABILITIES: PlatformCapabilities = {
-  mode: 'hosted',
-  auth: true,
-  billing: true,
-  teams: true,
-  managedExecutors: true,
-  byoExecutors: true,
-  orgAccess: true,
-  pdfExport: true,
-  commercialAnalytics: true,
-  promptFeed: true,
-  sessionSharingPolicy: true,
-  thirdPartyGrants: true,
-  experimentalPlugins: true,
-};
+import { HOSTED_CAPABILITIES } from '../stand-ins/capabilities';
 
 function SectionPageLayout(props: {
   label: string;

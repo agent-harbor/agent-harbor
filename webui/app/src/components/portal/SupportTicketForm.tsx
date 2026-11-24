@@ -123,7 +123,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
   }
 
   return (
-    <div class="space-y-6">
+    <div class="max-w-2xl space-y-6">
       {/* Header */}
       <div>
         <h2 class="text-xl font-semibold text-heading">Contact Support</h2>
@@ -198,7 +198,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
       {/* Support Form */}
       <Show when={!success()}>
-        <form onSubmit={handleSubmit} class="max-w-2xl space-y-6">
+        <form onSubmit={handleSubmit} class="space-y-6">
           <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             {/* Subject */}
             <div>

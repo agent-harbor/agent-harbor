@@ -15,7 +15,8 @@ import {
   type FeatureCatalogView,
 } from '@agent-harbor/webui-shared/components/task-details/FeatureCatalog';
 import {
-  priorityEditsMessage,
+  catalogReviewMessage,
+  type FeatureComment,
   type FeaturePriority,
   type PriorityPrecision,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
@@ -65,6 +66,21 @@ export function FeatureCatalogRenderer(props: { ctx: SpecRenderContext }): JSX.E
         Object.entries({ ...prev, [id]: p }).filter(([k, v]) => k !== id || v !== written),
       );
     });
+  // Comments are staged with the priorities and go in the same turn (SSR-AREQ16).
+  const [comments, setComments] = createSignal<FeatureComment[]>(
+    props.ctx.initial?.['comment']
+      ? [
+          {
+            id: 'c0',
+            featureId: props.ctx.initial['selected'] ?? '',
+            on: 'feature',
+            quote: null,
+            text: props.ctx.initial['comment'],
+          },
+        ]
+      : [],
+  );
+  let nextComment = 1;
   const onSend = props.ctx.onSend;
   const initialView = props.ctx.initial?.['view'] as FeatureCatalogView | undefined;
   const initialSelected = props.ctx.initial?.['selected'];
@@ -81,18 +97,26 @@ export function FeatureCatalogRenderer(props: { ctx: SpecRenderContext }): JSX.E
       }}
       staged={staged()}
       onStage={stage}
-      onDiscardStaged={() => setStaged({})}
+      comments={comments()}
+      onAddComment={c => setComments(prev => [...prev, { ...c, id: `c${nextComment++}` }])}
+      onRemoveComment={id => setComments(prev => prev.filter(c => c.id !== id))}
+      onDiscardStaged={() => {
+        setStaged({});
+        setComments([]);
+      }}
       {...(onSend
         ? {
             onSendStaged: async () => {
-              const text = priorityEditsMessage({
+              const text = catalogReviewMessage({
                 catalogDir: input().dir,
                 features: input().features,
                 staged: staged(),
+                comments: comments(),
               });
               if (!text) return;
               await onSend(text);
               setStaged({});
+              setComments([]);
             },
           }
         : {})}
