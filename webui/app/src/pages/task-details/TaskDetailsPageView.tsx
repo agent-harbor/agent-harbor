@@ -760,10 +760,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         data-testid="terminal-watch-only-toggle"
         title="Watch the terminal without typing into it"
         onClick={() => setTerminalWatchOnly(value => !value)}
-        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+        class={`btn btn-secondary btn-sm flex-none ${
           terminalWatchOnly()
-            ? 'bg-amber-500/15 text-amber-300'
-            : 'text-secondary hover:text-primary'
+            ? 'border-status-warning/60 bg-status-warning-bg text-status-warning-text'
+            : ''
         }`}
       >
         Watch only

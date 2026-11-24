@@ -89,7 +89,11 @@ import {
 
 import { createCatchUpGate, type CatchUpGate } from '../../lib/terminal-catch-up';
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
-import { followTerminalTheme, terminalThemeColors } from '../../lib/terminal-theme';
+import {
+  followTerminalTheme,
+  terminalThemeColors,
+  type TerminalThemeColors,
+} from '../../lib/terminal-theme';
 import {
   describeTerminalLink,
   type ResolvedTerminalLink,
@@ -136,6 +140,8 @@ interface TerminalInstance {
   onData(handler: (data: string) => void): void;
   /** Give the terminal keyboard focus; present on real xterm. */
   focus?(): void;
+  /** Give the keyboard focus back; present on real xterm. */
+  blur?(): void;
   open(container: HTMLElement): void;
   dispose(): void;
   /** Registers a link provider; present on real xterm (absent in test mocks). */
@@ -157,7 +163,7 @@ interface TerminalInstance {
   /** Visible columns; present on real xterm. */
   cols?: number;
   /** Live options (the theme follows the page's); present on real xterm. */
-  options?: { theme?: Record<string, string>; cursorInactiveStyle?: string };
+  options?: { theme?: Partial<TerminalThemeColors> };
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -269,9 +275,6 @@ const STRIP_TONE = {
   warning: 'border border-status-warning/40 bg-status-warning-bg text-status-warning-text',
   error: 'border border-status-error/40 bg-status-error-bg text-status-error-text',
 } as const;
-
-/** How long the "Session is N × M" note stays after the grid or the pane changes. */
-const SIZE_NOTE_MS = 3000;
 
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
@@ -489,13 +492,25 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     if (exited()) return { tone: 'neutral', text: 'Session ended: the agent exited' };
     if (disconnected())
       return { tone: 'error', text: 'Disconnected: reconnecting to the terminal…' };
-    const reason = readOnly() ? readOnlyReason() : undefined;
-    return reason ? { tone: 'warning', text: reason } : null;
+    // Watching only says so in words even when nobody said why (VIEW-8).
+    return readOnly()
+      ? { tone: 'warning', text: readOnlyReason() ?? 'Watching only: what you type is not sent.' }
+      : null;
   };
-  // When the session's grid is larger than the pane, the pane scrolls and a
-  // note says so (VIEW-3): shown on hover, and for a while after a change.
-  const [sizeNote, setSizeNote] = createSignal<string | null>(null);
-  const [sizeNoteFresh, setSizeNoteFresh] = createSignal(false);
+  // Nobody types into a read-only terminal or an ended one: no cursor, even
+  // while it has focus (VIEW-6).
+  const cursorHidden = () => readOnly() || exited() || Boolean(props.recordingUrl);
+  // When the session's grid is larger than the pane, the pane scrolls, a
+  // chip in the row above the grid says how much (VIEW-3), and a fade marks
+  // each edge with more grid beyond it.
+  const [sizeNote, setSizeNote] = createSignal<{ short: string; long: string } | null>(null);
+  // Each fade stops short of the scrollbars (their thickness in px).
+  const [moreBeyond, setMoreBeyond] = createSignal({
+    right: false,
+    bottom: false,
+    barX: 0,
+    barY: 0,
+  });
   // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
   const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
   // Predictive local echo: on by default, toggled per viewer and kept in this
@@ -602,7 +617,6 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     let disposed = false;
     let cleanup = () => {};
     let stopTheme = () => {};
-    let sizeNoteTimer: ReturnType<typeof setTimeout> | undefined;
 
     // Until it has caught up, the terminal writes hidden. `drain` waits for
     // xterm to parse what was written; `onRevealed` runs at the swap.
@@ -657,21 +671,28 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         // 25 ms to every echo (specs/WebUI-Terminal-Size.md, TSIZE-AREQ8).
         cursorBlink: false,
         disableStdin: props.readOnly === true,
-        // Nobody types into a read-only terminal or a recording: no cursor
-        // while it is not focused (VIEW-6).
-        cursorInactiveStyle: readOnly() || props.recordingUrl ? 'none' : 'outline',
+        cursorInactiveStyle: 'outline',
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
         fontSize: TERMINAL_FONT_PX,
-        theme: terminalThemeColors(),
+        theme: terminalThemeColors({ hideCursor: cursorHidden() }),
       });
       term.open(host);
-      stopTheme = followTerminalTheme(term);
-      // Granted read-only by the server: the cursor goes too.
+      stopTheme = followTerminalTheme(term, cursorHidden);
+      // Granted read-only by the server, or the agent exited: the cursor goes
+      // (VIEW-6), and so does the focus, whose edge says keys reach the agent
+      // (VIEW-7).
       runWithOwner(owner, () =>
-        createEffect(() => {
-          if (readOnly() && term.options) term.options.cursorInactiveStyle = 'none';
-        }),
+        createEffect(
+          on(
+            cursorHidden,
+            hidden => {
+              if (term.options) term.options.theme = terminalThemeColors({ hideCursor: hidden });
+              if (readOnly()) term.blur?.();
+            },
+            { defer: true },
+          ),
+        ),
       );
       drainTerminal = done => term.write('', done);
 
@@ -701,22 +722,45 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Set once the live socket's viewer report exists (a recording has none).
       let paneResized = () => {};
       let lastViewerSize = '';
-      // VIEW-3: a grid larger than the pane scrolls, and the note says how much.
-      let lastSizeNote: string | null = null;
+      // VIEW-3: a grid larger than the pane scrolls; the chip says how much,
+      // and a fade marks each edge the grid continues past.
+      const updateMoreBeyond = () => {
+        const next = {
+          right: host.scrollWidth - host.clientWidth - host.scrollLeft > 1,
+          bottom: host.scrollHeight - host.clientHeight - host.scrollTop > 1,
+          barX: Math.max(0, host.offsetWidth - host.clientWidth),
+          barY: Math.max(0, host.offsetHeight - host.clientHeight),
+        };
+        const shown = moreBeyond();
+        if (
+          shown.right !== next.right ||
+          shown.bottom !== next.bottom ||
+          shown.barX !== next.barX ||
+          shown.barY !== next.barY
+        )
+          setMoreBeyond(next);
+      };
+      host.addEventListener('scroll', updateMoreBeyond, { passive: true });
+      let lastSizeNote = '';
       const updateSizeNote = () => {
+        updateMoreBeyond();
         const size = measurePane();
         const gridCols = term.cols;
         const gridRows = term.rows;
-        const note =
-          size && gridCols && gridRows && (gridCols > size.cols || gridRows > size.rows)
-            ? `Session is ${gridCols} × ${gridRows}; this view shows ${Math.min(size.cols, gridCols)} × ${Math.min(size.rows, gridRows)}`
-            : null;
-        if (note === lastSizeNote) return;
-        lastSizeNote = note;
-        setSizeNote(note);
-        clearTimeout(sizeNoteTimer);
-        setSizeNoteFresh(note !== null);
-        if (note !== null) sizeNoteTimer = setTimeout(() => setSizeNoteFresh(false), SIZE_NOTE_MS);
+        if (!(size && gridCols && gridRows && (gridCols > size.cols || gridRows > size.rows))) {
+          lastSizeNote = '';
+          setSizeNote(null);
+          return;
+        }
+        const shownCols = Math.min(size.cols, gridCols);
+        const shownRows = Math.min(size.rows, gridRows);
+        const key = `${gridCols}x${gridRows}/${shownCols}x${shownRows}`;
+        if (key === lastSizeNote) return;
+        lastSizeNote = key;
+        setSizeNote({
+          short: `${gridCols} × ${gridRows} · showing ${shownCols} × ${shownRows}`,
+          long: `Session is ${gridCols} × ${gridRows}; this view shows ${shownCols} × ${shownRows}. Scroll for the rest.`,
+        });
       };
       let noteFrame = 0;
       gridChanged = () => {
@@ -754,7 +798,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // An interactive terminal is ready to type into as soon as it shows
       // (a hidden one cannot take focus: again at the swap).
       const focusIfInteractive = () => {
-        if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
+        if (!readOnly() && props.inputEnabled !== false) term.focus?.();
       };
       focusIfInteractive();
       onRevealed = focusIfInteractive;
@@ -877,7 +921,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           on(
             () => props.inputEnabled !== false,
             enabled => {
-              if (enabled && props.readOnly !== true) term.focus?.();
+              if (enabled && !readOnly()) term.focus?.();
             },
             { defer: true },
           ),
@@ -1130,7 +1174,6 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             if (rollback) writeLive(rollback);
             // The cursor goes with the agent (VIEW-6).
             writeLive('\r\n\x1b[2m[process exited]\x1b[0m\r\n\x1b[?25l');
-            if (term.options) term.options.cursorInactiveStyle = 'none';
             setExited(true);
             gate.end();
             // The agent is gone: the next attach would be refused with 409
@@ -1149,6 +1192,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         closedForGood = true;
         fitObserver?.disconnect();
         cancelAnimationFrame(fitFrame);
+        host.removeEventListener('scroll', updateMoreBeyond);
         reporter.dispose();
         host.removeEventListener('focusin', onActivity);
         host.removeEventListener('pointerdown', onActivity);
@@ -1181,7 +1225,6 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     onCleanup(() => {
       disposed = true;
       stopTheme();
-      clearTimeout(sizeNoteTimer);
       cleanup();
     });
   });
@@ -1195,8 +1238,9 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           that the session ended or dropped (VIEW-8, VIEW-12); it pushes the
           grid down rather than covering it. The local-echo toggle shares the
           row where a viewer can type (LECHO-AREQ2; the choice is this
-          browser's alone). */}
-      <Show when={strip() || (!readOnly() && props.recordingUrl === undefined)}>
+          browser's alone), and so does the size chip when the grid is
+          larger than the pane (VIEW-3), never over the grid. */}
+      <Show when={strip() || sizeNote() || (!readOnly() && props.recordingUrl === undefined)}>
         <div class="flex min-h-7 shrink-0 items-center gap-2">
           <Present when={strip()}>
             {current => (
@@ -1215,6 +1259,20 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               </div>
             )}
           </Present>
+          <Present when={sizeNote()}>
+            {note => (
+              <span
+                data-testid="terminal-size-note"
+                title={note().long}
+                class={`
+                  ml-auto shrink-0 whitespace-nowrap rounded border border-bdr px-2 py-0.5 text-xs
+                  tabular-nums text-muted
+                `}
+              >
+                {note().short}
+              </span>
+            )}
+          </Present>
           <Show when={!readOnly() && props.recordingUrl === undefined}>
             <button
               type="button"
@@ -1222,7 +1280,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               aria-pressed={localEchoOn()}
               title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
               onClick={() => setLocalEchoEnabled(!localEchoOn())}
-              class="btn btn-ghost btn-sm ml-auto"
+              class={`btn btn-ghost btn-sm ${sizeNote() ? '' : 'ml-auto'}`}
             >
               Local echo: {localEchoOn() ? 'on' : 'off'}
             </button>
@@ -1233,19 +1291,22 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           its edge in the brand colour while keys go to the agent (VIEW-7). */}
       <div
         class={`
-          group/terminal relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md
+          relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md
           border border-terminal-frame bg-terminal focus-within:border-brand-primary
         `}
       >
         {/* Hidden (laid out, not shown) until it has caught up: the backlog
-            is never replayed in view. A grid larger than the pane scrolls
-            both ways, its bars shown (VIEW-3). */}
+            is never replayed in view. It keeps 8 px clear of the frame on
+            every side (VIEW-48); a grid larger than the pane scrolls both
+            ways, its bars shown (VIEW-3). */}
         <div
           ref={container}
-          class="min-h-0 w-full flex-1 overflow-auto bg-terminal p-1.5"
+          class="min-h-0 w-full flex-1 overflow-auto bg-terminal p-2"
           style={{
             ...(revealed() ? {} : { visibility: 'hidden' }),
-            ...(sizeNote() ? { 'scrollbar-color': 'var(--scrollbar-thumb) transparent' } : {}),
+            ...(sizeNote()
+              ? { 'scrollbar-color': 'var(--scrollbar-thumb-hover) transparent' }
+              : {}),
           }}
           data-testid="terminal-panel"
           data-session-id={props.sessionId}
@@ -1264,20 +1325,30 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             />
           )}
         </Show>
-        <Present when={sizeNote()}>
-          {note => (
-            <div
-              data-testid="terminal-size-note"
-              class={`
-                pointer-events-none absolute bottom-3 right-3 z-10 rounded border border-bdr-popup
-                bg-surface-popup px-2 py-0.5 text-xs text-secondary transition-opacity duration-150
-                group-hover/terminal:opacity-100 ${sizeNoteFresh() ? 'opacity-100' : 'opacity-0'}
-              `}
-            >
-              {note()} · scroll for the rest
-            </div>
-          )}
-        </Present>
+        {/* The grid continues past this edge: it fades out rather than
+            stopping mid-glyph at the frame. */}
+        <Show when={moreBeyond().right}>
+          <div
+            aria-hidden="true"
+            data-testid="terminal-more-right"
+            class={`
+              pointer-events-none absolute top-0 z-10 w-10 bg-gradient-to-l from-terminal
+              to-transparent
+            `}
+            style={{ right: `${moreBeyond().barX}px`, bottom: `${moreBeyond().barY}px` }}
+          />
+        </Show>
+        <Show when={moreBeyond().bottom}>
+          <div
+            aria-hidden="true"
+            data-testid="terminal-more-below"
+            class={`
+              pointer-events-none absolute left-0 z-10 h-6 bg-gradient-to-t from-terminal
+              to-transparent
+            `}
+            style={{ right: `${moreBeyond().barX}px`, bottom: `${moreBeyond().barY}px` }}
+          />
+        </Show>
       </div>
       {/* Terminal links. Absolutely placed, so none of them changes the
           terminal's size; the tooltip never takes the pointer, so a click
