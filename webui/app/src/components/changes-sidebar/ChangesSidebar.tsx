@@ -177,27 +177,26 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     })`;
     return { 'mask-image': mask, '-webkit-mask-image': mask };
   };
+  // Keep the selected tab in view in a scrolled row; scroll only the row
+  // (scrollIntoView would also move the shell's clipped ancestors).
+  const revealSelectedTab = () => {
+    const el = tabList?.querySelector<HTMLElement>(`[data-testid="changes-tab-${currentTab()}"]`);
+    if (tabList && el) {
+      const left = el.offsetLeft - tabList.offsetLeft;
+      const right = left + el.offsetWidth;
+      if (left < tabList.scrollLeft) tabList.scrollLeft = left;
+      else if (right > tabList.scrollLeft + tabList.clientWidth)
+        tabList.scrollLeft = right - tabList.clientWidth;
+    }
+    updateTabOverflow();
+  };
   onMount(() => {
     if (!tabList || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(updateTabOverflow);
+    const observer = new ResizeObserver(revealSelectedTab);
     observer.observe(tabList);
     onCleanup(() => observer.disconnect());
   });
-  // Keep the selected tab in view in a scrolled row; scroll only the row
-  // (scrollIntoView would also move the shell's clipped ancestors).
-  createEffect(
-    on(currentTab, id => {
-      const el = tabList?.querySelector<HTMLElement>(`[data-testid="changes-tab-${id}"]`);
-      if (tabList && el) {
-        const left = el.offsetLeft - tabList.offsetLeft;
-        const right = left + el.offsetWidth;
-        if (left < tabList.scrollLeft) tabList.scrollLeft = left;
-        else if (right > tabList.scrollLeft + tabList.clientWidth)
-          tabList.scrollLeft = right - tabList.clientWidth;
-      }
-      updateTabOverflow();
-    }),
-  );
+  createEffect(on(currentTab, revealSelectedTab));
   const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
   const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
