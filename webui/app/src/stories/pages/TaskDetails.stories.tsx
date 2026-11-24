@@ -622,29 +622,48 @@ export const RecordedFeedRunsRawLlm: RecordedStory = {
 };
 
 /**
+ * How long the account stories wait for a popup or control to appear. The popup's limits are
+ * read over the stand-in services, and the default 1s of `findBy*` is too short under test load.
+ */
+const SLOW = { timeout: 10_000 };
+
+/**
  * A task whose session has an account (its `llm_usage` record names it): the account
  * services answer the runway chip, the popup and Switch Account (WPAR-AREQ3, WPAR-AREQ4).
+ * Both sidebars are collapsed (as CenterOnly does): the instructions card is then wide enough
+ * for its centre group, which the card shows only at 540px and wider (`@min-[540px]:flex`).
  */
 const accountPage = (account: StandInAccountFixture = defaultStandInAccount()) =>
-  page(withStandInAccount(defaultTaskDetailsFixture(), account));
+  page(withStandInAccount(defaultTaskDetailsFixture(), account), {
+    taskListVisible: false,
+    filesVisible: false,
+  });
 
 /** Waits for the runway chip, then opens the account popup from it. */
 async function openAccountPopup() {
-  await userEvent.click(await screen.findByTestId('status-chip-runway'));
-  await expect(await screen.findByTestId('account-popup')).toBeVisible();
+  // The runway chip joins the row when the account's limits arrive, and the row then re-renders:
+  // a click on the chip as it was may land on a detached button. So click until the popup shows,
+  // clicking only while it is closed (a second click would close it again).
+  await waitFor(async () => {
+    if (!screen.queryByTestId('account-popup')) {
+      await userEvent.click(await screen.findByTestId('status-chip-runway', {}, SLOW));
+    }
+    if (!screen.queryByTestId('account-popup')) throw new Error('the account popup is not open');
+  }, SLOW);
+  await expect(await screen.findByTestId('account-popup', {}, SLOW)).toBeVisible();
 }
 
 /** Opens the account popup's picker and chooses the option `id` (`account:<name>` or `strategy:<name>`). */
 async function openPickerAndChoose(id: string) {
   await openAccountPopup();
-  await userEvent.click(await screen.findByTestId('account-switch-button'));
+  await userEvent.click(await screen.findByTestId('account-switch-button', {}, SLOW));
   const option = await waitFor(() => {
     const found = document.querySelector(
       `[data-testid="account-picker-option"][data-option-id="${id}"]`,
     );
     if (!found) throw new Error(`no picker option ${id}`);
     return found as HTMLElement;
-  });
+  }, SLOW);
   await userEvent.click(option);
 }
 
@@ -657,7 +676,7 @@ export const RunwayChip: Story = {
   tags: ['account'],
   render: () => accountPage(),
   play: async () => {
-    await expect(await screen.findByTestId('status-chip-runway')).toBeVisible();
+    await expect(await screen.findByTestId('status-chip-runway', {}, SLOW)).toBeVisible();
   },
 };
 
@@ -677,10 +696,10 @@ export const AccountSwitchConfirm: Story = {
   render: () => accountPage(),
   play: async () => {
     await openPickerAndChoose('account:backup');
-    await expect(await screen.findByTestId('account-picker-confirm')).toBeVisible();
-    await expect(await screen.findByTestId('account-picker-confirm-item')).toHaveTextContent(
-      'backup',
-    );
+    await expect(await screen.findByTestId('account-picker-confirm', {}, SLOW)).toBeVisible();
+    await expect(
+      await screen.findByTestId('account-picker-confirm-item', {}, SLOW),
+    ).toHaveTextContent('backup');
   },
 };
 
@@ -696,9 +715,11 @@ export const AccountPinned: Story = {
     ),
   play: async () => {
     await openAccountPopup();
-    const button = await screen.findByTestId('account-switch-button');
+    const button = await screen.findByTestId('account-switch-button', {}, SLOW);
     await expect(button).toHaveAttribute('aria-disabled', 'true');
-    await expect(await screen.findByTestId('account-switch-reason')).toHaveTextContent('pinned');
+    await expect(await screen.findByTestId('account-switch-reason', {}, SLOW)).toHaveTextContent(
+      'pinned',
+    );
   },
 };
 
@@ -711,8 +732,8 @@ export const AccountSwitchRefused: Story = {
   render: () => accountPage(defaultStandInAccount({ refuse: 'no_alternate' })),
   play: async () => {
     await openPickerAndChoose('account:backup');
-    await userEvent.click(await screen.findByTestId('account-picker-confirm-accept'));
-    await expect(await screen.findByTestId('account-switch-notes')).toHaveTextContent(
+    await userEvent.click(await screen.findByTestId('account-picker-confirm-accept', {}, SLOW));
+    await expect(await screen.findByTestId('account-switch-notes', {}, SLOW)).toHaveTextContent(
       'Not switched',
     );
   },
