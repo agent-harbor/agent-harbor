@@ -345,28 +345,28 @@ export const AnnotationTools: Component<{
   });
   return (
     <div
-      class={`flex flex-wrap items-center gap-1 ${props.class ?? ''}`}
+      class={`flex flex-wrap items-center gap-2 ${props.class ?? ''}`}
       role="toolbar"
       aria-label="Annotation tools"
     >
-      <span class="mr-1 text-xs text-gray-400">Mark the design:</span>
-      <For each={ANNOTATION_TOOLS}>
-        {entry => (
-          <button
-            type="button"
-            aria-pressed={tool() === entry.tool}
-            onClick={() => props.annotation.vm.setTool(entry.tool)}
-            data-testid={`${props.testIdPrefix ?? 'feedback-annotation-tool'}-${entry.tool}`}
-            class="rounded px-2 py-0.5 text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-            classList={{
-              'bg-amber-500 text-gray-950': tool() === entry.tool,
-              'bg-gray-800 text-gray-300 hover:bg-gray-700': tool() !== entry.tool,
-            }}
-          >
-            {entry.label}
-          </button>
-        )}
-      </For>
+      {/* The shared segmented control (one tool at a time); its raw tokens
+          follow the lightbox's dark chrome (.overlay-chrome) there. */}
+      <span class="text-xs text-[color:var(--text-muted)]">Mark the design:</span>
+      <div class="segmented">
+        <For each={ANNOTATION_TOOLS}>
+          {entry => (
+            <button
+              type="button"
+              aria-pressed={tool() === entry.tool}
+              onClick={() => props.annotation.vm.setTool(entry.tool)}
+              data-testid={`${props.testIdPrefix ?? 'feedback-annotation-tool'}-${entry.tool}`}
+              class="segmented-item cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--brand-primary)]"
+            >
+              {entry.label}
+            </button>
+          )}
+        </For>
+      </div>
     </div>
   );
 };
