@@ -18,6 +18,8 @@ export type StandInOutcome<T> = { ok: true; result: T } | { ok: false; error: st
 export interface StandInAuthOptions {
   verifyEmail?: StandInOutcome<{ message: string }>;
   acceptInvitation?: StandInOutcome<{ message: string }>;
+  /** The account calls' refusal (e.g. wrong password); default: each succeeds. */
+  accountError?: string;
   /** The device decision's result; default: the decision taken. */
   decideDevice?: SubmitDecisionResult | 'pending';
 }
@@ -43,7 +45,22 @@ function missingToken<T>(message: string): Promise<AuthSubmissionState<T>> {
 }
 
 export function createStandInAuthPageServices(options: StandInAuthOptions = {}): AuthPageServices {
+  const account = async <T>(result: T): Promise<T> => {
+    if (options.accountError) throw new Error(options.accountError);
+    return result;
+  };
   return {
+    api: {
+      signup: data =>
+        account({ message: 'Check your email to verify your account.', userId: `u-${data.email}` }),
+      signinBrowser: data =>
+        account({ user: { id: 'u-1', email: data.email, name: 'Ada Lovelace' } }),
+      resetPassword: () =>
+        account({ message: 'If the address has an account, a reset link is on its way.' }),
+      confirmResetPassword: () => account({ message: 'Password changed.' }),
+      verifyEmail: () => account({ message: 'Email verified' }),
+      acceptInvitation: () => account({ message: 'Invitation accepted.' }),
+    },
     verifyEmail: token =>
       token
         ? submission(options.verifyEmail ?? { ok: true, result: { message: 'Email verified' } })

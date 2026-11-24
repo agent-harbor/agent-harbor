@@ -16,6 +16,7 @@ import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as admin from '../pages/Admin.stories';
+import * as login from '../auth/LoginPage.stories';
 import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as onboarding from '../pages/Onboarding.stories';
@@ -43,6 +44,7 @@ const files: [string, Record<string, unknown>, string][] = [
     dataSourceAudit,
     '[data-testid="data-source-audit-chain"], [data-testid="data-source-audit-unavailable"]',
   ],
+  ['login', login, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['marketplace', marketplace, '[role="tablist"]'],
   // The wizard (the platform's, or the contract's notice) or the upgrade card.
   ['onboarding', onboarding, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
