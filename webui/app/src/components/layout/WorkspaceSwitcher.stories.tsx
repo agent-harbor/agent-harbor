@@ -105,11 +105,6 @@ export default {
 
   parameters: {
     layout: 'padded',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {

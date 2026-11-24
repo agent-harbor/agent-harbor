@@ -30,11 +30,6 @@ export default {
 
   parameters: {
     layout: 'fullscreen',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {
