@@ -77,6 +77,8 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   retired (Share → Download replaces export; top-bar and timeline search replace
   conversation search) or give each a place.
 
+  **Done (2026-11-24):** `ExportDialog`, `ConversationSearch` and `SubSessionMenu` were removed as retired (Share → Download, the timeline search and top-bar search, the progress popup's Sessions view); `ToolConfigurationPanel` was removed as unreferenced, its ViewModel kept for the PRD's Tool Configuration.
+
 ### Home and sidebars (WHOME-AREQ1..9)
 
 - **HOME-8.** **Requires:** intro and input as one unit, input centred until the
@@ -236,6 +238,8 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   `SemanticSearchPanel` (story-only today). **Spec:** silent. **Proposed:**
   state their placement or mark them retired.
 
+  **Done (2026-11-24):** all three were removed (review findings are the changes sidebar's; no spec places the other two).
+
 ### Human Feedback System
 
 - **FB-20, FB-21.** **Requires:** what remains in the feed after a question is
@@ -251,6 +255,8 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   `FeedbackInbox`. **Spec:** the session card's "Needs Follow-up" badge in
   `bg-brand-light`/cyan — contradicts the amber questions. **Proposed:** amber
   everywhere; mark the retired components.
+
+  **Done (2026-11-24):** `FeedbackRequestCard`, the task-details `FeedbackBadge` and `FeedbackInbox` were removed (question rows and the status bar's inbox replace them).
 
 ### Dashboard
 
@@ -299,12 +305,14 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   (computer-use) session viewer, used by no page today. **Spec:** silent.
   **Proposed:** name its host (a centre view for computer-use sessions, or a
   sidebar tab).
+  **Done (2026-11-24):** retired; the story-only viewer and its ViewModel were removed.
 - **TOP-36.** **Requires:** no upper-right account menu (`AccountMenu`,
   `NotificationPanel`, `GlobalSearchPanel` are not mounted). **Spec:** § Account
   Menu ("appears in the upper-right corner of the header") — contradicts the
   Header model, which has no such slot. **Proposed:** "The account menu's
   entries are in the hamburger menu (TDP-AREQ8); there is no upper-right account
   menu", or give it a slot.
+  **Done (2026-11-24):** `NotificationPanel` and `GlobalSearchPanel` were removed; `AccountMenu` stays until its entries move to the hamburger menu.
 - **TOP-21.** **Requires:** the Manager chevron a ≥ 24 px target, its popover
   without a coloured border. **Spec:** § Keyboard Shortcuts Footer (Ctrl+M
   popup) is silent. **Proposed:** "The Manager chevron is a ≥ 24 px target; its
@@ -360,10 +368,9 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   for an area sees a page naming the area, who can grant access, and a link
   home; a non-hosted server shows 'Not available on this server' with a link
   home. Neither renders a blank page or raw JSON."
-- **PORT-4.** **Requires:** a narrow drawer for the portal and admin navs below
-  768 px. **Spec:** § Portal navigation is silent (also Platform-Commercial §3).
-  **Proposed:** "Below md the portal and admin navs open as a drawer from the
-  header's menu button."
+- **PORT-4.** Superseded (2026-11-24): the portal and admin areas render in
+  the app frame with a horizontally scrolling section tab row, so there is no
+  left nav to collapse into a drawer.
 
 ## [WebUI-Task-Details-Page.md](../../WebUI-Task-Details-Page.md)
 
@@ -482,7 +489,7 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   glyphs/monograms once for every surface (open question for the operator);
   until then the feed's model mark is designed with two interchangeable
   variants, a plain glyph/monogram (default, AL44-safe) and a logo slot
-  ([feed-styles.md](feed-styles.md) FST-7).
+  ([activity-feed-gui.md](activity-feed-gui.md) FST-7).
 - **FEED-1..FEED-9.** **Requires:** author roles with colour coding, always
   paired with a non-colour cue, distinct from status hues. **Spec:** TDP-AREQ23
   and [Multi-Participant-Sessions.md](../../Multi-Participant-Sessions.md) have
@@ -856,6 +863,8 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
   configuration panel" describing the searchable key table, value sources,
   inline edit validation and reset, and its route.
 
+  **Done (2026-11-24):** the unrouted `ConfigurationPanel` was removed; PORT-40..45 are retired until a spec gives it a page.
+
 ## [Credential-Automation.md](../../Credential-Automation.md)
 
 - **PORT-25, PORT-30..PORT-33.** **Requires:** a decision on
@@ -863,6 +872,8 @@ Grotesk'`. **Proposed:** "Headline font: none in the app (Space Grotesk is for
   Profiles tab lives in `CredentialsManager`. **Spec:** § Credentials & Sessions
   page is silent. **Proposed:** state whether the profile manager is that tab's
   content, and its add/check/login/delete flow.
+
+  **Done (2026-11-24):** the standalone `BrowserProfileManager` was removed; the profiles are CredentialsManager's Browser Sessions tab.
 
 ## [Self-Hosted-Fleet.md](../../Self-Hosted-Fleet.md)
 

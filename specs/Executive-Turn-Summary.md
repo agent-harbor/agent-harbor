@@ -752,7 +752,7 @@ everyone who did not override that key.
   thought-lines = 1         # 0–200, or "all"
   hidden-markers = false    # the `· N hidden ·` markers
   spacing = "comfortable"   # "tight", "comfortable" or "relaxed": line height,
-                            # paragraph and row gaps (feed-styles.md FST-B-52)
+                            # paragraph and row gaps (activity-feed-gui.md FST-B-52)
 
   [ui.activity.styles.compact.coalesce]
   cross-kind = true         # a mixed run is one row titled by its kinds
@@ -818,6 +818,13 @@ when the agent harbor TUI is used, not when the native third-party TUI is
 used, so actually, it should probably not be the leftmost item. I don't
 want to have the status bar items be reshuffled too much when changing
 modes".
+
+☐ Planned, not built: no `gui-style` widget, picker, `keys:pick-gui-style`
+or `keys:cycle-gui-style` exists in the code yet, and the status row's
+default templates do not name the widget
+([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
+Today `Alt+V` is `keys:cycle-verbosity`, a key of the Agent Activity view
+that cycles the verbosity levels of AFP-AREQ4.
 
 - **Only in the Agent Harbor TUI.** A new status-row widget, `gui-style`,
   is shown only in the Agent Activity view, the one view a GUI style

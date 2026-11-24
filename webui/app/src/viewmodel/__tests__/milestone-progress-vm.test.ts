@@ -6,7 +6,7 @@
  *
  * Comprehensive test suite for the milestone progress ViewModel covering:
  * - Helper functions: getStatusIcon, getStatusColor, formatDeliverableCounts, formatVerificationCounts
- * - VM class: progressPercent, progressText, currentMilestoneLabel, milestoneItems, hasData
+ * - VM class: progressPercent, progressText, progressSummary, planProgress, currentMilestoneLabel, milestoneItems, hasData
  * - Edge cases: null data, empty files array, single milestone, all completed, mixed statuses
  *
  * Pure unit tests -- no browser, DOM, or SolidJS needed.
@@ -98,14 +98,14 @@ describe('Milestone Progress ViewModel Tests', () => {
 
   describe('getStatusColor', () => {
     it('returns correct Tailwind border classes for all statuses', () => {
-      expect(getStatusColor('completed')).toBe('border-green-500');
-      expect(getStatusColor('in_progress')).toBe('border-cyan-400');
-      expect(getStatusColor('planned')).toBe('border-gray-600');
-      expect(getStatusColor('blocked')).toBe('border-red-500');
+      expect(getStatusColor('completed')).toBe('border-status-success');
+      expect(getStatusColor('in_progress')).toBe('border-brand-primary');
+      expect(getStatusColor('planned')).toBe('border-bdr-interactive');
+      expect(getStatusColor('blocked')).toBe('border-status-error');
     });
 
     it('returns gray border for unknown status', () => {
-      expect(getStatusColor('unknown')).toBe('border-gray-600');
+      expect(getStatusColor('unknown')).toBe('border-bdr-interactive');
     });
   });
 
@@ -161,7 +161,32 @@ describe('Milestone Progress ViewModel Tests', () => {
     });
 
     describe('progressPercent', () => {
-      it('test_milestone_progress_vm_percent: returns percent from primary file summary', () => {
+      it("counts the primary file's deliverables, not its completed milestones", () => {
+        // 9 of 19 deliverables checked and no milestone completed is 47 %, not 0 %.
+        const file = createFileWithMilestones([
+          {
+            id: 'M0',
+            title: 'A',
+            status: 'in_progress',
+            deliverablesDone: 6,
+            deliverablesTotal: 7,
+          },
+          {
+            id: 'M1',
+            title: 'B',
+            status: 'in_progress',
+            deliverablesDone: 3,
+            deliverablesTotal: 6,
+          },
+          { id: 'M2', title: 'C', status: 'planned', deliverablesDone: 0, deliverablesTotal: 6 },
+        ]);
+        const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
+        expect(vm.progressPercent).toBe(47);
+        expect(vm.progressText).toBe('9/19 deliverables');
+        expect(vm.progressSummary).toBe('9 of 19 deliverables · 0 of 3 milestones');
+      });
+
+      it('test_milestone_progress_vm_percent: falls back to completed milestones without deliverables', () => {
         const file = createFileWithMilestones([
           { id: 'M0', title: 'Done', status: 'completed' },
           { id: 'M1', title: 'WIP', status: 'in_progress' },
@@ -192,6 +217,7 @@ describe('Milestone Progress ViewModel Tests', () => {
         ]);
         const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
         expect(vm.progressText).toBe('2/5 milestones');
+        expect(vm.progressSummary).toBe('2 of 5 milestones');
       });
     });
 
@@ -267,13 +293,13 @@ describe('Milestone Progress ViewModel Tests', () => {
 
         expect(items[0]!.id).toBe('M0');
         expect(items[0]!.statusIcon).toBe('\u2713');
-        expect(items[0]!.statusColor).toBe('border-green-500');
+        expect(items[0]!.statusColor).toBe('border-status-success');
         expect(items[0]!.deliverableText).toBe('4/4 deliverables');
         expect(items[0]!.verificationText).toBe('3 passing');
 
         expect(items[1]!.id).toBe('M1');
         expect(items[1]!.statusIcon).toBe('\u2715');
-        expect(items[1]!.statusColor).toBe('border-red-500');
+        expect(items[1]!.statusColor).toBe('border-status-error');
         expect(items[1]!.deliverableText).toBe('1/5 deliverables');
         expect(items[1]!.verificationText).toBe('2 failing, 1 pending');
       });
@@ -349,10 +375,10 @@ describe('Milestone Progress ViewModel Tests', () => {
         expect(items).toHaveLength(4);
         expect(items.map(i => i.statusIcon)).toEqual(['\u2713', '\u2192', '\u2715', '\u25CB']);
         expect(items.map(i => i.statusColor)).toEqual([
-          'border-green-500',
-          'border-cyan-400',
-          'border-red-500',
-          'border-gray-600',
+          'border-status-success',
+          'border-brand-primary',
+          'border-status-error',
+          'border-bdr-interactive',
         ]);
       });
     });
@@ -377,8 +403,14 @@ describe('Milestone Progress ViewModel Tests', () => {
         const vm = new MilestoneProgressVM(createResponse({ files: [file] }));
 
         expect(vm.hasData).toBe(true);
-        expect(vm.progressPercent).toBe(0);
-        expect(vm.progressText).toBe('0/1 milestones');
+        // The deliverables count (the operator, 2026-11-24), not the milestones.
+        expect(vm.progressPercent).toBe(67);
+        expect(vm.progressText).toBe('2/3 deliverables');
+        expect(vm.progressSummary).toBe('2 of 3 deliverables · 0 of 1 milestone');
+        expect(vm.planProgress).toEqual({
+          milestones: { done: 0, total: 1 },
+          deliverables: { done: 2, total: 3 },
+        });
         expect(vm.currentMilestoneLabel).toBe('M0: Only One (2/3 deliverables)');
         expect(vm.milestoneItems).toHaveLength(1);
       });

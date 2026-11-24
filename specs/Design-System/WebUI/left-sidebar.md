@@ -76,6 +76,15 @@ Top workflows:
   ≥ 3:1 against the sidebar. Today the rest state is `text-brand/60` with a
   `brand/15` border: the label passes in dark (5.7:1) but fails in light
   (2.1:1), and the border is 1.5:1 in dark. Fails.
+- _Amended 2026-11-24 (proposed, the operator's request of that day,
+  [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)):_
+  the top row is `[fleet pulse strip | + New]`
+  ([Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row)).
+  The button reads **+ New** (accessible name and tooltip "New
+  Conversation"), 34 px tall, at the row's right; its rest and selected
+  states stay LSB-2's and LSB-3's. The strip at its left is one button that
+  opens the fleet dialog; the row keeps 34 px, so LSB-52 holds. "Nothing
+  else" in LSB-1 now reads "nothing else but the strip".
 - **LSB-3** **New Conversation selected** (the new-conversation page is
   open, `aria-current="page"`): a brand-tinted fill and full-strength brand
   label, distinct from its hover state.
@@ -129,7 +138,11 @@ Top workflows:
   ring drawn as a coloured outline with an empty centre; its colour is the
   state (green running, yellow waiting, red failed/stalled, neutral idle,
   done tone completed) and the progress is an arc of a subtly different
-  shade of the same hue. The ring stays crisp at 1× and 2× DPR (stroke
+  shade of the same hue: the deliverables checked over all the row's
+  deliverables, the milestones when no deliverable is known (WHOME-AREQ8;
+  operator, 2026-11-24: "We can count the deliverables for the circles.");
+  its tooltip and accessible name give both ratios, "9 of 19 deliverables ·
+  0 of 3 milestones". The ring stays crisp at 1× and 2× DPR (stroke
   ≥ 1.5 px). Its states are distinguishable for colour-blind viewers by the
   tooltip and accessible name, and running is additionally marked by its
   slow animation (2.8 s cycle).

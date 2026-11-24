@@ -1,0 +1,39 @@
+{
+  "observations": [
+    {
+      "account_id": "claude:account-A",
+      "agent": "claude",
+      "limit_provider": "anthropic",
+      "local_seq": 41,
+      "observation_id": "01JAAAAAAAAAAAAAAAAAAAAA41",
+      "observed_at_raw_ms": 1800000000000,
+      "reset_at_ms": 1800010000000,
+      "reset_basis": "absolute",
+      "scope": "",
+      "source": "proxy_header",
+      "source_detail": "anthropic-ratelimit-unified",
+      "status": "ok",
+      "used_percent": 12.0,
+      "window_kind": "rolling_5h",
+      "window_seconds": 18000
+    },
+    {
+      "account_id": "claude:account-A",
+      "agent": "claude",
+      "limit_provider": "anthropic",
+      "local_seq": 42,
+      "observation_id": "01JAAAAAAAAAAAAAAAAAAAAA42",
+      "observed_at_raw_ms": 1800000000000,
+      "reset_at_ms": 1800300000000,
+      "reset_basis": "absolute",
+      "scope": "",
+      "source": "proxy_header",
+      "source_detail": "anthropic-ratelimit-unified",
+      "status": "ok",
+      "used_percent": 63.0,
+      "window_kind": "weekly",
+      "window_seconds": 604800
+    }
+  ],
+  "sent_at_ms": 1800000001000
+}

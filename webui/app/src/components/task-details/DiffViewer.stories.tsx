@@ -17,12 +17,12 @@ export default {
   component: DiffViewer,
 
   parameters: {
-    layout: 'centered',
+    layout: 'padded',
   },
 
   decorators: [
     (Story: () => any) => (
-      <div class="max-w-4xl w-full bg-surface-card rounded-xl border border-bdr overflow-hidden">
+      <div class="mx-auto w-full max-w-4xl overflow-hidden rounded-xl border border-bdr-interactive bg-surface-elevated">
         <Story />
       </div>
     ),

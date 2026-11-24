@@ -814,6 +814,7 @@ async fn e2e_al39_pushed_members_carry_no_secret() {
                 .collect(),
             roster: None,
             device_status: None,
+            bindings: Vec::new(),
         })
         .expect("encode the report's batch"),
     };

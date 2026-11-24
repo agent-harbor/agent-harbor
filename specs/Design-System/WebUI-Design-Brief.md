@@ -164,7 +164,7 @@ box at the top speaks the filter language and ends its placeholder with
   in its tooltip); colour coding by author — this operator, other operators
   (each a stable colour), the agent, sub-agents, system events — always paired
   with a shape, rail or label; vertical economy. Three alternative feed styles
-  are proposed in [WebUI/feed-styles.md](WebUI/feed-styles.md); the operator
+  are proposed in [WebUI/activity-feed-gui.md](WebUI/activity-feed-gui.md); the operator
   chooses.
 - **TUI** and **LLM** views replace the feed in the same column
   ([LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md)).
@@ -394,7 +394,7 @@ campaign. A review answers each that applies to the group.
 
 The unit of review is a **group**: a named set of stories × sizes × themes
 seen side by side by one reviewer, so consistency between them can be judged.
-The group catalogue (`shell`, `popups`, `sidebars`, `feed`, `feed-styles`,
+The group catalogue (`shell`, `popups`, `sidebars`, `feed`, `activity-feed-gui`,
 `instruction-card`, `center-views`, `feedback`, `components`,
 `states-<surface>`, `themes`, `secondary-pages`, `cross-screen`) and the
 capture conventions (sizes `900`/`1280`/`1600`/`1920`, themes

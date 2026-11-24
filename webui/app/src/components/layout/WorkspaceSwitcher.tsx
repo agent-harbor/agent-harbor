@@ -17,11 +17,11 @@
  * closes the popup. The rows are a list of buttons beside those links, in a
  * dialog, since a listbox option may not contain links.
  *
- * With `inlineCounts` as well (the `workspace-counts` top-bar layout, TOP-60),
- * the crumb itself shows the current workspace's two counters between its
- * name and its ▾, asked for when it mounts and whenever the current workspace
- * changes or the popup opens: [avatar name] [issues] [AREQs] [▾]. The name and
- * the ▾ open the popup; each counter is a link to its browse page.
+ * The trigger itself (the breadcrumb's workspace item, TOP-60) shows the
+ * current workspace's two counters between its name and its ▾, asked for when
+ * it mounts and whenever the current workspace changes or the popup opens:
+ * [avatar name] [issues] [AREQs] [▾]. The name and the ▾ open the popup; each
+ * counter is a link to its browse page.
  */
 
 import { createEffect, createSignal, For, on, onCleanup, Show } from 'solid-js';
@@ -33,6 +33,7 @@ import {
   getWorkspaceInitials,
   sortWorkspaces,
 } from '../../viewmodel/workspace-vm';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { WorkspaceTemplatePicker } from './WorkspaceTemplatePicker';
 import { WorkspaceIndexCounters } from './WorkspaceIndexCounters';
 import type { WorkspaceCountsState } from '../../viewmodel/workspace-index-vm';
@@ -71,14 +72,21 @@ export interface WorkspaceSwitcherProps {
   /**
    * A workspace's index counts (`GET /api/v1/workspaces/{id}/index`). A
    * rejection, or `null`, means they cannot be had: the row shows no counters.
-   * Absent: no counters at all.
+   * Absent: no counters at all, in the rows or beside the trigger.
    */
   loadIndexSummary?: (workspace: Workspace) => Promise<WorkspaceIndexSummary | null>;
-  /**
-   * The current workspace's counters in the crumb itself (the
-   * `workspace-counts` top-bar layout, TOP-60..TOP-63). Needs `loadIndexSummary`.
-   */
-  inlineCounts?: boolean;
+}
+
+/**
+ * Asks the loader for a workspace's counts. A loader that throws synchronously
+ * counts as one that rejects: the counters are hidden and the page still
+ * renders (WSIX-AREQ2).
+ */
+function askIndexSummary(
+  load: NonNullable<WorkspaceSwitcherProps['loadIndexSummary']>,
+  workspace: Workspace,
+): Promise<WorkspaceIndexSummary | null> {
+  return new Promise<WorkspaceIndexSummary | null>(resolve => resolve(load(workspace)));
 }
 
 // =============================================================================
@@ -101,7 +109,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     };
     setCounts(Object.fromEntries(props.workspaces.map(w => [w.id, { kind: 'loading' as const }])));
     for (const workspace of props.workspaces) {
-      load(workspace).then(
+      askIndexSummary(load, workspace).then(
         summary =>
           set(workspace.id, summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
         () => set(workspace.id, { kind: 'unavailable' }),
@@ -109,7 +117,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
     }
   };
 
-  // The crumb's own counts (inlineCounts): the current workspace's, asked for
+  // The trigger's own counts: the current workspace's, asked for
   // on mount and when the current workspace changes; the popup's answer for
   // the current row refreshes them too. Kept while a new answer loads, so the
   // crumb does not flash back to a skeleton.
@@ -117,21 +125,21 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
   let currentGeneration = 0;
   const loadCurrentCounts = (workspace: Workspace) => {
     const load = props.loadIndexSummary;
-    if (!load || !props.inlineCounts) return;
+    if (!load) return;
     const mine = ++currentGeneration;
     const set = (state: WorkspaceCountsState) => {
       if (mine === currentGeneration) setCurrentCounts(state);
     };
-    load(workspace).then(
+    askIndexSummary(load, workspace).then(
       summary => set(summary ? { kind: 'ready', summary } : { kind: 'unavailable' }),
       () => set({ kind: 'unavailable' }),
     );
   };
   createEffect(
     on(
-      () => [props.inlineCounts, props.loadIndexSummary, props.currentWorkspace.id] as const,
-      ([inline, load]) => {
-        if (!inline || !load) {
+      () => [props.loadIndexSummary, props.currentWorkspace.id] as const,
+      ([load]) => {
+        if (!load) {
           setCurrentCounts(undefined);
           return;
         }
@@ -140,12 +148,12 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
       },
     ),
   );
-  const inlineCountsShown = () => Boolean(props.inlineCounts && props.loadIndexSummary);
+  const countsShown = () => Boolean(props.loadIndexSummary);
 
   const setIsOpen = (open: boolean) => {
     if (open && !isOpen()) {
       loadCounts();
-      if (inlineCountsShown()) loadCurrentCounts(props.currentWorkspace);
+      loadCurrentCounts(props.currentWorkspace);
     }
     if (!open) generation++;
     setOpenSignal(open);
@@ -195,20 +203,17 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
   return (
     <div
-      class={props.compact ? 'relative flex min-w-0 flex-none items-center' : 'relative ml-4'}
+      class={`relative flex min-w-0 flex-none items-center whitespace-nowrap ${props.compact ? '' : 'ml-4'}`}
       data-testid="workspace-switcher"
     >
       {/* Trigger button */}
       <button
         type="button"
-        class={`
-          flex min-w-0 items-center rounded-lg font-mono font-medium text-secondary
-          ${props.compact ? 'h-7 gap-1.5 px-1.5 text-xs' : 'gap-2 px-3 py-1.5 text-sm'}
-          transition-all duration-200
-          hover:bg-surface-hover/50 hover:text-heading
-          focus-visible:ring-2 focus-visible:ring-cyan-400
-          focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
-        `}
+        // The bar's one trigger look: sans name, the shared hover, pressed
+        // fill while open and focus ring (POP-13).
+        class={`flex min-w-0 items-center rounded-md font-sans font-medium ${
+          props.compact ? 'h-7 gap-1.5 px-1.5 text-xs' : 'h-8 gap-2 px-2 text-sm'
+        } ${barIconToneClass(isOpen())}`}
         onClick={() => setIsOpen(!isOpen())}
         aria-expanded={isOpen()}
         aria-haspopup="dialog"
@@ -219,8 +224,8 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
       >
         {/* Workspace initials avatar */}
         <span
-          class={`flex flex-none items-center justify-center rounded bg-brand-primary/20 font-bold text-brand-primary ${
-            props.compact ? 'h-5 w-5 text-[10px]' : 'h-6 w-6 text-xs'
+          class={`flex h-5 w-5 flex-none items-center justify-center rounded bg-brand-primary/20 font-sans font-bold text-brand-primary ${
+            props.compact ? 'text-[10px]' : 'text-[11px]'
           }`}
           aria-hidden="true"
         >
@@ -235,7 +240,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                   // below 1024 px only the initials stay (the name is the
                   // trigger's tooltip and accessible name), so the title keeps
                   // its 120 px at 900 px (TOP-37).
-                  inlineCountsShown()
+                  countsShown()
                     ? 'max-w-[7.5rem] lg:inline xl:max-w-[10rem]'
                     : 'max-w-[10rem] sm:inline'
                 }`
@@ -248,7 +253,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
         {/* Dropdown chevron (only if multiple workspaces or create available);
             with the inline counters it follows them instead. */}
-        <Show when={!inlineCountsShown() && hasMultiple()}>
+        <Show when={!countsShown() && hasMultiple()}>
           <Chevron />
         </Show>
       </button>
@@ -256,7 +261,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
       {/* The current workspace's counters in the crumb (TOP-60), then its ▾,
           a second way to open the popup that the keyboard skips (the name is
           the one tab stop that opens it). Hidden on a phone with the name. */}
-      <Show when={inlineCountsShown()}>
+      <Show when={countsShown()}>
         <span
           class="hidden flex-none items-center gap-1 pl-0.5 sm:flex"
           data-testid="workspace-crumb-counters"
@@ -273,7 +278,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
             type="button"
             tabIndex={-1}
             aria-hidden="true"
-            class="flex h-7 w-5 flex-none items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading"
+            class={`flex h-7 w-5 flex-none items-center justify-center rounded-md ${barIconToneClass(isOpen())}`}
             onClick={() => setIsOpen(!isOpen())}
             data-testid="workspace-switcher-chevron"
           >
@@ -288,38 +293,50 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
 
         <div
-          class={`popup-surface absolute left-0 top-full z-50 mt-1 overflow-hidden ${
-            props.loadIndexSummary ? 'w-[24rem] max-w-[calc(100vw-1rem)]' : 'w-64'
+          // TOP-11's 256 px; with the counters (WSIX-AREQ1) the next step of
+          // the width scale, 320 px (POP-7), so a name keeps ~140 px.
+          class={`popup-surface absolute left-0 top-full z-50 mt-1 max-w-[calc(100vw-1rem)] overflow-hidden whitespace-normal ${
+            props.loadIndexSummary ? 'w-80' : 'w-64'
           }`}
           role="dialog"
           aria-label="Select workspace"
           data-testid="workspace-switcher-popup"
         >
+          {/* With the counters, a caption names their columns (WSI-50); its
+              slots match the counters' (52 px, left-aligned) and the row's end
+              inset (the list's and the row's 4 px). */}
+          <Show when={props.loadIndexSummary}>
+            <div
+              class="popup-section-label flex items-end gap-1 pb-0 pr-2"
+              aria-hidden="true"
+              data-testid="workspace-switcher-columns"
+            >
+              <span class="min-w-0 flex-1 truncate">Workspaces</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">Issues</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">AREQs</span>
+            </div>
+          </Show>
           {/* Workspace list */}
-          <ul class="max-h-80 overflow-y-auto py-1" aria-label="Workspaces">
+          <ul class="popup-list popup-scroll max-h-80" aria-label="Workspaces">
             <For each={sorted()}>
               {workspace => {
                 const isCurrent = () => workspace.id === props.currentWorkspace.id;
                 return (
-                  <li
-                    class={`
-                      flex items-center gap-2 pr-3 transition-colors duration-150
-                      ${isCurrent() ? 'bg-surface-hover text-heading' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}
-                    `}
-                    data-testid="workspace-switcher-row"
-                  >
+                  // One row: its fill (hover, current, keyboard) spans the
+                  // counters beside the row's button (.popup-row).
+                  <li class="popup-row" data-testid="workspace-switcher-row">
                     <button
                       type="button"
                       aria-current={isCurrent() ? 'true' : undefined}
-                      class="flex min-w-0 flex-1 items-center gap-3 py-2 pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-primary"
+                      class="popup-item"
                       onClick={() => handleSelect(workspace)}
                     >
                       {/* Initials avatar */}
                       <span
                         class={`
-                        flex h-8 w-8 shrink-0 items-center justify-center rounded
-                        text-xs font-bold
-                        ${isCurrent() ? 'bg-brand-primary/30 text-brand-primary' : 'bg-surface-hover text-muted'}
+                        flex h-5 w-5 shrink-0 items-center justify-center rounded
+                        text-[11px] font-bold
+                        ${isCurrent() ? 'bg-brand-primary/30 text-brand-primary' : 'bg-surface-hover text-secondary'}
                       `}
                         aria-hidden="true"
                       >
@@ -328,31 +345,38 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
-                        <div class="truncate font-mono text-sm font-medium">{workspace.name}</div>
-                        <div class="flex items-center gap-1.5 text-xs text-muted">
-                          {formatRepoCount(workspace.repoCount)}
-                          {/* Default badge, beside the repository count so the name keeps its width */}
+                        <div class="truncate font-medium">{workspace.name}</div>
+                        {/* One line: the count truncates before it wraps, the
+                            default badge beside it keeps its width. */}
+                        <div class="popup-item-meta flex min-w-0 items-center gap-1.5">
+                          <span class="min-w-0 truncate">
+                            {formatRepoCount(workspace.repoCount)}
+                          </span>
                           <Show when={workspace.isDefault}>
-                            <span class="shrink-0 rounded bg-brand-primary/10 px-1 text-[10px] font-medium leading-4 text-brand-primary">
-                              default
-                            </span>
+                            <span class="chip chip-brand flex-none">default</span>
                           </Show>
                         </div>
                       </div>
 
-                      {/* Current indicator */}
-                      <Show when={isCurrent()}>
-                        <svg
-                          class="h-4 w-4 shrink-0 text-brand-primary"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          aria-hidden="true"
-                        >
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                        </svg>
-                      </Show>
+                      {/* Current indicator, in its own 16 px column on every row */}
+                      <span class="flex h-4 w-4 flex-none items-center justify-center">
+                        <Show when={isCurrent()}>
+                          <svg
+                            class="h-4 w-4 text-brand-primary"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            aria-hidden="true"
+                          >
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              d="M5 13l4 4L19 7"
+                            />
+                          </svg>
+                        </Show>
+                      </span>
                     </button>
                     <Show when={props.loadIndexSummary}>
                       <WorkspaceIndexCounters
@@ -370,12 +394,8 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
           {/* Create workspace option */}
           <Show when={canCreate()}>
-            <div class="border-t border-bdr-subtle">
-              <button
-                type="button"
-                class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-secondary transition-colors duration-150 hover:bg-surface-hover/50 hover:text-heading"
-                onClick={handleCreate}
-              >
+            <div class="popup-list border-t border-bdr-subtle">
+              <button type="button" class="popup-item" onClick={handleCreate}>
                 <svg
                   class="h-4 w-4"
                   fill="none"

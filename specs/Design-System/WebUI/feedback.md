@@ -171,8 +171,8 @@ Send, Close), the stage, ‹ › arrows at the sides.
   and an expand control for the JSON), the time. It takes ≤ 2 lines (≤ 48 px
   at 1600) collapsed. Spec: the "YOU RESPONDED" entry of
   [Human Feedback System](../../WebUI-PRD.md#human-feedback-system).
-  Current: no feed row (`FeedbackRequestCard` exists in `webui-shared` but
-  the feed does not use it) — needs a story (section 9).
+  Current: no feed row (the old `FeedbackRequestCard` was removed,
+  2026-11-24) — needs a story (section 9).
 - **FB-21** A withdrawn or expired question leaves a one-line muted system
   row ("Question withdrawn by <asker>: <title>").
 
@@ -188,16 +188,18 @@ Send, Close), the stage, ‹ › arrows at the sides.
   <asker>"; no "FEEDBACK", "Feedback request" or "Agent is asking for input"
   label anywhere on the home, conversation or task page.
 
-### 2.6 The older feedback components (stories still exist)
+### 2.6 The older feedback components
 
-- **FB-24** `FeedbackRequestCard` (`task-details-cards-feedbackrequestcard--*`),
-  `FeedbackResponse` component stories, `FeedbackBadge` (task-details: the
-  retired header badge, TDP-AREQ18), `components-feedbackbadge--*` (the
-  dashboard session card's "Needs Follow-up", still specified in
-  [Human Feedback System](../../WebUI-PRD.md#human-feedback-system)) and
-  `FeedbackInbox` (the retired bell dropdown) either use the same tokens,
+- **FB-24** `FeedbackResponse` component stories and
+  `components-feedbackbadge--*` (the dashboard session card's "Needs
+  Follow-up", still specified in
+  [Human Feedback System](../../WebUI-PRD.md#human-feedback-system)) either
+  use the same tokens,
   vocabulary and control styles as 2.1–2.3, or their story title says
-  "Legacy" and they are excluded from the review. No hard-coded `cyan-*`,
+  "Legacy" and they are excluded from the review. (`FeedbackRequestCard`,
+  the task-details `FeedbackBadge` and `FeedbackInbox` were removed,
+  2026-11-24: questions are `AgentQuestionCard` rows, TDP-AREQ22, and the
+  status bar's inbox.) No hard-coded `cyan-*`,
   `amber-*`, `gray-*`, `green-*` in any that stays.
 
 ## 3. Layout and density
@@ -217,8 +219,9 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   sliver of feed text visible between them (current 4 px gap shows a cut
   line of the feed, e.g. "running 4 tests", in
   `twelve-questions-seventh-open` — fails).
-- **FB-28** The overlay is as tall as its content up to the column's bottom
-  edge minus 8 px, then scrolls inside; its actions (Submit / Approve /
+- **FB-28** The overlay is as tall as its content up to the top of the
+  column's bottom dock (the composer and the request cards, which it never
+  covers) minus 8 px, then scrolls inside; its actions (Submit / Approve /
   Acknowledge) stay visible: a sticky action row at the overlay's bottom when
   the content scrolls (current `feedback-mockups`: Submit is below the fold
   of a 1000 px viewport — fails).
@@ -311,7 +314,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 ## 7. Themes
 
 - **FB-54** Dark (NeonCyan): the question accent is warm (amber family)
-  against the blue-black page, distinct from brand cyan, the running green
+  against the blue-black page, distinct from brand cyan, the running blue (`--status-active`), the waiting amber (`--status-waiting`)
   and the error red; the form is the elevated popup surface with a visible
   1 px `--border-popup` edge.
 - **FB-55** Light (Figma): the accent is a dark amber/brown text (≥ 4.5:1 on
@@ -345,25 +348,22 @@ Groups: **`feedback`** (primary), `popups` (the form, the `All N` list, the
 lightbox), `states-feedback`, `themes`, `components` (buttons, inputs),
 `shell` (the strip on the home vs task page).
 
-| Story id                                                                                                                | Sizes            | Themes      |
-| ----------------------------------------------------------------------------------------------------------------------- | ---------------- | ----------- |
-| `pages-taskdetails--default` (two rows, closed)                                                                         | 900, 1280, 1920  | dark, light |
-| `pages-taskdetails-questions--twelve-questions`                                                                         | 900, 1600        | dark, light |
-| `pages-taskdetails-questions--twelve-questions-seventh-open`                                                            | 900, 1280, 1600  | dark, light |
-| `pages-taskdetails-questions--question-plot-form`                                                                       | 1280, 1600, 1920 | dark, light |
-| `pages-taskdetails-questions--question-layout-variants`                                                                 | 1280, 1920       | dark, light |
-| `pages-taskdetails-questions--question-migration-confirmation`                                                          | 1280, 1600       | dark, light |
-| `pages-taskdetails-questions--question-video-notice`                                                                    | 1280, 1600       | dark, light |
-| `pages-taskdetails--feedback-custom-form`                                                                               | 1280, 1600       | dark, light |
-| `pages-taskdetails--feedback-mockups`                                                                                   | 1280, 1600       | dark, light |
-| `pages-taskdetails--feedback-screenshots`                                                                               | 1280, 1600       | dark, light |
-| `pages-taskdetails--feedback-answer-fails`                                                                              | 900, 1600        | dark, light |
-| `pages-home--conversation-started-by-an-event` (FB-8)                                                                   | 1600             | dark, light |
-| `components-taskdetails-feedbackresponse--{confirmation,options,question,information,with-content-link}`                | component        | dark, light |
-| `task-details-cards-feedbackrequestcard--{pending-with-choices,pending-free-text,responded,long-question,with-context}` | component        | dark, light |
-| `components-taskdetails-feedbackbadge--{single-pending,multiple-pending}`                                               | component        | dark, light |
-| `components-feedbackbadge--{pending,multiple-pending,no-pending}`                                                       | component        | dark, light |
-| `common-feedbackinbox--{with-requests,with-media-attachments,empty,single-confirmation,interactive}`                    | component        | dark, light |
+| Story id                                                                                                 | Sizes            | Themes      |
+| -------------------------------------------------------------------------------------------------------- | ---------------- | ----------- |
+| `pages-taskdetails--default` (two rows, closed)                                                          | 900, 1280, 1920  | dark, light |
+| `pages-taskdetails-questions--twelve-questions`                                                          | 900, 1600        | dark, light |
+| `pages-taskdetails-questions--twelve-questions-seventh-open`                                             | 900, 1280, 1600  | dark, light |
+| `pages-taskdetails-questions--question-plot-form`                                                        | 1280, 1600, 1920 | dark, light |
+| `pages-taskdetails-questions--question-layout-variants`                                                  | 1280, 1920       | dark, light |
+| `pages-taskdetails-questions--question-migration-confirmation`                                           | 1280, 1600       | dark, light |
+| `pages-taskdetails-questions--question-video-notice`                                                     | 1280, 1600       | dark, light |
+| `pages-taskdetails--feedback-custom-form`                                                                | 1280, 1600       | dark, light |
+| `pages-taskdetails--feedback-mockups`                                                                    | 1280, 1600       | dark, light |
+| `pages-taskdetails--feedback-screenshots`                                                                | 1280, 1600       | dark, light |
+| `pages-taskdetails--feedback-answer-fails`                                                               | 900, 1600        | dark, light |
+| `pages-home--conversation-started-by-an-event` (FB-8)                                                    | 1600             | dark, light |
+| `components-taskdetails-feedbackresponse--{confirmation,options,question,information,with-content-link}` | component        | dark, light |
+| `components-feedbackbadge--{pending,multiple-pending,no-pending}`                                        | component        | dark, light |
 
 Popup-open and state stories that do not exist yet (the capture-tooling
 agent adds them; names proposed):

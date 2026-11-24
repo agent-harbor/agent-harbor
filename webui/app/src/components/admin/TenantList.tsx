@@ -14,6 +14,7 @@ import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
 import { adminApiClient } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface TenantListProps {
   /** Initial tenants data (for SSR) */
@@ -25,10 +26,11 @@ export interface TenantListProps {
 /**
  * Status badge colors for visual distinction.
  */
-const STATUS_COLORS: Record<TenantStatus, string> = {
-  active: 'bg-green-900/30 text-green-400',
-  suspended: 'bg-yellow-900/30 text-yellow-400',
-  deleted: 'bg-red-900/30 text-red-400',
+/** A tenant status's chip tone (TenantList and TenantDetail). */
+export const TENANT_STATUS_CHIP: Record<TenantStatus, string> = {
+  active: 'chip-success',
+  suspended: 'chip-warning',
+  deleted: 'chip-error',
 };
 
 export function TenantList(props: TenantListProps) {
@@ -153,7 +155,7 @@ export function TenantList(props: TenantListProps) {
               placeholder="Search tenants by name or slug..."
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted py-2 pl-10 pr-4 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="input w-full pl-10 pr-4 text-sm"
               aria-label="Search tenants"
             />
             <svg
@@ -203,10 +205,7 @@ export function TenantList(props: TenantListProps) {
         </div>
 
         {/* Create Tenant Button */}
-        <A
-          href="/admin/tenants/new"
-          class="inline-flex items-center justify-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
-        >
+        <A href="/admin/tenants/new" class="btn btn-primary justify-center">
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -227,7 +226,7 @@ export function TenantList(props: TenantListProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -244,7 +243,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -302,9 +301,7 @@ export function TenantList(props: TenantListProps) {
                       </code>
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <span
-                        class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${STATUS_COLORS[tenant.status]}`}
-                      >
+                      <span class={`chip ${TENANT_STATUS_CHIP[tenant.status]}`}>
                         {tenant.status}
                       </span>
                     </td>
@@ -352,10 +349,7 @@ export function TenantList(props: TenantListProps) {
           </p>
           <Show when={!searchQuery() && !statusFilter()}>
             <div class="mt-6">
-              <A
-                href="/admin/tenants/new"
-                class="inline-flex items-center rounded-xl bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
-              >
+              <A href="/admin/tenants/new" class="btn btn-primary">
                 <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
                     stroke-linecap="round"

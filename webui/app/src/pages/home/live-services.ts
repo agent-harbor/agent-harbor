@@ -2,9 +2,9 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page's live services: the REST API (with the fixture for routes the
- * server does not have yet), the app's session list and agent catalog, and the
- * router's navigation.
+ * The home page's live services: the REST API (never fixture data: a route the
+ * server lacks is an error the page shows), the app's session list and agent
+ * catalog, and the router's navigation.
  */
 
 import { createRoot, createSignal } from 'solid-js';
@@ -32,8 +32,7 @@ interface Shared {
 
 /**
  * One API and one agent catalog per browser tab: `/home` and `/c/:id` are
- * separate routes, and a conversation started on one must still be there on
- * the other while it lives in the fixture.
+ * separate routes that read the same conversations.
  */
 let shared: Shared | undefined;
 
@@ -70,8 +69,8 @@ export function createLiveHomeServices(
   });
   return {
     api,
-    // The banner names every read that is a fixture or a mock.
-    mocked: () => api.mocked(),
+    // Production shows no fixture data (rest-api.ts): nothing is mocked.
+    mocked: () => [],
     navigate,
     sidebar: createLiveWorkspaceSidebarServices(
       path => navigate(path),

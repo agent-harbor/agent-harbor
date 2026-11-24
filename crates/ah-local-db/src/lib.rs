@@ -274,9 +274,10 @@ pub use account_limits::{
     AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
     DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
     HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
-    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
-    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
-    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LATEST_BINDING_REASON_MAX_LEN,
+    LatestBindingRow, LatestChange, LatestWindowRow, LimitObservationRow, PruneReport,
+    PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow,
+    UnsyncedHold, WindowKey,
 };
 /// The hub's copy of each account's standing record
 /// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).
@@ -535,7 +536,7 @@ pub use session_obligations::{
     RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
     StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
-    redact_launch_arguments,
+    ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so

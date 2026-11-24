@@ -30,7 +30,7 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -76,7 +76,7 @@ function Turn(props: { turn: TurnRecord; index: number }) {
 function NewConversationIntro() {
   return (
     <div
-      class="flex flex-1 flex-col items-center justify-center gap-2 text-center"
+      class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
       <h1 class="text-xl font-bold text-heading">What should the Manager work on?</h1>
@@ -84,6 +84,82 @@ function NewConversationIntro() {
         Ask a question, state a requirement or start an initiative. The Manager proposes AREQs for
         you to approve in the sidebar on the right.
       </p>
+    </div>
+  );
+}
+
+/**
+ * A link to a conversation that does not exist (HOME-26): the server-error
+ * notice's empty-state pattern, centred in the column, with the one way on.
+ */
+function ConversationNotFound(props: { onNewConversation: () => void }) {
+  return (
+    <div
+      class="m-auto flex max-w-md flex-col items-center gap-2 px-4 py-8 text-center"
+      data-testid="home-conversation-missing"
+    >
+      <h1 class="text-lg font-semibold text-heading">This conversation no longer exists</h1>
+      <p class="text-sm text-secondary">
+        It may have been removed, or the link is wrong. Start a new conversation with the Manager.
+      </p>
+      <button
+        type="button"
+        class="btn btn-primary mt-2 h-8 px-3 text-sm"
+        data-testid="home-conversation-missing-new"
+        onClick={() => props.onNewConversation()}
+      >
+        New Conversation
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A one-line page notice at the top of the centre column (HOME-27): 12 px,
+ * the role's icon, truncated with the full text in its tooltip.
+ */
+function PageNotice(props: {
+  tone: 'info' | 'warning' | 'error';
+  text: string;
+  role?: 'note' | 'alert';
+  testId?: string;
+}) {
+  const tone = {
+    info: 'border-status-active/30 bg-status-active-bg text-status-active-text',
+    warning: 'border-status-waiting/30 bg-status-waiting-bg text-status-waiting-text',
+    error: 'border-status-error/30 bg-status-error-bg text-status-error-text',
+  }[props.tone];
+  return (
+    <div
+      class={`flex min-h-7 items-center gap-2 border-b px-4 py-1 text-xs ${tone}`}
+      role={props.role}
+      title={props.text}
+      data-testid={props.testId}
+    >
+      <svg
+        class="h-3.5 w-3.5 flex-none"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
+        <Show
+          when={props.tone === 'info'}
+          fallback={
+            <>
+              <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+              <path d="M12 9v4m0 4h.01" />
+            </>
+          }
+        >
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 16v-4m0-4h.01" />
+        </Show>
+      </svg>
+      <span class="min-w-0 truncate">{props.text}</span>
     </div>
   );
 }
@@ -105,8 +181,8 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
             <p class="text-xs text-secondary">
-              AREQs to approve and the changes of the Manager's branches appear here (the changes
-              sidebar, coming from the ux-changes track).
+              Nothing to review yet. The AREQs the Manager proposes and its branches' changes appear
+              here.
             </p>
           </div>
         }
@@ -176,23 +252,28 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           </>
         }
         crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            {/* The workspace switcher leads the crumbs, as on the task page. */}
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
-            </h1>
+          // The workspace switcher leads the crumbs, as on the task page.
+          <PageTitleCrumbs
+            services={vm.workspaceSwitcher}
+            title={
+              vm.conversationId()
+                ? vm.missing()
+                  ? 'Conversation not found'
+                  : (vm.conversation()?.title ?? '…')
+                : 'New conversation'
+            }
+          >
             <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
-              <span class="shrink-0 text-[10px] text-muted uppercase">
-                started by the Manager ({vm.conversation()!.origin})
+              {/* A meta of the title: 11 px sentence case, the secondary text
+                  (WUI-HF-2), not a 10 px uppercase tag. */}
+              <span class="shrink-0 text-[11px] text-secondary">
+                Started by the Manager ({vm.conversation()!.origin})
               </span>
             </Show>
             <Show when={vm.conversation()?.currentSessionId}>
               {fork => (
                 <a
-                  class="shrink-0 font-mono text-[10px] text-secondary hover:text-heading"
+                  class="shrink-0 font-mono text-[11px] text-secondary hover:text-heading"
                   href={`/tasks/${encodeURIComponent(fork())}`}
                   title="The fork serving the current turn: its terminal and activity"
                   data-testid="home-live-fork"
@@ -201,7 +282,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </a>
               )}
             </Show>
-          </div>
+          </PageTitleCrumbs>
         }
         actions={
           <>
@@ -211,7 +292,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 fallback={
                   <button
                     type="button"
-                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    class="btn btn-secondary h-7 px-2 text-xs"
                     data-testid="home-conversation-settle"
                     onClick={() => vm.settle()}
                   >
@@ -221,7 +302,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  class="btn btn-secondary h-7 px-2 text-xs"
                   data-testid="home-conversation-reopen"
                   onClick={() => vm.reopen()}
                 >
@@ -270,45 +351,29 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             data-testid="home-chat"
           >
             <Show when={vm.deploymentNote}>
-              <div
-                class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
-                role="note"
-                data-testid="home-deployment-note"
-              >
-                {vm.deploymentNote}
-              </div>
+              {note => (
+                <PageNotice tone="info" role="note" text={note()} testId="home-deployment-note" />
+              )}
             </Show>
             <Show when={vm.mocked().length > 0}>
-              <div
-                class="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-[11px] text-amber-300"
-                data-testid="home-mock-badge"
-              >
-                Fixture data (the server has no route yet): {vm.mocked().join(', ')}
-              </div>
+              <PageNotice
+                tone="warning"
+                text={`Fixture data (the server has no route yet): ${vm.mocked().join(', ')}`}
+                testId="home-mock-badge"
+              />
             </Show>
             <Show when={vm.error()}>
-              <div
-                class="border-b border-red-500/30 bg-red-500/10 px-4 py-1 text-[11px] text-red-300"
-                role="alert"
-              >
-                {vm.error()}
-              </div>
+              {error => <PageNotice tone="error" role="alert" text={error()} />}
             </Show>
 
             <div
               ref={element => onCleanup(stick.attach(element))}
-              class="flex flex-1 flex-col overflow-y-auto py-2"
+              class={`flex flex-col overflow-y-auto py-2 ${vm.conversationId() ? 'flex-1' : 'mt-auto flex-none'}`}
               data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
                 <Show when={vm.missing()}>
-                  <div
-                    class="mx-auto mt-8 max-w-md text-center text-sm text-secondary"
-                    data-testid="home-conversation-missing"
-                  >
-                    This conversation does not exist, or no longer does. Start a new one from the
-                    tree.
-                  </div>
+                  <ConversationNotFound onNewConversation={vm.newConversation} />
                 </Show>
                 {/* The turns as the task page's feed rows: one background, no
                     cards (WHOME-AREQ7, the operator 2026-11-19). */}
@@ -328,61 +393,77 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            {/* The instructions card as the task page draws it: flush, full
-                width, along the column's bottom edge. */}
-            <div class="border-t border-bdr-subtle" data-testid="home-instructions-host">
-              <Show when={vm.notice()}>
-                <p class="px-3 pt-2 text-xs text-amber-300" role="status">
-                  {vm.notice()}
-                </p>
-              </Show>
-              <Show when={vm.sendTo()}>
-                {target => (
-                  <div
-                    class="mx-3 mt-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
-                    data-testid="home-send-to-chip"
-                  >
-                    <span>
-                      Send to: {sendToLabel(target())}
-                      {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      class="text-muted hover:text-heading"
-                      aria-label="Clear Send to"
-                      data-testid="home-send-to-clear"
-                      onClick={() => vm.clearSendTo()}
+            {/* The instructions card as the task page draws it (flush). In a
+                conversation it runs full width along the column's bottom edge;
+                on a new conversation it is centred right under the intro, the
+                two read as one unit (HOME-8); it docks once the conversation
+                exists. */}
+            {/* Nothing to reply to on a conversation that does not exist (HOME-26). */}
+            <Show when={!vm.missing()}>
+              <div
+                class={
+                  vm.conversationId()
+                    ? 'border-t border-bdr-subtle'
+                    : 'mx-auto mb-auto w-full max-w-[720px] px-4'
+                }
+                data-testid="home-instructions-host"
+              >
+                <Show when={vm.notice()}>
+                  <p class="px-3 pt-2 text-xs text-status-waiting-text" role="status">
+                    {vm.notice()}
+                  </p>
+                </Show>
+                <Show when={vm.sendTo()}>
+                  {target => (
+                    <div
+                      class="mx-3 mt-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
+                      data-testid="home-send-to-chip"
                     >
-                      ✕
-                    </button>
-                  </div>
-                )}
-              </Show>
-              {/* Keyed on the draft: a message that could not be sent comes back
+                      <span>
+                        Send to: {sendToLabel(target())}
+                        {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        class="text-muted hover:text-heading"
+                        aria-label="Clear Send to"
+                        data-testid="home-send-to-clear"
+                        onClick={() => vm.clearSendTo()}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )}
+                </Show>
+                {/* Keyed on the draft: a message that could not be sent comes back
               into a fresh input instead of being lost. */}
-              <Show keyed when={vm.draft()}>
-                {draft => (
-                  <InstructionsCard
-                    flush
-                    initialText={draft.text}
-                    onSubmit={text => vm.send(text)}
-                    showModelSelector={false}
-                    onOptionsClick={() => vm.openSettings()}
-                    placeholder={
-                      vm.conversationId()
-                        ? 'Reply to the Manager… (Ctrl+Enter)'
-                        : 'Message the Manager… (Ctrl+Enter)'
-                    }
-                    disabled={vm.sending()}
-                    registerPromptTextarea={el => {
-                      input = el;
-                      // A message given back lands in a fresh input: keep the focus there.
-                      if (draft.text) queueMicrotask(() => el.focus());
-                    }}
-                  />
-                )}
-              </Show>
-            </div>
+                <Show keyed when={vm.draft()}>
+                  {draft => (
+                    <InstructionsCard
+                      // One composer style on both pages (HOME-31, CARD-1): the task
+                      // page's flush card, its input the bordered field; centred
+                      // under the intro on a new conversation, docked otherwise.
+                      flush
+                      initialText={draft.text}
+                      onSubmit={text => vm.send(text)}
+                      showModelSelector={false}
+                      onOptionsClick={() => vm.openSettings()}
+                      placeholder={
+                        vm.conversationId()
+                          ? 'Reply to the Manager… (Ctrl+Enter)'
+                          : 'Message the Manager… (Ctrl+Enter)'
+                      }
+                      disabled={vm.sending()}
+                      registerPromptTextarea={el => {
+                        input = el;
+                        // A message given back lands in a fresh input: keep the focus there.
+                        if (draft.text) queueMicrotask(() => el.focus());
+                      }}
+                    />
+                  )}
+                </Show>
+              </div>
+            </Show>
           </section>
         }
         files={<ChangesSidebar vm={vm} />}
@@ -395,7 +476,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal
           isOpen
-          title="Advanced Launch Task"
           onClose={() => vm.closeSettings()}
           onApply={options => vm.applySettings(options)}
           sendTo={{

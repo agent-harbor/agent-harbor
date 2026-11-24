@@ -14,6 +14,14 @@ import {
   type JSX,
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { useTheme } from '~/contexts/ThemeContext';
+import {
+  parseThemeSetting,
+  SYSTEM_THEME_LABEL,
+  THEMES,
+  themeLabel,
+} from '@agent-harbor/webui-shared/lib/themes';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
@@ -48,6 +56,7 @@ import type {
   VoiceScreenContextMode,
   VoiceTtsEngine,
 } from '~/viewmodel/voice-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 const TABS = [
   { id: 'general', label: 'General' },
@@ -216,17 +225,18 @@ export default function Settings(props: { initialTab?: TabId }) {
         content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
       <div class="flex h-full flex-col">
+        {/* The page title above its tabs, as on Arena and Leaderboard: one
+            header pattern for the secondary pages in the app frame. */}
         <div class="border-b border-bdr px-6">
-          <nav class="flex gap-0" aria-label="Settings tabs">
+          <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+            Settings
+          </h2>
+          <nav class="-ml-2 flex gap-1" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
                   onClick={() => setActiveTab(tab.id)}
-                  class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
-                    activeTab() === tab.id
-                      ? 'border-brand text-brand'
-                      : 'border-transparent text-secondary hover:text-primary hover:border-muted'
-                  }`}
+                  class="tab"
                   aria-selected={activeTab() === tab.id}
                   role="tab"
                 >
@@ -796,9 +806,9 @@ function VoiceSettings() {
   });
 
   return (
-    <div class="max-w-4xl space-y-6" data-testid="voice-settings-tab">
+    <div class="max-w-2xl space-y-6" data-testid="voice-settings-tab">
       <div>
-        <h2 class="text-lg font-bold text-heading">Voice Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Voice Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure manager voice call defaults.</p>
       </div>
       <VoicePanel
@@ -887,7 +897,7 @@ function VoiceSettings() {
 
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class="flex items-center justify-between rounded-xl border border-bdr bg-surface-overlay p-4">
+    <div class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
       <div>
         <p class="text-sm font-medium text-heading">{props.label}</p>
         <p class="text-xs text-secondary">{props.description}</p>
@@ -898,69 +908,44 @@ function SettingRow(props: { label: string; description: string; children: JSX.E
 }
 
 function GeneralSettings() {
+  const { selection, setSetting } = useTheme();
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">General Settings</h2>
+        <h2 class="text-base font-semibold text-heading">General Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Dark (Default)</option>
-              <option>Light</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select
+            value={selection()}
+            onChange={event => setSetting(parseThemeSetting(event.currentTarget.value))}
+            data-testid="settings-theme-select"
+          >
+            <option value="system" selected={selection() === 'system'}>
+              {SYSTEM_THEME_LABEL}
+            </option>
+            <For each={THEMES}>
+              {theme => (
+                <option value={theme.id} selected={selection() === theme.id}>
+                  {themeLabel(theme)}
+                </option>
+              )}
+            </For>
+          </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>VS Code</option>
-              <option>Cursor</option>
-              <option>Windsurf</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select>
+            <option>VS Code</option>
+            <option>Cursor</option>
+            <option>Windsurf</option>
+          </select>
         </SettingRow>
         <SettingRow
           label="Activity Lines"
           description="Number of activity lines shown on task cards"
         >
-          <input
-            type="number"
-            value="3"
-            min="1"
-            max="10"
-            class="w-20 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-          />
+          <input type="number" value="3" min="1" max="10" class="input w-20" />
         </SettingRow>
       </div>
     </div>
@@ -984,10 +969,10 @@ function KeyboardSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Keyboard Shortcuts</h2>
+        <h2 class="text-base font-semibold text-heading">Keyboard Shortcuts</h2>
         <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
-      <div class="overflow-hidden rounded-xl border border-bdr bg-surface-overlay">
+      <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-bdr">
@@ -1005,9 +990,7 @@ function KeyboardSettings() {
                 <tr class="transition-colors hover:bg-surface-hover/50">
                   <td class="px-4 py-3 text-primary">{s.action}</td>
                   <td class="px-4 py-3 text-right">
-                    <kbd class="rounded border border-bdr bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
-                      {s.keys}
-                    </kbd>
+                    <kbd class="kbd">{s.keys}</kbd>
                   </td>
                 </tr>
               )}
@@ -1023,77 +1006,29 @@ function AgentSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Agent Settings</h2>
+        <h2 class="text-base font-semibold text-heading">Agent Settings</h2>
         <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Claude Code</option>
-              <option>Codex</option>
-              <option>Copilot</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select>
+            <option>Claude Code</option>
+            <option>Codex</option>
+            <option>Copilot</option>
+          </select>
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Docker (Recommended)</option>
-              <option>Copy-on-Write</option>
-              <option>None</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select>
+            <option>Docker (Recommended)</option>
+            <option>Copy-on-Write</option>
+            <option>None</option>
+          </select>
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
-          <div class="relative">
-            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
-              <option>Isolated Copy</option>
-              <option>In-Place</option>
-            </select>
-            <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </div>
+          <select>
+            <option>Isolated Copy</option>
+            <option>In-Place</option>
+          </select>
         </SettingRow>
       </div>
     </div>
@@ -1111,7 +1046,7 @@ function ActiveAgentsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Active Agents</h2>
+        <h2 class="text-base font-semibold text-heading">Active Agents</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage which agents are available for task creation.
         </p>
@@ -1119,7 +1054,9 @@ function ActiveAgentsSettings() {
       <div class="space-y-3">
         <For each={agents}>
           {agent => (
-            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200 hover:shadow-[0_0_15px_var(--brand-glow)]">
+            <div
+              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-200`}
+            >
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>
                 <p class="text-xs text-secondary">{agent.model}</p>
@@ -1191,7 +1128,7 @@ function ExtrasSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-heading">Extras</h2>
+        <h2 class="text-base font-semibold text-heading">Extras</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
           <code>[extensions] default</code> set.
@@ -1214,12 +1151,12 @@ function ExtrasSettings() {
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to add"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+          class="input flex-1"
         />
         <button
           type="submit"
           disabled={busy() || newExtra().trim().length === 0}
-          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:cursor-not-allowed disabled:opacity-50"
+          class="btn btn-primary"
         >
           Add
         </button>
@@ -1233,7 +1170,9 @@ function ExtrasSettings() {
           >
             <For each={extras()?.default ?? []}>
               {name => (
-                <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                <div
+                  class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
+                >
                   <div class="flex items-center gap-2">
                     <p class="text-sm font-medium text-heading">{name}</p>
                     <Show when={installedSet().has(name)}>
@@ -1347,7 +1286,7 @@ export function ExtrasDefaultEditors() {
   return (
     <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
       <div>
-        <h2 class="text-lg font-bold text-heading">Default editors</h2>
+        <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
           Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
           <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment
@@ -1364,7 +1303,6 @@ export function ExtrasDefaultEditors() {
           aria-label="Default editor scope"
           value={scope()}
           onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
-          class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
         >
           <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
         </select>
@@ -1386,7 +1324,7 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewName(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to enable"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+          class="input flex-1"
         />
         <input
           type="text"
@@ -1394,12 +1332,12 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewOptions(event.currentTarget.value)}
           placeholder="key=value, key2=value2"
           aria-label="Option overrides"
-          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+          class="input flex-1"
         />
         <button
           type="submit"
           disabled={busy() || newName().trim().length === 0}
-          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
+          class="btn btn-primary"
         >
           Enable
         </button>
@@ -1421,14 +1359,14 @@ export function ExtrasDefaultEditors() {
                   <Show
                     when={card}
                     fallback={
-                      <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                      <div
+                        class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
+                      >
                         <div class="flex items-center gap-2">
                           <p class="text-sm font-medium text-heading">
                             {entry.title ?? entry.name}
                           </p>
-                          <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
-                            enabled
-                          </span>
+                          <span class="chip chip-brand">enabled</span>
                           <Show when={entry.options && Object.keys(entry.options).length > 0}>
                             <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[11px] text-secondary">
                               {Object.entries(entry.options ?? {})
@@ -1442,7 +1380,7 @@ export function ExtrasDefaultEditors() {
                           disabled={busy()}
                           onClick={() => void handleRemove(entry.name)}
                           aria-label={`Disable ${entry.name}`}
-                          class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:opacity-50"
+                          class="btn btn-secondary"
                         >
                           Remove
                         </button>
@@ -1457,17 +1395,16 @@ export function ExtrasDefaultEditors() {
                     >
                       <div class="flex items-center gap-2">
                         <p class="text-sm font-medium text-heading">{card!.title}</p>
-                        <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
-                          disabled
-                        </span>
+                        <span class="chip chip-error">disabled</span>
                       </div>
                       <Show when={card!.reason}>
                         <p class="mt-1 text-xs text-secondary">{card!.reason}</p>
                       </Show>
                       <Show when={card!.markdown}>
-                        <pre class="mt-2 whitespace-pre-wrap rounded bg-surface-hover p-2 text-xs text-primary">
-                          {card!.markdown}
-                        </pre>
+                        <Markdown
+                          source={card!.markdown!}
+                          class="mt-2 max-w-[75ch] rounded-lg bg-surface-inset px-3 py-2 text-[13px] text-primary"
+                        />
                       </Show>
                     </div>
                   </Show>
@@ -1479,7 +1416,7 @@ export function ExtrasDefaultEditors() {
       </Show>
 
       <Show when={(defaults()?.effective?.length ?? 0) > 0}>
-        <div class="rounded-xl border border-default bg-surface-overlay p-4">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
           <h3 class="text-sm font-semibold text-heading">Effective (union)</h3>
           <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-union">
             <For each={defaults()?.effective ?? []}>

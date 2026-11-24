@@ -51,8 +51,8 @@ Go/Stop, save status, fork-point label),
 `instructions-card-host`), `webui/shared/src/components/task-details/StatusRowChips.tsx`
 (the chip group, the cost, context and account popups),
 `TaskHealthChips.tsx` (halts prevented, changes recorded),
-`ModelSwitchDialog.tsx`, `ContextWindowIndicator.tsx`,
-`AttachmentManager.tsx`, `FileContextSelector*.tsx`, `VoicePanel.tsx`,
+`ModelSwitchDialog.tsx`, `AttachmentManager.tsx`,
+`FileContextSelectorPanel.tsx`, `VoicePanel.tsx`,
 `webui/shared/src/components/task-feed/draft/` (`DraftTaskCard*`,
 `SaveStatus`, `LaunchOptionsModal`), `components/common/ModelsDropdown`.
 
@@ -322,7 +322,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   at 14 px (today 11 px mono): what the user types looks like what the feed
   will show. A user may type code; fenced code in the composer may render
   in mono.
-  _Done (2026-11-23, feed-styles.md FST-B-45/46):_ Manrope at
+  _Done (2026-11-23, activity-feed-gui.md FST-B-45/46):_ Manrope at
   `--content-prose-size` / `--content-prose-line`, the feed's own prose
   tokens.
 - **CARD-47** View switch labels 12–13 px (UI sans or mono, one choice
@@ -410,7 +410,6 @@ Component stories at 1280 × dark, light:
 - `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
 - `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
-- `components-taskdetails-contextwindowindicator--{zero-usage,low-usage,medium-usage,high-usage,full-usage,expanded-tooltip}`
 - `components-taskdetails-attachmentmanager--{empty,collapsed,with-token-budget,with-type-restriction,small-limits}`
 - `components-taskdetails-filecontextselectorpanel--{default,closed,large-file-list,limited-budget,no-budget}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`

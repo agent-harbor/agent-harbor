@@ -17,7 +17,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 
 import { WorkspaceSwitcher } from '../WorkspaceSwitcher';
-import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stories/fixtures/workspace-index';
+import { PageTitleCrumbs } from '../PageWorkspaceSwitcher';
+import { AGENT_HARBOR_INDEX, PLATFORM_INDEX } from '../../../stand-ins/workspace-index';
 
 const ws = (id: string, name: string, isDefault = false): Workspace => ({
   id,
@@ -92,7 +93,7 @@ describe('workspace selector counters', () => {
     expect(within(row('platform')).getByRole('link', { name: '0 outstanding AREQs' })).toBeTruthy();
   });
 
-  it('wsix_areq2_asks_only_when_the_popup_opens', () => {
+  it('wsix_areq2_asks_for_the_current_workspace_at_once_and_the_others_when_the_popup_opens', () => {
     const load = vi.fn(() => never<WorkspaceIndexSummary>());
     render(() => (
       <WorkspaceSwitcher
@@ -101,9 +102,11 @@ describe('workspace selector counters', () => {
         loadIndexSummary={load}
       />
     ));
-    expect(load).not.toHaveBeenCalled();
+    // The trigger's own counters (WSIX-AREQ8): the current workspace only.
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(HARBOR);
     fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
-    expect(load).toHaveBeenCalledTimes(2);
+    expect(load).toHaveBeenCalledWith(PLATFORM);
   });
 
   it('wsix_areq3_a_counter_links_to_the_tab_closes_the_popup_and_does_not_switch', async () => {
@@ -129,7 +132,7 @@ describe('workspace selector counters', () => {
   });
 });
 
-describe("the crumb's own counters (the workspace-counts top-bar layout, TOP-60..TOP-62)", () => {
+describe("the crumb's own counters (TOP-60..TOP-62, WSIX-AREQ8)", () => {
   function crumb(
     load: (w: Workspace) => Promise<WorkspaceIndexSummary | null>,
     current: Workspace = HARBOR,
@@ -138,7 +141,6 @@ describe("the crumb's own counters (the workspace-counts top-bar layout, TOP-60.
     render(() => (
       <WorkspaceSwitcher
         compact
-        inlineCounts
         workspaces={[HARBOR, PLATFORM, LOADING, GONE]}
         currentWorkspace={current}
         onSwitch={onSwitch}
@@ -217,7 +219,6 @@ describe("the crumb's own counters (the workspace-counts top-bar layout, TOP-60.
     render(() => (
       <WorkspaceSwitcher
         compact
-        inlineCounts
         workspaces={[HARBOR, PLATFORM]}
         currentWorkspace={current()}
         onSwitch={setCurrent}
@@ -234,17 +235,41 @@ describe("the crumb's own counters (the workspace-counts top-bar layout, TOP-60.
     ).toBeTruthy();
   });
 
-  it('without inlineCounts the crumb shows no counters and asks nothing (the classic layout)', () => {
-    const load = vi.fn(loader);
+  it('without loadIndexSummary the crumb shows no counters', () => {
     render(() => (
-      <WorkspaceSwitcher
-        compact
-        workspaces={[HARBOR, PLATFORM]}
-        currentWorkspace={HARBOR}
-        loadIndexSummary={load}
-      />
+      <WorkspaceSwitcher compact workspaces={[HARBOR, PLATFORM]} currentWorkspace={HARBOR} />
     ));
     expect(screen.queryByTestId('workspace-crumb-counters')).toBeNull();
-    expect(load).not.toHaveBeenCalled();
+  });
+});
+
+describe('a loader that throws synchronously', () => {
+  it('counts as a rejection: the page renders and no counters are shown', async () => {
+    const load = vi.fn((): Promise<WorkspaceIndexSummary | null> => {
+      throw new Error('no api client');
+    });
+    render(() => (
+      <PageTitleCrumbs
+        services={{ workspaces: () => [HARBOR, PLATFORM], loadIndexSummary: load }}
+        title="Page title"
+      />
+    ));
+    expect(screen.getByRole('heading', { name: 'Page title' })).toBeTruthy();
+    expect(load).toHaveBeenCalledWith(HARBOR);
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-crumb-counters').getAttribute('data-state')).toBe(
+        'unavailable',
+      ),
+    );
+    expect(within(screen.getByTestId('workspace-crumb-counters')).queryByRole('link')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('workspace-switcher-trigger'));
+    expect(screen.getByTestId('workspace-switcher-popup')).toBeTruthy();
+    expect(load).toHaveBeenCalledWith(PLATFORM);
+    await waitFor(() =>
+      expect(within(row('platform')).queryByTestId('workspace-counters-loading')).toBeNull(),
+    );
+    expect(within(row('platform')).queryByRole('link')).toBeNull();
+    expect(within(row('agent-harbor')).queryByRole('link')).toBeNull();
   });
 });

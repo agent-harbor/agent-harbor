@@ -3275,9 +3275,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // reconciler uses, so "which session backs this row" has one answer. A
     // daemon whose fleet inputs could not be resolved gets no recovery, exactly
     // as it gets no reconciliation.
-    let mut fleet_pool_config = crate::server::enrollment_pool::PoolConfig::new(Arc::new(
-        crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
-    ));
+    // `network.quic-handshake-timeout` (FOBS-AREQ12): the connector bounds
+    // each handshake by it, and the whole dial is given room to outlast it.
+    let fleet_connector =
+        crate::server::enrollment_pool::production_connector::ProductionConnector::from_host_configuration();
+    let fleet_connect_timeout =
+        crate::server::enrollment_pool::production_connector::connect_timeout_covering(
+            fleet_connector.handshake_timeout(),
+        );
+    let mut fleet_pool_config =
+        crate::server::enrollment_pool::PoolConfig::new(Arc::new(fleet_connector));
+    fleet_pool_config.connect_timeout = fleet_connect_timeout;
     if let Some(ctx) = fleet_context.clone() {
         fleet_pool_config = fleet_pool_config
             .with_revocation_recovery(Arc::new(crate::fleet::SelfEnrollRecovery::new(ctx)));

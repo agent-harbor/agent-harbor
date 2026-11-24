@@ -838,9 +838,19 @@ leader, and the status bar's left group shows the bell with its count
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
 SVSB-AREQ14). While
-no inbox source is attached (a session with no server inbox, and every session
-until `ah inbox` ships) the two widgets are absent and `Alt+]`/`Alt+[` are the
-agent's like any other key. They are listed in the palette while available.
+no inbox source is attached the two widgets are absent and `Alt+]`/`Alt+[` are
+the agent's like any other key. They are listed in the palette while available.
+
+**Not yet wired.** The widgets, the keys, the bell's inbox list and Next's
+focus of an item's own pane are implemented (`SwitchableSession` in
+`crates/ah-tui/src/switchable.rs`), but no production viewer attaches an
+inbox source: `SwitchableSession::set_inbox_source` is called only from
+tests, and the live recorder (`crates/ah-tui/src/record.rs`) attaches none.
+So today every session behaves as one with no inbox source. The server's
+inbox exists (`GET /api/v1/inbox`, read by `ah inbox list`); planned is an
+inbox source adapter over it through the daemon, attached by the live
+recorder and the session viewers
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)).
 
 #### LRK-AREQ8: The mouse follows the agent's mouse tracking
 
@@ -1484,6 +1494,14 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 - **Unified pipeline**: Same events processed by recording, storage, and display components
 
 ### 7.7 Line Numbering and the Scrollback Cap
+
+> **Memory bound.** The scrollback cap is one of the bounds that keep a
+> recorder's memory from growing with the output it reads
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1,
+> operator 2026-11-23); the terminal parser also limits the payload it
+> keeps for one OSC sequence. Should a recorder still exceed its memory cap,
+> its memory guard stops it cleanly through the `SIGTERM` path, which stops
+> the agent and keeps the recording (PMB-AREQ2, PMB-AREQ3).
 
 `TerminalState` keeps a bounded scrollback above the screen (10,000 lines in
 the live recorder, `LIVE_SCROLLBACK_LINES`). Once it is full, every new line

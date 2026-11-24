@@ -99,6 +99,13 @@ function mirrorSegments(text: string, terms: readonly MirrorTerm[]): MirrorSegme
   return segments;
 }
 
+/**
+ * A sidebar's text input (the filter boxes, the changed-files search): the
+ * app's one text field (`.input`), on the input itself or on a frame around
+ * it, sized by its contents.
+ */
+export const SIDEBAR_INPUT_FRAME = 'input h-auto rounded-lg p-0';
+
 export function HistorySearch(props: HistorySearchProps): JSX.Element {
   let inputRef: HTMLInputElement | undefined;
   const listboxId = createUniqueId();
@@ -204,7 +211,9 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   return (
     <div class="space-y-2" data-testid={props.testId ?? 'history-search'}>
       <div class="relative">
-        <div class="relative rounded-lg border border-bdr-subtle bg-surface-input focus-within:border-brand/50">
+        {/* The one sidebar input (WUI-HF-5, RSB-7): the input fill and the >= 3:1
+            interactive boundary, the brand edge on focus. */}
+        <div class={`relative ${SIDEBAR_INPUT_FRAME}`}>
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
           <div
             aria-hidden="true"
@@ -226,10 +235,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                   }
                   if (term.type === 'filter') {
                     // A shortcut chip says its canonical form (`branch:…`) in its
-                    // tooltip; the box writes it out once it loses focus.
+                    // tooltip; the box writes it out once it loses focus. A neutral
+                    // bordered chip, not a brand fill (which reads as a text
+                    // selection). It must keep the text's width under the caret, so
+                    // its fill grows by a 1 px shadow and its edge is an outline.
                     return (
                       <span
-                        class="rounded-sm bg-brand/15 text-brand ring-1 ring-brand/30"
+                        class="rounded-[3px] bg-surface-hover text-primary shadow-[0_0_0_1px_var(--surface-hover)] outline outline-1 outline-offset-1 outline-bdr-interactive"
                         data-history-chip
                         data-key={term.key}
                         data-negated={term.negated ? 'true' : 'false'}
@@ -276,7 +288,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             value={props.value}
             placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
-            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-sans placeholder:text-text-muted focus:outline-none"
+            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-manrope placeholder:text-text-muted focus:outline-none"
             onInput={event => {
               props.onChange(event.currentTarget.value);
               setPopupWanted(true);
@@ -304,8 +316,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
           <Show when={!props.noAdvanced}>
             <button
               type="button"
-              class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
-                panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
+              // Open: a brand glyph on a brand tint with a 1 px edge; the 2 px
+              // brand ring is the keyboard focus only (no browser ring).
+              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand ${
+                panelOpen()
+                  ? 'border-bdr-interactive bg-brand/10 text-brand'
+                  : 'border-transparent text-muted hover:bg-surface-hover hover:text-primary'
               }`}
               aria-label={props.advancedLabel ?? 'Advanced search'}
               title={props.advancedLabel ?? 'Advanced search'}
@@ -327,13 +343,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="popup-surface absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden"
+            class="popup-surface absolute top-full left-0 z-50 mt-1 w-full overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>
               {error => (
                 <div
-                  class="border-b border-bdr-subtle px-2.5 py-1.5 text-[11px] text-status-error"
+                  class="border-b border-bdr-subtle px-2.5 py-1.5 text-xs text-status-error"
                   data-testid="history-completion-error"
                 >
                   {error().message}
@@ -344,7 +360,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               id={listboxId}
               role="listbox"
               aria-label="Completions"
-              class="max-h-60 overflow-y-auto py-1"
+              class="popup-list max-h-60 overflow-y-auto"
             >
               <For each={completion().items}>
                 {(item, index) => (
@@ -355,9 +371,8 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                     data-testid="history-completion-option"
                     data-kind={item.kind}
                     data-value={item.label}
-                    class={`flex cursor-pointer items-center gap-2 px-2.5 py-1 text-xs ${
-                      index() === activeIndex() ? 'bg-brand/15 text-primary' : 'text-secondary'
-                    }`}
+                    class="popup-item cursor-pointer"
+                    data-highlighted={index() === activeIndex() ? '' : undefined}
                     // mousedown, not click: the input must keep focus.
                     onMouseDown={event => {
                       event.preventDefault();
@@ -365,12 +380,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                     }}
                     onMouseEnter={() => setActiveIndex(index())}
                   >
-                    <span class="truncate font-mono">{item.label}</span>
+                    <span class="truncate font-mono text-xs">{item.label}</span>
                     <Show when={item.detail}>
-                      <span class="truncate text-[10px] text-muted">{item.detail}</span>
+                      <span class="popup-item-meta truncate">{item.detail}</span>
                     </Show>
                     <Show when={item.count !== undefined && item.count > 0}>
-                      <span class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted">
+                      <span class="popup-item-meta ml-auto flex-shrink-0 tabular-nums">
                         {item.count}
                       </span>
                     </Show>

@@ -44,15 +44,18 @@ time I worked on its design." The row, left to right:
 | 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
 | 10   | Right sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                          | every page                                            |
 
-☐ Proposed variant (operator, 2026-11-24, verbatim): "I'd like to see a
-version where the issue counts and the areqs count are visibile right in the
-breadcrumps for the selected workspace. We can also move the title before the
-progress bar circle and the priority setter." A second layout of the same row,
-`workspace-counts`, offered for comparison (not chosen; the table above stays
-the default): slot 3 also shows the workspace's live-issue and outstanding-AREQ
-counters ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed)),
-and the order is 3, 6, 4, 5, 7, 8: the title before the pie and the priority
-([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-proposed-variant-the-workspace-counts-layout-top-60top-63)).
+☐ Amended (operator, 2026-11-24, verbatim): "I'd like to see a version where
+the issue counts and the areqs count are visibile right in the breadcrumps for
+the selected workspace. We can also move the title before the progress bar
+circle and the priority setter."; then, adopting it: "OK, I see the stories
+that you are mentioning, but the task details pages are still using the old
+designs. You really need to reduce the proliferation of duplicated code and
+alternative implementations. Let's try to drop the black background on the
+issues and areqs counters in the top bar." The row's order is now 1, 2, 3, 6,
+4, 5, 7, 8, 9, 10: the title before the pie and the priority, and slot 3 also
+shows the workspace's live-issue and outstanding-AREQ counters, without a chip
+fill ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed),
+[top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
 
 The session timeline is a thin strip along the top edge of the viewport, above
 the row (TDP-AREQ7). Where the rest went: the inbox's bell and Next in inbox
@@ -165,6 +168,20 @@ Switcher of
 workspace name, a dropdown of the workspaces), shown once, as slot 3; the trail
 stays one breadcrumb. The design below that removed the workspace segment is
 superseded in that part.
+
+☐ Amended (operator, 2026-11-24): the title comes before the progress pie and
+the priority setter. The operator: "We can also move the title before the
+progress bar circle and the priority setter." After the workspace selector the
+row reads title › progress pie › priority (slots 6, 4, 5 of the Header model,
+amended the same day), then the active agents and the session's icons.
+
+- _Observed (amended):_ the unit test
+  `tdp_areq2_header_is_one_control_row_and_the_info_lives_in_the_status_bar`
+  (`webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx`)
+  gives the task a plan and asserts the header order sidebar toggle, menu,
+  workspace selector, `session-breadcrumbs` (the title), `breadcrumb-progress`
+  (the pie), `priority-light`, the IDE icon, the search, the right sidebar
+  toggle.
 
 - _Rationale:_ the operator: "The top-bar design doesn't match the spec IMO. It
   has two redundant breadcrumbs."
@@ -883,7 +900,11 @@ other popup dialogs triggered from the top bar."
   For a page with no branch (a Manager conversation) the row holds only the
   switch.
 - **Milestones** shows the branch's milestone progress (the campaigns, their
-  milestones and states). This popup is the only place the sidebar's pages show
+  milestones and states), under an **Overall Progress** bar whose percentage
+  is the pie's (deliverables checked over all, else milestones; WHOME-AREQ8)
+  with both ratios under it, "9 of 19 deliverables · 0 of 3 milestones"
+  (operator, 2026-11-24: "We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups."). This popup is the only place the sidebar's pages show
   milestone progress (no sidebar section, WHOME-AREQ2). **Sessions** shows the
   branch's sessions; choosing one opens it.
 - _Observed by:_ a component test (anchored, not full screen, the branch name

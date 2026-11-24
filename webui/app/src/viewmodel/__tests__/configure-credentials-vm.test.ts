@@ -18,9 +18,9 @@ import { describe, expect, it } from 'vitest';
 import type { ConnectorDeclaredCredentialNode } from '@agent-harbor/rest-client';
 import {
   configureCredentialsModel,
+  credentialStatus,
   routeText,
   sealingRoute,
-  sessionCredentialStatus,
   statusLabel,
 } from '../configure-credentials-vm';
 import { connectorCard } from '../department-connectors-vm';
@@ -36,6 +36,8 @@ import {
   QUICKBOOKS_ACCOUNTING,
   STRIPE_CONNECTED,
   STRIPE_FINANCE,
+  STRIPE_FROM_AN_OLDER_SERVER,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
 /** The model of a fixture connector with the health its fixture status yields. */
@@ -95,7 +97,7 @@ describe('configureCredentialsModel', () => {
     }
   });
 
-  it('lists executor credentials after the session ones, labelled executor-only and unreported', () => {
+  it('lists executor credentials after the session ones, labelled executor-only, with their state', () => {
     const model = modelOf(STRIPE_FINANCE);
     expect(model.steps.map(s => [s.index, s.role, s.name])).toEqual([
       [1, 'session', 'stripe-restricted-key'],
@@ -104,21 +106,70 @@ describe('configureCredentialsModel', () => {
     const executor = model.steps[1]!;
     expect(executor.roleText).toContain('Executor-only, write-scoped');
     expect(executor.roleText).toContain('never an agent session');
-    expect(executor.status).toEqual({ kind: 'not-reported' });
-    expect(statusLabel(executor.status)).toBe('status not reported by the server');
+    expect(executor.roleText).not.toContain('does not report');
+    expect(executor.status).toMatchObject({
+      kind: 'reported',
+      state: 'sealed',
+      ready: true,
+      intersectedHosts: ['api.stripe.com'],
+    });
+    expect(statusLabel(executor.status)).toBe('ready');
     expect(executor.scopes).toEqual(['refunds:write']);
     expect(executor.addCommand).toBe(
       'ah credentials add --service stripe --credential stripe-write-key --kind api_key',
     );
     expect(model.summary).toBe(
-      '1 of 1 session credential ready; 1 executor credential (status not reported).',
+      '1 of 1 session credential ready; 1 of 1 executor credential ready.',
     );
   });
 
+  it('shows a missing executor credential as not sealed', () => {
+    const model = configureCredentialsModel(
+      connectorCard(STRIPE_FINANCE)!,
+      credentialHealth(STRIPE_WRITE_KEY_MISSING),
+    );
+    const executor = model.steps[1]!;
+    expect(executor.status).toMatchObject({ kind: 'reported', state: 'missing', ready: false });
+    expect(statusLabel(executor.status)).toBe('not sealed in the vault');
+    expect(model.summary).toBe(
+      '1 of 1 session credential ready; 0 of 1 executor credential ready.',
+    );
+  });
+
+  it('matches a step by name and role', () => {
+    const health = credentialHealth(STRIPE_CONNECTED);
+    expect(credentialStatus('stripe-write-key', 'executor', health).kind).toBe('reported');
+    // The executor's credential is not a session credential of the same name.
+    expect(credentialStatus('stripe-write-key', 'session', health)).toEqual({
+      kind: 'not-in-status',
+    });
+  });
+
+  it('says a server from before `role` does not report the executor credentials', () => {
+    const model = configureCredentialsModel(
+      connectorCard(STRIPE_FINANCE)!,
+      credentialHealth(STRIPE_FROM_AN_OLDER_SERVER),
+    );
+    // The entry without a role is the session credential's.
+    expect(model.steps[0]!.status).toMatchObject({ kind: 'reported', ready: true });
+    expect(model.steps[1]!.status).toEqual({ kind: 'not-reported' });
+    expect(statusLabel(model.steps[1]!.status)).toBe('status not reported by this server');
+    expect(model.summary).toBe(
+      '1 of 1 session credential ready; 1 executor credential (status not reported by this server).',
+    );
+    // QuickBooks against such a server: an empty answer, still a step to take.
+    const empty = configureCredentialsModel(
+      connectorCard(QUICKBOOKS_ACCOUNTING)!,
+      credentialHealth({ name: 'quickbooks-accounting', vault: 'readable', credentials: [] }),
+    );
+    expect(empty.nothingToSetUp).toBe(false);
+    expect(empty.steps[0]!.status).toEqual({ kind: 'not-reported' });
+  });
+
   it('never says there is nothing to set up for a connector with only an executor credential', () => {
-    // QuickBooks, operator option 4: the status lists no credential at all.
+    // QuickBooks, operator option 4: the status lists only the executor's sign-in.
     const health = credentialHealth(CREDENTIAL_STATUSES['quickbooks-accounting']!);
-    expect(health.kind).toBe('none-declared');
+    expect(health.kind === 'badge' && health.badge).toBe('Needs Setup');
     const model = configureCredentialsModel(connectorCard(QUICKBOOKS_ACCOUNTING)!, health);
     expect(model.nothingToSetUp).toBe(false);
     expect(model.sessionCount).toBe(0);
@@ -131,13 +182,12 @@ describe('configureCredentialsModel', () => {
       name: 'qbo-write-oauth',
       service: 'quickbooks',
       route: 'oauth-sign-in',
-      status: { kind: 'not-reported' },
+      status: { kind: 'reported', state: 'missing', ready: false },
       addCommand:
         'ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>',
     });
-    expect(model.summary).toBe(
-      'no session credentials; 1 executor credential (status not reported).',
-    );
+    expect(statusLabel(step.status)).toBe('not sealed in the vault');
+    expect(model.summary).toBe('no session credentials; 0 of 1 executor credential ready.');
     expect(model.summary).not.toContain('nothing to set up');
   });
 
@@ -188,7 +238,7 @@ describe('configureCredentialsModel', () => {
     const checking = configureCredentialsModel(connectorCard(STRIPE_FINANCE)!, undefined);
     expect(checking.steps[0]!.status).toEqual({ kind: 'checking' });
     expect(checking.summary).toBe(
-      '1 session credential: checking; 1 executor credential (status not reported).',
+      '1 session credential: checking; 1 executor credential: checking.',
     );
     expect(
       configureCredentialsModel(connectorCard(STRIPE_FINANCE)!, { kind: 'loading' }).steps[0]!
@@ -197,10 +247,12 @@ describe('configureCredentialsModel', () => {
   });
 
   it('flags a session credential the status answer does not list', () => {
-    expect(sessionCredentialStatus('stripe-restricted-key', { kind: 'none-declared' })).toEqual({
-      kind: 'not-in-status',
-    });
-    expect(sessionCredentialStatus('other', credentialHealth(STRIPE_CONNECTED))).toEqual({
+    expect(credentialStatus('stripe-restricted-key', 'session', { kind: 'none-declared' })).toEqual(
+      {
+        kind: 'not-in-status',
+      },
+    );
+    expect(credentialStatus('other', 'session', credentialHealth(STRIPE_CONNECTED))).toEqual({
       kind: 'not-in-status',
     });
   });

@@ -57,10 +57,10 @@ export interface LivePluginInboxProps {
 }
 
 const URGENCY_CLASS: Record<string, string> = {
-  critical: 'bg-red-500/20 text-red-400',
-  high: 'bg-amber-500/20 text-amber-400',
-  normal: 'bg-cyan-500/20 text-cyan-400',
-  low: 'bg-surface-hover text-muted',
+  critical: 'chip-error',
+  high: 'chip-waiting',
+  normal: 'chip-brand',
+  low: 'chip-neutral',
 };
 
 export interface PluginInboxListProps {
@@ -92,12 +92,12 @@ export function PluginInboxList(props: PluginInboxListProps) {
             >
               <div class="mb-1 flex items-center gap-1.5">
                 <span
-                  class={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
+                  class={`chip ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
                 >
                   {card.urgency}
                 </span>
                 <span
-                  class="rounded bg-surface-hover px-1.5 py-0.5 text-[9px] text-secondary"
+                  class="chip chip-neutral"
                   data-testid="plugin-inbox-source-badge"
                 >
                   {card.isPlugin ? `plugin · ${card.source}` : 'agent'}

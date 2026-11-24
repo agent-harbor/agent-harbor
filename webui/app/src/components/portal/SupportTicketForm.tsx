@@ -18,6 +18,7 @@ import type {
   SupportTicketCategory,
 } from '~/services/portal/types';
 import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface SupportTicketFormProps {
   /** Callback when ticket is successfully submitted */
@@ -122,10 +123,10 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
   }
 
   return (
-    <div class="space-y-6">
+    <div class="max-w-2xl space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-xl font-medium text-heading">Contact Support</h1>
+        <h2 class="text-xl font-semibold text-heading">Contact Support</h2>
         <p class="mt-1 text-sm text-muted">
           Submit a support ticket and we'll get back to you as soon as possible.
         </p>
@@ -134,11 +135,11 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Success Message */}
       <Show when={success()}>
         {ticket => (
-          <div class="rounded-lg border border-green-500/30 bg-green-900/20 p-6">
+          <div class="rounded-lg border border-status-success/40 bg-status-success/10 p-6">
             <div class="flex items-start">
-              <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-green-900/30">
+              <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-status-success/15">
                 <svg
-                  class="h-6 w-6 text-green-400"
+                  class="h-6 w-6 text-status-success-text"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -152,12 +153,12 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 </svg>
               </div>
               <div class="ml-4 flex-1">
-                <h3 class="text-lg font-medium text-green-300">Ticket Submitted Successfully</h3>
-                <div class="mt-2 text-sm text-green-400">
+                <h3 class="text-lg font-medium text-heading">Ticket Submitted Successfully</h3>
+                <div class="mt-2 text-sm text-primary">
                   <p>{ticket().message}</p>
                   <p class="mt-2">
                     <strong>Ticket Number:</strong>{' '}
-                    <code class="rounded bg-green-900/30 px-1 py-0.5">
+                    <code class="rounded bg-status-success/15 px-1 py-0.5">
                       {ticket().ticket_number}
                     </code>
                   </p>
@@ -168,7 +169,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 <div class="mt-4">
                   <button
                     onClick={handleNewTicket}
-                    class="text-sm font-medium text-green-400 hover:text-green-300"
+                    class="text-sm font-medium text-status-success-text hover:underline"
                   >
                     Submit another ticket
                   </button>
@@ -182,13 +183,13 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-400 underline hover:text-red-300"
+            class="ml-2 text-status-error-text underline hover:underline"
           >
             Dismiss
           </button>
@@ -198,11 +199,11 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Support Form */}
       <Show when={!success()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
-                Subject <span class="text-red-500">*</span>
+                Subject <span class="text-status-error-text">*</span>
               </label>
               <input
                 type="text"
@@ -212,7 +213,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Brief summary of your issue"
                 maxLength={200}
                 required
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3"
               />
             </div>
 
@@ -292,7 +293,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             {/* Description */}
             <div class="mt-6">
               <label for="description" class="block text-sm font-medium text-primary">
-                Description <span class="text-red-500">*</span>
+                Description <span class="text-status-error-text">*</span>
               </label>
               <textarea
                 id="description"
@@ -302,7 +303,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 rows={6}
                 required
                 maxLength={10000}
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3 py-2"
               />
               <p class="mt-1 text-xs text-muted">
                 Include error messages, steps to reproduce, and any other relevant information.
@@ -320,7 +321,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
                 placeholder="your@email.com"
-                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="input mt-1 block w-full px-3"
               />
               <p class="mt-1 text-xs text-muted">Leave empty to use your account email address.</p>
             </div>
@@ -328,13 +329,9 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
           {/* Submit Button */}
           <div class="flex justify-end">
-            <button
-              type="submit"
-              disabled={submitting()}
-              class="inline-flex items-center rounded-lg bg-brand px-6 py-3 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={submitting()} class="btn btn-primary">
               <Show when={submitting()}>
-                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
               </Show>
               {submitting() ? 'Submitting...' : 'Submit Ticket'}
             </button>
@@ -343,7 +340,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       </Show>
 
       {/* Help Section */}
-      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+      <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
         <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">

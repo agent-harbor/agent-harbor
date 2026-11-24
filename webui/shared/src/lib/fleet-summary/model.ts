@@ -1,0 +1,359 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The fleet summary's content (specs/Fleet-Balance/Fleet-Summary.md): what
+ * every presentation of it shows (the tray popup, the WebUI's fleet pulse
+ * strip and fleet dialog), as wire shapes and the derived values the
+ * presentations draw. The wire shapes are the ones the spec names: the tray
+ * activity frame of `GET /api/v1/metrics/tokens`, the balance snapshot of
+ * `GET /api/v1/fleet/balance` (specs/Schemas/fleet-balance-snapshot.v1.schema.json),
+ * the remedies of `GET /api/v1/fleet/remedies` and the balance history of
+ * `GET /api/v1/fleet/balance/history`.
+ *
+ * Every read is a {@link Feed}: a value, or `unavailable` naming the gap
+ * (Fleet-Summary.md § Data sources and gaps) when the server does not serve
+ * it. A presentation never fills a gap with a number of its own.
+ *
+ * Types and pure derivations only.
+ */
+
+import type { SeriesPoint } from '../charts/series-geometry.js';
+
+/** The data source gaps of Fleet-Summary.md § Data sources and gaps, by id. */
+export type FleetGap =
+  /** `GET /api/v1/fleet/balance` and its `balance` event (FBAL-M1/M3). */
+  | 'balance'
+  /** `GET /api/v1/fleet/balance/history` samples and waste events. */
+  | 'balance-history'
+  /** `?detail=executors` on the history: per-executor CPU samples. */
+  | 'executor-history'
+  /** `GET /api/v1/account-limits/{id}/history` refused or absent (an older server). */
+  | 'account-history'
+  /** `GET /api/v1/account-limits` refused or absent. */
+  | 'accounts'
+  /** `GET /api/v1/fleet/remedies` with the one-line summary. */
+  | 'remedies'
+  /** `GET /api/v1/metrics/tokens/history`: activity before the page opened. */
+  | 'activity-history'
+  /** `GET /api/v1/metrics/tokens` itself (a server without tray metrics: 501). */
+  | 'activity';
+
+/** One read of the summary's data. */
+export type Feed<T> =
+  | { state: 'loading' }
+  | { state: 'ready'; value: T; asOf: number }
+  | { state: 'unavailable'; gap: FleetGap }
+  | { state: 'error'; message: string };
+
+export const LOADING: Feed<never> = { state: 'loading' };
+
+/** The tray activity frame (`TrayActivity`, specs/Agent-Harbor-GUI.md § Data source). */
+export interface ActivityFrame {
+  activeAgents: number;
+  tokensPerSec: number;
+  targetTokensPerSec: number;
+  idleSinceMs?: number | null;
+  rateHistory?: number[];
+  scope?: 'local' | 'fleet';
+  degraded?: boolean;
+  executors?: Array<{
+    deviceName: string;
+    activeAgents: number;
+    tokensPerSec: number;
+    online: boolean;
+  }>;
+}
+
+/** One sample of the vital signs' series. */
+export interface ActivitySample {
+  t: number;
+  activeAgents: number;
+  tokensPerSec: number;
+  targetTokensPerSec: number;
+}
+
+/** The three resources of the balance (Balance-Model.md). */
+export type Factor = 'inference' | 'compute' | 'backlog';
+export const FACTORS: readonly Factor[] = ['inference', 'compute', 'backlog'];
+
+export interface WaitingOnOperator {
+  specs: number;
+  plans: number;
+  initiatives: number;
+  inbox: number;
+  issues: number;
+}
+
+/** One pool of the balance snapshot (Balance-Model.md § Interfaces). */
+export interface BalancePool {
+  pool: string;
+  label: string;
+  compute: number;
+  inference: number;
+  backlog: number;
+  throughput: number;
+  /** `balanced`, a resource, two joined by `+` in alphabetical order, or `unknown`. */
+  state: string;
+  deficit_sessions: number | null;
+  waiting_on_operator: WaitingOnOperator;
+  unknown: { executors: number; accounts: number };
+}
+
+export type PerishableEntry =
+  | {
+      kind: 'quota_resetting_unused';
+      account: string;
+      window: string;
+      session_hours: number;
+      resets_at: string;
+    }
+  | {
+      kind: 'rented_compute_idling';
+      executor: string;
+      ownership: 'managed' | 'cloud';
+      idle_hours: number;
+      auto_stop_at: string | null;
+    };
+
+export type MachineStatus = 'room' | 'ok' | 'full' | 'unknown' | 'offline';
+
+/** The balance snapshot (`fleet-balance-snapshot.v1`). */
+export interface BalanceSnapshot {
+  at: string;
+  horizon_hours: number;
+  sample_interval_seconds: number;
+  pools: BalancePool[];
+  total: {
+    compute: number;
+    inference: number;
+    backlog: number;
+    throughput: number;
+    waiting_on_operator: WaitingOnOperator;
+    unknown: { executors: number; accounts: number };
+  };
+  perishable: PerishableEntry[];
+  fleet: {
+    machines: {
+      room: number;
+      ok: number;
+      full: number;
+      unknown: number;
+      offline: number;
+      executors: Array<{ name: string; status: MachineStatus }> | null;
+    };
+    accounts: {
+      in_rotation: number;
+      exhausted: number;
+      soonest_reset_at: string | null;
+      needs_login: number;
+    };
+    work: { running: number; ready: number; waiting_on_operator: number };
+  };
+}
+
+/**
+ * An offered remedy as the summary lists it (Remedies.md § The remedy record,
+ * plus the `summary` line and `href` Fleet-Summary.md § Remedies adds).
+ */
+export interface RemedySummary {
+  id: string;
+  kind: Factor | 'release';
+  action: string;
+  pool: string;
+  /** One line, e.g. "Review 2 plans waiting on you" (the server renders it). */
+  summary: string;
+  /** Whether the action runs from the summary (no money, no decision). */
+  runs_inline: boolean;
+  /** Where the remedy's page is (the WebUI path). */
+  href: string;
+}
+
+/** One balance history sample (Balance-Model.md § Balance history). */
+export interface BalanceSample {
+  t: number;
+  compute: number;
+  inference: number;
+  backlog: number;
+  throughput: number;
+  state: string;
+  /** Running work (Fleet-Summary.md adds it to the sample). */
+  running: number;
+  ready: number;
+  waiting_on_operator: number;
+}
+
+/** Per-executor CPU samples (`?detail=executors`, Fleet-Summary.md § Compute). */
+export interface ExecutorCpuSeries {
+  executor: string;
+  ownership: 'owned' | 'managed' | 'cloud';
+  cores: number;
+  /** Busy cores / cores, 0..1 per sample; `null` while offline. */
+  points: SeriesPoint[];
+  /** Sessions running per sample. */
+  sessions: SeriesPoint[];
+}
+
+/**
+ * One account's binding window over the range (Fleet-Summary.md § Inference),
+ * from `GET /api/v1/account-limits/{account_id}/history`.
+ */
+export interface AccountUsageSeries {
+  /** The account's display name (synthetic in fixtures). */
+  account: string;
+  /** The window drawn (`rolling_5h`, `weekly`, …). */
+  windowKind: string;
+  /** Used percent per stored reading. */
+  points: SeriesPoint[];
+  /** The intervals the window was at its limit. */
+  limited: Array<{ from: number; to: number }>;
+}
+
+export interface WasteEvent {
+  kind: 'quota_expired' | 'executor_idle' | 'backlog_starved';
+  at: number;
+  /** Session-hours (quota) or hours (executor, backlog). */
+  amount: number;
+  subject?: string;
+}
+
+/** The time ranges of the drill-downs. */
+export type SummaryRange = '1h' | '24h' | '7d';
+export const RANGE_MS: Record<SummaryRange, number> = {
+  '1h': 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+};
+
+export interface BalanceHistory {
+  from: number;
+  to: number;
+  step_seconds: number;
+  pool: string;
+  samples: BalanceSample[];
+  waste: WasteEvent[];
+}
+
+/** Whether `state` names `factor` as binding (alone or with another). */
+export function binds(state: string, factor: Factor): boolean {
+  return state.split('+').includes(factor);
+}
+
+/** The pool `any`, which every headline reads (Balance-Model.md § Snapshot additions). */
+export function poolAny(snapshot: BalanceSnapshot): BalancePool | undefined {
+  return snapshot.pools.find(p => p.pool === 'any');
+}
+
+/**
+ * The balance headline (Fleet-Popup.md § Balance, kept by Fleet-Summary.md):
+ * "Limited by backlog: 6 of 14 sessions", "Balanced: 9 sessions", "Balance
+ * unknown: 3 accounts not checked".
+ */
+export function balanceHeadline(pool: BalancePool): string {
+  if (pool.state === 'unknown') {
+    const parts: string[] = [];
+    if (pool.unknown.accounts > 0)
+      parts.push(
+        `${pool.unknown.accounts} account${pool.unknown.accounts === 1 ? '' : 's'} not checked`,
+      );
+    if (pool.unknown.executors > 0)
+      parts.push(
+        `${pool.unknown.executors} machine${pool.unknown.executors === 1 ? '' : 's'} not reporting`,
+      );
+    return parts.length > 0 ? `Balance unknown: ${parts.join(', ')}` : 'Balance unknown';
+  }
+  if (pool.state === 'balanced') return `Balanced: ${fmtSessions(pool.throughput)} sessions`;
+  const names = pool.state.split('+').join(' and ');
+  const next = pool.throughput + (pool.deficit_sessions ?? 0);
+  return `Limited by ${names}: ${fmtSessions(pool.throughput)} of ${fmtSessions(next)} sessions`;
+}
+
+/** A session count as the summary prints it: whole numbers, one decimal under 10. */
+export function fmtSessions(n: number): string {
+  if (!Number.isFinite(n)) return '–';
+  if (Math.abs(n) >= 10 || Number.isInteger(n)) return String(Math.round(n));
+  return n.toFixed(1).replace(/\.0$/, '');
+}
+
+/**
+ * The per-factor loss series of Fleet-Summary.md § Drill-downs, from the
+ * balance history: in each sample where `factor` binds, the sessions the
+ * other two resources could have run but `factor` did not allow
+ * (`min(others) − supply`), else 0. For compute this is the CPU-induced
+ * inference loss; for inference, the compute idle for want of usable
+ * accounts; for backlog, the capacity starved of ready work.
+ */
+export function lossSeries(samples: readonly BalanceSample[], factor: Factor): SeriesPoint[] {
+  return samples.map(s => {
+    if (!binds(s.state, factor)) return { t: s.t, v: 0 };
+    const others = FACTORS.filter(f => f !== factor).map(f => s[f]);
+    return { t: s.t, v: Math.max(0, Math.min(...others) - s[factor]) };
+  });
+}
+
+/** The session-hours under a loss series sampled every `stepSeconds`. */
+export function sessionHours(points: readonly SeriesPoint[], stepSeconds: number): number {
+  let total = 0;
+  for (const p of points) if (p.v !== null) total += p.v * (stepSeconds / 3600);
+  return total;
+}
+
+/**
+ * What each gap needs from the server, in the words the unavailable states
+ * show (Fleet-Summary.md § Data sources and gaps holds the full list).
+ */
+export const GAP_NEEDS: Record<FleetGap, string> = {
+  activity: 'This server does not stream fleet activity (GET /api/v1/metrics/tokens answers 501).',
+  'activity-history':
+    'Activity before this page opened needs the server to keep it (GET /api/v1/metrics/tokens/history).',
+  balance: 'The server does not compute the balance yet (GET /api/v1/fleet/balance).',
+  'balance-history':
+    'Needs the balance history the server does not record yet (GET /api/v1/fleet/balance/history).',
+  'executor-history':
+    'Needs executors to report CPU counters and the server to keep them (balance history ?detail=executors).',
+  accounts:
+    'The account limits store is not available to this browser (GET /api/v1/account-limits).',
+  'account-history':
+    'The account limits history is not available (GET /api/v1/account-limits/{account}/history).',
+  remedies: 'The server does not offer remedies yet (GET /api/v1/fleet/remedies).',
+};
+
+function finite(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value))
+    throw new Error(`${field} must be a finite number`);
+  return value;
+}
+
+/**
+ * Reads one `data:` payload of the activity stream (the tray's
+ * `parseTrayActivityPayload`, electron-app/src/main/tray-metrics-feed.ts):
+ * the three numbers are required, the rest optional and checked.
+ */
+export function parseActivityFrame(payload: string): ActivityFrame {
+  const raw: unknown = JSON.parse(payload);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('activity frame must be a JSON object');
+  }
+  const o = raw as Record<string, unknown>;
+  const frame: ActivityFrame = {
+    activeAgents: finite(o['activeAgents'], 'activeAgents'),
+    tokensPerSec: finite(o['tokensPerSec'], 'tokensPerSec'),
+    targetTokensPerSec: finite(o['targetTokensPerSec'], 'targetTokensPerSec'),
+  };
+  const idle = o['idleSinceMs'];
+  if (idle === null || (typeof idle === 'number' && Number.isFinite(idle)))
+    frame.idleSinceMs = idle;
+  if (o['scope'] === 'fleet' || o['scope'] === 'local') frame.scope = o['scope'];
+  if (o['degraded'] === true) frame.degraded = true;
+  if (Array.isArray(o['executors'])) {
+    frame.executors = o['executors']
+      .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null)
+      .map(e => ({
+        deviceName: String(e['deviceName'] ?? ''),
+        activeAgents: typeof e['activeAgents'] === 'number' ? e['activeAgents'] : 0,
+        tokensPerSec: typeof e['tokensPerSec'] === 'number' ? e['tokensPerSec'] : 0,
+        online: e['online'] === true,
+      }));
+  }
+  return frame;
+}

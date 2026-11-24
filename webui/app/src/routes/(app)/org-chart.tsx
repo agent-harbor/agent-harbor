@@ -6,7 +6,7 @@
  *
  * MVVM shell: builds the {@link OrgChartVM} over the WebUI's REST client
  * (`GET /api/v1/workspaces/{id}/org-chart`) and the scheduled-tasks client
- * ("Run Now"), and hands it to the presentational {@link OrgChartView}. The
+ * ("Run Now"), and hands it to the presentational {@link OrgChartPageView}. The
  * workspace opens from `?workspace=<ws_id>`, else the first workspace of the
  * team's catalog.
  */
@@ -15,7 +15,7 @@ import { Title } from '@solidjs/meta';
 import { useSearchParams } from '@solidjs/router';
 import { Show, createMemo } from 'solid-js';
 
-import { OrgChartView } from '~/components/org-chart/OrgChartView';
+import { OrgChartPageView } from '~/components/org-chart/OrgChartPageView';
 import { apiClient } from '~/lib/api';
 import { API_BASE_URL } from '~/lib/scheduled-tasks-base-url';
 import { ScheduledTasksClient } from '~/services/scheduled-tasks-client';
@@ -40,7 +40,7 @@ export default function OrgChartPage() {
       <Title>Org &amp; Heartbeat - Agent Harbor</Title>
       {/* Keyed: a new `?workspace=` builds a new view-model and remounts the view. */}
       <Show when={vm()} keyed>
-        {current => <OrgChartView vm={current} />}
+        {current => <OrgChartPageView vm={current} />}
       </Show>
     </>
   );

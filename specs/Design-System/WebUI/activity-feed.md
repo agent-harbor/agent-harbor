@@ -4,7 +4,7 @@
 
 **Prefix:** `FEED` · **Surface:** (d) of the campaign plan · **Priority:**
 first among the centre surfaces; **this brief is the yardstick for the three
-alternative feed styles** ([feed-styles.md](feed-styles.md)): every
+alternative feed styles** ([activity-feed-gui.md](activity-feed-gui.md)): every
 requirement below is written so that any style (a compact log, a chat, a
 document, or another) can pass or fail it. Where a requirement names a
 mechanism ("a rail", "a mark"), it is an example; the measurable outcome is
@@ -100,15 +100,16 @@ The feed has five author roles. Every row belongs to exactly one.
   §9 (deuteranopia, protanopia, tritanopia, achromatopsia).
 - **FEED-2** The five roles use five author colour tokens
   (`--author-self`, `--author-operator-<n>`, `--author-agent`,
-  `--author-subagent`, `--author-system`), defined for both themes in
-  `app.css`, never raw Tailwind hues (`orange-400`, `cyan-400`,
+  `--author-subagent`, `--author-system`), defined once for every theme
+  (the feed's `tokens.css`, derived from the theme's text tokens;
+  activity-feed-gui.md FST-2), never raw Tailwind hues (`orange-400`, `cyan-400`,
   `purple-400`) in components.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
   warning / failed": no author hue is the success green, the error red,
-  the warning yellow or the running orange of
-  [Design-System.md → Status](../Design-System.md#status). Today `self`
-  is orange, the same hue as `--status-active` (fails).
+  the waiting amber, the warning orange or the running blue
+  (`--status-active`) of
+  [Design-System.md → Status](../Design-System.md#status).
 - **FEED-4** **Other operators** each get a distinct, stable colour derived
   from a hash of their identity (account id, not display name), from a
   palette of at least 8 hues that excludes the `self`, agent, sub-agent and
@@ -211,7 +212,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
 | LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
-| Question inline (`AgentQuestionCard`), feedback request (`FeedbackRequestCard`)                                                       | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
+| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
 | Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | left accent `border-l-2 border-l-cyan-400`, elapsed and Stop on hover               |
@@ -642,7 +643,6 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-cards-plancard--{in-progress,all-completed,plan-update,large-plan,long-items,with-high-priority,dimmed}`
 - `task-details-cards-taskcompletedcard--{one-liner,simple-summary,with-code-block,with-headers,long-content,dimmed-with-content}`
 - `task-details-cards-llmrequestcard--{session-tied-text-only,session-tied-with-tool-calls,auxiliary-inline,short-model-names,high-token-count,empty-summary}`
-- `task-details-cards-feedbackrequestcard--{pending-with-choices,pending-free-text,with-context,long-question,responded}`
 - `task-details-cards-harnessactivitycards--{sub-agent-spawned,sub-agent-running,sub-agent-completed,sub-agent-failed,sub-agent-with-drill-down,parallel-sub-agents,delegation-started,delegation-step,delegation-completed,orch-session-created,orch-prompt-sent,orch-branch-created,orch-review-requested,combined-timeline}`
 - `task-details-branchinsertionpoint--{default,timeline,mixed-states,disabled,always-visible}`
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
@@ -655,12 +655,13 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
   wait 3 s, capture; Jump to latest with a count).
 
-### `feed-styles`
+### `activity-feed-gui`
 
-The three styles of [feed-styles.md](feed-styles.md) rendered on the three
-reference recordings at 1280 and 1920, dark and light, top and middle
-scroll positions, each style rated against **this brief**; plus the
-colour-blind captures and the measurement table per style.
+The activity feed of [activity-feed-gui.md](activity-feed-gui.md) in each
+GUI style on the reference recordings and the synthetic multi-author
+session at 1280 and 1920, dark and light, top and middle scroll positions,
+rated against **this brief**; plus the colour-blind captures. (Until
+2026-11-24 the `feed-styles` group compared three proposed styles.)
 
 ### `components` (model marks and author marks)
 
@@ -693,7 +694,7 @@ The three GUI stories at 1600, dark vs light side by side.
 - `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
   with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
-  vision-deficiency emulation for the `feed` and `feed-styles` groups.
+  vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 
 ### Target and stop criteria
 

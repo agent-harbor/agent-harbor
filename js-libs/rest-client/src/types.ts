@@ -9205,6 +9205,13 @@ export interface AccountLimits {
    * predates it, which reads as `unknown`.
    */
   five_hour_limit?: AccountFiveHourLimit;
+  /**
+   * The latest decision by which a new session was bound to the account, as
+   * a proxy host reported it (EWS10; spec § REST API, "`latest_binding`").
+   * Absent for an account never bound through a proxy and from a hub that
+   * predates it: show nothing then.
+   */
+  latest_binding?: AccountLatestBinding;
   /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
   plan?: AccountPlan;
   /**
@@ -9733,6 +9740,29 @@ export interface AccountLimitObservationsBatch {
   roster?: AccountLimitsRoster;
   /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
   device_status?: AccountLimitsDeviceStatus;
+  /**
+   * A proxy host's latest binding per account since the hub last acknowledged
+   * them (EWS10): accepted only from a proxy credential, at most one element
+   * per account.
+   */
+  bindings?: AccountBindingUpload[];
+}
+
+/**
+ * An account's latest binding (EWS10): the decision reason and whether the
+ * weekly reset ordering decided it (`ah_rest_api_contract::AccountLatestBinding`).
+ */
+export interface AccountLatestBinding {
+  /** `policy`, `load_fallback`, `only_account`, … */
+  reason: string;
+  reset_ordering_decided: boolean;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  at_ms: number;
+}
+
+/** One element of a batch's `bindings` (EWS10): the account and its latest binding. */
+export interface AccountBindingUpload extends AccountLatestBinding {
+  account_id: string;
 }
 
 /**
@@ -10327,9 +10357,22 @@ export interface CredentialOAuthStatus {
   refreshTokenStored: boolean;
 }
 
-/** One `[[credentials]]` entry of the manifest and its vault state. */
+/**
+ * Who uses a declared credential: `session` for a `[[credentials]]` entry,
+ * `executor` for an `[[executor_credentials]]` entry, which only the server's
+ * executor of an approved call binds.
+ */
+export type DeclaredCredentialRole = 'session' | 'executor';
+
+/** One `[[credentials]]` or `[[executor_credentials]]` entry and its vault state. */
 export interface DeclaredCredentialStatus {
   name: string;
+  /**
+   * Always sent by a current server. A server from before it omits it and
+   * lists session credentials only, so a reader takes a missing `role` as
+   * `session` (`specs/REST-Service/API.md` §"Extensions", "Versioning").
+   */
+  role?: DeclaredCredentialRole;
   /** `api_key`, `oauth_subscription` or `bearer_token` */
   kind: string;
   state: DeclaredCredentialState;
@@ -10347,7 +10390,7 @@ export interface ExtensionCredentialStatusResponse {
   vault: CredentialVaultState;
   /** Why the vault is `locked` or `unreadable` */
   vaultProblem?: string;
-  /** Each declared credential, in manifest order */
+  /** The session credentials, then the executor credentials, each in manifest order */
   credentials: DeclaredCredentialStatus[];
 }
 

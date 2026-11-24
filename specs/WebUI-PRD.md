@@ -382,9 +382,16 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
   a ring drawn as a colored outline with an empty center. Its color is the
   activity state the old status dots showed (green running, yellow waiting,
-  and the other states' existing tones); the progress (completed over total
-  milestones of the branch's campaigns) is an arc in a subtly different shade
-  of the same color. A running ring animates, slower than on 2026-11-18
+  and the other states' existing tones); the progress is an arc in a subtly
+  different shade of the same color. The arc counts **deliverables**: the
+  deliverable checkboxes checked over all the deliverables of the row's plans
+  (a branch: its campaigns'; a campaign: its plan's; a session: the plan it
+  works through), amended by the operator on 2026-11-24: "We can count the
+  deliverables for the circles. We should probably print both milestones and
+  deliverable rations in tooltips and detailed progress popups." (This
+  replaces "completed over total milestones of the branch's campaigns": a
+  branch with 9 of 19 deliverables done and no milestone completed reads
+  47 %, not 0 %.) A running ring animates, slower than on 2026-11-18
   (operator, 2026-11-18: "Let's try slightly slower pie indicators
   everywhere"; default: twice the period; operator may revise). The ring is
   smaller than the 12 px default of 2026-11-18 (operator, 2026-11-19: "The pie
@@ -393,6 +400,23 @@ sessions acts as a collapse/expand button for the entire sub-tree."
   of
   [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
   for that row.
+  - _Both ratios._ The pie's tooltip and accessible name, the top bar pie's
+    (TOP-12), the progress popup's overall progress (TDP-AREQ19), the
+    milestones viewer and a session card's progress row print the
+    deliverables first, then the milestones:
+    "9 of 19 deliverables · 0 of 3 milestones".
+  - _Edge cases._ A deliverable counts as done only when its checkbox is
+    checked; a milestone marked completed does not check its unchecked
+    boxes. When the deliverables are not known (a record that counts
+    milestones only, such as a campaign of `GET /api/v1/active-branches`
+    without `deliverablesTotal`, or a plan whose milestones list none) the
+    arc falls back to the milestones completed over total and the text
+    prints the milestones alone ("2 of 5 milestones"). A branch sums its
+    campaigns' deliverables only when every campaign knows them, otherwise
+    every campaign's milestones (the two units are never mixed in one arc).
+    A plan with neither deliverables nor milestones draws the state ring
+    with no arc. A rounded percentage reads 100 % only when everything is
+    done and 1 % once anything is.
 - _Observed by:_ a component test of a row (three items only, the count hidden
   at one session, a click on the count toggling every level of the sub-tree);
   Storybook stories of the pie in each state and progress.
@@ -556,7 +580,7 @@ a simple, task-focused design with two main areas:
     play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
-    Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
+    The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
     - **Specs and milestones**: Specification documents and milestone progress
     - **Task titles**: All task/session titles (current and historical)
     - **Session contents**: Full coding session content (when indexing is enabled)
@@ -1174,7 +1198,7 @@ in this section differs from them, they win.
         - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
       - **Session Navigator** (☐ amended 2026-11-18: the title no longer opens a dropdown; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): the **Sessions** view of the Task Progress Viewer, which the pie opens, is a grouped navigator showing all sessions for the current task:
         - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
-        - **Status indicators**: Colored dots (green=completed, cyan-pulse=active, red=failed, gray=queued)
+        - **Status indicators**: Colored dots (`--status-success` completed, pulsing `--status-active` running, `--status-error` failed, `--status-queued` queued)
         - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
         - **Merge indicators**: Sessions with multiple parents show a merge icon; hover reveals parent names
         - **Indentation**: Child sessions indented under parents within the same role group
@@ -1256,6 +1280,7 @@ in this section differs from them, they win.
     - **Selected State**: Active coding task or chat session highlighted with brand accent
     - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
+    - **The GUI view's feed** is the activity feed of [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) (2026-11-24: the former chat-style prototype, the one feed in the product): its rows, the GUI styles (Executive, Compact, Detailed, Full; the `[GUI [E]]` control in the view switch), group titles, times, avatars and the cards it keeps (questions, plans, sub-agents, delegations).
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
     - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
@@ -1293,8 +1318,8 @@ in this section differs from them, they win.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
-          - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
-          - **Pipeline Byte Indicators**: For pipelines (`cmd1 | ~1.2 KB cmd2`), the pipe symbol is drawn normally and immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer, at most a subtle background, no border, no doubled pipes), in human-friendly units rounded to about two significant digits and marked `~` when rounded (`213 B`, `~1.2 KB`, `~14 KB`); the next command follows with normal spacing. Clicking it opens the output inspector on that pipe's bytes; the tooltip gives exact bytes, tokens and lines. One shared renderer draws it everywhere (Agent-Activity-TUI-PRD, feed-styles.md FST-B-32/33).
+          - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, pulsing `--cmd-running` (the running colour, `--status-active-text`) for currently running
+          - **Pipeline Byte Indicators**: For pipelines (`cmd1 | ~1.2 KB cmd2`), the pipe symbol is drawn normally and immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer, at most a subtle background, no border, no doubled pipes), in human-friendly units rounded to about two significant digits and marked `~` when rounded (`213 B`, `~1.2 KB`, `~14 KB`); the next command follows with normal spacing. Clicking it opens the output inspector on that pipe's bytes; the tooltip gives exact bytes, tokens and lines. One shared renderer draws it everywhere (Agent-Activity-TUI-PRD, activity-feed-gui.md FST-B-32/33).
           - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
           - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
           - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count
@@ -1347,6 +1372,7 @@ in this section differs from them, they win.
           - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
+          - ☐ Superseded: the context pie in the card's indicator group (TDP-AREQ24, above) replaced this indicator; its component was removed (2026-11-24)
           - **Visual Indicator**: Circular progress indicator with percentage display
           - **Color Coding**: Green (0-60%), Yellow (60-80%), Red (80-100%)
           - **Detailed Tooltip**: Hover shows breakdown (input/output tokens, remaining capacity, cost estimates)
@@ -1408,8 +1434,10 @@ in this section differs from them, they win.
           - **Response Branching**: Create alternative responses from any point
         - **Search & Navigation**: Advanced chat exploration tools
           - **Message Search**: Full-text search across chat history
+            - ☐ Superseded: the feed's timeline search and the top bar's search completion (TDP-AREQ20); the standalone conversation search was removed (2026-11-24)
           - **Thread Navigation**: Jump between conversation threads
           - **Export Options**: Export conversations as markdown/PDF
+            - ☐ Superseded: the Share popup's Download section (Markdown, HTML, PDF); the separate export dialog was removed (2026-11-24)
         - **Accessibility & UX**: Comprehensive accessibility and user experience
           - **Keyboard Navigation**: Full keyboard control of chat interface
           - **Screen Reader Support**: Proper ARIA labels and announcements
@@ -2636,7 +2664,7 @@ scope always a host.
   (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
   without a handle). End to end against a real hub: open a session whose
   `GET /sessions/{id}` carries `handle` and read the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).

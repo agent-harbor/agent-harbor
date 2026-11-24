@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-24
   :recorded: 2026-11-18
   :observed_in: agent-harbor spend-otel @ 748910747c6
   :area: crates/ah-cli/tests/daemon_live_upgrade_m2.rs, crates/ah-cli/src/daemon/runtime.rs (remove_stale_socket_file, refuse_live)
@@ -57,3 +58,26 @@
   - =issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org= (the defect =c06b81e2c53= fixed)
   - =issues/2026-11-04-replaced-primary-daemons-keep-running-for-hours.org= (the issue these tests were written for)
   - =issues/2026-11-18-ah-login-and-daemon-start-e2e-tests-never-see-the-daemon-come-up.org= (possibly the same refusal; not checked)
+
+* Resolution (2026-11-24, LU-M2)
+
+  The test was wrong, not the refusal. Both spec sections agree:
+  Auto-Daemonization.md § Sockets and ports lets a daemon with its own state
+  root take over a served socket only as a hot-upgrade successor, and
+  Live-Upgrades.md § Daemon replacement, "A displaced daemon leaves", has the
+  displaced daemon notice its successor by the PID file and the instance lock,
+  not by its sockets. The primaries of
+  =2026-11-04-replaced-primary-daemons-keep-running-for-hours= could share
+  their socket paths, since the user's own daemons still reclaim their default
+  paths.
+
+  So =displace_a_daemon= (=crates/ah-cli/tests/daemon_live_upgrade_m2.rs=) now
+  starts the second daemon on the test's PID file with sockets of its own
+  (=run-successor/=, its logs as =successor.*.log=, so it no longer truncates
+  the first daemon's). =a_displaced_daemon_without_children_exits= checks the
+  successor's own control socket, and keeps the end-to-end check of the inode
+  rule by binding a socket of its own at the first daemon's control-socket
+  path, which the displaced daemon must leave. The refusal is unchanged. Both
+  tests also failed, as observed above, on =agents= at =fabf91c6ab=
+  (nixos-ci-bare-003, 2026-11-24), and pass with the change.
+

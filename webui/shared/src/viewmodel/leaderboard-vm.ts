@@ -114,11 +114,12 @@ export function formatElo(elo: number): string {
 /**
  * Formats a trend value with sign prefix.
  *
- * Returns "+15", "-8", or a dash for zero.
+ * Returns "▲ 15", "▼ 8" (an arrow, so the direction is not colour alone), or a
+ * dash for zero.
  */
 export function formatTrend(trend: number): string {
   if (trend === 0) return '\u2014'; // em dash
-  return trend > 0 ? `+${trend}` : `${trend}`;
+  return trend > 0 ? `\u25B2 ${trend}` : `\u25BC ${-trend}`;
 }
 
 /**
@@ -143,22 +144,6 @@ export function formatWinRate(wins: number, battles: number): string {
   if (battles === 0) return '0.0%';
   const rate = (wins / battles) * 100;
   return `${rate.toFixed(1)}%`;
-}
-
-/**
- * Returns a rank display — medal emoji for top 3, number for others.
- */
-export function getRankBadge(rank: number): string {
-  switch (rank) {
-    case 1:
-      return '\uD83E\uDD47'; // gold medal
-    case 2:
-      return '\uD83E\uDD48'; // silver medal
-    case 3:
-      return '\uD83E\uDD49'; // bronze medal
-    default:
-      return String(rank);
-  }
 }
 
 /**

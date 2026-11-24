@@ -3,26 +3,26 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page over the home fixture, in the app frame: the one place the
- * page stories build it (Home.stories.tsx, TopBarLayouts.stories.tsx), so
- * every story is the same page.
+ * page stories build it (Home.stories.tsx), so every story is the same page.
  */
 
 import { createSignal } from 'solid-js';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
-import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
-import { createFixtureHomeApi } from '../../pages/home/fixture-api';
+import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
+import { createMockChangesApi } from '../../stand-ins/changes';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
+import { createFixtureHomeApi } from '../../stand-ins/home';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { HomeApi } from '../../pages/home/services';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import { standInServices } from '../../stand-ins';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
-import { LOCAL_CAPABILITIES } from './task-details-mock-services';
+import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
+import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
 
 export interface HomePageOptions {
   conversationId?: string;
@@ -33,6 +33,8 @@ export interface HomePageOptions {
   changes?: ChangesApi | null;
   /** The sidebar maximized at first; the toggles' double click maximizes and restores either one. */
   expanded?: 'left' | 'right';
+  /** The History group's entries; absent: the stand-in's. */
+  history?: ChatHistorySessionItemDto[];
   /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
 }
@@ -48,7 +50,7 @@ export function page(opts: HomePageOptions = {}) {
   // One fixture behind the page and its sidebar: a conversation started shows in the tree.
   const api = { ...createFixtureHomeApi(), ...opts.api };
   const vm = createHomePageVM(
-    {
+    standInServices({
       api,
       mocked: () => opts.mocked ?? [],
       navigate,
@@ -58,6 +60,9 @@ export function page(opts: HomePageOptions = {}) {
         navigate,
         pollMs: 2_000,
         mocked: () => opts.mocked ?? [],
+        ...(opts.history
+          ? { readHistory: async () => ({ ok: true as const, items: opts.history! }) }
+          : {}),
       }),
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
@@ -69,16 +74,14 @@ export function page(opts: HomePageOptions = {}) {
         ? {}
         : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
       workspaceSwitcher: opts.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
-    },
+    }),
     { conversationId, ...(opts.expanded ? { expanded: opts.expanded } : {}) },
   );
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
-        <AppFrame>
-          <HomePageView vm={vm} />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false}>
+        <HomePageView vm={vm} />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

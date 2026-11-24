@@ -47,6 +47,7 @@ const NOT_CLASSES = new Set([
   'text-cursor',
   'text-editing',
   'text-field',
+  'text-high',
   'text-only-model',
   'text-view',
 ]);

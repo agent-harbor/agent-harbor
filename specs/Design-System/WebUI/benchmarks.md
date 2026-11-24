@@ -23,7 +23,7 @@ to judge density, hierarchy, elevation and state vocabulary.
 - **Brief names** in the "what to learn" column refer to the briefs in this
   directory: [top-bar](top-bar.md), [left-sidebar](left-sidebar.md),
   [right-sidebar](right-sidebar.md), [activity-feed](activity-feed.md),
-  [feed-styles](feed-styles.md), [instruction-card](instruction-card.md),
+  [feed-styles](activity-feed-gui.md), [instruction-card](instruction-card.md),
   [center-views](center-views.md), [status-bar](status-bar.md),
   [feedback](feedback.md), [home](home.md), [task-details](task-details.md),
   [dashboard](dashboard.md), [modals-and-popups](modals-and-popups.md),

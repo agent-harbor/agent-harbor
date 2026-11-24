@@ -22,7 +22,8 @@ import {
   PageTopBar,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { createStandInSearch } from '../fixtures/search';
+import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
+import { createStandInSearch } from '../../stand-ins/search';
 import {
   PageStatusBar,
   STATUS_BAR_CHIP_CLASS,
@@ -30,6 +31,7 @@ import {
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { ProgressDot } from '../../components/task-details/ProgressDot';
 import { PriorityLight } from '../../components/task-details/PriorityLight';
+import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import {
   ActiveAgentsPill,
   SessionBreadcrumbs,
@@ -38,23 +40,16 @@ import type { ActiveAgent } from '../../components/task-details/agent-roles';
 import { TaskDetailsSidebarToggleButton } from '../../components/task-details/TaskDetailsShell';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { getAppMenuSections } from '../../lib/nav-registry';
-import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
 import { AppFrame } from '../../components/layout/AppFrame';
-import { FakeInboxProvider, storyInboxItems } from '../fixtures/inbox';
+import { FakeInboxProvider, storyInboxItems } from '../../stand-ins/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
-import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
-
-const CAPABILITIES: PlatformCapabilities = {
-  mode: 'local',
-  auth: false,
-  billing: false,
-  teams: false,
-  managedExecutors: false,
-  pdfExport: false,
-};
+import {
+  PageTitleCrumbs,
+  PageWorkspaceSwitcher,
+} from '../../components/layout/PageWorkspaceSwitcher';
+import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 
 const MIN = 60_000;
 const NOW = Date.parse('2026-11-18T12:00:00Z');
@@ -96,9 +91,8 @@ function Icon(props: { d: string; small?: boolean }): JSX.Element {
 }
 const SHARE_ICON =
   'M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z';
-const IDE_ICON = 'M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4';
 
-/** A 24 px icon of the crumbs, as share and open in IDE. */
+/** A 24 px icon of the crumbs, as share. */
 function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JSX.Element {
   return (
     <button
@@ -162,7 +156,7 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
   return (
     <>
       <TaskDetailsSidebarToggleButton {...props.sidebars.toggle('left')} />
-      <HamburgerMenu sections={getAppMenuSections(CAPABILITIES)} isActive={() => false} />
+      <HamburgerMenu sections={getAppMenuSections(LOCAL_CAPABILITIES)} isActive={() => false} />
     </>
   );
 }
@@ -198,22 +192,7 @@ function TaskPageBar(props: {
           <>
             <PageWorkspaceSwitcher services={workspaces} separator />
             <div class="flex min-w-0 flex-1 items-center gap-1">
-              <button
-                type="button"
-                class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
-                aria-label="2 of 5 milestones. Open the milestones and sessions"
-                onClick={() => setLast('Milestones and sessions')}
-              >
-                <ProgressDot tone="running" fraction={0.4} size={10} />
-              </button>
-              <PriorityLight
-                compact
-                priority={priority()}
-                onChange={async level => {
-                  setPriority(level);
-                  return level;
-                }}
-              />
+              {/* Title › pie › priority, as on the task page (TOP-63). */}
               <div class="min-w-0">
                 <SessionBreadcrumbs
                   sessionPath={[
@@ -245,6 +224,23 @@ function TaskPageBar(props: {
                   onNavigate={id => setLast(`Navigate to ${id}`)}
                 />
               </div>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
+                aria-label="9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions"
+                title="9 of 17 deliverables · 2 of 5 milestones — milestones and sessions"
+                onClick={() => setLast('Milestones and sessions')}
+              >
+                <ProgressDot tone="running" fraction={9 / 17} size={10} />
+              </button>
+              <PriorityLight
+                compact
+                priority={priority()}
+                onChange={async level => {
+                  setPriority(level);
+                  return level;
+                }}
+              />
               <ActiveAgentsPill
                 agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
                 focusedAgentId={focused()}
@@ -265,7 +261,15 @@ function TaskPageBar(props: {
                 d={SHARE_ICON}
                 onClick={() => setLast('Share')}
               />
-              <CrumbIcon label="Open in IDE" d={IDE_ICON} onClick={() => setLast('IDE')} />
+              <OpenInIdeButton
+                variant="icon"
+                small
+                controlId="story-open-ide-preference-top-bar"
+                taskId="task-story"
+                platformMode="local"
+                autoLoadPreference={false}
+                openExternal={() => setLast('IDE')}
+              />
             </div>
           </>
         }
@@ -321,12 +325,7 @@ function ConversationBar(): JSX.Element {
       <PageTopBar
         testId="story-top-bar"
         left={<Sides sidebars={sidebars} />}
-        crumbs={
-          <nav class="flex min-w-0 items-center gap-1 text-xs" aria-label="Breadcrumb">
-            <PageWorkspaceSwitcher services={workspaces} separator />
-            <span class="truncate font-medium text-brand">Manager · Plan the Q1 roadmap</span>
-          </nav>
-        }
+        crumbs={<PageTitleCrumbs services={workspaces} title="Plan the Q1 roadmap" />}
         actions={
           <TopBarSearch
             complete={createStandInSearch()}
@@ -453,10 +452,44 @@ function openPopup(
   };
 }
 
-/** The hamburger menu open: every destination. */
+/**
+ * The hamburger menu open, its "Theme ▸" submenu too (TOP-64): beside the
+ * panel, every theme with its live preview, in two columns.
+ */
+async function openThemeMenu({ canvasElement }: { canvasElement: HTMLElement }) {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByTestId('nav-hamburger-menu'));
+  await userEvent.click(await canvas.findByTestId('nav-menu-theme'));
+  await expect(await canvas.findByRole('menu', { name: 'Theme' })).toBeVisible();
+}
+
+/** The hamburger menu and its theme submenu open, beside the panel. */
 export const HamburgerOpen: Story = {
   render: () => <TaskPageBar />,
-  play: openPopup('nav-hamburger-menu', s => s.findByTestId('nav-hamburger-menu-panel')),
+  play: openThemeMenu,
+};
+
+/** The same in the light theme: each preview keeps its own theme. */
+export const HamburgerOpenLight: Story = {
+  render: () => <TaskPageBar />,
+  globals: { theme: 'light' },
+  play: openThemeMenu,
+};
+
+/** At phone width the submenu does not fit beside the panel: it opens in place, one column. */
+export const HamburgerOpenNarrow: Story = {
+  render: () => <TaskPageBar />,
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' } },
+  play: openThemeMenu,
+};
+
+/** The narrow fallback in the light theme. */
+export const HamburgerOpenNarrowLight: Story = {
+  render: () => <TaskPageBar />,
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1' }, theme: 'light' },
+  play: openThemeMenu,
 };
 
 /** The priority light's menu open. */
@@ -469,7 +502,7 @@ export const PriorityMenuOpen: Story = {
 export const WorkspaceSwitcherOpen: Story = {
   render: () => <TaskPageBar />,
   play: openPopup('workspace-switcher-trigger', s =>
-    s.findByRole('listbox', { name: 'Select workspace' }),
+    s.findByRole('dialog', { name: 'Select workspace' }),
   ),
 };
 
