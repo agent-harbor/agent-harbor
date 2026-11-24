@@ -400,8 +400,11 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
   `--browser-sessions-tab` (play clicks the tab), `--sign-in-required`;
 - `components-marketplace-marketplaceframework--catalog-error` and
   `--capability-approval-open` (once PORT-62 exists);
-- a `Pages/Marketplace` story rendering `routes/(app)/marketplace.tsx` with
-  both tabs in the app shell.
+- (Done 2026-11-24: `Pages/Marketplace` renders `MarketplacePageView` over
+  `createMarketplacePageVM` with both tabs in the app frame, on the stand-in
+  Extras surface and connector fixtures of `stand-ins/marketplace.ts`; the
+  `MarketplaceFramework` component stories use the same stand-in instead of a
+  `fetch()` interceptor.)
 
 ### `secondary-pages`
 
