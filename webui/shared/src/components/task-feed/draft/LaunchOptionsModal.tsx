@@ -161,6 +161,8 @@ export interface LaunchOptionsModalProps {
 export interface LaunchSendToChoice {
   value: string;
   label: string;
+  /** The segment's text when the label is long ("Auto"); the label is its tooltip. */
+  short?: string;
 }
 
 export interface LaunchSendToSource {
@@ -469,14 +471,30 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             {source => (
               <OptionSection title="Send to">
                 <div class="space-y-3" data-testid="launch-send-to-section">
-                  <SelectOption
-                    label="Destination"
-                    value={sendTo()}
-                    options={source().choices.map(c => c.value)}
-                    labels={source().choices.map(c => c.label)}
-                    onChange={setSendTo}
-                    testId="launch-send-to"
-                  />
+                  {/* The destinations side by side, the shared segmented
+                      control (POP-29), the section's full width. */}
+                  <div
+                    class="segmented flex w-full"
+                    role="radiogroup"
+                    aria-label="Send to"
+                    data-testid="launch-send-to"
+                  >
+                    <For each={source().choices}>
+                      {choice => (
+                        <button
+                          type="button"
+                          role="radio"
+                          class="segmented-item"
+                          aria-checked={sendTo() === choice.value}
+                          title={choice.label}
+                          data-testid={`launch-send-to-${choice.value}`}
+                          onClick={() => setSendTo(choice.value)}
+                        >
+                          {choice.short ?? choice.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
                   <Show when={(source().models ?? []).length > 0}>
                     <SelectOption
                       label="Model"
