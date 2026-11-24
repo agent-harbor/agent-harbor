@@ -44,7 +44,7 @@ import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/c
 
 import { useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
-import { readExecutorSummary } from '../../services/executor-summary';
+import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import type { ActivitySink, FleetPulseServices, WaitingNow } from './fleet-pulse-services';
 
 /** The balance and the remedies are re-read once a minute while on screen. */
@@ -330,7 +330,15 @@ export function subscribeActivityStream(fetchImpl: Fetch, sink: ActivitySink): (
   };
 }
 
-export function createLiveFleetPulseServices(navigate: (path: string) => void): FleetPulseServices {
+/**
+ * The fleet pulse's live services. `executors` is the shell's executor-summary
+ * service, the one its top bar's executor button reads (default: the live
+ * read, services/executor-summary.ts).
+ */
+export function createLiveFleetPulseServices(
+  navigate: (path: string) => void,
+  executors: ExecutorSummaryService = team => readExecutorSummary(team),
+): FleetPulseServices {
   const fetchImpl: Fetch = (...args) => window.fetch(...args);
   // Read in the route component, where the app's InboxContext is.
   const inbox = useInbox();
@@ -454,7 +462,7 @@ export function createLiveFleetPulseServices(navigate: (path: string) => void): 
     executorCount: async () => {
       if (!hasWindow()) return { state: 'loading' };
       try {
-        const summary = await readExecutorSummary(platform.activeTeam());
+        const summary = await executors(platform.activeTeam());
         return {
           state: 'ready',
           value: { available: summary.available, total: summary.total },
