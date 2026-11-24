@@ -252,29 +252,21 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             ≡
           </button>
 
-          {/* Go button - styled like website */}
+          {/* Go: the one primary (the shared .btn-primary, 28 px), as on the
+              task page and in the instructions card; disabled, the neutral
+              disabled primary; while submitting, the brand fill faded. */}
           <button
+            type="button"
             onClick={() => {
               props.onSubmit();
             }}
             disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-            class={`
-              text-[11px] flex items-center gap-1
-              border rounded px-2.5 h-7
-              transition-colors duration-150 cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-brand
-            `}
-            classList={{
-              'text-status-success-text border-status-success/60 bg-status-success/10 hover:bg-status-success/20':
-                Boolean(props.canSubmit && !props.isSubmitting),
-              'text-muted border-bdr-interactive bg-transparent cursor-not-allowed': Boolean(
-                !props.canSubmit || props.isSubmitting,
-              ),
-            }}
+            aria-busy={props.isSubmitting ? 'true' : undefined}
+            class="btn btn-primary btn-sm h-7 px-3"
             aria-label="Create task"
           >
-            <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
-              <span class="animate-pulse">...</span>
+            <Show when={props.isSubmitting} fallback="Go">
+              <span class="animate-pulse motion-reduce:animate-none">...</span>
             </Show>
           </button>
         </div>
