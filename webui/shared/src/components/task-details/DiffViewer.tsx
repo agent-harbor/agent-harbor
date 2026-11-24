@@ -375,6 +375,7 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
       style={lineStyle()}
       role="row"
       data-diff-line-type={lineType()}
+      data-line={props.line.newNumber ?? props.line.oldNumber}
     >
       <div
         class="sticky left-0 z-[1] flex flex-none select-none border-r border-bdr text-right text-[12px] tabular-nums text-muted"
