@@ -338,7 +338,9 @@ function FinalShell(props: FinalShellProps): JSX.Element {
     <StorybookProviders>
       <div class="app-frame flex h-screen min-h-[760px] flex-col bg-surface-page text-primary">
         {/* ============ TOP BAR ============ */}
-        <header class="window-titlebar relative z-30 flex items-center gap-3 border-b border-bdr-subtle bg-surface-section px-4 py-2 window-inset:pl-[var(--window-controls-inset-start)]">
+        {/* In the macOS app the row sits on the lights' axis (y = 32): the bar is the
+            shared top bar's: a 10 px top edge, a 44 px row and its rule (TOP-57). */}
+        <header class="window-titlebar relative z-30 flex items-center gap-3 border-b border-bdr-subtle bg-surface-section px-4 py-2 window-inset:h-[calc(var(--window-titlebar-height)+1px)] window-inset:pt-2.5 window-inset:pb-0 window-inset:pl-[var(--window-controls-inset-start)]">
           {/* Sidebar toggle — fixed */}
           <button
             class="flex-shrink-0 rounded p-1.5 text-brand cursor-pointer"
