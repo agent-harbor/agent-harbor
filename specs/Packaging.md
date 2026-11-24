@@ -508,7 +508,8 @@ he changed them. They settle what the four points above left open.
       (operator decision 2026-11-24 (graceful restart), refined by
       agent-upgrades' third review of dotfiles#8: renaming the bundle under
       a GUI with live sessions breaks Electron helpers launched later from
-      the launch-time path);
+      the launch-time path; this narrowing approved 2026-11-24 by Zahary
+      Karadjov, relayed by voice-mgr);
     - when the GUI is idle, or not running, quits it first (below), waits
       for it to exit and only then renames the verified bundle into
       `/Applications`, with the old bundle renamed aside
