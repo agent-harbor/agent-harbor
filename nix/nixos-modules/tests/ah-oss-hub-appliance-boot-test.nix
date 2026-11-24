@@ -1282,7 +1282,7 @@ pkgs.testers.runNixOSTest {
       # Drift (spec section 5): the launcher file is edited after the first boot.
       # `status` shows the keys and that the recorded choice stays in force; the
       # edit stays through the reboot below, where the selection unit ignores it.
-      aws.succeed("cp -p /etc/ah/hub-launcher.env /root/hub-launcher.env.orig && printf 'AH_PUBLIC_DOMAIN=drifted.example.test\\n' >> /etc/ah/hub-launcher.env")
+      aws.succeed("cp -p /etc/ah/hub-launcher.env /root/hub-launcher.env.orig && sed -i 's/^AH_PUBLIC_DOMAIN=.*/AH_PUBLIC_DOMAIN=drifted.example.test/' /etc/ah/hub-launcher.env")
       check_status(
           aws,
           [r"tls: internal-ca", r"database: sqlite", r"selection drift: changed AH_PUBLIC_DOMAIN; the recorded choice stays in force"],
@@ -1303,6 +1303,7 @@ pkgs.testers.runNixOSTest {
       expect(aws, "the second boot applied the record", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
       expect(aws, "the second boot logged the drift", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'AH_PUBLIC_DOMAIN'")
       check_selection(aws)
+      expect(aws, "the hub runs again (its PID file is written a moment after the listeners are up)", poll_cmd("ah server status | grep -qx running", tries=30), timeout=180)
       check_status(aws, [r"tls: internal-ca", r"selection drift: changed AH_PUBLIC_DOMAIN; the recorded choice stays in force"], exit_code=0)
       aws.succeed("cp -p /root/hub-launcher.env.orig /etc/ah/hub-launcher.env")
       check_status(aws, [r"selection drift: none"], forbidden=[r"selection drift: changed.*"], exit_code=0)
