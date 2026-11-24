@@ -63,7 +63,7 @@ import {
 
 import type { NavSection } from '../../lib/nav-registry';
 import { useTheme } from '../../contexts/ThemeContext';
-import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import {
   submenuPosition,
   type SubmenuPosition,
@@ -343,10 +343,10 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
       <button
         ref={button}
         type="button"
-        class={`
-          inline-flex items-center gap-1 rounded-lg px-2 py-2 text-sm font-medium sm:px-4
-          ${barIconToneClass()} ${isOpen() ? 'bg-surface-hover text-heading' : ''}
-        `}
+        // The bar's 28 px icon button (TOP-7), like the sidebar toggles, so the
+        // glyph sits 6 px inside its box and the spacing around it (TOP-68)
+        // is what the eye measures.
+        class={barIconButtonClass({ on: isOpen() })}
         aria-expanded={isOpen()}
         aria-controls={panelId}
         aria-label="Menu"

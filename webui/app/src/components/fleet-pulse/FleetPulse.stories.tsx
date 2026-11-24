@@ -30,7 +30,8 @@ import { FleetPulseStrip, NewConversationButton } from './FleetPulseStrip';
 import { stripOverflows } from './strip-fit';
 import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
 import { balanceHeadline } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
-import { standInBalance } from '../../stand-ins/fleet-pulse';
+import { standInBalance, standInExecutorCpu } from '../../stand-ins/fleet-pulse';
+import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import {
   createStandInFleetPulseServices,
   type StandInBalanceShape,
@@ -120,32 +121,32 @@ export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: tr
 
 // ---- The fleet CPU profile (the strip's third cell) ------------------------
 
-/** A healthy fleet: every row near the ideal, a full rectangle; one machine offline (an empty bottom row). */
+/** A healthy fleet: a straight line on the ideal; one machine offline (the dotted right end). */
 export const CpuHealthy: Story = {
   render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
 };
 
-/** Under-used: half the machines idle, short rows at the bottom. */
+/** Under-used: half the machines idle, the line dipping below the ideal towards both ends. */
 export const CpuUnderUsed: Story = {
   render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
 };
 
-/** Overloaded: CPU pressure past the ideal runs on as a tip at the right, shaded toward red. */
+/** Overloaded: a hump above the ideal in the centre, its excess shaded toward red. */
 export const CpuOverloaded: Story = {
   render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
 };
 
-/** 500 machines: each pixel row averages several, an overload tick where one is hot; a tenth offline, their share empty rows. */
+/** 500 machines: each pixel column averages several, an overload dot where one is hot; a tenth offline, their share the dotted ends. */
 export const CpuManyMachines: Story = {
   render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
 };
 
-/** 3 machines, none offline: three tall rows. */
+/** 3 machines, none offline: three points. */
 export const CpuFewMachines: Story = {
   render: () => sidebar('onTarget', { cpu: 'few', width: 360 }),
 };
 
-/** Every machine offline: the whole box is empty rows, "0/6". */
+/** Every machine offline: no line, the box a dotted baseline, "0/6". */
 export const CpuAllOffline: Story = {
   render: () => sidebar('onTarget', { cpu: 'allOffline', width: 360 }),
 };
@@ -282,7 +283,7 @@ export const StripFits: Story = {
                     <div>
                       <div class="text-[10px] text-muted">{state}</div>
                       <div
-                        class="@container/pulse flex items-stretch gap-2"
+                        class="@container/pulse flex items-stretch gap-pulse"
                         style={{ width: `${width}px` }}
                         data-fit-row={`${label}/${state}`}
                       >
@@ -393,6 +394,66 @@ export const SquareSizes: Story = {
               <BalanceSquare input={null} size={96} />
               <BalanceSquare input={null} size={152} />
             </div>
+          </div>
+        </div>
+      </StorybookProviders>
+    );
+  },
+};
+
+/**
+ * The two orders the operator asked to compare (2026-11-24): the hump (the
+ * most loaded in the centre, the default) and descending (left to right), for
+ * every CPU scenario, at the strip's size and the dialog's.
+ */
+export const CpuOrderCompare: Story = {
+  render: () => {
+    const kinds: StandInCpu[] = ['healthy', 'under', 'overloaded', 'many', 'few'];
+    return (
+      <StorybookProviders>
+        <div class="space-y-4 bg-surface-popup p-6" data-testid="cpu-order-compare">
+          <For each={kinds}>
+            {kind => {
+              const rows = standInExecutorCpu(
+                kind as Exclude<StandInCpu, 'unavailable' | 'allOffline'>,
+              );
+              return (
+                <div class="grid grid-cols-[6rem_6rem_6rem_14rem_14rem] items-center gap-4">
+                  <div class="text-[11px] text-secondary">{kind}</div>
+                  <CpuProfile
+                    class="h-[10px] w-24"
+                    executors={rows}
+                    order="hump"
+                    label={`${kind}, hump`}
+                  />
+                  <CpuProfile
+                    class="h-[10px] w-24"
+                    executors={rows}
+                    order="descending"
+                    label={`${kind}, descending`}
+                  />
+                  <CpuProfile
+                    class="h-16 w-56"
+                    executors={rows}
+                    order="hump"
+                    label={`${kind}, hump`}
+                  />
+                  <CpuProfile
+                    class="h-16 w-56"
+                    executors={rows}
+                    order="descending"
+                    label={`${kind}, descending`}
+                  />
+                </div>
+              );
+            }}
+          </For>
+          <div class="grid grid-cols-[6rem_6rem_6rem_14rem_14rem] gap-4 text-[11px] text-secondary">
+            <span />
+            <span>hump</span>
+            <span>descending</span>
+            <span>hump</span>
+            <span>descending</span>
           </div>
         </div>
       </StorybookProviders>

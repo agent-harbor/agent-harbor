@@ -448,7 +448,7 @@ function cpuDetail(vm: FleetPulseVM): string {
   const parts: string[] = [];
   if (c.overloaded > 0) parts.push(`▲ ${c.overloaded} overloaded`);
   if (c.underused > 0) parts.push(`${c.underused} under-used`);
-  if (c.offline > 0) parts.push(`${c.offline} offline (empty rows)`);
+  if (c.offline > 0) parts.push(`${c.offline} offline (dotted ends)`);
   return parts.length > 0 ? parts.join(' · ') : 'At the ideal';
 }
 
@@ -825,7 +825,7 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
     <>
       <Plot
         title="Fleet CPU now"
-        blurb={`One row per executor, the most loaded at the top. The dashed line is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet fills the box up to it; idle machines leave short rows at the bottom; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) runs past it as a tip shaded toward red; offline machines are the empty rows at the bottom, in proportion to their number.`}
+        blurb={`Each executor's CPU demand along the line, the most loaded in the centre. The thin line is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet is a straight line on it; idle machines dip below it; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) rises above it, shaded toward red; offline machines are the dotted ends, in proportion to their number.`}
         figure={cpuDetail(vm)}
         testId="fleet-plot-compute-profile"
       >

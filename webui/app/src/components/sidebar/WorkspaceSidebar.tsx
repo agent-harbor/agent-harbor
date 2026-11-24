@@ -920,7 +920,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               presentation): the fleet pulse strip, then + New at the right.
               The row is the strip's container, so its cells follow the
               sidebar's width. */}
-          <div class="@container/pulse flex items-stretch gap-2" data-testid="sidebar-top-row">
+          <div class="@container/pulse flex items-stretch gap-pulse" data-testid="sidebar-top-row">
             <Show when={vm.fleet}>
               {fleet => (
                 <>

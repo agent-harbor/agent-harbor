@@ -205,22 +205,25 @@ never a bridged segment.
 
 ### Fleet CPU profile
 
-The operator's design (2026-11-24, above): the fleet's CPU as **one bar per
-executor, sorted by CPU use**, whose overall shape tells the health of the
-fleet at a glance. The operator then turned it on its side (2026-11-24,
-verbatim):
+The operator's design went through three steps on 2026-11-24: one vertical
+bar per executor sorted by CPU use (above), then horizontal rows, and then,
+to be consistent with the strip's other two plots (verbatim):
 
 <!-- cspell:disable -->
 
-> For the CPU indicators, let's try a horoziontal direction of the lines. As
-> far as I can tell, the current indicators is about 10 pixels all, so we
-> should use combine the information in 10 pixel rows without any separators
-> between them. The long rows will be on top, the shorter ones at the bottom
-> (after the sorting). Excess can still be color coded and it will look like a
-> tip on the right side. Missing executors can appear as row having "empty"
-> background color.
+> I've chagned my mind again regarding the CPU indiactor. I think we need to
+> make it visually consistent with the other two plots, so let's draw it as a
+> horizontal line that would have been just the top of the previous bars, but
+> uninterrupted somehow. The ideal shape is then a straight line. We can
+> experiment with the sort order to potentially put the loaded executors near
+> the center and less loaded on both sides. A signle executor get a straign
+> line, but it may be below or above target.
 
 <!-- cspell:enable -->
+
+The profile is a **line**: the executors along x, each one's CPU demand over
+the ideal as y, so its overall shape tells the health of the fleet at a
+glance.
 
 **Per executor**, from its latest CPU sample (G4):
 
@@ -249,40 +252,51 @@ VM, **steal over 0.10** is overload too: the host is taking the cores.
 
 **Drawing** (one algorithm for every presentation):
 
-- **Rows.** One **horizontal** row per executor, stacked top to bottom with
-  **no gaps or separators**, sorted by `length`: the most loaded at the top,
-  the least at the bottom (ties by name). The strip's plot area is 11 px
-  tall, so it holds 11 one-pixel rows.
-- **Row allocation** in a box `H` px tall: with at most `H` executors in all,
-  each executor (online or offline) gets a band from `floor(i·H/n)` to
-  `floor((i+1)·H/n)`, so 3 machines draw three bands of 3–4 px and bands
-  differ by at most a pixel. Beyond that each pixel row `j` of the online
-  share stands for the executors `floor(j·n/r)` to `floor((j+1)·n/r) − 1` of
-  the sorted order, its length their **arithmetic mean** (each machine weighs
-  the same: the profile is of machines, not of cores). A row that averages an
-  overloaded machine carries a 1.5 px error tick at its end, so averaging
-  never hides an overload.
-- **Offline executors** (no heartbeat within the liveness window) are the
-  **bottom rows**, after the least-used online machines, their share of the
-  height **proportional to their number**: `round(H × offline / all)` rows,
-  at least one when any machine is offline and leaving at least one when any
-  is online. They are drawn **empty**: the cell's own background, with no
-  track, while every online row lies on a faint track (`--surface-hover`), so
-  "offline" never reads as "idle at 0 %".
-- **The ideal** is a dashed **vertical** line at `length = 1`, across the
-  online rows. A healthy fleet fills the box up to it: the shape is a
-  rectangle. Under-used machines leave short rows at the bottom. Demand past
-  the ideal runs on to the right as a **tip**, filled with a horizontal
-  gradient from the warning colour at the ideal to the error colour at the
-  right edge. The box holds 1.6 ideal lengths; longer rows are capped.
+- **The line.** One point per executor at `y = length` on a scale whose
+  top is 1.5 ideals, so the **ideal** sits at two thirds of the height, drawn
+  as a thin solid horizontal reference line, the tok/s target's style. The
+  line runs uninterrupted through the points (straight segments, no steps),
+  flat from the online share's left edge to the first point and from the
+  last point to its right edge, over a faint area of the brand colour. A
+  healthy fleet is a **straight line on the ideal**; machines under the
+  target dip below it; **one executor is a flat line** at its load, above or
+  below the ideal. The part of the area above the ideal is the **excess**,
+  shaded with a vertical gradient from the warning colour at the ideal to the
+  error colour at the top. Higher points are capped at the top.
+- **The order along x: a hump.** The online executors, sorted by `length`
+  (ties by name), are laid out from the centre: the most loaded in the
+  middle, the next alternately to its left and right, so the line rises to
+  the centre and falls to both sides. Chosen over a descending order (most
+  loaded at the left) after comparing both in every scenario
+  (`components-fleetpulse--cpu-order-compare`): beside two time series, a
+  line that falls from left to right reads as a decline over time, which it
+  is not; the symmetric hump reads as a distribution, puts the loaded
+  machines where the eye lands, and leaves both ends for the offline
+  machines. A healthy fleet is a straight line in either order.
+- **Width** in a box `W` px wide: with at most `W` executors in all, each
+  executor (online or offline) gets an equal slot `W / n`, a point at the
+  centre of each online one. Beyond that each pixel column `j` of the online
+  share stands for the executors `floor(j·n/w)` to `floor((j+1)·n/w) − 1` of
+  the order, at their **arithmetic mean** (each machine weighs the same: the
+  profile is of machines, not of cores); a column that holds an overloaded
+  machine carries a 1.75 px error dot on the line, so averaging never hides
+  an overload.
+- **Offline executors** (no heartbeat within the liveness window) take
+  **both ends**, half on each side (the odd one on the right), their share of
+  the width **proportional to their number** (`round(W × offline / all)` px
+  when there are more executors than pixels, at least 1 px when any machine
+  is offline and leaving at least 1 px when any is online). The line breaks
+  over them, as a sparkline breaks over a gap, and a **dotted baseline**
+  marks them, so "offline" never reads as "idle at 0 %" (which is a line at
+  the bottom). All offline: no line, the box a dotted baseline.
 - **Label**: above the box, **"N/M"** executors (available / all, the
   executor summary's numbers; "N/M executors", `formatExecutorCount`'s words,
   where the cell has room), the label the old top bar carried. Without CPU
-  samples (G4) the label stays and the box shows the dashed ideal over the
-  online share's tracks and the offline share as empty rows.
-- **Readout** (the dialog's 96 px profile): hover or the up and down arrows
-  show a row's machines, their CPU and waiting shares and whether they are
-  overloaded; a hidden table lists every executor.
+  samples (G4) the label stays and the box shows the ideal over the online
+  share and the dotted offline ends.
+- **Readout** (the dialog's profile): hover or the left and right arrows
+  mark a point and show its machines, their CPU and waiting shares and
+  whether they are overloaded; a hidden table lists every executor.
 - **The fleet number** printed beside the profile is the core-weighted mean
   `util` of the online executors (busy cores over cores), with the counts of
   overloaded and under-used machines.
@@ -628,9 +642,9 @@ window):
   (`agent-harbor://fleet/<factor>`), because the drill-down's plots need more
   room than the window.
 - **Fleet rows**: Machines ("N/M executors", `▲n` overloaded, and the
-  [fleet CPU profile](#fleet-cpu-profile) at 120 × 16 px, horizontal as in
-  the WebUI: one algorithm, so the tray and the strip draw the same shape;
-  16 rows hold 16 machines one a row before rows aggregate), Accounts, Work.
+  [fleet CPU profile](#fleet-cpu-profile) at 120 × 16 px, the same line as
+  the WebUI's: one algorithm, so the tray and the strip draw the same shape;
+  120 machines one a pixel before columns aggregate), Accounts, Work.
 - **Remedies** (two) and the footer.
 
 ## WebUI presentation
@@ -645,8 +659,8 @@ becomes `[fleet pulse strip | + New]`:
 ┌──────────────────────────────────────────┐
 │┌──────────────────────────────┐┌───────┐ │
 ││12    ↩4m │▼3.4k /s │5/6     ▲ ││ + New │ │  34 px
-││▁▂▃▅▅▆▅▅▆ │∿∿∿∿∿∿∿∿ │████████:▓││       │ │
-││-–-–-–-–- │———————— │█████:    ││       │ │
+││▁▂▃▅▅▆▅▅▆ │∿∿∿∿∿∿∿∿ │··⁀⁀‾‾⁀⁀··││       │ │
+││-–-–-–-–- │———————— │──────────││       │ │
 │└──────────────────────────────┘└───────┘ │
 │ [ Filter branches… Type ? for help     ] │
 └──────────────────────────────────────────┘
@@ -664,7 +678,12 @@ The operator, 2026-11-24 (verbatim):
 <!-- cspell:enable -->
 
 - **The strip** is one button (`aria-haspopup="dialog"`) that opens the fleet
-  dialog. Its cells, left to right, each a value line over an 11 px graphic:
+  dialog. It pads its cells by 4 px on every side, the same distance as its
+  gap to + New: one spacing token, `pulse` (`--spacing-pulse`, the operator,
+  2026-11-24: "a little bit of padding around the indicators (the same
+  amount of distance they have to the + New button)"). Its cells, left to
+  right, each a value line over a 10 px graphic, the three graphics alike
+  (a line over a faint area, a thin reference line where there is one):
   - **sessions**: the working sessions and, at the right, the operator
     response latency (a reply arrow and the median, else an hourglass and the
     longest wait) from a row width of 250 px; below, the two lines of the
@@ -676,9 +695,9 @@ The operator, 2026-11-24 (verbatim):
     1.5 × the target so the target sits at two thirds of the height and a
     rate above or below it reads against a fixed mark;
   - **cpu**: "N/M" executors (A5; the words also in its accessible name)
-    with the overload badge; below, the horizontal
-    [fleet CPU profile](#fleet-cpu-profile), the offline share as empty rows
-    at its bottom.
+    with the overload badge; below, the
+    [fleet CPU profile](#fleet-cpu-profile), a line like the other two plots,
+    the offline machines its dotted ends.
     The balance is not in the strip (the operator, 2026-11-24: "The 3rd
     indicator is not needed"); it stays in the dialog. "On you" is gone too:
     the inbox bell carries the waiting count.
@@ -691,7 +710,7 @@ The operator, 2026-11-24 (verbatim):
     less its 16 px of insets). The cpu cell shows from a row width of
     250 px, so the 220 px sidebar keeps sessions and tok/s as halves.
   - Each value has a compact form that fits a third at the narrowest row
-    that shows it (a third of a 250 px row is about 60 px, 54 px of text inside its 3 px padding):
+    that shows it (a third of a 250 px row, inside the strip's 4 px padding, is about 57 px, 53 px of text inside its 2 px padding):
     durations as "4m", "19m", "1h12"; the rate as "3.3k" with "/s"; executor
     counts as "454/500"; the overload badge as "▲". The longer forms appear
     as the row widens: the overload count ("▲37") from 320 px; "tok/s" and
@@ -700,7 +719,8 @@ The operator, 2026-11-24 (verbatim):
     adding to its width.
   - Where a state needs a shorter wording at a narrow width, it has one ("Fleet
     activity unavailable" becomes "Unavailable" below a row width of 250 px).
-  - The + New button is 34 px tall with 10 px of horizontal padding.
+  - The + New button is 34 px tall with 10 px of horizontal padding, 4 px
+    (`pulse`) from the strip.
   - The `components-fleetpulse--strip-fits` story renders every strip state
     at the default and the minimum width; its play function fails when any
     text overflows its box (`scrollWidth > clientWidth`), a cell runs past
@@ -718,10 +738,9 @@ The operator, 2026-11-24 (verbatim):
   _live_; _disconnected_ (the last frames stay drawn, the name says the feed
   is reconnecting); _activity unavailable_ (a dashed pulse glyph and "Fleet
   activity unavailable"; still opens the dialog, which shows what the server
-  does serve); _CPU unavailable_ ("N/M" over the dashed ideal on the online
-  share's empty tracks and the offline share as empty rows; "CPU –" when the
-  summary is unavailable too); _all offline_ (the box all empty rows,
-  "0/M");
+  does serve); _CPU unavailable_ ("N/M" over the ideal line and the dotted
+  offline ends; "CPU –" when the summary is unavailable too); _all offline_
+  (no line, the box a dotted baseline, "0/M");
   _no answer times yet_ (the hourglass and the longest wait instead of the
   reply arrow and the median).
 - **+ New** keeps LSB-2's rest and LSB-3's selected states, 34 px tall, the
@@ -803,13 +822,14 @@ library), in `webui/shared/src/components/charts/`:
   series (values first); the plot is focusable and the arrow keys, Home and
   End move the crosshair, Escape hides it. A visually hidden table carries up
   to 24 evenly picked samples.
-- **CpuProfile**: the horizontal [fleet CPU profile](#fleet-cpu-profile) at
-  any size (11 px tall in the strip, 16 px in a tile, 96 px in the compute
-  drill-down), measured to whole pixels so its rows map to machines exactly;
-  rows in `--brand-primary` on a `--surface-hover` track, the ideal a dashed
-  `--text-secondary` line, the excess tip's gradient from `--status-warning`
-  to `--status-error`; an `img` with the fleet's numbers as its name, and in
-  the dialog a readout per row and a hidden table.
+- **CpuProfile**: the [fleet CPU profile](#fleet-cpu-profile) as a line at
+  any size (10 px tall in the strip, 16 px in a tile, 96 px in the compute
+  drill-down), measured to whole pixels so its columns map to machines
+  exactly; the line in `--brand-primary` (1.5 px) over a faint area of it,
+  the ideal a thin `--text-secondary` reference line, the excess area's
+  gradient from `--status-warning` to `--status-error`, the offline ends a
+  dotted `--text-secondary` baseline; an `img` with the fleet's numbers as
+  its name, and in the dialog a readout per point and a hidden table.
 - **BalanceSquare**: the [balance square](#the-balance-square) at 96 and
   152 px, the polygon in `--brand-primary` over a faint fill of it, the dashed
   throughput square in `--text-secondary`, the binding corners a larger
@@ -854,12 +874,12 @@ library), in `webui/shared/src/components/charts/`:
 - **Live services** (unit, scripted fetch): `404`/`501` map to the gap; a
   served body is accepted; the SSE parser reads frames split across chunks;
   `501` on the stream is `unavailable` and not retried.
-- **CPU profile** (unit): demand at the target is the ideal length; PSI,
-  load-per-core and steal pressure and their overload thresholds; rows sorted
-  most loaded first; whole-pixel bands for few machines with no gaps; rows
-  averaging several machines and keeping an overloaded one's tick; the
-  offline share as empty bottom rows, in proportion and at least a row each
-  side; all offline and none offline.
+- **CPU profile** (unit): demand at the target is the ideal; PSI,
+  load-per-core and steal pressure and their overload thresholds; the hump
+  order and the descending one; one executor a single point across the box;
+  slots for few machines; pixel columns averaging several machines and
+  keeping an overloaded one's dot; the offline share at both ends, in
+  proportion and at least a pixel; all offline and none offline.
 - **Balance square** (unit): corner coordinates for each state (balanced,
   one, two and three binding factors), the 2.5 T clip and its chevron, `T = 0`,
   an `unknown` factor, a `capped` operator supply; a balanced snapshot draws

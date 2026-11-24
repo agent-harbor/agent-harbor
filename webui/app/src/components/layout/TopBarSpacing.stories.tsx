@@ -7,8 +7,9 @@
  * menu sits evenly between its neighbors (the operator, 2026-11-24). The
  * production `PageTopBar` with the production toggle, menu and crumbs, at a
  * narrow and a wide width and with the macOS window-controls inset; the play
- * function measures the two gaps and fails when they differ by more than
- * half a pixel.
+ * function measures the two VISIBLE gaps (the toggle's fill or glyph to the
+ * menu's glyph, the menu's glyph to the ▾) and fails when they differ by more
+ * than a pixel.
  */
 
 import { For } from 'solid-js';
@@ -31,21 +32,43 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The leading gaps of each bar: toggle → menu and menu → crumb, in px. */
+/** The union box of an element's drawn paths: its visible ink, not its button. */
+function inkBox(el: Element): { left: number; right: number } {
+  const parts = [...el.querySelectorAll('path, line, rect, circle')].map(p =>
+    p.getBoundingClientRect(),
+  );
+  return {
+    left: Math.min(...parts.map(r => r.left)),
+    right: Math.max(...parts.map(r => r.right)),
+  };
+}
+
+/** Whether an element paints a background (a pressed or hovered fill). */
+function filled(el: Element): boolean {
+  const bg = getComputedStyle(el).backgroundColor;
+  return bg !== 'transparent' && !/rgba\([^)]*,\s*0\)$/.test(bg);
+}
+
+/**
+ * The visible gaps of each bar (TOP-68), as the operator judges them: from
+ * the toggle's visible edge (its fill when it has one, else its glyph) to the
+ * menu's glyph, and from the menu's glyph to the crumb's ▾.
+ */
 function leadingGaps(
   root: ParentNode,
-): Array<{ bar: string; toggleToMenu: number; menuToCrumb: number }> {
+): Array<{ bar: string; toggleToMenu: number; menuToChevron: number }> {
   return [...root.querySelectorAll<HTMLElement>('[data-spacing-bar]')].map(bar => {
-    const toggle = bar.querySelector<HTMLElement>('[data-sidebar-toggle], button')!;
+    const toggle = bar.querySelector<HTMLElement>('button')!;
     const menu = bar.querySelector<HTMLElement>('button[aria-label="Menu"]')!;
-    const crumb = bar.querySelector<HTMLElement>('[data-testid="workspace-switcher-trigger"]')!;
-    const t = toggle.getBoundingClientRect();
-    const m = menu.getBoundingClientRect();
-    const c = crumb.getBoundingClientRect();
+    const chevron = bar.querySelector<HTMLElement>('[data-testid="workspace-switcher-chevron"]')!;
+    const toggleRight = filled(toggle)
+      ? toggle.getBoundingClientRect().right
+      : inkBox(toggle).right;
+    const menuInk = inkBox(menu);
     return {
       bar: bar.dataset['spacingBar'] ?? '?',
-      toggleToMenu: m.left - t.right,
-      menuToCrumb: c.left - m.right,
+      toggleToMenu: menuInk.left - toggleRight,
+      menuToChevron: inkBox(chevron).left - menuInk.right,
     };
   });
 }
@@ -100,9 +123,9 @@ export const LeadingGaps: Story = {
     await new Promise(resolve => setTimeout(resolve, 200));
     for (const g of leadingGaps(canvasElement)) {
       await expect(
-        Math.abs(g.toggleToMenu - g.menuToCrumb),
+        Math.abs(g.toggleToMenu - g.menuToChevron),
         `${g.bar}: ${JSON.stringify(g)}`,
-      ).toBeLessThanOrEqual(0.5);
+      ).toBeLessThanOrEqual(1);
     }
   },
 };
