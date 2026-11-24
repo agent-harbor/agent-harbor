@@ -6190,6 +6190,8 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod passthrough_questions;
+use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
 
 struct RuntimeRootLiveReferenceGuard {
@@ -9341,6 +9343,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // `env` would start it (see `env_script_spawn` above).
     // So does the protected system binary the shim was injected for (see
     // `sip_replacement` above).
+    // Read before the recorder takes the command.
+    let question_agent =
+        question_agent_from_software(args.agent_software.as_deref(), &args.command, &args.args);
+    let native_tui_auto_answer = args.native_tui_auto_answer;
     let (passthrough_command, passthrough_args) =
         match env_script_spawn.filter(|_| anti_halting_bridge.is_some()) {
             Some(launch) => (launch.argv0, launch.args),
@@ -9373,6 +9379,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     }
                 }),
                 stop: control_bridge_stop_rx,
+                questions: None,
             })
         }
         _ => None,
@@ -10149,11 +10156,38 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             resume,
         }));
     }
+    // Where the bridge's question pipe reports (`passthrough_questions`).
+    let mut question_events = (question_agent.is_some() && control_bridge.is_some())
+        .then(|| event_forwarder.as_ref().map(|forwarder| forwarder.sender()))
+        .flatten()
+        .map(|sink| {
+            spawn_question_events(
+                sink,
+                &feed_tx,
+                &activity,
+                &state_feed,
+                &session_watcher_stop,
+            )
+        });
     // Only the producers retain feed senders during finalization; the usage
     // feed's inputs close with theirs.
     drop(feed_tx);
     drop(usage_input_tx);
     drop(transcript_usage_tx);
+    // The bridge runs the question pipe this recorder has none of.
+    let control_bridge = control_bridge.map(|mut config| {
+        config.questions = question_agent.zip(question_events.take()).map(|(agent, events)| {
+            bridge_questions(
+                agent,
+                events,
+                recorder.input_sender(),
+                native_tui_auto_answer,
+                &config,
+            )
+        });
+        config
+    });
+    drop(question_events);
     let control_bridge_task =
         control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.

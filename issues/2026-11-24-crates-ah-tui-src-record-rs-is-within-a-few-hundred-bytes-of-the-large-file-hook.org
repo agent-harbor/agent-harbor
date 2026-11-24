@@ -1,0 +1,37 @@
+#+TITLE: crates/ah-tui/src/record.rs is within a few hundred bytes of the large-file hook
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =inbox6-acp-stdio= on =agents= =1220140190= (=record.rs= was 1046995 bytes there)
+  :area: =crates/ah-tui/src/record.rs=; =.pre-commit-config.yaml= (=check-added-large-files=); =scripts/hooks/check-added-large-files.py=
+  :END:
+
+* Expected
+
+  The pre-commit hook =check-added-large-files= refuses any added or changed
+  file over 1 MiB (1048576 bytes). A source file that is edited often stays
+  well under it, so an ordinary change never trips the hook. The same
+  problem for =crates/ah-cli/src/agent/start.rs= is
+  =issues/2026-10-13-agent-start-rs-exceeds-the-large-file-hook-so-every-edit-skips-it.org=.
+
+* Observed
+
+  =record.rs= was 1046995 bytes on =agents= at =1220140190=, 1581 bytes under
+  the limit. Adding the headless recording's question pipe (128 lines)
+  took it to 1052742 bytes, and the commit was refused.
+
+  That change moved its new code into a child module,
+  =crates/ah-tui/src/record/passthrough_questions.rs=, and trimmed its
+  call-site comments. =record.rs= is now 1048330 bytes, 246 under the limit.
+  The next change of any size to it will be refused again.
+
+* Plan
+
+  Split =record.rs= along its existing seams, as =record/terminal_status.rs=
+  and =record/upgrade_stop.rs= already are. The passthrough recorder
+  (=execute_with_passthrough_api= and its helpers) and the interactive
+  recorder (=execute=) are the largest two, and its inline test modules
+  (=mod …_tests { … }=) can move to files under =record/= as
+  =request_capture_record_tests.rs= did.
