@@ -7,14 +7,14 @@ import { For, Show, createMemo } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 
 import type { TaskResponse } from '../../../lib/api.js';
-import { CARD_GRID } from '../session/SessionCardView';
+import { CARD_GRID } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   TaskCard,
   type ActivityLine,
   type CardSize,
   type TaskCardProps,
   type TaskPhase,
-} from '../session/TaskCard';
+} from '@agent-harbor/webui-shared/components/task-feed/session/TaskCard';
 
 type TaskFeedTasksSectionProps = {
   tasks: TaskResponse[];

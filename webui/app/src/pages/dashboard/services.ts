@@ -19,13 +19,17 @@
 
 import type { DraftTask, apiClient } from '../../lib/api.js';
 import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
-import type { RepositoryCatalog } from '../../state/repository-catalog';
+import type { RepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 import type {
   SessionDiffRead,
   SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
-import type { HandoffResponseBody, RoutedNotification } from '../../viewmodel/browser-handoff-vm';
+import type { PluginInboxTransport } from '../../components/plugins/LivePluginInbox';
+import type {
+  HandoffResponseBody,
+  RoutedNotification,
+} from '@agent-harbor/webui-shared/viewmodel/browser-handoff-vm';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
 export type AgentsResponse = Awaited<ReturnType<typeof apiClient.listAgents>>;
@@ -54,6 +58,8 @@ export interface DashboardPluginInbox {
   eventsUrl: () => string;
   /** The viewer's tenant, which the inbox stream is bound to. */
   tenant: () => string | undefined;
+  /** The snapshots' source and the actions' sink; absent: the live stream and endpoint. */
+  transport?: PluginInboxTransport;
 }
 
 /**

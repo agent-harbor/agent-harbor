@@ -9,6 +9,7 @@ import type { Workspace } from '@agent-harbor/rest-client';
 
 import { BreadcrumbProvider } from '../../../contexts/BreadcrumbContext';
 import { Navbar } from '../Navbar';
+import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 
 vi.mock('@solidjs/router', () => ({
   A: (props: any) => (
@@ -35,10 +36,10 @@ function workspace(overrides: Partial<Workspace> = {}): Workspace {
   };
 }
 
-function renderNavbar(props: Parameters<typeof Navbar>[0] = {}) {
+function renderNavbar(props: Partial<Parameters<typeof Navbar>[0]> = {}) {
   return render(() => (
     <BreadcrumbProvider>
-      <Navbar {...props} />
+      <Navbar executors={createStandInExecutorSummary()} {...props} />
     </BreadcrumbProvider>
   ));
 }

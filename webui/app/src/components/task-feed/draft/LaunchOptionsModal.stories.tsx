@@ -11,7 +11,7 @@ import {
   LaunchOptionsModal,
   type LaunchOptions,
   type LaunchExtraOption,
-} from './LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import { SchedulingVM } from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
 import { createFixtureLaunch } from '../../../stand-ins/home-launch';
 

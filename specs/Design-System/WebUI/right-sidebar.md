@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary -->
+<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket -->
 
 # Right sidebar (the changes sidebar) — design brief
 
@@ -22,7 +22,7 @@ Column of [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-p
 [WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
 [TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
 [TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), and the filter language of
 [Encrypted-Chat-History-Database.md → shortcuts](../../Encrypted-Chat-History-Database.md#filter-language-shortcuts).
 
@@ -139,10 +139,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   origin line (11 px italic, 1 line), a stage chip `proposed`, and the
   footer: **Approve** (primary, filled or brand-outlined), **Reject**
   (secondary), **Comment** (tertiary), and `more ▾` right-aligned when the
-  text is clamped. The proposed card carries a 2 px brand accent bar on its
-  left edge (and the `proposed` chip) so a pending card is spotted in a
-  column of cards; its frame is every card's structural hairline, not a
-  brand-tinted border (Design-System.md, "Borders").
+  text is clamped. A pending card is spotted in a column of cards by its
+  `proposed` stage chip at the top of the card, never by a left-edge accent
+  bar (the operator, 2026-11-24: "I don't quite like the braket-like left
+  border highlight on the Areqs cards in the right sidebar … Can we avoid
+  it?"); its frame is every card's structural hairline, not a brand-tinted
+  border (Design-System.md, "Borders", rule 7).
 - **RSB-15** **Proposed, expanded:** the whole text, soft-wrapped paragraphs
   (no hard line breaks from the spec file), line measure 45–75 ch at every
   width (the `prose-card-grid` with `--card-min: 40ch` and a ≤ 80 ch
@@ -217,8 +219,9 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   status dot **and** the status word (never the dot alone), the name, an
   `added` chip where the changes add it, the description (11 px) and the
   file link. Failing entries have the error tone on the dot and the word;
-  the card of a milestone with a failing entry is spotted at a glance
-  (e.g. an error-tinted left rule).
+  the card of a milestone with a failing entry is spotted at a glance by a
+  failure chip (count and icon) in its header, never a left-edge rule
+  (Design-System.md, "Borders", rule 7).
 - **RSB-27** Cards of these tabs reflow by the sidebar's own width: one
   column below 440 px, then columns of ≥ 40 ch (prose) or the
   `@xl/@4xl/@7xl` grid (tests), with equal gutters (8 px) and no orphan
@@ -262,8 +265,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   shows the old and the new line number (GitHub style); narrower, one
   column (new number; old for deletions) is acceptable. A `+`/`−` marker
   column (or equivalent glyph) makes added and removed lines identifiable
-  without colour (WCAG 1.4.1); the 4 px coloured left rail alone is not
-  enough.
+  without colour (WCAG 1.4.1); the line tint alone is not enough.
 - **RSB-34** **Line tints are theme tokens:** addition and deletion line
   backgrounds, their intra-line highlights and the rails come from tokens
   defined per theme. Today they are hard-coded dark hex (`#193223`,

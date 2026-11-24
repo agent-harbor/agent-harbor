@@ -15,6 +15,8 @@
 import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
+import type { AutocompleteVM } from '../../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from '../../task-details/ComposerField.js';
 import { SaveStatus } from './SaveStatus.js';
 import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
@@ -25,19 +27,28 @@ import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
 
 /**
- * A toolbar selector (repository, branch): a 28 px box in the look of
- * every single-line select (app.css: the input fill, the >= 3:1 interactive
- * edge, 6 px radius), an icon segment, then the control. The dashboard's
- * filter selects (`FilterSelect`) are that select look at the same height.
+ * A toolbar selector (repository, branch) inside the launcher: a 28 px ghost
+ * select — no edge of its own (the launcher is the input and carries the one
+ * control edge), the shared chevron in --text-secondary (app.css), the hover
+ * fill on hover and focus, and a focus ring — an icon segment, then the
+ * control (Design-System.md "Borders": no strong frame inside a strong frame).
  */
 const DRAFT_SELECT =
-  'flex h-7 items-center rounded-md border border-bdr-interactive bg-surface-input';
+  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
+/** A toolbar button inside the launcher (Arena at rest, Options): a ghost button. */
+const DRAFT_GHOST_BUTTON =
+  'border-transparent text-secondary hover:text-primary hover:bg-surface-hover';
 
 /**
  * Pure presentational view for a draft task card.
  * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
-export const DraftTaskCardView = (props: DraftCardViewProps) => {
+export const DraftTaskCardView = (
+  props: DraftCardViewProps & {
+    /** The prompt's autocomplete (WAC-AREQ1, a new task's); absent: none. */
+    autocomplete?: AutocompleteVM;
+  },
+) => {
   const [arenaMode, setArenaMode] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
@@ -47,14 +58,18 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
       aria-label="New task"
-      // The session cards' frame and surface (one card family, DASH-20/54):
-      // the structural hairline, a brand edge when selected or being typed in,
-      // no glow; its selects and buttons carry the strong edges.
+      // The launcher is the page's main input, as the task composer: the input
+      // fill and the >= 3:1 control edge, a brand edge when selected or being
+      // typed in, no glow. The selects and buttons inside it are ghosts, so it
+      // draws the one strong frame (DASH-81, Design-System.md "Borders").
       class={`
         group relative rounded-lg border text-xs leading-relaxed
         transition-colors duration-200
-        ${sessionCardSurface({ selected: Boolean(props.isSelected) })}
-        ${props.isSelected ? '' : 'focus-within:border-brand'}
+        ${
+          props.isSelected
+            ? sessionCardSurface({ selected: true })
+            : 'border-bdr-interactive bg-surface-input focus-within:border-brand'
+        }
       `}
     >
       {/* The reviewed design's compact box (the story's InstructionsCard): the
@@ -81,24 +96,28 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Prompt area - matches website's text input style */}
       <div class="relative px-3 pt-2 pb-3">
-        <textarea
+        {/* The composer's one field (ComposerField): the autocomplete of a
+            new task and the send keys, Enter launching (PRD "Task Launch
+            Keyboard Shortcuts"). */}
+        <ComposerField
           ref={props.registerPromptTextarea}
-          data-testid="draft-task-textarea"
+          testId="draft-task-textarea"
           value={props.prompt}
-          onInput={event => {
-            props.onPromptInput(event.currentTarget.value);
-          }}
+          onValue={value => props.onPromptInput(value)}
+          onSend={() => props.onSubmit()}
+          autocomplete={props.autocomplete}
           onKeyDown={props.onPromptKeyDown}
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
-            font-manrope text-(length:--content-prose-size) leading-(--content-prose-line) text-primary
+            ${COMPOSER_PROSE} text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
-          rows="3"
-          aria-label="Task description"
+          ghostClass={`${COMPOSER_PROSE} pr-16`}
+          rows={3}
+          ariaLabel="Task description"
         />
 
         <div class="absolute right-3 bottom-2">
@@ -139,8 +158,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           `}
           classList={{
             'text-brand border-brand bg-brand/10': arenaMode(),
-            'text-secondary border-bdr-interactive hover:text-primary hover:bg-surface-hover':
-              !arenaMode(),
+            [DRAFT_GHOST_BUTTON]: !arenaMode(),
           }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
@@ -167,7 +185,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-xs truncate"
+              class="draft-compact-select max-w-36 border-0 bg-transparent text-xs truncate"
               testId="repo-selector"
             />
           </div>
@@ -189,7 +207,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 getKey={(branch: string) => branch}
                 getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
                 placeholder="Branch"
-                class="w-24 border-0 bg-transparent text-xs"
+                class="draft-compact-select max-w-36 border-0 bg-transparent text-xs"
                 testId="branch-selector"
               />
             </div>
@@ -234,9 +252,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             class={`
               text-xs flex items-center justify-center
               h-7 w-7
-              border rounded-md
-              text-secondary border-bdr-interactive
-              hover:text-primary hover:bg-surface-hover
+              border rounded-md ${DRAFT_GHOST_BUTTON}
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-brand
             `}

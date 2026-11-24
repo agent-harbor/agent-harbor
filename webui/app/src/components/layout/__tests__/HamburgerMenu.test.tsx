@@ -10,8 +10,7 @@
  * The real Navbar, nav registry and `PlatformProvider` render inside the real
  * `MemoryRouter`; the test answers the capabilities request by stubbing
  * `fetch`, the only way to choose a deployment mode without a server.
- * `ExecutorSummary` is replaced by an empty element because it polls the
- * executors API, which has nothing to do with the menu.
+ * The bar's executor button reads the stand-in executor-summary service.
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -29,10 +28,7 @@ import {
   themeLabel,
 } from '@agent-harbor/webui-shared/lib/themes';
 import { Navbar } from '../Navbar';
-
-vi.mock('../ExecutorSummary', () => ({
-  ExecutorSummary: () => <div data-testid="executor-summary" />,
-}));
+import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 
 const LOCAL: PlatformCapabilities = {
   mode: 'local',
@@ -58,7 +54,7 @@ function renderHome() {
   history.set({ value: '/' });
   const Shell = (props: { marker: string }) => (
     <BreadcrumbProvider>
-      <Navbar />
+      <Navbar executors={createStandInExecutorSummary()} />
       <p data-testid="route-marker">{props.marker}</p>
     </BreadcrumbProvider>
   );

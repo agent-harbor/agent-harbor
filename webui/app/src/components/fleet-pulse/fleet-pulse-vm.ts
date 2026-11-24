@@ -49,6 +49,7 @@ import {
   type ExecutorCpuSeries,
   type Factor,
   type Feed,
+  type OperatorHistory,
   type RemedySummary,
   type ResponseTimes,
   type SummaryRange,
@@ -137,6 +138,8 @@ export interface FleetPulseVM {
   history: Accessor<Feed<BalanceHistory>>;
   executorHistory: Accessor<Feed<ExecutorCpuSeries[]>>;
   accountHistory: Accessor<Feed<AccountUsageSeries[]>>;
+  /** The operator response latency and who answered over the range (G7). */
+  operatorHistory: Accessor<Feed<OperatorHistory>>;
   /** The drill-down's span for the range, ending now. */
   rangeSpan: Accessor<{ from: number; to: number }>;
   /** Runs a remedy's action: its page, or the inbox for an inline one. */
@@ -174,6 +177,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [history, setHistory] = createSignal<Feed<BalanceHistory>>(LOADING);
   const [executorHistory, setExecutorHistory] = createSignal<Feed<ExecutorCpuSeries[]>>(LOADING);
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
+  const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
 
   const unsubscribe = services.subscribeActivity({
     frame(frame) {
@@ -418,6 +422,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       setHistory(LOADING);
       setExecutorHistory(LOADING);
       setAccountHistory(LOADING);
+      setOperatorHistory(LOADING);
     });
     const guard =
       <T>(set: (f: Feed<T>) => void) =>
@@ -428,6 +433,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     void services.balanceHistory(r).catch(fail).then(guard(setHistory));
     void services.executorHistory(r).catch(fail).then(guard(setExecutorHistory));
     void services.accountHistory(r).catch(fail).then(guard(setAccountHistory));
+    void services.operatorHistory(r).catch(fail).then(guard(setOperatorHistory));
   };
 
   return {
@@ -492,6 +498,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     history,
     executorHistory,
     accountHistory,
+    operatorHistory,
     rangeSpan,
     runRemedy(remedy) {
       setOpen(false);

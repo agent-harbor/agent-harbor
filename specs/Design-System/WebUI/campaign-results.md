@@ -82,6 +82,56 @@ pies count deliverables, with both ratios in tooltips and popups.
   WebUI-PRD, briefs), TOP-11 (320 px switcher), TDP-AREQ2 (title › progress ›
   priority), `ah.feedback.init`'s optional `font`, POP-29 deferral.
 
+## Later operator directions (2026-11-24)
+
+Each landed with the specs describing the product as it is now (operator:
+"Everything I request as design changes here should also find its way in the
+design descriptions in the specs, so the specs accurately describe the
+product").
+
+- **Portal, Admin and the org chart in the app frame** (portal-and-admin.md
+  §2.1): one `AppShell`, the section title as the top bar's h1, the sections as
+  underline tabs. Review: secondary pages 8, portal (WebUI stories) 8.
+- **Themes** (Themes.md, TOP-64, SET-51): six editor-inspired themes
+  (Nocturne, Fjord, Onyx, Solar Dark, Solar Light, Daylight) as token blocks;
+  a contrast and distinguishability test over every theme; syntax colours and
+  the agent kit's forms follow the theme; one theme list component — a
+  cascading submenu with live previews in the hamburger menu and a grid of
+  preview cards in Settings. Reviews: round 1 6–8, round 2 8–9.
+- **Progress counts deliverables** (WHOME-AREQ8, TOP-12, LSB-13): pies count
+  deliverables; tooltips and popups print both ratios. The live
+  `active-branches` response still lacks deliverable counts (proposed API
+  fields).
+- **Shell layout** (WUI-SH-10/11, TOP-65/66, LSB-58): the workspace chevron
+  leads the crumb; the left sidebar is open on every shell page; both sidebar
+  buttons always in the top bar, the right one greyed where a page has no side
+  panel; the choice is remembered per sidebar. `/` is the new-conversation page
+  and `/dashboard` the dashboard (WHOME-AREQ1).
+- **Borders** (Design-System.md "Borders", "Insets and gutters"): one boundary
+  per separation, a structural hairline for cards and panels, strong edges only
+  on controls and popups, shared inset and gutter tokens, popup edge snapping
+  (POP-54). Border density and alignment: about 4 before, 7 after pass 1, 8
+  after pass 2, 8.5 after pass 3 (affordance regressions restored; overall
+  craft 8). The launcher's repository and branch selects hug their value with
+  the themed chevron right after the label (DASH-81).
+- **Activity feed**: every colour derives from the theme tokens; the jump to
+  latest is the small round corner button again (FEED-51).
+- **No left-edge accent bars** (Design-System.md "Borders" rule 7): no card,
+  row, callout or selection carries a coloured left bar; state is the chip,
+  a tint or an icon, selection a brand tint with a brand edge all round.
+  Guarded by `no-left-accent-bars.test.ts`.
+- **`[[E] GUI]`** (FST-B-25, CARD-5, ETS-AREQ2): the GUI style box sits in
+  front of the GUI label.
+
+## Spec accuracy
+
+Every operator request in the design log (132 requests) was checked against
+the specs: 109 described as current at the start (12 with contradicting text
+elsewhere), 3 outdated, 9 missing, 3 not built. All contradicting and outdated
+text was rewritten, stale status markers corrected, and missing requests added
+(not-built ones marked planned). Composer autocomplete parity and the
+send-and-stay shortcut are specified by the composer work that builds them.
+
 ## Open items
 
 - Pending decisions: the prose measure of a single full-width AREQ card
@@ -141,4 +191,9 @@ pies count deliverables, with both ratios in tooltips and popups.
 - Minor notes per group remain in the last review of each group
   (`~/.cache/claude-tmp/design-campaign/reviews/`), e.g. dashboard grid row
   gaps, raw backticks in question rows, the switcher's truncated repository
-  count, home text measure at 1920.
+  count, home text measure at 1920. From the last border review: the
+  feedback form's bottom edge sits 10 px above the composer; the composer's
+  model pill is outlined and divided, with a bright segment edge in dark; the
+  "Y" author square, the device-code box drawn as an input and the outlined
+  raw-LLM chips; an orphan model chevron; Portal tabs cut at "S…" in narrow
+  widths; the Settings theme grid's side margins.

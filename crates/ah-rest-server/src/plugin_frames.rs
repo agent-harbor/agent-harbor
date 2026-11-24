@@ -246,6 +246,135 @@ impl ContributionResizeRecord {
     }
 }
 
+/// The most `(tenant, viewer, widget)` opens the hub keeps (protocol 1.4,
+/// `specs/Plugin-Framework.md` § Per-viewer slot content). An open beyond it
+/// evicts the least recently opened one.
+pub const MAX_KEPT_OPENS: usize = 1024;
+
+/// The most viewer-addressed `slot/upsert`s the hub keeps per tenant for a
+/// stream that connects later; beyond it the least recently sent is dropped.
+pub const MAX_KEPT_ADDRESSED: usize = 1024;
+
+/// The most viewer opens and closes buffered for forwarding to the host (as
+/// for boxes, the handshake replays the kept opens, so dropping the oldest
+/// beyond it loses nothing a new host generation needs).
+pub const MAX_BUFFERED_VIEWER_LINES: usize = 1024;
+
+/// The longest session id a viewer's open may name, in bytes.
+pub const MAX_SESSION_ID_LEN: usize = 256;
+
+/// Whether `viewer` is a viewer id of the shape the protocol allows: 1 to 64
+/// characters of `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_` (the viewer draws at
+/// least 128 random bits).
+pub fn is_viewer_id(viewer: &str) -> bool {
+    (1..=64).contains(&viewer.len())
+        && viewer.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A viewer's `contribution/open` of a status row widget (protocol 1.4,
+/// `specs/Plugin-Framework.md` § Per-viewer slot content), posted by the
+/// session viewer when it starts showing the widget and again whenever the
+/// viewed session or the view changes. The hub keeps it per tenant, viewer
+/// and widget (replayed to a new host generation after its handshake) and
+/// the supervisor forwards it to the host as `contribution/open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerOpenRecord {
+    /// The widget's slot, `<plugin-id>:<slot-id>`.
+    pub contribution_id: String,
+    /// The viewer's id (see [`is_viewer_id`]).
+    pub viewer: String,
+    /// The id of the session the viewer shows.
+    pub session: String,
+    /// The view it shows it in, one of [`ah_plugin_protocol::messages::SLOT_VIEWS`].
+    pub view: String,
+    /// The status row's width when the open was sent (the box is one row).
+    pub box_w: u16,
+    /// The tenant, stamped by the route as for a box.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+impl ViewerOpenRecord {
+    /// Whether the open names a bounded widget, a viewer id, a bounded
+    /// non-empty session id, one of the three views and a box of a column at
+    /// least.
+    pub fn is_valid(&self) -> bool {
+        !self.contribution_id.is_empty()
+            && self.contribution_id.len() <= MAX_CONTRIBUTION_ID_LEN
+            && is_viewer_id(&self.viewer)
+            && !self.session.is_empty()
+            && self.session.len() <= MAX_SESSION_ID_LEN
+            && ah_plugin_protocol::messages::SLOT_VIEWS.contains(&self.view.as_str())
+            && self.box_w > 0
+    }
+
+    fn key(&self) -> (String, String, String) {
+        (
+            self.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_string()),
+            self.viewer.clone(),
+            self.contribution_id.clone(),
+        )
+    }
+}
+
+/// A viewer's `contribution/close` of a status row widget (protocol 1.4):
+/// it stopped showing the widget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerCloseRecord {
+    /// The widget's slot, `<plugin-id>:<slot-id>`.
+    pub contribution_id: String,
+    /// The viewer's id.
+    pub viewer: String,
+    /// The tenant, stamped by the route.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+impl ViewerCloseRecord {
+    /// Whether the close names a bounded widget and a viewer id.
+    pub fn is_valid(&self) -> bool {
+        !self.contribution_id.is_empty()
+            && self.contribution_id.len() <= MAX_CONTRIBUTION_ID_LEN
+            && is_viewer_id(&self.viewer)
+    }
+}
+
+/// One viewer line the supervisor forwards to the host, in the order the
+/// viewers sent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerLine {
+    /// A viewer opened a widget, or its session or view changed.
+    Open(ViewerOpenRecord),
+    /// A viewer closed a widget.
+    Close(ViewerCloseRecord),
+}
+
+/// The viewer a TUI frame stream event is addressed to: the `viewer` of a
+/// `slot/upsert` that names one (protocol 1.4), else `None` (every viewer of
+/// the tenant receives it).
+pub fn addressed_viewer(event: &SseEvent) -> Option<String> {
+    if event.event != SLOT_UPSERT_EVENT {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&event.data)
+        .ok()?
+        .get("viewer")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Whether the TUI frame stream of `viewer` (`None`: a stream that names no
+/// viewer, such as the dashboard's) is sent `event`: every unaddressed event,
+/// and an addressed one only when it names this stream's viewer.
+pub fn tui_event_is_for(event: &SseEvent, viewer: Option<&str>) -> bool {
+    match addressed_viewer(event) {
+        None => true,
+        Some(addressed) => viewer == Some(addressed.as_str()),
+    }
+}
+
 /// A verified inbound forge webhook the server forwards to the running plugin host
 /// (F3). After `plugin_webhook::handle_plugin_webhook` verifies the HMAC signature
 /// AND resolves the exact tenant the signing secret belongs to, it records one of
@@ -279,6 +408,13 @@ struct TenantChannels {
     /// dashboard's SSE subscription. Retaining the current state lets a late
     /// dashboard render immediately instead of waiting forever for a change.
     latest_tui: BTreeMap<(String, String), SseEvent>,
+    /// The latest viewer-addressed `slot/upsert` per `(widget, viewer)`
+    /// (protocol 1.4), stamped with a sequence number so the least recently
+    /// sent can be dropped beyond [`MAX_KEPT_ADDRESSED`]. A stream that
+    /// connects is sent its own viewer's content in place of the unaddressed
+    /// content of the widget.
+    latest_addressed: BTreeMap<(String, String), (u64, SseEvent)>,
+    addressed_seq: u64,
     /// The plugins of the host's latest `hello` for this tenant, kept while
     /// the host is down so its state still names them.
     host_plugins: Option<Vec<HostPlugin>>,
@@ -296,10 +432,69 @@ impl TenantChannels {
             web,
             tui,
             latest_tui: BTreeMap::new(),
+            latest_addressed: BTreeMap::new(),
+            addressed_seq: 0,
             host_plugins: None,
             inbox,
             activity,
         }
+    }
+
+    /// The TUI state a stream of `viewer` is sent when it connects: every
+    /// retained event, with each widget's unaddressed content replaced by the
+    /// viewer's own when there is some, then the viewer's content of widgets
+    /// that have no unaddressed content.
+    fn tui_snapshot_for(&self, viewer: Option<&str>) -> Vec<SseEvent> {
+        let own = |contribution: &str| {
+            viewer.and_then(|v| {
+                self.latest_addressed
+                    .get(&(contribution.to_string(), v.to_string()))
+                    .map(|(_, event)| event.clone())
+            })
+        };
+        let mut out: Vec<SseEvent> = self
+            .latest_tui
+            .iter()
+            .map(|((event, contribution), sse)| {
+                if event == SLOT_UPSERT_EVENT {
+                    own(contribution).unwrap_or_else(|| sse.clone())
+                } else {
+                    sse.clone()
+                }
+            })
+            .collect();
+        if let Some(v) = viewer {
+            for ((contribution, addressed), (_, event)) in &self.latest_addressed {
+                if addressed == v
+                    && !self
+                        .latest_tui
+                        .contains_key(&(SLOT_UPSERT_EVENT.to_string(), contribution.clone()))
+                {
+                    out.push(event.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep a viewer-addressed upsert, dropping the least recently sent one
+    /// beyond [`MAX_KEPT_ADDRESSED`].
+    fn keep_addressed(&mut self, contribution: &str, viewer: &str, event: SseEvent) {
+        let key = (contribution.to_string(), viewer.to_string());
+        if !self.latest_addressed.contains_key(&key)
+            && self.latest_addressed.len() >= MAX_KEPT_ADDRESSED
+        {
+            let oldest = self
+                .latest_addressed
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.latest_addressed.remove(&oldest);
+            }
+        }
+        self.addressed_seq += 1;
+        self.latest_addressed.insert(key, (self.addressed_seq, event));
     }
 }
 
@@ -324,6 +519,11 @@ pub struct PluginFrameHub {
     /// whichever viewer sent it (`specs/Plugin-Framework.md` § Box size,
     /// "Several viewers").
     last_boxes: Mutex<KeptBoxes>,
+    /// The open status row widgets per `(tenant, viewer, widget)` (protocol
+    /// 1.4): what a new host generation is told after its handshake.
+    opens: Mutex<KeptOpens>,
+    /// Viewer opens and closes waiting to be forwarded to the host.
+    viewer_lines: Mutex<Vec<ViewerLine>>,
     webhooks: Mutex<Vec<WebhookDeliveryRecord>>,
 }
 
@@ -334,6 +534,8 @@ impl PluginFrameHub {
             events: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
             last_boxes: Mutex::new(KeptBoxes::default()),
+            opens: Mutex::new(KeptOpens::default()),
+            viewer_lines: Mutex::new(Vec::new()),
             webhooks: Mutex::new(Vec::new()),
         }
     }
@@ -385,9 +587,20 @@ impl PluginFrameHub {
         &self,
         tenant: &str,
     ) -> (Vec<SseEvent>, broadcast::Receiver<SseEvent>) {
-        self.with_tenant(tenant, |c| {
-            (c.latest_tui.values().cloned().collect(), c.tui.subscribe())
-        })
+        self.subscribe_tui_for_viewer(tenant, None)
+    }
+
+    /// [`Self::subscribe_tui_with_snapshot`] for the stream of `viewer`
+    /// (protocol 1.4): the snapshot carries the viewer's own content of each
+    /// widget in place of the unaddressed content, and the stream passes the
+    /// receiver's events through [`tui_event_is_for`] so a viewer never
+    /// receives content addressed to another.
+    pub fn subscribe_tui_for_viewer(
+        &self,
+        tenant: &str,
+        viewer: Option<&str>,
+    ) -> (Vec<SseEvent>, broadcast::Receiver<SseEvent>) {
+        self.with_tenant(tenant, |c| (c.tui_snapshot_for(viewer), c.tui.subscribe()))
     }
 
     /// Subscribe a new browser to `tenant`'s inbox card snapshot fan-out (X7b).
@@ -454,12 +667,40 @@ impl PluginFrameHub {
     /// content, to the `targets` tenants' TUI channels, keyed by
     /// `contributionId` so a late viewer receives each widget's latest
     /// content. The session viewer sanitizes and rate-caps it.
+    ///
+    /// An upsert addressed to a viewer (protocol 1.4) is kept per widget and
+    /// viewer instead, and only that viewer's stream passes it
+    /// ([`tui_event_is_for`]). It is kept only while the viewer has the widget
+    /// open: the host relays none for a viewer it was not told of, and one
+    /// that races the viewer's close is dropped here.
     pub fn push_slot_upsert(&self, targets: &[String], params: &SlotUpsertParams) -> bool {
-        self.fan_tui(
-            targets,
-            params.contribution_id.as_str(),
-            slot_upsert_to_sse(params),
-        )
+        let Some(viewer) = params.viewer.as_deref() else {
+            return self.fan_tui(
+                targets,
+                params.contribution_id.as_str(),
+                slot_upsert_to_sse(params),
+            );
+        };
+        let event = slot_upsert_to_sse(params);
+        let opens = self.opens.lock().expect("plugin viewer opens");
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        let mut any = false;
+        for tenant in targets {
+            let key = (
+                tenant.clone(),
+                viewer.to_string(),
+                params.contribution_id.clone(),
+            );
+            if !opens.opens.contains_key(&key) {
+                continue;
+            }
+            let channels = map.entry(tenant.clone()).or_insert_with(TenantChannels::new);
+            channels.keep_addressed(&params.contribution_id, viewer, event.clone());
+            if channels.tui.send(event.clone()).is_ok() {
+                any = true;
+            }
+        }
+        any
     }
 
     /// The host said `hello` to the `targets` tenants with `plugins`: it is up,
@@ -493,6 +734,7 @@ impl PluginFrameHub {
                 continue;
             };
             channels.latest_tui.retain(|(event, _), _| event != SLOT_UPSERT_EVENT);
+            channels.latest_addressed.clear();
             let event = host_state_to_sse(&HostStatePayload { up: false, plugins });
             channels.latest_tui.insert((event.event.clone(), String::new()), event.clone());
             let _ = channels.tui.send(event);
@@ -561,6 +803,86 @@ impl PluginFrameHub {
         std::mem::take(&mut *self.resizes.lock().expect("plugin resize buffer"))
     }
 
+    /// Record a viewer's open of a status row widget (protocol 1.4): kept per
+    /// tenant, viewer and widget (bounded, [`MAX_KEPT_OPENS`]) and buffered
+    /// for the supervisor to forward to the host as `contribution/open`.
+    pub fn record_open(&self, open: ViewerOpenRecord) {
+        self.opens.lock().expect("plugin viewer opens").keep(open.clone());
+        self.buffer_viewer_line(ViewerLine::Open(open));
+    }
+
+    /// Record a viewer's close of a status row widget: forget its open and
+    /// the content addressed to it, and buffer the close for the host. A
+    /// close of a widget the viewer has not open is not forwarded.
+    pub fn record_close(&self, close: ViewerCloseRecord) {
+        let tenant = close.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_string());
+        let was_open = self.opens.lock().expect("plugin viewer opens").opens.remove(&(
+            tenant.clone(),
+            close.viewer.clone(),
+            close.contribution_id.clone(),
+        ));
+        self.with_tenant_mut(&tenant, |c| {
+            c.latest_addressed
+                .remove(&(close.contribution_id.clone(), close.viewer.clone()));
+        });
+        if was_open.is_some() {
+            self.buffer_viewer_line(ViewerLine::Close(close));
+        }
+    }
+
+    /// A viewer's TUI frame stream ended: close every widget it opened, so a
+    /// viewer that exits without closing is forgotten (protocol 1.4).
+    pub fn close_viewer(&self, tenant: &str, viewer: &str) {
+        let closed: Vec<String> = self
+            .opens
+            .lock()
+            .expect("plugin viewer opens")
+            .opens
+            .keys()
+            .filter(|(t, v, _)| t == tenant && v == viewer)
+            .map(|(_, _, contribution)| contribution.clone())
+            .collect();
+        for contribution_id in closed {
+            self.record_close(ViewerCloseRecord {
+                contribution_id,
+                viewer: viewer.to_string(),
+                tenant: Some(tenant.to_string()),
+            });
+        }
+    }
+
+    /// The kept opens, in key order: what the supervisor replays to a new
+    /// host generation after its handshake.
+    pub fn kept_opens(&self) -> Vec<ViewerOpenRecord> {
+        self.opens
+            .lock()
+            .expect("plugin viewer opens")
+            .opens
+            .values()
+            .map(|(_, open)| open.clone())
+            .collect()
+    }
+
+    /// Take and clear the buffered viewer opens and closes, in order.
+    pub fn drain_viewer_lines(&self) -> Vec<ViewerLine> {
+        std::mem::take(&mut *self.viewer_lines.lock().expect("plugin viewer lines"))
+    }
+
+    fn buffer_viewer_line(&self, line: ViewerLine) {
+        let mut buffer = self.viewer_lines.lock().expect("plugin viewer lines");
+        if buffer.len() >= MAX_BUFFERED_VIEWER_LINES {
+            let excess = buffer.len() + 1 - MAX_BUFFERED_VIEWER_LINES;
+            buffer.drain(..excess);
+        }
+        buffer.push(line);
+    }
+
+    /// Run `f` against a tenant's channels mutably, creating them on first use.
+    fn with_tenant_mut<R>(&self, tenant: &str, f: impl FnOnce(&mut TenantChannels) -> R) -> R {
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        f(map.entry(tenant.to_string()).or_insert_with(TenantChannels::new))
+    }
+
     /// Record a verified inbound forge webhook delivery (F3), tenant-resolved and
     /// drained by the supervisor into the host stdin as a `webhook/deliver`.
     pub fn record_webhook(&self, delivery: WebhookDeliveryRecord) {
@@ -593,6 +915,29 @@ impl KeptBoxes {
         }
         self.seq += 1;
         self.boxes.insert(key, (self.seq, resize));
+    }
+}
+
+/// The open status row widgets per `(tenant, viewer, widget)`, each stamped
+/// with the sequence number of its open so the least recently opened one can
+/// be evicted once [`MAX_KEPT_OPENS`] are kept.
+#[derive(Default)]
+struct KeptOpens {
+    seq: u64,
+    opens: BTreeMap<(String, String, String), (u64, ViewerOpenRecord)>,
+}
+
+impl KeptOpens {
+    fn keep(&mut self, open: ViewerOpenRecord) {
+        let key = open.key();
+        if !self.opens.contains_key(&key) && self.opens.len() >= MAX_KEPT_OPENS {
+            let oldest = self.opens.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.opens.remove(&oldest);
+            }
+        }
+        self.seq += 1;
+        self.opens.insert(key, (self.seq, open));
     }
 }
 
@@ -663,10 +1008,31 @@ pub async fn plugin_frames_sse(
         .into_response()
 }
 
+/// Closes a viewer's open widgets when its TUI frame stream ends (protocol
+/// 1.4): held by the stream, so it runs when the response body is dropped,
+/// whether the viewer closed the connection or the server is shutting down.
+struct ViewerStreamGuard {
+    tenant: String,
+    viewer: String,
+}
+
+impl Drop for ViewerStreamGuard {
+    fn drop(&mut self) {
+        plugin_frame_hub().close_viewer(&self.tenant, &self.viewer);
+    }
+}
+
 /// `GET /api/v1/plugin/tui-frames` — the multiplexed `panel/tui/frame` +
 /// `slot/frame` SSE stream the `ah-tui` dashboard subscribes to (X8b). `404` when
 /// the framework is off (mirrors the X7a web frames route, so the flag-off TUI is
 /// byte-identical: no plugin surface is ever exposed).
+///
+/// A session viewer names itself with `?viewer=<id>` (protocol 1.4,
+/// `specs/Plugin-Framework.md` § Per-viewer slot content): its stream is sent
+/// the content addressed to it and no other viewer's, and when the stream
+/// ends every widget the viewer opened is closed. A stream that names no
+/// viewer is sent only unaddressed content. A viewer id of another shape is
+/// refused (`400`).
 pub async fn plugin_tui_frames_sse(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
@@ -679,16 +1045,35 @@ pub async fn plugin_tui_frames_sse(
         Ok(tenant) => tenant,
         Err(ForeignTenant) => return foreign_tenant_forbidden(),
     };
-    let (snapshot, rx) = plugin_frame_hub().subscribe_tui_with_snapshot(&tenant);
+    let viewer = match query.get("viewer") {
+        None => None,
+        Some(v) if is_viewer_id(v) => Some(v.clone()),
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let (snapshot, rx) = plugin_frame_hub().subscribe_tui_for_viewer(&tenant, viewer.as_deref());
     let snapshot = futures::stream::iter(snapshot.into_iter().map(|event| {
         Ok::<Event, std::convert::Infallible>(Event::default().event(event.event).data(event.data))
     }));
-    let live = BroadcastStream::new(rx).filter_map(|result| async move {
-        match result {
-            Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
-                Event::default().event(event.event).data(event.data),
-            )),
-            Err(_) => None,
+    let guard = viewer.clone().map(|viewer| {
+        std::sync::Arc::new(ViewerStreamGuard {
+            tenant: tenant.clone(),
+            viewer,
+        })
+    });
+    let live = BroadcastStream::new(rx).filter_map(move |result| {
+        // The guard lives as long as the stream: dropping the stream closes
+        // the viewer's widgets.
+        let _guard = guard.clone();
+        let viewer = viewer.clone();
+        async move {
+            match result {
+                Ok(event) if tui_event_is_for(&event, viewer.as_deref()) => {
+                    Some(Ok::<Event, std::convert::Infallible>(
+                        Event::default().event(event.event).data(event.data),
+                    ))
+                }
+                _ => None,
+            }
         }
     });
     Sse::new(snapshot.chain(live))
@@ -823,6 +1208,81 @@ pub async fn post_plugin_resize(
     StatusCode::ACCEPTED.into_response()
 }
 
+/// The route's tenant for a viewer's open or close: the authenticated or
+/// explicitly requested one, else the body's, else the default tenant, as for
+/// a box ([`post_plugin_resize`]).
+fn viewer_route_tenant(
+    tenant_ctx: Option<&TenantContext>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    body_tenant: Option<String>,
+) -> Result<String, ForeignTenant> {
+    Ok(match authorize_tenant_opt(tenant_ctx, headers, query)? {
+        Some(tenant) => tenant,
+        None => body_tenant
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| DEFAULT_TENANT.to_string()),
+    })
+}
+
+/// `POST /api/v1/plugin/open` — a session viewer opened a status row widget,
+/// or the session or view it shows changed (protocol 1.4,
+/// `specs/Plugin-Framework.md` § Per-viewer slot content). `404` when the
+/// framework is off; `403` for a foreign tenant; `400` for an open not of the
+/// protocol's shape. The tenant is stamped as for a box.
+pub async fn post_plugin_open(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
+    Json(mut open): Json<ViewerOpenRecord>,
+) -> Response {
+    if !plugin_frames_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match viewer_route_tenant(
+        tenant_ctx.as_ref().map(|e| &e.0),
+        &headers,
+        &query,
+        open.tenant.take(),
+    ) {
+        Ok(tenant) => open.tenant = Some(tenant),
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    }
+    if !open.is_valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    plugin_frame_hub().record_open(open);
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// `POST /api/v1/plugin/close` — a session viewer stopped showing a status
+/// row widget (protocol 1.4). Authorized and validated like
+/// [`post_plugin_open`].
+pub async fn post_plugin_close(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
+    Json(mut close): Json<ViewerCloseRecord>,
+) -> Response {
+    if !plugin_frames_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match viewer_route_tenant(
+        tenant_ctx.as_ref().map(|e| &e.0),
+        &headers,
+        &query,
+        close.tenant.take(),
+    ) {
+        Ok(tenant) => close.tenant = Some(tenant),
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    }
+    if !close.is_valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    plugin_frame_hub().record_close(close);
+    StatusCode::ACCEPTED.into_response()
+}
+
 /// The plugin frame routes, mounted under `/api/v1` by the main router.
 pub fn routes<S>() -> Router<S>
 where
@@ -835,6 +1295,8 @@ where
         .route("/plugin/activity", get(plugin_activity_sse))
         .route("/plugin/events", post(post_plugin_event))
         .route("/plugin/resize", post(post_plugin_resize))
+        .route("/plugin/open", post(post_plugin_open))
+        .route("/plugin/close", post(post_plugin_close))
 }
 
 #[cfg(test)]
@@ -1270,5 +1732,273 @@ mod tests {
         let ev: ContributionEventRecord = serde_json::from_str(json).unwrap();
         assert_eq!(ev.contribution_id, "repo-stats:repo-overview");
         assert_eq!(ev.kind.as_deref(), Some("action"));
+    }
+
+    // ----- Per-viewer slot content (protocol 1.4) -----------------------------
+
+    const VIEWER_A: &str = "v-0123456789abcdef0123456789abcdef";
+    const VIEWER_B: &str = "v-fedcba9876543210fedcba9876543210";
+
+    fn open(tenant: &str, viewer: &str, session: &str, view: &str) -> ViewerOpenRecord {
+        ViewerOpenRecord {
+            contribution_id: "ci-status:ci".to_string(),
+            viewer: viewer.to_string(),
+            session: session.to_string(),
+            view: view.to_string(),
+            box_w: 120,
+            tenant: Some(tenant.to_string()),
+        }
+    }
+
+    fn upsert(viewer: Option<&str>, text: &str) -> SlotUpsertParams {
+        serde_json::from_value(serde_json::json!({
+            "contributionId": "ci-status:ci",
+            "viewer": viewer,
+            "visible": true,
+            "forms": [{ "text": text }],
+        }))
+        .expect("an upsert")
+    }
+
+    /// The text of the `slot/upsert` events among `events`, with their viewer.
+    fn upsert_texts(events: &[SseEvent]) -> Vec<(Option<String>, String)> {
+        events
+            .iter()
+            .filter(|event| event.event == SLOT_UPSERT_EVENT)
+            .map(|event| {
+                let params: SlotUpsertParams = serde_json::from_str(&event.data).unwrap();
+                (params.viewer, params.forms[0].text.clone())
+            })
+            .collect()
+    }
+
+    /// Content addressed to a viewer reaches that viewer's stream and no
+    /// other: the live stream's filter and the snapshot a stream that
+    /// connects later is sent. Unaddressed content reaches every stream, and
+    /// a viewer's own content replaces it in that viewer's snapshot.
+    #[test]
+    fn an_addressed_upsert_reaches_only_its_viewers_stream() {
+        let hub = PluginFrameHub::new();
+        let tenant = "t-addressed".to_string();
+        let targets = [tenant.clone()];
+        hub.record_open(open(&tenant, VIEWER_A, "s-alpha", "native-live"));
+        hub.record_open(open(&tenant, VIEWER_B, "s-beta", "post-record"));
+        let (_, mut live) = hub.subscribe_tui_for_viewer(&tenant, Some(VIEWER_A));
+
+        hub.push_slot_upsert(&targets, &upsert(None, "CI for everyone"));
+        hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_A), "CI s-alpha"));
+        hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_B), "CI s-beta"));
+
+        let mut received = Vec::new();
+        while let Ok(event) = live.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(received.len(), 3, "the receiver sees the tenant's events");
+        let for_a: Vec<SseEvent> = received
+            .iter()
+            .filter(|event| tui_event_is_for(event, Some(VIEWER_A)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            upsert_texts(&for_a),
+            [
+                (None, "CI for everyone".to_string()),
+                (Some(VIEWER_A.to_string()), "CI s-alpha".to_string())
+            ],
+            "A's stream passes its own content and the unaddressed content"
+        );
+        let for_dashboard: Vec<SseEvent> =
+            received.iter().filter(|event| tui_event_is_for(event, None)).cloned().collect();
+        assert_eq!(
+            upsert_texts(&for_dashboard),
+            [(None, "CI for everyone".to_string())],
+            "a stream naming no viewer passes no addressed content"
+        );
+
+        let snapshot =
+            |viewer: Option<&str>| upsert_texts(&hub.subscribe_tui_for_viewer(&tenant, viewer).0);
+        assert_eq!(
+            snapshot(Some(VIEWER_A)),
+            [(Some(VIEWER_A.to_string()), "CI s-alpha".to_string())]
+        );
+        assert_eq!(
+            snapshot(Some(VIEWER_B)),
+            [(Some(VIEWER_B.to_string()), "CI s-beta".to_string())]
+        );
+        assert_eq!(snapshot(None), [(None, "CI for everyone".to_string())]);
+        assert_eq!(
+            snapshot(Some("v-a-third-viewer")),
+            [(None, "CI for everyone".to_string())],
+            "a viewer with no content of its own is sent the unaddressed content"
+        );
+    }
+
+    /// Negative control: content addressed to a viewer that has not opened
+    /// the widget, or that closed it, reaches no stream and is not kept.
+    #[test]
+    fn an_upsert_for_a_viewer_without_the_widget_open_reaches_no_one() {
+        let hub = PluginFrameHub::new();
+        let tenant = "t-unopened".to_string();
+        let targets = [tenant.clone()];
+        let (_, mut live) = hub.subscribe_tui_for_viewer(&tenant, Some(VIEWER_A));
+        assert!(!hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_A), "never opened")));
+        assert!(live.try_recv().is_err());
+
+        hub.record_open(open(&tenant, VIEWER_A, "s-alpha", "activity"));
+        // Another tenant's open of the same viewer id does not open it here.
+        hub.record_open(open("t-elsewhere", VIEWER_B, "s-beta", "activity"));
+        assert!(!hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_B), "other tenant's viewer")));
+        assert!(hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_A), "opened")));
+        assert_eq!(
+            upsert_texts(&hub.subscribe_tui_for_viewer(&tenant, Some(VIEWER_A)).0),
+            [(Some(VIEWER_A.to_string()), "opened".to_string())]
+        );
+
+        hub.record_close(ViewerCloseRecord {
+            contribution_id: "ci-status:ci".to_string(),
+            viewer: VIEWER_A.to_string(),
+            tenant: Some(tenant.clone()),
+        });
+        assert!(
+            upsert_texts(&hub.subscribe_tui_for_viewer(&tenant, Some(VIEWER_A)).0).is_empty(),
+            "a close drops the viewer's kept content"
+        );
+        while live.try_recv().is_ok() {}
+        assert!(!hub.push_slot_upsert(&targets, &upsert(Some(VIEWER_A), "after the close")));
+        assert!(live.try_recv().is_err());
+    }
+
+    /// Opens and closes are forwarded in order, a close only of an open
+    /// widget; the end of a viewer's stream closes each widget it opened;
+    /// the kept opens are what a new host generation is told.
+    #[test]
+    fn opens_and_closes_are_forwarded_and_a_viewers_end_closes_its_widgets() {
+        let hub = PluginFrameHub::new();
+        let a = open("t-lines", VIEWER_A, "s-alpha", "native-live");
+        let mut b = open("t-lines", VIEWER_B, "s-beta", "native-live");
+        b.contribution_id = "ci-status:other".to_string();
+        let mut b2 = b.clone();
+        b2.contribution_id = "ci-status:ci".to_string();
+        hub.record_open(a.clone());
+        hub.record_open(b.clone());
+        hub.record_open(b2.clone());
+        assert_eq!(hub.kept_opens().len(), 3);
+
+        hub.close_viewer("t-lines", VIEWER_B);
+        // A second close of the same widgets forwards nothing.
+        hub.close_viewer("t-lines", VIEWER_B);
+        hub.record_close(ViewerCloseRecord {
+            contribution_id: "ci-status:never-opened".to_string(),
+            viewer: VIEWER_A.to_string(),
+            tenant: Some("t-lines".to_string()),
+        });
+        let lines = hub.drain_viewer_lines();
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(
+            lines[..3],
+            [
+                ViewerLine::Open(a.clone()),
+                ViewerLine::Open(b),
+                ViewerLine::Open(b2)
+            ]
+        );
+        let closed: Vec<(String, String)> = lines[3..]
+            .iter()
+            .map(|line| match line {
+                ViewerLine::Close(close) => (close.viewer.clone(), close.contribution_id.clone()),
+                other => panic!("not a close: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                (VIEWER_B.to_string(), "ci-status:ci".to_string()),
+                (VIEWER_B.to_string(), "ci-status:other".to_string())
+            ]
+        );
+        assert_eq!(hub.kept_opens(), [a]);
+        assert!(hub.drain_viewer_lines().is_empty());
+    }
+
+    /// The opens kept and the lines buffered are bounded.
+    #[test]
+    fn the_kept_opens_and_the_viewer_lines_are_bounded() {
+        let hub = PluginFrameHub::new();
+        for i in 0..(MAX_KEPT_OPENS + 10) {
+            hub.record_open(open("t-bound", &format!("v-{i}"), "s", "activity"));
+        }
+        assert_eq!(hub.kept_opens().len(), MAX_KEPT_OPENS);
+        assert!(
+            !hub.kept_opens().iter().any(|o| o.viewer == "v-0"),
+            "the least recently opened was evicted"
+        );
+        assert_eq!(hub.drain_viewer_lines().len(), MAX_BUFFERED_VIEWER_LINES);
+    }
+
+    /// The routes' shape checks: a viewer id, a bounded session id, one of
+    /// the three views, a bounded widget and a box of a column at least.
+    #[test]
+    fn a_viewer_open_or_close_is_valid_only_in_the_protocols_shape() {
+        let good = open("t", VIEWER_A, "s-alpha", "post-record");
+        assert!(good.is_valid());
+        for bad in [
+            ViewerOpenRecord {
+                viewer: "has space".into(),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                viewer: "x".repeat(65),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                viewer: String::new(),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                session: String::new(),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                session: "s".repeat(MAX_SESSION_ID_LEN + 1),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                view: "sideways".into(),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                contribution_id: String::new(),
+                ..good.clone()
+            },
+            ViewerOpenRecord {
+                box_w: 0,
+                ..good.clone()
+            },
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
+        assert!(
+            ViewerCloseRecord {
+                contribution_id: "ci-status:ci".into(),
+                viewer: VIEWER_A.into(),
+                tenant: None
+            }
+            .is_valid()
+        );
+        assert!(
+            !ViewerCloseRecord {
+                contribution_id: "ci-status:ci".into(),
+                viewer: "v/../x".into(),
+                tenant: None
+            }
+            .is_valid()
+        );
+        // The route's body shape (camelCase, the tenant optional).
+        let parsed: ViewerOpenRecord = serde_json::from_str(
+            r#"{"contributionId":"ci-status:ci","viewer":"v-1","session":"s","view":"activity","boxW":80}"#,
+        )
+        .unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(parsed.tenant, None);
     }
 }

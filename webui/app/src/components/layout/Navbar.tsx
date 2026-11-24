@@ -14,12 +14,15 @@ import {
 
 import { PageTitleCrumbs, PageWorkspaceSwitcher } from './PageWorkspaceSwitcher';
 import { ExecutorSummary } from './ExecutorSummary';
+import type { ExecutorSummaryService } from '~/services/executor-summary';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { getAppMenuSections, type NavSection } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import { HamburgerMenu } from './HamburgerMenu';
 
 export interface NavbarProps {
+  /** The executor-summary service the bar's executor button reads (the shell's). */
+  executors: ExecutorSummaryService;
   /**
    * The workspace item that leads the crumbs, as on the task, home and
    * conversation pages (TDP-AREQ2); absent: the default workspace.
@@ -85,12 +88,12 @@ export const Navbar = (props: NavbarProps) => {
         </Show>
       }
       actions={
-        <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
+        <nav class="flex min-w-0 items-center gap-2" aria-label="Primary">
           {/* No inbox controls here: the inbox (its bell and Next in inbox)
               is the status bar's on every page, this one included (the
               footer draws it when the page has no bar of its own); Prev and
               Next in a top bar were task navigation on pages with no task. */}
-          <ExecutorSummary />
+          <ExecutorSummary read={props.executors} />
           <Show when={props.search}>
             {search => (
               <TopBarSearch

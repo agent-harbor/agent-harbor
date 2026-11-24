@@ -23,7 +23,7 @@ import {
   formatMomentTime,
   type SessionMoment,
   type SessionTimeline,
-} from '../timeline-vm';
+} from '@agent-harbor/webui-shared/viewmodel/timeline-vm';
 
 // =============================================================================
 // Test Fixtures

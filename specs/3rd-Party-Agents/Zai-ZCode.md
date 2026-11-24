@@ -168,7 +168,8 @@ No path-triggered rule mechanism is documented. `AGENTS.md` (user
 `~/.zcode/AGENTS.md` then project) is always-on context; skills are
 model-invoked. A `PreToolUse` hook matching `Read|Edit|Write` can _gate_ a
 call (deny with a reason telling the agent to read file X first) — that is a
-real gate, unlike a prompt note _(measure in M1: exact tool names)_.
+real gate, unlike a prompt note. The file tools are named `Read`, `Edit` and
+`Write` (measured, 0.18.0; § Measured behaviour).
 
 ### Shorthand instructions and slash commands
 
@@ -413,9 +414,63 @@ responder:
 - **Even in a synthetic home the CLI fetches its built-in catalogue from the
   CDN at startup** (stderr: `ZCode Built-in updated revision=48 source=CDN`).
   M17 must route or block that host, and offline tests must not depend on it.
+- `ZCODE_HTTP_PROXY` carries the **model requests, even to a loopback
+  endpoint** (`POST http://127.0.0.1:<port>/v1/messages` arrives at the proxy;
+  `NO_PROXY` is ignored), and a refused or reset request is retried for
+  minutes (`Cannot connect to API: read ECONNRESET`). The start-up CDN fetch
+  does not use it. Measured 2026-11-24 with 0.18.0: so a proxy given through
+  this variable must serve the model endpoint too (the MITM of M17 does), and a
+  test that only wants to catch stray egress must not set it.
 - The TUI takes no initial prompt: the CLI's positionals are subcommands
   (`tui`, `login`, `app-server`, …; `run.ts` `commandName`), so a prompt for
   an interactive session must be typed after the TUI is ready (M9).
+- **The TUI has no first-run screens** in a synthetic home that holds only
+  `.zcode/v2/provider_config.json` (no `cli/config.json`, no login, a fresh
+  working directory): it opens straight at the prompt box (`Build` or the
+  `--mode` given, `Type a prompt`, footer `<model> <provider> | max`) with a
+  `Status: Ready.` side panel listing sub-agents, the six bundled MCP servers,
+  modified files and todos. There is no locale, login or workspace-trust
+  screen to bypass. Text typed into the box and Enter submit it; the reply
+  renders above the box. (Measured 2026-11-24, 0.18.0, 160x45 tmux pane,
+  `TERM=xterm-256color`. The `@zcode/tui` package must be built
+  (`pnpm --filter @zcode/tui... build`) for a source build to have a TUI; `pnpm
+bootstrap` builds only the headless bundle.)
+- **`AskUserQuestion` renders a structured picker**, so the native-TUI
+  recognizer verdict is `StructuredChoice` (§ Agent-Question Automation, no
+  longer provisional). The transcript shows `Tool AskUserQuestion pending`,
+  and a box below it reads:
+
+  ```text
+  ┌─Question 1/1: Colour──────────────────────────────────────────┐
+  │ Which colour should the invented widget be?                     │
+  │ > (*) Teal - An invented first option                           │
+  │   ( ) Amber - An invented second option                         │
+  │   ( ) Other - Type a custom answer                              │
+  │ Enter answers, s skips, o edits Other, Esc declines             │
+  └─────────────────────────────────────────────────────────────────┘
+  ```
+
+  Arrow keys move the cursor; Enter then opens `Review answers`
+  (`Colour: Amber`, `Enter submits, Tab edits, Esc declines`), and a second
+  Enter submits. ZCode adds the `Other` row itself. The model receives Claude
+  Code's answer text as the `tool_result`: `User has answered your questions:
+"<question>"="<answer>". You can now continue with the user's answers in
+mind.` (Measured with a scripted `AskUserQuestion` call, `--mode yolo`.)
+
+- Without `--disallowed-tools` the first request declares 45 tools: the 24
+  first-party ones (`Agent`, `AskUserQuestion`, `Bash`, `Edit`,
+  `EnterPlanMode`, `ExitPlanMode`, `Read`, `SendMessage`, `Skill`,
+  `TaskOutput`, `TaskStop`, `TodoRead`, `TodoWrite`, `WebFetch`, `Write`, the
+  eight session tools and `ListModels`) and 21 bundled-plugin MCP tools. There
+  is **no `Grep`, `Glob`, `Task` or `WebSearch`**. The file, shell, web, todo
+  and question tools have Claude Code's argument shapes (`file_path`,
+  `old_string`/`new_string`/`replace_all`, `command`/`description`/`timeout`/
+  `run_in_background`, `questions`). The normalized capture is
+  `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/zcode/0.18.0/request.json`,
+  canonicalized to `agent-requests/zcode/0.18.0/tools.json` (rebuilt on
+  nixos-ci-bare-001 on 2026-11-24 from `v4.0.0`: `pnpm install` + `pnpm
+bootstrap` with Node 24.21.0 and pnpm 10.33.2 produce the runnable
+  `dist/zcode.cjs`; node-pty needs a C toolchain).
 
 ### Known issues and quirks
 
@@ -453,10 +508,11 @@ Status per obligation (all _planned_, gated on spec approval):
 3. **Fixtures** `agent-requests/zcode/<version>/tools.json` (or
    `request.json`) captured from a real run against the LLM API proxy, for
    each pinned version. No hand-written tool declarations.
-4. **Native-TUI recognizer verdict: expected `StructuredChoice`**
-   (`recognize_zcode`, screen-size-adaptive) — provisional until a golden
-   screen shows the picker; fall back to `ApprovalPromptOnly` only if the TUI
-   turns out to render the question as free text.
+4. **Native-TUI recognizer verdict: `StructuredChoice`**
+   (`recognize_zcode`, screen-size-adaptive). The picker was observed on
+   0.18.0 (§ Measured behaviour): a `Question i/n: <header>` box with radio
+   rows, an added `Other` row and a `Review answers` step; the golden screen
+   (next item) still has to be committed.
 5. **Golden screen** under `crates/ah-scenario-format/tests/golden-screens/`
    captured from the real TUI.
 6. **Mode entry.** Plan mode: `cli_flag` `--mode plan` at launch; in-session

@@ -23,7 +23,7 @@ import {
   getResultLabel,
   getThinkingLevelDescription,
   getThinkingLevelLabel,
-} from '../../viewmodel/arena-vm';
+} from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 
 export type BattlePhase = 'idle' | 'streaming' | 'voting' | 'revealed';
 

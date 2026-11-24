@@ -13,8 +13,8 @@ import { createResource, createSignal, For, Show } from 'solid-js';
 
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
-import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
-import { readExecutorSummary } from '~/services/executor-summary';
+import { ExecutorSummaryVM } from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
+import type { ExecutorSummaryService } from '~/services/executor-summary';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   total: 0,
@@ -23,23 +23,24 @@ const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
 };
 
 async function fetchExecutorSummary(
+  read: ExecutorSummaryService,
   activeTeam: string | undefined,
 ): Promise<ExecutorSummaryResponse> {
   try {
-    // The one shared read (services/executor-summary.ts): the fleet pulse
-    // strip's executor count reads the same.
-    return await readExecutorSummary(activeTeam);
+    // The shell's executor-summary service: the fleet pulse strip's executor
+    // count reads the same one.
+    return await read(activeTeam);
   } catch (error) {
     console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
     return EMPTY_EXECUTOR_SUMMARY;
   }
 }
 
-export const ExecutorSummary = () => {
+export const ExecutorSummary = (props: { read: ExecutorSummaryService }) => {
   const { activeTeam } = usePlatform();
   const [data] = createResource(
     () => activeTeam() ?? '',
-    teamId => fetchExecutorSummary(teamId || undefined),
+    teamId => fetchExecutorSummary(props.read, teamId || undefined),
   );
 
   const [open, setOpen] = createSignal(false);

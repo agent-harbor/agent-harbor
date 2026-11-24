@@ -30,7 +30,7 @@ import {
   sortByDependency,
   type Milestone,
   ALL_MILESTONE_STATUSES,
-} from '../milestone-vm';
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 
 // =============================================================================
 // Test Fixtures

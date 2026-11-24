@@ -45,7 +45,9 @@ describe('the strip', () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().getAttribute('aria-label')).toContain('4 overloaded'));
     const sessions = strip().querySelector('[data-cell="sessions"]')!;
-    expect(sessions.textContent).toMatch(/^\d+\?\d+4m/);
+    // The working count and the answer time; the waiting count is the inbox bell's.
+    expect(sessions.textContent).toMatch(/^\d+4m/);
+    expect(screen.queryByTestId('fleet-pulse-waiting')).toBeNull();
     expect(screen.getByTestId('fleet-pulse-waiting-line')).toBeTruthy();
     expect(screen.getByTestId('fleet-pulse-response').dataset['kind']).toBe('median');
     expect(strip().querySelector('[data-cell="burn"]')?.getAttribute('data-position')).toBe(
@@ -114,7 +116,7 @@ describe('the strip', () => {
 });
 
 describe('offline executors', () => {
-  it('label the box N/M executors and hatch the offline share', async () => {
+  it('label the box N/M executors and leave the offline rows empty at the bottom', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -126,10 +128,11 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('5/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-offline-slot]')).toHaveLength(1);
+    expect(profile.querySelectorAll('[data-offline-row]')).toHaveLength(1);
+    expect(profile.querySelectorAll('[data-row]')).toHaveLength(5);
   });
 
-  it('draw an all-offline fleet as empty slots only', async () => {
+  it('draw an all-offline fleet as empty rows only', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -141,8 +144,8 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('0/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-bar]')).toHaveLength(0);
-    expect(profile.querySelectorAll('[data-offline-slot]').length).toBeGreaterThan(0);
+    expect(profile.querySelectorAll('[data-row]')).toHaveLength(0);
+    expect(profile.querySelectorAll('[data-offline-row]').length).toBeGreaterThan(0);
   });
 });
 
@@ -217,6 +220,65 @@ describe('the dialog', () => {
     fireEvent.click(first!);
     expect(navigate).toHaveBeenCalledWith('/portal/account-limits');
     expect(screen.queryByTestId('fleet-dialog')).toBeNull();
+  });
+});
+
+describe('the balance square', () => {
+  it('replaces the bars: the square and four factor rows, the operator among them', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'operatorBound' }),
+      );
+      vm.open();
+      return (
+        <Show when={vm.isOpen()}>
+          <FleetDialog vm={vm} />
+        </Show>
+      );
+    });
+    const square = await screen.findByTestId('fleet-balance-square');
+    await waitFor(() => expect(square.dataset['state']).toBe('operator'));
+    expect(square.querySelectorAll('[data-corner]')).toHaveLength(4);
+    expect(square.querySelector('[data-corner="operator"]')?.hasAttribute('data-binding')).toBe(
+      true,
+    );
+    expect(screen.getByTestId('fleet-headline').textContent).toBe(
+      'Limited by operator: 4 of 12 sessions',
+    );
+    expect(screen.getByTestId('fleet-factor-operator').textContent).toContain('limiting');
+    // A corner is a control: it opens the operator's drill-down.
+    fireEvent.click(square.querySelector('[data-corner="operator"]')!);
+    await screen.findByTestId('fleet-plot-operator-latency');
+    expect(screen.getByTestId('fleet-chart-operator-latency')).toBeTruthy();
+    expect(screen.getByTestId('fleet-operator-answered').textContent).toContain('Fleet manager');
+    expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
+      'attention',
+    );
+  });
+
+  it('says nothing can run when T = 0, and draws the outline alone without a balance', async () => {
+    render(() => {
+      const vm = createFleetPulseVM(
+        createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'zero' }),
+      );
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-headline').textContent).toBe(
+        'Nothing can run: limited by backlog',
+      ),
+    );
+    cleanup();
+    render(() => {
+      const vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'today' }));
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance-square').dataset['state']).toBe('unavailable'),
+    );
+    expect(screen.getByTestId('fleet-factor-operator')).toBeTruthy();
   });
 });
 

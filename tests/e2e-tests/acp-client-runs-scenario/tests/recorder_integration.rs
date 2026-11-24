@@ -266,9 +266,8 @@ async fn test_recorder_handle_debug() -> anyhow::Result<()> {
 /// own escalation after its grace. The test does not stop the recorder
 /// through its session socket: there the harness's forced stop (`Signal(9)`)
 /// has the recorder kill the whole group at once, which would hide a
-/// supervisor that stops nothing. That path, and a stop the recorder drops
-/// there on macOS, are
-/// `issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`.
+/// supervisor that stops nothing. That path is covered by
+/// [`test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept`].
 ///
 /// The teardown must be the recorder's own: [`RecorderHandle::kill`] falls
 /// back to signalling the processes it tracked when the recorder does not
@@ -477,18 +476,6 @@ async fn test_recorder_kill_terminates_and_reaps_recorded_process_tree() -> anyh
     );
     // The harness's own fallback signals what it tracked; had it been needed,
     // the recorder would have left (part of) the tree running.
-    if !fallbacks.is_empty() && MACOS_STOP_DROP_EXPECTED_FAILURE {
-        // Expected failure on macOS only, until
-        // issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org
-        // is fixed: the harness's teardown stops the recorder over its session
-        // socket with a frame-then-close client, which the recorder can drop
-        // on a loaded host. Remove this branch and the constant with that fix.
-        writeln!(
-            OpenOptions::new().append(true).open(&log_path)?,
-            "expected failure (macOS stop-drop issue 2026-11-24): harness_fallbacks={fallbacks:?}",
-        )?;
-        return Ok(());
-    }
     anyhow::ensure!(
         fallbacks.is_empty(),
         "the recorder did not retire its tree itself; the harness had to: {fallbacks:?}; {}",
@@ -497,12 +484,132 @@ async fn test_recorder_kill_terminates_and_reaps_recorded_process_tree() -> anyh
     Ok(())
 }
 
-/// Whether the harness-cleanup check above is an expected failure: on macOS
-/// only, until the stop-drop issue
-/// (`issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`)
-/// is fixed. Every other platform keeps it a hard failure. The fix of that
-/// issue deletes this constant and its one use.
-const MACOS_STOP_DROP_EXPECTED_FAILURE: bool = cfg!(target_os = "macos");
+/// A stop sent over the recorder's session socket is obeyed even when the
+/// recorder cannot accept the connection until after the client has written
+/// it.
+///
+/// On macOS the recorder attests a session-socket peer by its pid, which the
+/// kernel no longer reports once the peer has closed (`LOCAL_PEEREPID` fails
+/// with `ENOTCONN`). A client that wrote its frame and closed before the
+/// recorder accepted it was refused, and its stop was dropped. A command-only
+/// client therefore keeps the connection until the recorder acknowledges the
+/// frame (`specs/Auto-Daemonization.md`, the session socket's steering rule).
+///
+/// The race is made deterministic by holding the real recorder process with
+/// `SIGSTOP` while [`RecorderHandle::kill`] sends its `Signal(15)`, and
+/// releasing it with `SIGCONT` a second later: a client that closes right
+/// after its write is then always gone by the time the recorder accepts. No
+/// mock is involved: the real `ah agent record`, its real session socket and
+/// the harness's real client.
+///
+/// The fixture traps `SIGTERM` and records it, so the test tells the graceful
+/// stop apart from the harness's forced `Signal(9)` (which the recorder turns
+/// into a `SIGKILL` of the group, leaving no trace): only the first proves the
+/// `Signal(15)` was obeyed. No harness fallback may have been needed either.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept() -> anyhow::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let log_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/recorder-lifecycle");
+    fs::create_dir_all(&log_dir)?;
+    let log_path = log_dir.join(format!(
+        "socket-stop-while-held-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(&log_path, "starting socket-stop-while-held regression\n")?;
+    let log_hint = || {
+        let size = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", log_path.display())
+    };
+
+    let temp = tempfile::TempDir::new()?;
+    let ready_path = temp.path().join("fixture-ready");
+    let term_path = temp.path().join("fixture-got-term");
+    let script_path = temp.path().join("stop-fixture.sh");
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\n\
+             trap 'printf term > \"{}\"; exit 0' TERM\n\
+             printf ready > '{}'\n\
+             while :; do sleep 1; done\n",
+            term_path.display(),
+            ready_path.display()
+        ),
+    )?;
+    let mut permissions = fs::metadata(&script_path)?.permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&script_path, permissions)?;
+
+    let mut recorder = RecorderBuilder::new()
+        .agent_cmd(script_path.display().to_string())
+        .working_dir(temp.path())
+        .headless()
+        .spawn()
+        .await
+        .with_context(|| format!("spawn recorder fixture; {}", log_hint()))?;
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_path.exists() && Instant::now() < ready_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::ensure!(
+        ready_path.exists(),
+        "recorded fixture never started; {}",
+        log_hint()
+    );
+    let recorder_pid = recorder.pid().context("recorder has no PID")? as i32;
+
+    // Hold the recorder: its listener still completes connections into its
+    // backlog, but nothing accepts them until `SIGCONT`.
+    anyhow::ensure!(
+        unsafe { libc::kill(recorder_pid, libc::SIGSTOP) } == 0,
+        "SIGSTOP the recorder: {}; {}",
+        std::io::Error::last_os_error(),
+        log_hint()
+    );
+    let hold = Duration::from_secs(1);
+    let started = Instant::now();
+    let release = async {
+        tokio::time::sleep(hold).await;
+        let resumed = unsafe { libc::kill(recorder_pid, libc::SIGCONT) } == 0;
+        (resumed, started.elapsed())
+    };
+    let (killed, (resumed, released_after)) = tokio::join!(recorder.kill(), release);
+    let teardown = started.elapsed();
+    let fallbacks = recorder.teardown_fallbacks().to_vec();
+    let got_term = term_path.exists();
+    writeln!(
+        OpenOptions::new().append(true).open(&log_path)?,
+        "recorder_pid={recorder_pid}\nresumed={resumed} after {released_after:?}\n\
+         kill={killed:?}\nteardown={teardown:?}\nfixture_got_term={got_term}\n\
+         harness_fallbacks={fallbacks:?}",
+    )?;
+    if !resumed {
+        // Never leave a stopped recorder behind.
+        unsafe { libc::kill(recorder_pid, libc::SIGCONT) };
+    }
+    anyhow::ensure!(resumed, "SIGCONT the recorder failed; {}", log_hint());
+    killed.with_context(|| format!("terminate recorder fixture; {}", log_hint()))?;
+    anyhow::ensure!(
+        got_term,
+        "the recorder dropped the Signal(15) sent while it could not accept: the \
+         fixture never got SIGTERM (teardown took {teardown:?}, fallbacks {fallbacks:?}); {}",
+        log_hint()
+    );
+    anyhow::ensure!(
+        fallbacks.is_empty(),
+        "the recorder did not retire its tree itself; the harness had to: {fallbacks:?}; {}",
+        log_hint()
+    );
+    Ok(())
+}
 
 /// A child that shares the test runner's process group must never be converted
 /// into a negative-PID signal target. This exercises the defensive branch that

@@ -21,7 +21,7 @@ human-factors rules, evaluation criteria),
 adopted from Claude Code and Grok),
 [TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (question rows at the top),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (cardless feed, model-family avatar, one background, quiet scrollbars),
 [TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)
 (follow mode, Jump to latest), the model names note under
@@ -131,8 +131,8 @@ The feed has five author roles. Every row belongs to exactly one.
   recorder and harness notices, the starting point) are visibly quieter
   than any authored row: smaller or lighter type and no avatar, but still
   ≥ 4.5:1 text contrast (FEED-71).
-- **FEED-8** Author colour is applied to small areas only (a mark, a rail
-  ≤ 3 px, a name, a ≤ 8 % tint): no row is filled with a saturated author
+- **FEED-8** Author colour is applied to small areas only (a mark, an
+  avatar ring, a name, a ≤ 8 % tint; never a coloured left rail (Design-System.md, "Borders", rule 7)): no row is filled with a saturated author
   colour, and the prose of a message stays `--text-primary`.
 - **FEED-9** Every author colour passes, in both themes, 3:1 against the
   feed background for marks and rails and 4.5:1 for author-name text
@@ -215,7 +215,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
-| Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | left accent `border-l-2 border-l-cyan-400`, elapsed and Stop on hover               |
+| Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | running bullet (no left accent), elapsed and Stop on hover                          |
 | Branch insertion point (`BranchInsertionPoint`) and fork state                                                                        | PRD Forking                            | hover line "Branch here"; dimmed rows with a "Forked" badge; "Fork Point" separator |
 | Manager conversation turn (`ConversationTurnCard`, home page)                                                                         | WHOME, TDP-AREQ17                      | `home-conversation-turn--*`                                                         |
 | Plain row (`ActivityPlainRow`, a lone diff)                                                                                           | AFP-AREQ3b                             | ~32–48 px                                                                           |
@@ -308,7 +308,8 @@ Requirements per kind (all styles):
   Default.
 - **FEED-33 Questions and approvals in the feed.** A pending question,
   approval, sudo or domain request, login request or budget pause is the
-  most prominent row kind in the feed (a warning-tinted rail or frame, its
+  most prominent row kind in the feed (a warning tint or frame, never a left
+  rail (Design-System.md, "Borders", rule 7), its
   verb as a label "Question", "Approval needed"), with its choices as real
   buttons (≥ 32 px high) and its free-text input visibly an input. Answered,
   it collapses to one line `Answered: <choice>` in the answerer's author
@@ -330,7 +331,7 @@ Requirements per kind (all styles):
 - **FEED-37 Starting point.** The starting-point row sits above the first
   event, one or two lines, quiet (`system`), with its source as a link.
 - **FEED-38 Hero (the running row).** The active row is marked by one quiet
-  cue (a running bullet, a left accent ≤ 2 px) and shows elapsed time and
+  cue (a running bullet, never a left accent (Design-System.md, "Borders", rule 7)) and shows elapsed time and
   Stop on hover or focus; it never adds a row of chrome. One turn-level
   "working" line with the elapsed time is allowed at the end of the feed
   while the agent works (AFP-AREQ5), ≤ 24 px.

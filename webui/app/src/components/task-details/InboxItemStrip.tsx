@@ -14,7 +14,7 @@
  * bar (TDP-AREQ5, `TaskPriorityLight`), which also owns the keys 1 to 4.
  */
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { Show, createEffect } from 'solid-js';
 
 import type { SessionCacheWarmth } from '@agent-harbor/rest-client';

@@ -19,9 +19,9 @@ import { createSignal, Show } from 'solid-js';
 
 import { ActivityFeed } from '../components/task-details/ActivityFeed';
 import { OpenedFileReadonly } from '../components/task-details/OpenedFileReadonly';
-import { FileDiff } from '../components/task-details/FileDiff';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../lib/file-link-opener';
-import type { ModifiedFile } from '../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import type { SessionEvent } from '../lib/api';
 

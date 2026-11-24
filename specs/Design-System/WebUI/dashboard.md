@@ -74,7 +74,9 @@ Users: a professional developer supervising 3–50 concurrent agent sessions.
   of the shell.
 - **DASH-2** Order inside the scroll area, top to bottom: fleet launch notices
   (only when present), draft card(s) (full width, never gridded), the filter
-  bar, the task cards grid, then the session cards grid, then the paging line
+  bar 16 px under the draft card (a section gap: its frame and the filter
+  selects' edges were 4 px apart), the task cards grid, then the session
+  cards grid, then the paging line
   ([Filter Bar](../../WebUI-PRD.md#filter-bar),
   [Sessions beside tasks](../../WebUI-PRD.md#sessions-beside-tasks)).
 - **DASH-3** Page padding 16 px at 900/1280, 24 px at ≥ 1600; the content
@@ -153,8 +155,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   identifiable in greyscale (chip text + glyph).
 - **DASH-18** **Completed / merged:** a compact two-line card (glyph · title ·
   actions / repo · branch · agent · time · change summary), dimmed surface,
-  title still ≥ 4.5:1. **Failed:** compact with a 2 px red left accent and the
-  failure reason in text.
+  title still ≥ 4.5:1. **Failed:** compact with the failed status pill and
+  the failure reason in text, no left-edge accent (Design-System.md, "Borders", rule 7).
 - **DASH-19** **Actions** (Share, Stop, Cancel; Stop only while running):
   ≥ 24 px tall, ≥ 12 px label, one shared icon-button/ghost-button style;
   Stop's destructive hover is red; focus ring visible.
@@ -297,6 +299,15 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   text's start, 20 px), as today's `pl-5`; the glyph hangs in the gutter.
 - **DASH-48** The filter bar's left edge aligns with the grid's left edge and
   the draft card's; its height 28–32 px.
+- **DASH-81 The launcher is an input.** The draft card (the launcher) is the
+  page's main input, drawn as the task page's composer is: the input fill
+  and the ≥ 3:1 control edge, brand while typing or selected (CARD-1). Its
+  repository and branch selects, the agent picker, Arena at rest and the
+  options button are ghost controls (a hover fill and a focus ring, no edge
+  of their own); the one rule between the prompt and its toolbar stays.
+  The repository and branch selects hug their value (or placeholder), so
+  each chevron sits right after its label; the box widens only while the
+  reader types to filter (at most 9 rem).
 - **DASH-49** No text clipping or overlap at 900 px in any card state;
   long branch/repo names truncate with ellipsis and keep a `title`.
 
@@ -331,14 +342,17 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   timestamp (`zinc-400`), and `--text-muted` (dark `#475c85` is 2.6:1 —
   fails until the token is fixed by the WebUI brief).
 - **DASH-56** Filter control boundaries, progress fill vs track, and the
-  waiting/failed left accents: ≥ 3:1 against adjacent colours in both themes.
+  status pills and "Needs input" banner that carry the waiting, failed and
+  paused states (no left-edge accents (Design-System.md, "Borders", rule 7)): ≥ 3:1 against adjacent
+  colours in both themes.
   Card boundaries are the structural hairline (`--border-default`,
   1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
   raised fill, its title and its hairline, and its bordered buttons stay
   the only strong edges inside it.
-- **DASH-57** Colour semantics, one meaning each: green/emerald running or
-  done (with glyph), amber blocked/paused, cyan feedback, red failed, blue
-  progress, violet research. A colour is never the only carrier: every state
+- **DASH-57** Colour semantics, one meaning each, from the status tokens
+  (Design-System.md § Status, through `status-tone.ts`): running blue
+  (`--status-active`), queued or starting violet, waiting or blocked amber,
+  paused slate, stalled orange, failed red, done green (with glyph). A colour is never the only carrier: every state
   has text or a glyph.
 - **DASH-58** Status pill text on its tinted fill ≥ 4.5:1 (e.g. `emerald-300`
   on `emerald-500/10` over the dark card passes; in light it must switch to

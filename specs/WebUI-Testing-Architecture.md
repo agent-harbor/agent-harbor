@@ -266,7 +266,7 @@ The `viewmodel/` directory already contains pure ViewModels following this patte
 
 | ViewModel               | File                                    | Purpose                                          |
 | ----------------------- | --------------------------------------- | ------------------------------------------------ |
-| `MessageComposerVM`     | `viewmodel/message-composer-vm.ts`      | Message input validation, submit state           |
+| `AutocompleteVM`        | `viewmodel/autocomplete-vm.ts`          | The composer's completion by mode (WAC-AREQ1..8) |
 | `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
 | `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
 | `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
@@ -281,9 +281,38 @@ page (`createTaskDetailsPageVM`), home and conversation
 (`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
 (`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
 leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
-`/changes` (`createChangesPageVM`) and sign-out (`createSignOutPageVM`); each has a `services.ts`, a
+`/changes` (`createChangesPageVM`), sign-out (`createSignOutPageVM`) and
+the hosted auth pages (`createDeviceVerificationPageVM`,
+`createInviteAcceptPageVM`, `createVerifyEmailPageVM`) and the admin
+dashboard (`createAdminDashboardPageVM`) and the global Analytics page
+(`createAnalyticsPageVM`, whose plugin panels take a stand-in plugin-host
+transport in stories, `stand-ins/plugins.ts`), the org chart (`OrgChartVM`,
+given its services through `useOrgChartPageServices`), Marketplace
+(`createMarketplacePageVM`, `stand-ins/marketplace.ts`), Plan
+(`createPlanPageVM`; its one service, task creation, comes through
+`usePlanTaskCreation`), Scheduled Tasks (`createScheduledTasksPageVM` for
+the list, `createScheduledTaskPageVM` for one task, over
+`stand-ins/scheduled-tasks.ts`), Session Analytics
+(`createSessionAnalyticsPageVM`, the scope tiers over
+`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`), the
+data-source audit (`createDataSourceAuditPageVM`, over
+`stand-ins/data-source-audit.ts`), onboarding (`createOnboardingPageVM`:
+what the platform's wizard is handed, over `stand-ins/onboarding.ts`) and
+the read-only shared-session page
+(`createSharedSessionPageVM`: the session stream and the recording boundary,
+over `stand-ins/shared-session.ts`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
-its services, and its stand-in in `stand-ins/`.
+its services, and its stand-in in `stand-ins/`. The other storied admin and portal pages
+(tenants, audit logs; the portal dashboard, API keys, documentation,
+support) are page Views over components that read the admin or portal API
+through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`. The
+platform's admin pages (customers, a customer, the executor fleet, revenue)
+are page Views over the `@agent-harbor/platform-contract/admin` pages, given
+the admin calls through `useAdminPlatformApi`
+(`pages/admin/platform-services-context.tsx`); a story gives them
+`createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
+platform submodule they show the contract's notice.
 
 ### Components Needing ViewModel Extraction
 
@@ -355,8 +384,12 @@ ViewModel object, a layout or a variant of a component.
   selected network profile (WTA-AREQ12). A page story frames its page with
   `stories/app-page-frame.tsx` (`AppPageFrame`): the shell's View,
   `AppShellView` (`components/layout/AppShell.tsx`), over the stand-in
-  workspace switcher, search and inbox, the very frame `AppShell` gives the
-  live routes. The bar stories (`Shell/Top bar`) are the task details and
+  workspace switcher, search, inbox, sidebar and executor summary (the one
+  service the bar's executor button and the sidebar's fleet pulse both
+  read, `stand-ins/executors.ts`), the very frame `AppShell` gives the live
+  routes over the live ones. The page-stories smoke test
+  (`stories/__tests__/page-stories-smoke.test.tsx`) fails a page story that
+  makes any request (fetch, EventSource or WebSocket), frame included. The bar stories (`Shell/Top bar`) are the task details and
   home pages in one state of their bars, not bars assembled by the story. For a page, the stand-in is the
   page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
   `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
@@ -598,7 +631,7 @@ stand-in services instead:
 // Example: SessionCard with 3 activity rows (active state)
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionCardView } from './SessionCardView';
-import type { SessionCardVM } from '~/viewmodel/session-card-vm';
+import type { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 
 export default {
   title: 'Components/SessionCard',
@@ -826,14 +859,17 @@ Storybook mocks only the services the ViewModel uses.
 
 #### WTA-AREQ6: An enforcement check fails on a route or a story that diverges
 
-☐ Planned.
+✓ Implemented (`webui/app/src/architecture/page-architecture.test.ts`, with
+its rules in `page-architecture-rules.ts` and the allowlist in
+`page-architecture-allowlist.json`; a fourth rule checks page ViewModels, and
+`stand-in-imports.test.ts` checks that no route reaches a stand-in, WTA-AREQ10).
 
 A check in the unit-test suite fails when a route builds layout or reaches
 services, when a page View reaches services, or when a page story defines its
 own page or layout components.
 
 - _Rationale:_ the discrepancy went unnoticed because nothing checked it.
-- _Design:_ `webui/app/src/__tests__/page-architecture.test.ts` parses
+- _Design:_ `webui/app/src/architecture/page-architecture.test.ts` parses
   `routes/**/*.tsx`, `pages/**/*View.tsx` and `stories/**/*.stories.tsx` with
   the TypeScript compiler API (already a dependency; no new tool) and applies
   three rules. (1) A route module imports no `apiClient`, `lib/api`, `state/*`
@@ -843,9 +879,15 @@ own page or layout components.
   `EventSource` or `WebSocket`. (3) A story whose title starts with `Pages/`
   imports a `*PageView` from `pages/` and declares no module-level function or
   arrow component that returns JSX, except a `render` that only wraps the page
-  View in providers. The three rules ship with an allowlist of the files that
+  View in providers. (4) A page ViewModel imports no service module and
+  calls no router hook. (5) No story of any title declares a layout component
+  (one that draws a landmark, or is named `*Layout`, `*Shell` or `*Page`) or
+  assembles the app's frame or bars (`AppFrame`, `AppShell`, `Navbar`,
+  `PageTopBar`, `PageStatusBar`) itself; it frames a page with the story
+  frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
-  task details page and the dashboard among them); a second test fails when the allowlist grows
+  task details page and the dashboard among them; 50 routes and 6 page
+  stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
   or names a file that no longer violates, so it only shrinks. Each page's
   extraction removes its own entry; pages outside the task details page and the
   dashboard migrate under their owners. A deliberately violating fixture proves
@@ -971,6 +1013,29 @@ the stories.
       box has none of them, and dropping them would remove features nobody
       asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
+
+#### WTA-AREQ14: A component no production screen reaches is deleted
+
+☐ Planned, not built yet (operator, 2026-11-24, verbatim: "It's time to also
+reduce code duplication and alternative implementations in StoryBook and end
+up with consistent use of the production viewmodels and views on all pages.
+Components that are not referenced in the production screens.").
+
+Every component in `webui/app/src` and `webui/shared/src` is reached from a
+production route (directly or through the modules it imports). A component
+that only stories or tests import is either deleted with its stories or
+promoted into a production screen; Storybook shows no component the product
+does not draw.
+
+- _Rationale:_ alternative implementations kept alive by their stories are
+  how the stories drifted from the product (WTA-AREQ5, FST-B-56).
+- _Design:_ a check beside `stand-in-imports.test.ts` walks the imports of
+  every route the same way, lists the component modules (`*.tsx` exporting a
+  component) reached only from `*.stories.tsx` or tests, and fails when the
+  list grows or names a file that is now reached (an allowlist that only
+  shrinks, as WTA-AREQ6's).
+- _Observed:_ the check itself, with a fixture of a story-only component that
+  it must flag.
 
 ## Programmable Mock Server
 

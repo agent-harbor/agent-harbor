@@ -28,8 +28,10 @@ import type {
   SessionOrigin,
 } from '../lib/api';
 import { apiClient } from '../lib/api';
+import { createRestComposerAutocomplete } from '../lib/composer-autocomplete';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { useFocus } from './FocusContext';
-import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
+import { useDraftPromptAutoSave } from '@agent-harbor/webui-shared/components/task-feed/draft/useDraftPromptAutoSave';
 import type {
   LaunchAccountChoice,
   LaunchAccountSource,
@@ -37,9 +39,12 @@ import type {
   LaunchFleetSource,
   LaunchOptions,
   LaunchSchedulingSource,
-} from '../components/task-feed/draft/LaunchOptionsModal';
-import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
-import type { DraftCardInteraction, SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import { SpecSuggestionsVM } from '@agent-harbor/webui-shared/viewmodel/spec-suggestions-vm';
+import type {
+  DraftCardInteraction,
+  SpecSuggestionsProps,
+} from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -51,14 +56,17 @@ import {
   type AgentSelection,
   type DraftFleetTarget,
   type DraftRepository,
-} from '../components/task-feed/draft/draftCardUtils';
-import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
-import { getLiveClock } from '~/services/clock';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
+import type { SaveStatusType } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { getLiveStore } from '~/state/live-store';
 import { Effect } from 'effect';
 import { useNavigate } from '@solidjs/router';
-import { SchedulingVM, resolveBrowserTimezone } from '~/viewmodel/scheduling-vm';
-import { ScheduledTasksClient } from '~/services/scheduled-tasks-client';
+import {
+  SchedulingVM,
+  resolveBrowserTimezone,
+} from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
+import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { API_BASE_URL } from '~/lib/scheduled-tasks-base-url';
 import {
   buildScheduledTaskBody,
@@ -505,7 +513,15 @@ export type DraftCardState = {
    */
   applyLaunchOptions: (options: LaunchOptions) => void;
   specSuggestionsProps: () => SpecSuggestionsProps;
+  /**
+   * The prompt's autocomplete (WAC-AREQ1): a new task's, completing against
+   * the draft's repository at its branch.
+   */
+  autocomplete: AutocompleteVM;
 };
+
+/** One completion service for every draft card (its repository list is read once). */
+let draftAutocompleteService: ReturnType<typeof createRestComposerAutocomplete> | undefined;
 
 const DraftCardStateContext = createContext<DraftCardState>();
 
@@ -635,6 +651,22 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   };
 
   const selectedBranch = createMemo(() => draft().repo?.branch || '');
+
+  draftAutocompleteService ??= createRestComposerAutocomplete(apiClient);
+  const autocomplete = new AutocompleteVM({
+    service: draftAutocompleteService,
+    context: () => {
+      const repository = selectedRepository();
+      const url = repository?.mode === 'none' ? undefined : repository?.url;
+      const branch = selectedBranch();
+      return {
+        mode: 'new-task' as const,
+        ...(url ? { repositoryUrl: url } : {}),
+        ...(url && branch ? { branch } : {}),
+      };
+    },
+  });
+  onCleanup(() => autocomplete.dispose());
 
   const changeBranch = (branch: string | null) => {
     void updateDraft(draft().id, {
@@ -803,14 +835,11 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     void submit();
   };
 
-  const handlePromptKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      // Enter launches (PRD "Task Launch Keyboard Shortcuts"); on a form that
-      // cannot launch yet it is a submit attempt that reveals what is missing.
-      event.preventDefault();
-      void submit();
-    }
-  };
+  // Enter launches through the composer's field (ComposerField's `onSend`,
+  // the card's `onSubmit`: PRD "Task Launch Keyboard Shortcuts"); on a form
+  // that cannot launch yet it is a submit attempt that reveals what is
+  // missing. The keys the field leaves (none the draft needs) end here.
+  const handlePromptKeyDown = (_event: KeyboardEvent) => undefined;
 
   // ===========================================================================
   // Spec suggestions — debounced semantic search
@@ -958,6 +987,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     launchScheduling,
     applyLaunchOptions,
     specSuggestionsProps,
+    autocomplete,
   };
 };
 

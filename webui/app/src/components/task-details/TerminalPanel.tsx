@@ -53,7 +53,7 @@
  * reached through the timeline's scrub, never replayed in front of the viewer.
  */
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import {
   Show,
   createEffect,

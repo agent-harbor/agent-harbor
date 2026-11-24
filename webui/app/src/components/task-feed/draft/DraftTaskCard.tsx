@@ -16,9 +16,9 @@ import { createEffect, createMemo } from 'solid-js';
 
 import { type DraftTask } from '../../../lib/api.js';
 import { DraftCardStateProvider, useDraftCardState } from '../../../contexts/DraftContext';
-import { DraftTaskCardView } from './DraftTaskCardView';
-import { DraftCardVM } from '../../../viewmodel/draft-card-vm';
-import type { DraftRepository } from './draftCardUtils';
+import { DraftTaskCardView } from '@agent-harbor/webui-shared/components/task-feed/draft/DraftTaskCardView';
+import { DraftCardVM } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
+import type { DraftRepository } from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 
 export type DraftTaskCardProps = {
   draft: DraftTask;
@@ -136,5 +136,11 @@ const DraftTaskCardContent = (props: {
   // a reactive object spread. Solid's optimized CSR build can briefly expose
   // the newly recomputed spread without this nested property, which crashes
   // the dashboard before first paint when DraftTaskCardView reads it.
-  return <DraftTaskCardView {...viewProps()} specSuggestions={state.specSuggestionsProps()} />;
+  return (
+    <DraftTaskCardView
+      {...viewProps()}
+      specSuggestions={state.specSuggestionsProps()}
+      autocomplete={state.autocomplete}
+    />
+  );
 };

@@ -87,14 +87,14 @@ From top to bottom:
 │ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ │  burn, target line
 ├────────────────────────────────────────────┤
 │ Limited by backlog: 6 of 14 sessions       │  balance
-│ Inference ████████████████████████░░░ 22   │
-│ Compute   ██████████████░░░░░░░░░░░░░ 14   │
-│ Backlog   ██████│                       6  │
-│           ↑ throughput 6                   │
+│ ┌────────┐  Inference      22            › │
+│ │ square │  Compute        14            › │
+│ │  96 px │  Backlog         6 limiting   › │
+│ └────────┘  Operator       16            › │
 │ macOS: limited by compute (2 of 5)       › │
 │ ⚠ 31 session-hours of quota reset in 21 h │
 ├────────────────────────────────────────────┤
-│ Machines  4/5 executors ▲1  █▇▆▆▅▃▂ ▒▒  │  fleet
+│ Machines  4/5 executors ▲1  ≣ CPU rows    │  fleet
 │ Accounts  7 in rotation · 1 exhausted 4h › │
 │ Work      6 running · 0 ready · 6 on you › │
 ├────────────────────────────────────────────┤
@@ -135,7 +135,17 @@ the waiting count, the operator response latency and the burn sparkline.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
-- _Amended 2026-11-24:_ **Factors drill down.** Each bar is a control
+  _Amended 2026-11-24 (proposed, awaiting the operator,
+  [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
+  the bars are replaced by the **balance square** of the four capacities
+  (inference, compute, backlog and operator) at 96 px, with four factor rows
+  beside it: name, sustainable sessions, "limiting" on the binding ones.
+  Its geometry, and why it keeps the bars' common-scale property, are
+  [Fleet-Summary.md → The balance square](Fleet-Summary.md#the-balance-square).
+  While the operator is away and binds, the headline says so ("Limited by
+  you, away until 09:00").
+- _Amended 2026-11-24:_ **Factors drill down.** Each bar (now each factor
+  row and each corner of the square) is a control
   (Tab, Enter): it opens the app on the fleet dialog's drill-down for that
   factor (`agent-harbor://fleet/<factor>`,
   [Fleet-Summary.md → Drill-downs](Fleet-Summary.md#drill-downs)), whose
@@ -154,11 +164,13 @@ Three rows, each linking to its page:
 - **Machines.** "N/M executors" (available of all, the executor summary),
   "▲n" overloaded machines, and the
   [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
-  one bar per executor sorted by CPU demand against the dashed ideal, overload
-  rising above it, offline machines as hatched empty slots at the right in
-  proportion to their number. Without CPU samples the profile shows the ideal
-  and the offline share alone. (_Amended 2026-11-24_; it replaces the counts
-  by host-room verdict, which the fleet dialog's Machines row keeps.)
+  horizontal, as in the WebUI strip (one algorithm), one row per executor
+  stacked with no gaps, the most loaded at the top, against a dashed vertical
+  ideal, overload a warning-to-error tip past it, offline machines as empty
+  rows at the bottom in proportion to their number. Without CPU samples the
+  profile shows the ideal and the offline share alone. (_Amended
+  2026-11-24_; it replaces the counts by host-room verdict, which the fleet
+  dialog's Machines row keeps.)
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.
@@ -217,7 +229,10 @@ Process's resident memory stays within its budget when the popup is not used
 ## Accessibility
 
 - Every bar exposes its value as text in the accessibility tree ("Inference:
-  22 sessions; Compute: 14; Backlog: 6, limiting").
+  22 sessions; Compute: 14; Backlog: 6, limiting"). _Amended 2026-11-24:_ the
+  four factor rows do, operator included, and the square carries the name
+  [Fleet-Summary.md → Accessibility](Fleet-Summary.md#accessibility) gives
+  it.
 - Tab moves through the rows and actions in visual order. Enter activates.
   Esc closes.
 - State is never conveyed by colour alone. The binding bar is also named in
@@ -251,3 +266,6 @@ never disagree.
   daemon stopped, no process start is observed.
 - **Accessibility.** The accessibility tree carries the bar values and the
   headline for every fixture state.
+- _Amended 2026-11-24:_ **Balance square.** Fixture snapshots with the
+  operator binding (present and away), balanced, and three binding factors
+  render the square's documented corners in both themes.

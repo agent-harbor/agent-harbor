@@ -791,6 +791,7 @@ pub async fn run_conversation(
                 origin: Some(origin),
                 split_from,
                 origin_reason: why,
+                origin_event: None,
             };
             let created: Conversation =
                 Daemon::connect(&rest, config).await?.post_json(BASE, &request).await?;

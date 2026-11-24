@@ -50,7 +50,7 @@ import {
   convertEventsToCards,
   createTimelineFromEvents,
   sessionEventTimestampOrderKey,
-} from '../useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
