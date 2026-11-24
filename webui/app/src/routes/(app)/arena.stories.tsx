@@ -15,6 +15,7 @@ import type {
   ThinkingLevel,
   ArenaMode,
 } from '@agent-harbor/rest-client';
+import { AppPageFrame } from '../../stories/app-page-frame';
 import { StorybookProviders } from '../../stories/MockProviders';
 import { ArenaPageView, type BattlePhase } from '../../pages/arena/ArenaPageView';
 
@@ -35,11 +36,11 @@ interface ArenaStoryProps {
 
 const noop = () => {};
 
-/** The page View with the story's state, filling the viewport like the app's content area. */
+/** The page View with the story's state, in the app frame with the Navbar, as routes/(app).tsx renders it. */
 function ArenaStory(props: ArenaStoryProps) {
   return (
     <StorybookProviders>
-      <div class="h-screen">
+      <AppPageFrame>
         <ArenaPageView
           category={props.category}
           mode={props.mode}
@@ -64,7 +65,7 @@ function ArenaStory(props: ArenaStoryProps) {
           onVote={noop}
           onNewBattle={noop}
         />
-      </div>
+      </AppPageFrame>
     </StorybookProviders>
   );
 }
