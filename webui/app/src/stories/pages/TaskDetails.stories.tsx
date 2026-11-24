@@ -293,10 +293,22 @@ export const PiePopupClipboardRefuses: Story = {
  * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
  * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
  * the scrollbar) and it stays where you are; scroll back to the very bottom
- * and it follows again.
+ * and it follows again. The play scrolls up and waits for new events: Jump to
+ * latest, the small round button in the feed's bottom-right corner, with the
+ * count of events since (FEED-51); a click on it follows again.
  */
 export const StreamingFeed: Story = {
   render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const scroller = await canvas.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() => expect(scroller.scrollHeight).toBeGreaterThan(0));
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true }));
+    scroller.scrollBy({ top: -400 });
+    const jump = await canvas.findByTestId('jump-to-latest-button');
+    await canvas.findByTestId('unseen-event-count', undefined, { timeout: 5000 });
+    await expect(jump.getAttribute('aria-label')).toMatch(/^Jump to latest \(\d+ new\)$/);
+  },
 };
 
 /**
