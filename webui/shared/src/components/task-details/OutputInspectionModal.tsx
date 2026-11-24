@@ -143,15 +143,15 @@ function lineKind(line: OutputLine): 'stdout' | 'warning' | 'stderr' {
 const LINE_STYLE = {
   stdout: { row: '', gutter: 'border-bdr', text: 'text-primary', glyph: '', label: '' },
   warning: {
-    row: 'bg-status-warning/[0.08]',
-    gutter: 'bg-status-warning/15 border-status-warning/40',
+    row: 'bg-[var(--output-warning-bg)]',
+    gutter: 'bg-[var(--output-warning-gutter)] border-status-warning/40',
     text: 'text-status-warning-text',
     glyph: '▲',
     label: 'stderr warning',
   },
   stderr: {
-    row: 'bg-status-error/[0.08]',
-    gutter: 'bg-status-error/15 border-status-error/40',
+    row: 'bg-[var(--output-error-bg)]',
+    gutter: 'bg-[var(--output-error-gutter)] border-status-error/40',
     text: 'text-status-error-text',
     glyph: '!',
     label: 'stderr',

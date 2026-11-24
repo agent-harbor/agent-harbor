@@ -195,6 +195,11 @@
   /* Diff rows (DiffViewer): a tint of the status colour, so they follow the
      theme (the activity feed's diffs use the same mix, code-lines.css); the
      highlight marks the changed characters inside a row. */
+  /* Output rows (OutputInspectionModal): stderr and warning tints. */
+  --output-error-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
+  --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
+  --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
   --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
   --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
@@ -227,6 +232,13 @@
  */
 
 :root.light {
+  /* Output rows: the status hue over white (srgb), not a translucent tint
+     over the grey inset, which turned mauve and khaki. */
+  --output-error-bg: color-mix(in srgb, var(--status-error) 7%, white);
+  --output-error-gutter: color-mix(in srgb, var(--status-error) 14%, white);
+  --output-warning-bg: color-mix(in srgb, var(--status-warning) 8%, white);
+  --output-warning-gutter: color-mix(in srgb, var(--status-warning) 16%, white);
+
   /* Surfaces */
   --surface-page: #ffffff;
   --surface-card: #f3f3f3;
@@ -1615,7 +1627,9 @@ select option {
     color: var(--text-heading);
     font-weight: 600;
     background-color: color-mix(in oklab, var(--brand-primary) 18%, var(--surface-popup));
-    box-shadow: inset 0 0 0 1px var(--brand-primary);
+    /* A brand-tinted edge, not the bare accent: that is the focus ring's. */
+    box-shadow: inset 0 0 0 1px
+      color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
   }
   .segmented-item:is(:disabled, [aria-disabled='true']) {
     opacity: 0.45;
