@@ -64,7 +64,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
     >
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[11px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
         onClick={() => props.decrement(props.model)}
         aria-label="Decrease count"
       >
@@ -75,7 +75,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
       </span>
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[11px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
         onClick={() => props.increment(props.model)}
         aria-label="Increase count"
       >
@@ -88,7 +88,7 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
       </span>
       <button
         type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] text-muted hover:text-red-400 transition-colors cursor-pointer"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[11px] text-muted hover:text-status-error-text transition-colors cursor-pointer"
         onClick={() => props.reset(props.model)}
         aria-label="Remove"
       >
@@ -282,7 +282,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-white/[0.1] hover:border-white/[0.18]'}`}
+        class={`flex items-center gap-2 rounded-lg border bg-surface-input cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-bdr-interactive hover:border-brand/50'}`}
         role="group"
         aria-label="Selected models"
         onClick={e => {
@@ -296,7 +296,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
             when={hasSelectedModels()}
             fallback={
               <li
-                class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium text-muted`}
+                class={`${compact() ? 'text-[11px]' : 'text-[14px]'} leading-normal font-medium text-muted`}
               >
                 {props.placeholder ?? 'Agents'}
               </li>
