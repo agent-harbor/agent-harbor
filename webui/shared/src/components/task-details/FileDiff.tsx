@@ -57,13 +57,17 @@ export const FileDiff = (props: FileDiffProps) => {
     return currentFile.path.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
   };
   const badge = () => getStatusBadge(file().status);
-  /** The path's directory and file name: the directory truncates first. */
+  /** The path's directory and file name (its stem and extension): the directory truncates first. */
   const pathParts = () => {
     const path = file().path;
     const slash = path.lastIndexOf('/');
-    return slash < 0
-      ? { dir: '', name: path }
-      : { dir: path.slice(0, slash), name: path.slice(slash + 1) };
+    const name = path.slice(slash + 1);
+    const dot = name.lastIndexOf('.');
+    return {
+      dir: slash < 0 ? '' : path.slice(0, slash),
+      stem: dot > 0 ? name.slice(0, dot) : name,
+      ext: dot > 0 ? name.slice(dot) : '',
+    };
   };
   const handleLoadFullFile = () => props.onLoadFullFile?.(file());
   const requestDiff = (force = false) => {
@@ -96,23 +100,34 @@ export const FileDiff = (props: FileDiffProps) => {
     <div
       ref={root}
       id={anchorId()}
-      class={`
-        border-b border-bdr
-        last:border-b-0
-      `}
+      // Full width, never under 14rem: a shrink-to-fit parent (a centered
+      // story) does not collapse it to its chip, its path being truncatable.
+      class="w-full min-w-56 border-b border-bdr last:border-b-0"
     >
       {/* RSB-31/57: one row at every width (<= 48 px): the status chip, the
-          path, the line counts and the actions. The path never wraps: its
-          directory truncates first (end ellipsis, dimmed), then the file
-          name; the full path is the tooltip. Below 26rem "Load Full File" is
-          an icon button. The actions are bordered small buttons (RSB-31). */}
+          path, the line counts and the actions. The path never wraps, and the
+          file name (with its extension) stays whole: only the directory
+          truncates, at its start ("…/changes-sidebar/"), down to "…/"; the
+          name truncates only when it alone outgrows the row. To make room
+          first, below 22rem the chip shows its letter and below 18rem the
+          line counts go (the file list has them). The full path is the
+          tooltip. Below 26rem "Load Full File" is an icon button. The actions
+          are bordered small buttons (RSB-31). */}
       <div class="@container sticky top-0 z-10 border-b border-bdr-subtle bg-surface-section px-3 py-1.5">
         <div
-          class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-2"
+          class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-2 @max-[22rem]:gap-x-1.5"
           data-testid="file-diff-header"
         >
-          <span class={`chip ${badge().chip}`} data-testid="file-diff-status">
-            {badge().label}
+          <span
+            class={`chip ${badge().chip}`}
+            data-testid="file-diff-status"
+            title={badge().label}
+            aria-label={badge().label}
+          >
+            <span class="@max-[22rem]:hidden">{badge().label}</span>
+            <span class="hidden @max-[22rem]:inline" aria-hidden="true">
+              {badge().letter}
+            </span>
           </span>
           <h3
             class="flex min-w-0 whitespace-nowrap font-mono text-[13px] font-semibold leading-6 text-heading"
@@ -120,13 +135,31 @@ export const FileDiff = (props: FileDiffProps) => {
             title={file().path}
           >
             <Show when={pathParts().dir}>
-              <span class="min-w-0 shrink-[1000] truncate font-normal text-secondary">
-                {pathParts().dir}/
+              {/* rtl: the ellipsis at the start, the end of the directory kept;
+                  the path itself an ltr isolate, so its "/" stay in place. */}
+              <span
+                class="min-w-[2ch] truncate font-normal text-secondary [direction:rtl]"
+                data-testid="file-diff-dir"
+              >
+                <bdi dir="ltr">{pathParts().dir}/</bdi>
               </span>
             </Show>
-            <span class="min-w-0 truncate">{pathParts().name}</span>
+            {/* Never shrunk by the flex row (a sub-pixel shrink would cut its
+                extension): capped at the row, less the directory's "…/";
+                capped, its stem truncates and the extension stays. */}
+            <span
+              class="flex shrink-0"
+              classList={{
+                'max-w-full': !pathParts().dir,
+                'max-w-[calc(100%-2ch)]': !!pathParts().dir,
+              }}
+              data-testid="file-diff-name"
+            >
+              <span class="min-w-0 truncate">{pathParts().stem}</span>
+              <span class="flex-none">{pathParts().ext}</span>
+            </span>
           </h3>
-          <LineCounts file={file()} />
+          <LineCounts file={file()} class="@max-[18rem]:hidden" />
           <div class="flex items-center gap-1" data-testid="file-diff-actions">
             <Show when={props.onLoadFullFile}>
               <button
