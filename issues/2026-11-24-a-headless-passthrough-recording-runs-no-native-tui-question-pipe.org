@@ -1,0 +1,53 @@
+#+TITLE: A headless passthrough recording runs no native-TUI question pipe
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =inbox6-acp-stdio= (=agents= =b95d8a457a= plus the Manager answer routing of =issues/2026-11-24-the-managers-answer-to-a-native-tui-sessions-held-question-is-refused-as-a-bad-feedback-id.org=), Claude Code 2.1.322, Linux x86_64 (nixos-ci-bare-003)
+  :area: =crates/ah-tui/src/record.rs= (=execute_with_passthrough_api= vs =execute=); =crates/ah-tui/src/native_tui_question_pipe.rs=; =crates/ah-tui/src/passthrough_control_bridge.rs=
+  :END:
+
+* Expected
+
+  The production native-TUI question pipe is the recorder
+  (milestone =M12= of =milestones/Agent-Question-Automation.milestones.org=;
+  =specs/Agent-Question-Automation.md= § Delivering to a held question). The
+  recorder recognizes a question or a tool-approval dialog on the agent's
+  settled screen and parks it (=SessionAwaitingInput= + =AgentQuestion=). It
+  then takes the answer: a person's =DeliverQuestionAnswer=, or the Manager's
+  =DeliverManagerQuestionAnswer=. That holds for every native TUI session AH
+  records, including the sessions the task manager launches itself: a
+  WebUI or REST session, and the Manager's leaves.
+
+* Observed
+
+  =RecorderQuestionPipe= is created only in the interactive recorder
+  (=record::execute=). A session the task manager launches is recorded by
+  the headless passthrough recorder (=record::execute_with_passthrough_api=
+  over =ah_recorder::passthrough_recorder=), which creates none. So such a
+  session never parks a question or a permission dialog. The inbox does not
+  list it, and neither the operator's card nor the Manager can answer it.
+
+  Found in the Manager full-loop e2e
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs=,
+  case 3). A REST-launched Claude Code leaf, whose workspace asks before
+  every =Bash= call, showed its tool-permission dialog. The leaf's history
+  then holds no =agent_question= and no =session_awaiting_input=, and its
+  wait never reached the inbox within 300 s. Cases 2 and 3 are =#[ignore]=
+  on this issue.
+
+* Plan
+
+  Run the same pipe beside the passthrough recorder, as the control bridge
+  does (=passthrough_control_bridge=): an in-process follower of the
+  recorder's session socket.
+  - It feeds =PtyData= and =PtyResize= into =RecorderQuestionPipe=, settling
+    on the interactive recorder's debounce and safety tick.
+  - It writes the pipe's keystrokes back as =InjectInput= on its own
+    follower connection.
+  - It sends the pipe's events through the recording's event forwarder.
+  - It takes answers from the control bridge's =answer= route, where the
+    task manager's answer frames now arrive.
+
+  Then remove the =#[ignore]= from cases 2 and 3.

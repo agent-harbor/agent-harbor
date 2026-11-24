@@ -221,14 +221,10 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               <div class="flex items-center gap-2">
                 <span class="font-medium text-heading text-sm">{node.snapshot.label}</span>
                 <Show when={node.snapshot.isBranchPoint}>
-                  <span class="inline-flex items-center rounded-full bg-status-waiting/10 border border-status-waiting/20 px-1.5 py-0.5 text-[10px] font-medium text-status-waiting-text">
-                    Fork Point
-                  </span>
+                  <span class="chip chip-waiting">Fork Point</span>
                 </Show>
                 <Show when={isCurrent}>
-                  <span class="inline-flex items-center rounded-full bg-brand-primary/10 border border-brand-primary/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-primary">
-                    Current
-                  </span>
+                  <span class="chip chip-brand">Current</span>
                 </Show>
               </div>
               <div class="flex items-center gap-2">
@@ -400,7 +396,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                         <span class="truncate text-sm text-heading">{change.label}</span>
                         <Show when={change.pinned}>
                           <span
-                            class="inline-flex items-center rounded-full border border-status-waiting/20 bg-status-waiting/10 px-1.5 py-0.5 text-[10px] font-medium text-status-waiting-text"
+                            class="chip chip-waiting"
                             data-testid="reclamation-pinned-badge"
                             title={change.pinnedReason ?? 'pinned'}
                           >

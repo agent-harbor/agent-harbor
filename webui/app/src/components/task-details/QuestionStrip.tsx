@@ -36,6 +36,25 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { Present } from '../../lib/Present';
 
+/**
+ * The kind word's colour: a question is the question amber, a notice (an
+ * `information` request, nothing to answer) the informational blue, so the
+ * two never read alike. Shared with the opened form's eyebrow
+ * (FeedbackResponse).
+ */
+export function feedbackKindTextClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'text-status-active-text'
+    : 'text-question-fg';
+}
+
+/** The kind word as a chip (the strip's rows): its colour on its own tint. */
+function feedbackKindChipClass(type: string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? 'bg-status-active/15 text-status-active-text'
+    : 'bg-question-chip-bg text-question-fg';
+}
+
 /** The form's least height before it falls back to a share of the window. */
 const MIN_FORM_HEIGHT_PX = 160;
 /** The space the open form leaves at the column's bottom edge (FB-28). */
@@ -207,8 +226,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
           </button>
           <button
             type="button"
-            class="btn btn-secondary btn-sm tabular-nums"
-            classList={{ 'bg-surface-hover': listOpen() }}
+            // Open is the fill alone, as on every other trigger: the focus
+            // ring only while it is closed (bar-icon-button's rule).
+            class="btn btn-secondary btn-sm tabular-nums aria-expanded:bg-surface-hover aria-expanded:focus-visible:outline-none"
             aria-expanded={listOpen()}
             aria-haspopup="menu"
             data-testid="feedback-requests-all"
@@ -248,7 +268,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                     <span class="w-6 flex-none text-right tabular-nums text-secondary">
                       {index() + 1}.
                     </span>
-                    <span class="w-16 flex-none font-medium text-question-fg">
+                    <span class={`w-16 flex-none font-medium ${feedbackKindTextClass(item.type)}`}>
                       {feedbackRequestKindLabel(item.type)}
                     </span>
                     {/* The asker only when the askers differ. */}
@@ -287,7 +307,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       agent (TDP-AREQ22, amended 2026-11-19, later):
                       "Question" ("Notice"), who asks, the title. */}
                   <span
-                    class="flex-none rounded bg-question-chip-bg px-1.5 py-px text-[11px] font-medium leading-4 text-question-fg"
+                    class={`flex-none rounded px-1.5 py-px text-[11px] font-medium leading-4 ${feedbackKindChipClass(item.type)}`}
                     data-testid={`feedback-request-kind-${item.id}`}
                   >
                     {feedbackRequestKindLabel(item.type)}

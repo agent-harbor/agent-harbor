@@ -20,6 +20,7 @@ import {
   groupByAgent,
   sortProfiles,
 } from '../../viewmodel/browser-profiles-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Props
@@ -131,7 +132,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       {/* Add profile form */}
       <Show when={showAddForm()}>
         <form
-          class="rounded-lg border border-bdr-subtle bg-surface-card p-4 space-y-3"
+          class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4 space-y-3`}
           onSubmit={handleAdd}
         >
           <div class="grid grid-cols-2 gap-3">
@@ -205,7 +206,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       <Show
         when={props.profiles.length > 0}
         fallback={
-          <div class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-12 text-center`}>
             <svg
               class="mx-auto mb-3 h-10 w-10 text-muted opacity-30"
               fill="none"

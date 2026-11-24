@@ -135,11 +135,11 @@ function Skeleton(): JSX.Element {
       <For each={[0, 1, 2, 3, 4, 5, 6, 7]}>
         {index => (
           <div class="flex h-6 items-center gap-2 px-2">
-            <span class="h-2 w-3 rounded bg-surface-hover" />
-            <span class="h-2 w-6 rounded bg-surface-hover" />
-            <span class="h-2 w-12 rounded bg-surface-hover" />
+            <span class="h-2 w-3 rounded bg-surface-skeleton" />
+            <span class="h-2 w-6 rounded bg-surface-skeleton" />
+            <span class="h-2 w-12 rounded bg-surface-skeleton" />
             <span
-              class="h-2 rounded bg-surface-hover"
+              class="h-2 rounded bg-surface-skeleton"
               style={{ width: `${30 + ((index * 37) % 50)}%` }}
             />
           </div>

@@ -14,6 +14,7 @@
 import { createSignal, Show, onMount } from 'solid-js';
 import type { Quotas, QuotasRequest } from '~/services/admin/types';
 import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface QuotaEditorProps {
   /** Tenant ID */
@@ -295,7 +296,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Quota Form */}
       <Show when={!loading()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+          <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
             <div class="space-y-6">
               {/* Max Requests Per Day */}
               <div class="space-y-2">

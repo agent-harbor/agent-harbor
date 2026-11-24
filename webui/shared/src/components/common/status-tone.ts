@@ -120,15 +120,19 @@ export const STATUS_ICON_CLASS: Record<StatusTone, string> = {
   neutral: 'text-status-neutral',
 };
 
-/** A pill's tint, edge and word (the session and task cards' status pill). */
+/**
+ * A status chip (the session and task cards' status, an API key's state): the
+ * one `.chip` (app.css) in the state's tone, so every status word is the same
+ * 11 px uppercase tinted chip wherever it sits.
+ */
 export const STATUS_PILL_CLASS: Record<StatusTone, string> = {
-  active: 'border-status-active/30 bg-status-active-bg text-status-active-text',
-  queued: 'border-status-queued/30 bg-status-queued-bg text-status-queued-text',
-  waiting: 'border-status-waiting/30 bg-status-waiting-bg text-status-waiting-text',
-  warning: 'border-status-warning/30 bg-status-warning-bg text-status-warning-text',
-  error: 'border-status-error/30 bg-status-error-bg text-status-error-text',
-  success: 'border-status-success/30 bg-status-success-bg text-status-success-text',
-  paused: 'border-status-paused/30 bg-status-paused-bg text-status-paused-text',
-  skipped: 'border-status-skipped/30 bg-status-skipped-bg text-status-skipped-text',
-  neutral: 'border-bdr-interactive bg-surface-hover text-secondary',
+  active: 'chip chip-active',
+  queued: 'chip chip-queued',
+  waiting: 'chip chip-waiting',
+  warning: 'chip chip-warning',
+  error: 'chip chip-error',
+  success: 'chip chip-success',
+  paused: 'chip chip-paused',
+  skipped: 'chip chip-skipped',
+  neutral: 'chip chip-neutral',
 };

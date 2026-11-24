@@ -14,6 +14,7 @@ import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
 import { adminApiClient } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface TenantListProps {
   /** Initial tenants data (for SSR) */
@@ -242,7 +243,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>

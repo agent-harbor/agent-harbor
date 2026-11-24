@@ -29,8 +29,10 @@ import {
 import { createStore, reconcile } from 'solid-js/store';
 import {
   STATUS_DOT_CLASS,
+  STATUS_PILL_CLASS,
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 
 import type {
   Areq,
@@ -468,11 +470,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                     aria-label={t.label}
                     title={t.label}
                     data-testid={`changes-tab-${t.id}`}
-                    class={`flex h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 text-xs whitespace-nowrap transition-[color,opacity] data-clipped:opacity-0 @[560px]:px-2 ${
-                      currentTab() === t.id
-                        ? 'border-brand font-medium text-heading'
-                        : 'border-transparent text-secondary hover:text-heading'
-                    }`}
+                    class="tab px-1.5 data-clipped:opacity-0 @[560px]:px-2"
                     onClick={() => {
                       setUserPickedTab(true);
                       setTab(t.id);
@@ -756,7 +754,7 @@ function TestsByMilestone(props: {
                           <Show when={v.added}>
                             <span class="chip chip-brand">added</span>
                           </Show>
-                          <span class="flex-none text-[11px] text-muted">{v.status}</span>
+                          <StatusChip status={v.status} />
                         </div>
                         <Show when={v.description}>
                           <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
@@ -781,6 +779,15 @@ function TestsByMilestone(props: {
   );
 }
 
+/** A milestone's or a check's status as the shared chip in its tone, in words (`In progress`). */
+function StatusChip(props: { status: string }): JSX.Element {
+  const label = () => {
+    const words = props.status.replace(/[_-]+/g, ' ').trim();
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  };
+  return <span class={`flex-none ${STATUS_PILL_CLASS[statusTone(props.status)]}`}>{label()}</span>;
+}
+
 /** RS-AREQ6: each milestone's Implementation Details as written, and its Key Source Files. */
 function ImplementationByMilestone(props: {
   milestones: readonly MilestoneReview[];
@@ -803,12 +810,16 @@ function ImplementationByMilestone(props: {
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
                   <span class="min-w-0 flex-1 truncate">{m.title}</span>
-                  <span class="flex-none text-[11px] text-muted">{m.status}</span>
+                  <StatusChip status={m.status} />
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
-                    {m.implementationDetails}
-                  </div>
+                  {/* The source's paragraphs, reflowed (a plan file is hard-wrapped). */}
+                  <Markdown
+                    source={m.implementationDetails}
+                    reflow
+                    class="[--content-prose-size:0.75rem]"
+                    testId={`implementation-details-${m.id}`}
+                  />
                 </Show>
                 <Show when={m.keySourceFiles.length > 0}>
                   <h5 class="mt-2 text-[11px] font-semibold uppercase text-muted">

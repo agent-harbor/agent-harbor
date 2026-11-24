@@ -48,6 +48,9 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one loading-skeleton fill: about 1.3-1.45:1 on the card, section
+     and popup surfaces, so a skeleton's bars read in both themes. */
+  --surface-skeleton: #22304f;
   /* The one background of the page's sections: top bar, sidebars, centre
      column and status bar (the operator, 2026-11-19: "consistent background
      color with very subtle borders"), the centre column's colour. */
@@ -63,7 +66,7 @@
   --text-inverse: #05070d;
 
   /* Borders — subtle but perceptible, content-first */
-  --border-default: #151c2c;
+  --border-default: #243049;
   --border-subtle: #0c1220;
   --border-active: rgba(143, 245, 255, 0.5);
 
@@ -224,6 +227,9 @@
      values, never redefined by the light theme, so the light remap cannot
      turn their controls dark-on-dark. */
   --overlay-scrim: rgb(0 0 0 / 0.9);
+  /* The lightbox's toolbar band: opaque, so the page's top bar never reads
+     through it (the scrim's colour over black). */
+  --overlay-bar: #0b0d12;
   --overlay-text: #e5e7eb;
   --overlay-text-muted: #aab2c2;
   --overlay-heading: #ffffff;
@@ -263,6 +269,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-skeleton: #d5dae1;
   --surface-section: #ffffff;
 
   /* Text */
@@ -395,6 +402,7 @@
   --color-surface-overlay: var(--surface-overlay);
   --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
+  --color-surface-skeleton: var(--surface-skeleton);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
@@ -505,6 +513,7 @@
   --color-brand: var(--brand-primary);
 
   --color-overlay-scrim: var(--overlay-scrim);
+  --color-overlay-bar: var(--overlay-bar);
   --color-overlay-text: var(--overlay-text);
   --color-overlay-text-muted: var(--overlay-text-muted);
   --color-overlay-heading: var(--overlay-heading);
@@ -753,6 +762,12 @@ progress {
     padding-left: 0.625rem;
     font-size: 0.8125rem;
     line-height: 1.25;
+  }
+  /* Every placeholder is the muted text token (>= 4.5:1 on the input fill in
+     both themes), not the preflight's half-transparent current colour. */
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
   }
 }
 input[type='checkbox'],
@@ -1244,6 +1259,48 @@ select option {
 }
 
 /* =============================================================================
+ * Tabs
+ * =============================================================================
+ * The one underline tab of a tab bar (the right sidebar's categories, the
+ * Settings, Arena and Leaderboard sections): 32 px, 12 px label, a 2 px
+ * brand underline and heading text when selected (`aria-selected`),
+ * secondary text otherwise. A count rides after the label. A call site's
+ * padding utilities still apply (the sidebar's narrow tabs).
+ */
+@layer components {
+  .tab {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 0.25rem;
+    height: 2rem;
+    padding: 0 0.5rem;
+    border-bottom: 2px solid transparent;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      color 120ms,
+      border-color 120ms,
+      opacity 120ms;
+  }
+  .tab:hover {
+    color: var(--text-heading);
+  }
+  .tab[aria-selected='true'] {
+    border-bottom-color: var(--brand-primary);
+    color: var(--text-heading);
+    font-weight: 500;
+  }
+  .tab:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: -2px;
+  }
+}
+
+/* =============================================================================
  * Chips
  * =============================================================================
  * The one status chip (stages, change kinds, file statuses, `stuck`, `wide
@@ -1553,8 +1610,10 @@ select option {
     box-shadow: inset 0 0 0 1px
       color-mix(in oklab, var(--brand-primary) 45%, var(--border-interactive));
   }
+  /* A segment that cannot be chosen now (Share the code / branch with no
+     branch): the muted label, still readable (>= 4.5:1), not faded. */
   .segmented-item:is(:disabled, [aria-disabled='true']) {
-    opacity: 0.45;
+    color: var(--text-muted);
     cursor: not-allowed;
   }
 }

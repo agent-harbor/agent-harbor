@@ -346,28 +346,37 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
                         <div class="truncate font-medium">{workspace.name}</div>
-                        <div class="popup-item-meta flex items-center gap-1.5">
-                          {formatRepoCount(workspace.repoCount)}
-                          {/* Default badge, beside the repository count so the name keeps its width */}
+                        {/* One line: the count truncates before it wraps, the
+                            default badge beside it keeps its width. */}
+                        <div class="popup-item-meta flex min-w-0 items-center gap-1.5">
+                          <span class="min-w-0 truncate">
+                            {formatRepoCount(workspace.repoCount)}
+                          </span>
                           <Show when={workspace.isDefault}>
-                            <span class="chip chip-brand">default</span>
+                            <span class="chip chip-brand flex-none">default</span>
                           </Show>
                         </div>
                       </div>
 
-                      {/* Current indicator */}
-                      <Show when={isCurrent()}>
-                        <svg
-                          class="h-4 w-4 shrink-0 text-brand-primary"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          aria-hidden="true"
-                        >
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                        </svg>
-                      </Show>
+                      {/* Current indicator, in its own 16 px column on every row */}
+                      <span class="flex h-4 w-4 flex-none items-center justify-center">
+                        <Show when={isCurrent()}>
+                          <svg
+                            class="h-4 w-4 text-brand-primary"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            aria-hidden="true"
+                          >
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              d="M5 13l4 4L19 7"
+                            />
+                          </svg>
+                        </Show>
+                      </span>
                     </button>
                     <Show when={props.loadIndexSummary}>
                       <WorkspaceIndexCounters

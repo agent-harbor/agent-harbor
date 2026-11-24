@@ -1048,7 +1048,8 @@ fn observe(
 /// for one fetch of `origin` into `<N>/heads/*`, limited and ended as every
 /// process under a pool's lock is ([`in_pool`]). The URLs the checkouts name
 /// are not tried; a failure is reported against the pool's URL, user info
-/// removed. Nothing in the pool is created or configured.
+/// removed. Nothing in the pool is created or configured; a blob-less pool
+/// is fetched blob-less ([`crate::reprobuild::pool_is_blob_less`]).
 fn observe_pool(
     location: &dyn MirrorLocation,
     settings: &FetcherSettings,
@@ -1080,7 +1081,10 @@ fn observe_pool(
         let args = location.fetch_args(local, mirror, &pool_url)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // No lazy fetch inside the fetch: one would record a filter in the
-        // pool's configuration (rule 7).
+        // pool's configuration (rule 7). A blob-less pool is fetched
+        // blob-less instead, the filter declared on the command line
+        // (`fetch_args`, rule 2), so no delta of the pack is based on a blob
+        // the pool lacks.
         let fetch_runner =
             in_pool(remote.with_timeout(settings.fetch_timeout).with_env("GIT_NO_LAZY_FETCH", "1"));
         if let Err(error) = fetch_runner.remote(pool, &target, &arg_refs) {

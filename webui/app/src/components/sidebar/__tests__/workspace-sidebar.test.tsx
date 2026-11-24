@@ -520,15 +520,15 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in as many 20 rem masonry columns as fit, 8 px apart', async () => {
+  it('lays the cards out in as many 20 rem columns as fit (the dashboard grid), 8 px apart', async () => {
     const { sidebar, loaded } = setup();
     await loaded();
     const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
     for (const cls of [
-      '@min-[600px]:columns-[20rem]',
+      '@min-[600px]:grid',
+      '@min-[600px]:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))]',
+      '@min-[600px]:items-start',
       '@min-[600px]:gap-2',
-      '@min-[600px]:*:mb-2',
-      '@min-[600px]:*:break-inside-avoid',
     ])
       expect(grid.classList).toContain(cls);
   });

@@ -10,6 +10,7 @@ import { createSignal } from 'solid-js';
 
 import { AppFrame } from '../../components/layout/AppFrame';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
 import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
@@ -32,6 +33,8 @@ export interface HomePageOptions {
   changes?: ChangesApi | null;
   /** The sidebar maximized at first; the toggles' double click maximizes and restores either one. */
   expanded?: 'left' | 'right';
+  /** The History group's entries; absent: the stand-in's. */
+  history?: ChatHistorySessionItemDto[];
   /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
 }
@@ -57,6 +60,9 @@ export function page(opts: HomePageOptions = {}) {
         navigate,
         pollMs: 2_000,
         mocked: () => opts.mocked ?? [],
+        ...(opts.history
+          ? { readHistory: async () => ({ ok: true as const, items: opts.history! }) }
+          : {}),
       }),
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],

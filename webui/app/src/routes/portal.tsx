@@ -58,7 +58,7 @@ export default function PortalLayout(props: RouteSectionProps) {
             <div class="window-titlebar flex h-16 items-center border-b border-bdr px-6 window-inset:pl-[var(--window-controls-inset-start)]">
               <A href="/portal" class="flex items-center">
                 <svg
-                  class="h-8 w-8 text-teal-600"
+                  class="h-8 w-8 text-brand"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -93,7 +93,7 @@ export default function PortalLayout(props: RouteSectionProps) {
                               class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
                                 isActive(item)
                                   ? 'bg-brand-light text-brand font-semibold border-l-2 border-brand'
-                                  : 'text-muted hover:bg-surface-hover hover:text-primary'
+                                  : 'text-secondary hover:bg-surface-hover hover:text-heading'
                               }`}
                             >
                               <svg

@@ -83,9 +83,9 @@ export interface PageStatusBarProps {
   class?: string;
 }
 
-/** The look of a plain chip of the bar, for items that have none of their own. */
+/** The look of a plain item of the bar, for items that have none of their own: the 12 px of its peers. */
 export const STATUS_BAR_CHIP_CLASS =
-  'inline-flex h-5 flex-none items-center gap-1 whitespace-nowrap rounded px-1.5 text-[11px] leading-none text-secondary';
+  'inline-flex h-5 flex-none items-center gap-1 whitespace-nowrap rounded px-1.5 text-xs leading-none text-secondary';
 
 export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
   const slot = useContext(StatusBarSlotContext);

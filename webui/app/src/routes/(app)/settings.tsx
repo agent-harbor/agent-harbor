@@ -50,6 +50,7 @@ import type {
   VoiceScreenContextMode,
   VoiceTtsEngine,
 } from '~/viewmodel/voice-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 const TABS = [
   { id: 'general', label: 'General' },
@@ -224,16 +225,12 @@ export default function Settings(props: { initialTab?: TabId }) {
           <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
             Settings
           </h2>
-          <nav class="flex gap-0" aria-label="Settings tabs" role="tablist">
+          <nav class="-ml-2 flex gap-1" aria-label="Settings tabs" role="tablist">
             <For each={TABS}>
               {tab => (
                 <button
                   onClick={() => setActiveTab(tab.id)}
-                  class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
-                    activeTab() === tab.id
-                      ? 'border-brand text-brand'
-                      : 'border-transparent text-secondary hover:border-bdr-interactive hover:text-primary'
-                  }`}
+                  class="tab"
                   aria-selected={activeTab() === tab.id}
                   role="tab"
                 >
@@ -892,18 +889,9 @@ function VoiceSettings() {
   );
 }
 
-/**
- * The one select of the Settings tabs: the native control (its chevron, its
- * keyboard and its menu) on the input surface with the interactive border, so
- * its edge reads on the row in both themes (WUI-HF-5, SET-11/15).
- */
-const SETTING_INPUT_CLASS = 'input h-9 px-3 text-sm';
-const SETTING_SELECT_CLASS =
-  'h-9 rounded-lg border border-bdr-interactive bg-surface-input px-3 text-sm text-primary focus:border-brand focus:ring-1 focus:ring-brand/40 focus:outline-none cursor-pointer';
-
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class="flex items-center justify-between rounded-xl border border-bdr bg-surface-overlay p-4">
+    <div class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
       <div>
         <p class="text-sm font-medium text-heading">{props.label}</p>
         <p class="text-xs text-secondary">{props.description}</p>
@@ -933,7 +921,6 @@ function GeneralSettings() {
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
           <select
-            class={SETTING_SELECT_CLASS}
             value={shownTheme()}
             onChange={event => setTheme(event.currentTarget.value as Theme)}
             data-testid="settings-theme-select"
@@ -947,7 +934,7 @@ function GeneralSettings() {
           </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
-          <select class={SETTING_SELECT_CLASS}>
+          <select>
             <option>VS Code</option>
             <option>Cursor</option>
             <option>Windsurf</option>
@@ -957,7 +944,7 @@ function GeneralSettings() {
           label="Activity Lines"
           description="Number of activity lines shown on task cards"
         >
-          <input type="number" value="3" min="1" max="10" class={`w-20 ${SETTING_INPUT_CLASS}`} />
+          <input type="number" value="3" min="1" max="10" class="input w-20" />
         </SettingRow>
       </div>
     </div>
@@ -984,7 +971,7 @@ function KeyboardSettings() {
         <h2 class="text-base font-semibold text-heading">Keyboard Shortcuts</h2>
         <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
-      <div class="overflow-hidden rounded-xl border border-bdr bg-surface-overlay">
+      <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-bdr">
@@ -1023,21 +1010,21 @@ function AgentSettings() {
       </div>
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
-          <select class={SETTING_SELECT_CLASS}>
+          <select>
             <option>Claude Code</option>
             <option>Codex</option>
             <option>Copilot</option>
           </select>
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
-          <select class={SETTING_SELECT_CLASS}>
+          <select>
             <option>Docker (Recommended)</option>
             <option>Copy-on-Write</option>
             <option>None</option>
           </select>
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
-          <select class={SETTING_SELECT_CLASS}>
+          <select>
             <option>Isolated Copy</option>
             <option>In-Place</option>
           </select>
@@ -1066,7 +1053,9 @@ function ActiveAgentsSettings() {
       <div class="space-y-3">
         <For each={agents}>
           {agent => (
-            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200">
+            <div
+              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-200`}
+            >
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>
                 <p class="text-xs text-secondary">{agent.model}</p>
@@ -1161,12 +1150,12 @@ function ExtrasSettings() {
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to add"
-          class={`flex-1 ${SETTING_INPUT_CLASS}`}
+          class="input flex-1"
         />
         <button
           type="submit"
           disabled={busy() || newExtra().trim().length === 0}
-          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:cursor-not-allowed disabled:opacity-50"
+          class="btn btn-primary"
         >
           Add
         </button>
@@ -1180,7 +1169,9 @@ function ExtrasSettings() {
           >
             <For each={extras()?.default ?? []}>
               {name => (
-                <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                <div
+                  class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
+                >
                   <div class="flex items-center gap-2">
                     <p class="text-sm font-medium text-heading">{name}</p>
                     <Show when={installedSet().has(name)}>
@@ -1311,7 +1302,6 @@ export function ExtrasDefaultEditors() {
           aria-label="Default editor scope"
           value={scope()}
           onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
-          class={SETTING_SELECT_CLASS}
         >
           <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
         </select>
@@ -1333,7 +1323,7 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewName(event.currentTarget.value)}
           placeholder="extra-name[@version]"
           aria-label="Extra name to enable"
-          class={`flex-1 ${SETTING_INPUT_CLASS}`}
+          class="input flex-1"
         />
         <input
           type="text"
@@ -1341,12 +1331,12 @@ export function ExtrasDefaultEditors() {
           onInput={event => setNewOptions(event.currentTarget.value)}
           placeholder="key=value, key2=value2"
           aria-label="Option overrides"
-          class={`flex-1 ${SETTING_INPUT_CLASS}`}
+          class="input flex-1"
         />
         <button
           type="submit"
           disabled={busy() || newName().trim().length === 0}
-          class="btn btn-primary h-9 px-4"
+          class="btn btn-primary"
         >
           Enable
         </button>
@@ -1368,7 +1358,9 @@ export function ExtrasDefaultEditors() {
                   <Show
                     when={card}
                     fallback={
-                      <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                      <div
+                        class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
+                      >
                         <div class="flex items-center gap-2">
                           <p class="text-sm font-medium text-heading">
                             {entry.title ?? entry.name}
@@ -1423,7 +1415,7 @@ export function ExtrasDefaultEditors() {
       </Show>
 
       <Show when={(defaults()?.effective?.length ?? 0) > 0}>
-        <div class="rounded-xl border border-default bg-surface-overlay p-4">
+        <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`}>
           <h3 class="text-sm font-semibold text-heading">Effective (union)</h3>
           <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-union">
             <For each={defaults()?.effective ?? []}>
