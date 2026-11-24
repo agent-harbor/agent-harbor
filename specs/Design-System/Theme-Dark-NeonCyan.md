@@ -44,13 +44,21 @@ This is the default Agent Harbor theme. Blue-tinted dark aesthetic with soft cya
 
 ### Status
 
-| Token              | Value     | Origin                |
-| ------------------ | --------- | --------------------- |
-| `--status-success` | `#4ade80` | green-400             |
-| `--status-active`  | `#fb923c` | orange-400            |
-| `--status-warning` | `#facc15` | yellow-400            |
-| `--status-error`   | `#ff716c` | Website --color-error |
-| `--status-neutral` | `#6b7280` | gray-500              |
+One hue per state (dot / ring at the first value, the word at the
+`-text` value, a chip tint at 14 % of the dot), the same hues in both
+themes; `webui/app/src/app.css` is the source of truth.
+
+| Token              | Dot       | `-text`            | State                                 |
+| ------------------ | --------- | ------------------ | ------------------------------------- |
+| `--status-active`  | `#38bdf8` | `#7dd3fc`          | running, working (in progress)        |
+| `--status-queued`  | `#a78bfa` | `#c4b5fd`          | queued, provisioning, starting        |
+| `--status-waiting` | `#fbbf24` | `#fcd34d`          | waiting for input, review or approval |
+| `--status-warning` | `#fb923c` | `#fdba74`          | stuck, stalled, caution               |
+| `--status-error`   | `#ff716c` | `#fca5a5`          | failed, error                         |
+| `--status-success` | `#4ade80` | `#86efac`          | completed, healthy                    |
+| `--status-paused`  | `#94a3b8` | `#cbd5e1`          | paused                                |
+| `--status-skipped` | `#6b7280` | `#9ca3af`          | cancelled, stopped, skipped           |
+| `--status-neutral` | `#6b7280` | `--text-secondary` | idle, planned                         |
 
 ### Scrollbar
 

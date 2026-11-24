@@ -936,7 +936,7 @@ Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and 
       - teardown is verified through the EC2 API: no instance, volume or security group with the run's tag remains;
       - =just aws-credits-status= runs before any launch.
     - The CLI-started session needs from the operator: an AWS profile for the Agent Harbor account with a fresh login and the short-lived role (EC2 and tags in us-east-1 only); region us-east-1; instance type =t3.small= (=t3.medium= if a dry run shows memory pressure); the operator's IP; a budget alert under the cap; whether a session base image exists in us-east-1 or the run uses the plain Ubuntu image (CVA-AREQ3 option A, which needs a static =ah= and its SHA-256 for =[cloud.aws] plain-base-ah-binary=).
-    - Open before the run: neither session provisioning script installs an agent, so whether =opencode= is present on the guest (or installed by =ExecuteAgent=) must be confirmed locally first, with the NSP10 recorded EC2 endpoint and a local stand-in VM.
+    - Open before the run, and blocking it: no AWS session guest has an agent CLI. Neither the session image nor the plain-base provisioning installs one, and =ExecuteAgent= installs nothing on demand, so an =opencode= session would find no binary. How an agent gets onto a cloud guest is unspecified and needs a human decision and a spec amendment first: =issues/2026-11-24-no-cloud-session-guest-has-an-agent-cli-and-no-spec-says-how-one-gets-there.org=.
 
 *** Deliverables
     - [ ] A =just aws-credits-status= recipe in the infra repository (=live= mainline, through the infra dev shell): account credits, quotas for the vCPUs the smoke needs, and the default VPC or the subnet and security group to use.

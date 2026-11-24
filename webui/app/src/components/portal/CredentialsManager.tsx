@@ -81,17 +81,17 @@ export interface CredentialsManagerProps {
 // =============================================================================
 
 const SEVERITY_BADGE: Record<UrgencySeverity, string> = {
-  ok: 'bg-green-500/10 text-green-400 border-green-500/20',
-  info: 'bg-sky-500/10 text-sky-400 border-sky-500/20',
-  warn: 'bg-amber-500/10 text-amber-400 border-amber-500/20',
-  critical: 'bg-red-500/10 text-red-400 border-red-500/20',
+  ok: 'bg-status-success/10 text-primary border-status-success/40',
+  info: 'bg-brand/10 text-primary border-brand/40',
+  warn: 'bg-status-warning/10 text-primary border-status-warning/40',
+  critical: 'bg-status-error/10 text-primary border-status-error/40',
 };
 
 const SEVERITY_DOT: Record<UrgencySeverity, string> = {
-  ok: 'bg-green-400',
-  info: 'bg-sky-400',
-  warn: 'bg-amber-400',
-  critical: 'bg-red-400',
+  ok: 'bg-status-success',
+  info: 'bg-brand',
+  warn: 'bg-status-warning',
+  critical: 'bg-status-error',
 };
 
 const ICON_PATHS: Record<string, string> = {
@@ -119,9 +119,9 @@ const AUTONOMY_LEVELS: Array<{ value: string; label: string }> = [
 type Tab = 'status' | 'factors' | 'sessions';
 
 const LIMIT_TONE_BADGE: Record<LimitTone, string> = {
-  ok: 'border-status-success/40 bg-status-success/10 text-status-success',
-  warning: 'border-status-warning/40 bg-status-warning/10 text-status-warning',
-  limited: 'border-status-error/40 bg-status-error/10 text-status-error',
+  ok: 'border-status-success/40 bg-status-success/10 text-status-success-text',
+  warning: 'border-status-warning/40 bg-status-warning/10 text-status-warning-text',
+  limited: 'border-status-error/40 bg-status-error/10 text-status-error-text',
   unknown: 'border-bdr bg-surface-inset text-secondary',
 };
 
@@ -185,7 +185,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       {/* Header + tabs */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="font-mono text-sm font-semibold text-heading">Credentials &amp; Sessions</h3>
+          <h3 class="text-base font-semibold text-heading">Credentials &amp; Sessions</h3>
           <p class="mt-0.5 text-xs text-muted">
             Per-executor health, 2FA factors, and browser sessions for agent authentication.
           </p>
@@ -295,7 +295,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       </button>
                       <button
                         type="button"
-                        class="rounded px-2 py-1 text-xs text-red-400 transition-colors hover:bg-red-500/10"
+                        class="btn btn-danger btn-sm"
                         data-testid={`delete-${model.id}`}
                         onClick={() => {
                           const c = credById(model.id);
@@ -310,7 +310,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   {/* Planner recommendation */}
                   <Show when={model.recommendation.action !== 'none'}>
                     <div
-                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-amber-500/5 px-4 py-2 text-xs"
+                      class="flex items-center justify-between gap-2 border-b border-bdr-subtle bg-status-warning/10 px-4 py-2 text-xs"
                       data-testid={`recommendation-${model.id}`}
                     >
                       <span class="text-secondary">
@@ -510,7 +510,7 @@ const FactorsCard = (props: FactorsCardProps) => {
                   </span>
                   <button
                     type="button"
-                    class="rounded px-2 py-1 text-xs text-red-400 transition-colors hover:bg-red-500/10"
+                    class="btn btn-danger btn-sm"
                     onClick={() => props.onDelete(factor.id)}
                   >
                     Remove
@@ -553,7 +553,7 @@ const FactorsCard = (props: FactorsCardProps) => {
           </label>
           <button
             type="submit"
-            class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+            class="btn btn-primary"
             data-testid={`enroll-submit-${props.credential.id}`}
           >
             Enroll factor

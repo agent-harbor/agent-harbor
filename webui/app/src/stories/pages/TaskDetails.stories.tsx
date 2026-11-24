@@ -19,11 +19,19 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import {
+  createFakeWorkspaceSwitcher,
+  EMPTY_INDEX_SUMMARY,
+  LONG_NAME_WORKSPACE,
+  pendingIndexSummary,
+  STORY_WORKSPACES,
+} from '../fixtures/workspaces';
+import { standInIndexSummary } from '../fixtures/workspace-index';
 import { page } from './task-details-page';
 import { recordedTaskDetailsFixture } from './recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
@@ -133,7 +141,16 @@ export const ModelSwitchFails: Story = {
           initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
         },
       },
-    ),
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
 };
 
 /**
@@ -227,6 +244,18 @@ export const FeedbackScreenshots: Story = {
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
@@ -304,6 +333,95 @@ export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+// -----------------------------------------------------------------------------
+// The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
+// -----------------------------------------------------------------------------
+
+/** The counts on their way: two skeletons of the counters' size (WSIX-AREQ2). */
+export const WorkspaceCountersLoading: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({ loadIndexSummary: pendingIndexSummary }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    expect(within(crumb).getByTestId('workspace-counters-loading')).toBeVisible();
+  },
+};
+
+/** A workspace with nothing live and nothing outstanding: `0` and `0`, shown. */
+export const WorkspaceCountersZero: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: async () => EMPTY_INDEX_SUMMARY,
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() =>
+      expect(within(crumb).getByTestId('workspace-counter-issues')).toHaveTextContent('0'),
+    );
+    expect(within(crumb).getByTestId('workspace-counter-areqs')).toHaveTextContent('0');
+  },
+};
+
+/** The server does not host the checkout (409): no counters, the name and its ▾ only. */
+export const WorkspaceCountersUnavailable: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: () => Promise.reject(new Error('409: not hosted')),
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() => expect(crumb.getAttribute('data-state')).toBe('unavailable'));
+    expect(within(crumb).queryByRole('link')).toBeNull();
+  },
+};
+
+const LONG_TITLE =
+  'Migrate the OAuth2 token store from the legacy session table to the encrypted ' +
+  'key-value backend, keeping refresh tokens valid across the rollout and documenting the fallback';
+
+/** A long task title and a long workspace name: the name and then the title truncate. */
+function longNamesFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    session: { ...base.session, prompt: LONG_TITLE },
+    workspaceSwitcher: createFakeWorkspaceSwitcher({
+      workspaces: [...STORY_WORKSPACES, LONG_NAME_WORKSPACE],
+      current: LONG_NAME_WORKSPACE,
+      // The long-named workspace shows this repository's counts.
+      loadIndexSummary: () => standInIndexSummary('ws-agent-harbor'),
+    }),
+  };
+}
+
+export const LongNames: Story = { render: () => page(longNamesFixture()) };
+
+/**
+ * The same at 900 px: only the workspace's initials beside its counters, so
+ * the title keeps its 120 px (TOP-37, TOP-61).
+ */
+export const LongNames900: Story = {
+  render: () => page(longNamesFixture()),
+  parameters: {
+    viewport: {
+      options: { w900: { name: '900 px', styles: { width: '900px', height: '1000px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w900' } },
 };
 
 /**
@@ -405,7 +523,7 @@ export const PriorityMenuOpen: Story = {
 export const WorkspaceSwitcherOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
   play: openPopup('workspace-switcher-trigger', s =>
-    s.findByRole('listbox', { name: 'Select workspace' }),
+    s.findByRole('dialog', { name: 'Select workspace' }),
   ),
 };
 

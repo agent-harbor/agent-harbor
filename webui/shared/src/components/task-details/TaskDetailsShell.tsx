@@ -366,6 +366,8 @@ function ResizeHandle(props: {
       props.onToggleFull();
     }
   };
+  // At rest a 1 px subtle line in a 4 px transparent hit area; the brand
+  // tint fills it on hover and focus (LSB-55, WUI-SH-4).
   return (
     <div
       role="separator"
@@ -376,7 +378,7 @@ function ResizeHandle(props: {
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
       title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class={`group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
+      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}

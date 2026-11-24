@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * THE command line of the activity feed (Agent-Activity-TUI-PRD "Unified
- * Command Display"; WebUI-PRD RAN card; feed-styles.md FST-B-32/33). Every
+ * Command Display"; WebUI-PRD RAN card; activity-feed-gui.md FST-B-32/33). Every
  * surface that draws a shell command — RanCard, the chat prototype, any
  * story — draws it through `CommandLine`; byte counts come from
  * `formatBytes` (lib/pipe-bytes.ts). A guard test

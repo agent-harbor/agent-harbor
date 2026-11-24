@@ -3,15 +3,23 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createEffect, createSignal } from 'solid-js';
+import { createEffect, createSignal, Show } from 'solid-js';
 
 export type SaveStatusType = 'unsaved' | 'saving' | 'saved' | 'error';
 
 type SaveStatusProps = {
   status: SaveStatusType;
+  /** Offered while the save failed: "Retry" (CARD-38). */
+  onRetry?: () => void;
   class?: string;
 };
 
+/**
+ * The draft's save status (CARD-38): a glyph in the status hue and a word,
+ * 12 px sans; the word is the secondary text (the light theme's warning and
+ * success hues are below 4.5:1 as text), red only when the save failed, with
+ * Retry then. Used by the draft card and the instructions card alike.
+ */
 export const SaveStatus = (props: SaveStatusProps) => {
   const [currentStatus, setCurrentStatus] = createSignal<SaveStatusType>('saved');
 
@@ -22,32 +30,17 @@ export const SaveStatus = (props: SaveStatusProps) => {
   const getStatusConfig = (status: SaveStatusType) => {
     switch (status) {
       case 'unsaved':
-        return {
-          text: 'Unsaved',
-          icon: '○',
-          color: 'text-muted',
-          bgColor: 'bg-surface-overlay border border-bdr',
-        };
+        return { text: 'Unsaved', icon: '○', glyph: 'text-muted', word: 'text-secondary' };
       case 'saving':
-        return {
-          text: 'Saving...',
-          icon: '⟳',
-          color: 'text-status-warning',
-          bgColor: 'bg-surface-overlay border border-status-warning/30',
-        };
+        return { text: 'Saving…', icon: '⟳', glyph: 'text-status-warning', word: 'text-secondary' };
       case 'saved':
-        return {
-          text: 'Saved',
-          icon: '✓',
-          color: 'text-status-success',
-          bgColor: 'bg-surface-overlay border border-status-success/30',
-        };
+        return { text: 'Saved', icon: '✓', glyph: 'text-status-success', word: 'text-secondary' };
       case 'error':
         return {
           text: 'Save failed',
           icon: '✗',
-          color: 'text-status-error',
-          bgColor: 'bg-surface-overlay border border-status-error/30',
+          glyph: 'text-status-error',
+          word: 'text-status-error',
         };
     }
   };
@@ -57,21 +50,26 @@ export const SaveStatus = (props: SaveStatusProps) => {
   return (
     <div
       role="status"
-      class={`
-        inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium
-        transition-colors
-        ${config().color}
-        ${config().bgColor}
-        ${props.class || ''}
-      `}
+      class={`inline-flex h-6 flex-none items-center gap-1 whitespace-nowrap rounded-md border border-bdr bg-surface-overlay px-2 font-manrope text-xs font-medium ${props.class || ''}`}
       aria-live="polite"
       aria-atomic="true"
       aria-label={`Save status: ${config().text}`}
+      data-save-status={currentStatus()}
     >
-      <span class="text-sm" aria-hidden="true">
+      <span class={config().glyph} aria-hidden="true">
         {config().icon}
       </span>
-      <span>{config().text}</span>
+      <span class={config().word}>{config().text}</span>
+      <Show when={currentStatus() === 'error' && props.onRetry}>
+        <button
+          type="button"
+          class="ml-0.5 rounded px-0.5 font-semibold text-primary underline underline-offset-2 hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          onClick={() => props.onRetry?.()}
+          data-testid="save-status-retry"
+        >
+          Retry
+        </button>
+      </Show>
     </div>
   );
 };

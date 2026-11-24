@@ -401,16 +401,19 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   the light capture shows the popup hanging over Storybook's dark canvas
   below a 300 px white frame).
 
-- **WSI-73** **In the breadcrumb (proposed variant).** In the top bar's
-  `workspace-counts` layout ([top-bar.md](top-bar.md) TOP-60..TOP-63;
-  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-a-top-bar-layout-shows-the-selected-workspaces-counters-in-its-breadcrumb-statusproposed))
-  the selected workspace's two counters also show in its breadcrumb crumb,
-  the same component and look as WSI-48..WSI-53, asked for when the page
-  shows the crumb. The operator, 2026-11-24 (verbatim): "I'd like to see a
-  version where the issue counts and the areqs count are visibile right in
-  the breadcrumps for the selected workspace. We can also move the title
-  before the progress bar circle and the priority setter." Not chosen yet:
-  `classic` stays the default.
+- **WSI-73** **In the breadcrumb.** The selected workspace's two counters
+  also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
+  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed)),
+  the same component as WSI-48..WSI-53, asked for when the page shows the
+  item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
+  the issue counts and the areqs count are visibile right in the breadcrumps
+  for the selected workspace. We can also move the title before the progress
+  bar circle and the priority setter."; then: "You really need to reduce the
+  proliferation of duplicated code and alternative implementations. Let's try
+  to drop the black background on the issues and areqs counters in the top
+  bar." The counters, in the bar and in the popup rows alike, are glyph and
+  digits without a chip fill or border, with a hover fill and the focus ring
+  (WSI-51's targets unchanged).
 
 ## 3. Layout and density
 

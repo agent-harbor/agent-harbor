@@ -66,13 +66,23 @@ All colors in the UI are referenced through semantic tokens. Components use Tail
 
 ### Status
 
-| Token              | Purpose                     |
-| ------------------ | --------------------------- |
-| `--status-success` | Completed, paid, healthy    |
-| `--status-active`  | Running, in-progress        |
-| `--status-warning` | Paused, pending, caution    |
-| `--status-error`   | Failed, overdue, danger     |
-| `--status-neutral` | Stopped, inactive, disabled |
+Each state has a dot/ring colour (`--status-<state>`), a text colour
+(`--status-<state>-text`, ≥ 4.5:1) and a chip tint; components map a
+state to them through one shared map
+(`webui/shared/src/components/common/status-tone.ts`), never through
+palette classes.
+
+| Token              | Purpose                                       |
+| ------------------ | --------------------------------------------- |
+| `--status-active`  | Running, working, in progress (blue)          |
+| `--status-queued`  | Queued, provisioning, starting (violet)       |
+| `--status-waiting` | Waiting for input, review or approval (amber) |
+| `--status-warning` | Stuck, stalled, caution (orange)              |
+| `--status-error`   | Failed, overdue, danger (red)                 |
+| `--status-success` | Completed, paid, healthy (green)              |
+| `--status-paused`  | Paused (slate)                                |
+| `--status-skipped` | Cancelled, stopped, skipped (grey)            |
+| `--status-neutral` | Idle, planned, inactive, disabled (grey)      |
 
 ### Scrollbar
 

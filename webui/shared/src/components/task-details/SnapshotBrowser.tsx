@@ -596,11 +596,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                class="rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
-                onClick={handleCreateBranch}
-              >
+              <button type="button" class="btn btn-primary" onClick={handleCreateBranch}>
                 Create
               </button>
             </div>

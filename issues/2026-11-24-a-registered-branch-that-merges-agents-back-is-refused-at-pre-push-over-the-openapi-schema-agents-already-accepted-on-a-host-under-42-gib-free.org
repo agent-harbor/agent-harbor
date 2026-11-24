@@ -1,0 +1,62 @@
+#+TITLE: A registered branch that merges =agents= back (rule R2) is refused at pre-push over the OpenAPI schema =agents= already accepted, on a host under 42 GiB free
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =agents= =6e51234fec2=, on m4 (40-41 GiB free)
+  :area: scripts/hooks/check-added-large-files.py, .pre-commit-config.yaml (pre-push stage), scripts/land_queue.py (R2)
+  :END:
+
+* Observed
+
+  The landing queue's rule R2 (metacraft-dev-guidelines
+  =policies/agents-landing-queue.md= §2) makes a registered branch merge
+  =agents= back before its next snapshot is eligible. Branch =vuc-d1d2=
+  landed at =9261a4c82d6= (=agents= merge =889a930db8a=), then merged
+  =agents= (fast-forward to =6e51234fec2=) and added two commits that
+  touch only =PoC/voice-mode/readback/= and a milestone file.
+
+  Its push was refused by =check-added-large-files= at the pre-push stage:
+
+  #+begin_example
+  check added large files (>1MB)........................................Failed
+    File too large: public-repo/api/openapi.json (1164787 bytes); cannot check it
+    against the generator: cargo disk guard: refusing to start a cargo build:
+    40 GiB free, at least 42 GiB required
+  error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'
+  #+end_example
+
+  prek's pre-push range is =origin/vuc-d1d2..HEAD=, which holds every
+  =agents= commit merged in by R2's catch-up, among them =7fedff5c254=,
+  the last change to the schema. The pushed branch does not change the
+  file: its blob equals =origin/agents='s.
+
+* Expected
+
+  A file whose content equals the landing target's (=agents=) is not
+  re-checked by a pre-push of a branch that only merged it in: =agents=
+  already accepted it, and the queue gates the merged tree again (§3.3).
+  The hook checks what the push changes against its target, so the merge
+  R2 requires never makes a push need a cargo build the host cannot start.
+
+* Evidence
+
+  - =git diff --name-only origin/vuc-d1d2 HEAD= lists
+    =public-repo/api/openapi.json=; =git diff origin/agents HEAD --
+    public-repo/api/openapi.json= is empty.
+  - =df -h /System/Volumes/Data= on m4: 41G available, 96 % used.
+  - The first push of the same branch, from the =agents= tip, checked only
+    its own commits and passed.
+  - Related: =issues/2026-11-15-the-large-file-hook-pins-the-generated-openapi-schema-by-size-and-digest-so-every-regeneration-fails-it.org=
+    (the generator comparison this depends on);
+    =issues/2026-10-30-the-1-mib-file-ceiling-is-not-enforced-on-every-push.org=
+    (the hook measures the file, not the diff);
+    =issues/2026-11-17-the-milestone-lint-hook-cannot-lint-a-milestone-file-on-a-host-under-42-gib-free-a-code-commit-refuses-and-a-docs-only-commit-defers-to-a-ci-agents-does-not-have.org=
+    (the same disk floor in another hook).
+
+* How the changes landed meanwhile
+
+  The hook is unchanged. The changes went out on a new registered branch,
+  =vuc-r7=, cut where =vuc-d1d2= stood, whose push range holds only its
+  own commits, because everything under them is already on =agents=.

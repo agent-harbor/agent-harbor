@@ -117,25 +117,41 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.textContent).toContain('Go');
     });
 
-    it('shows STOP label when processing', () => {
+    it('shows Stop label in the danger style when processing', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('STOP');
+      expect(submitButton.textContent).toContain('Stop');
+      expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
-    it('shows ... label when submitting', () => {
+    it('is the primary button with text and the faded secondary one without', async () => {
+      render(() => <InstructionsCard onSubmit={() => {}} />);
+
+      const submitButton = screen.getByTestId('submit-button');
+      expect(submitButton.classList.contains('btn-secondary')).toBe(true);
+      await fireEvent.input(screen.getByTestId('instructions-input'), {
+        target: { value: 'Some text' },
+      });
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+    });
+
+    it('keeps the Go label with a spinner when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
     });
 
-    it('shows ... label when unconfirmed', () => {
+    it('keeps the Go label with a spinner when unconfirmed', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
     });
 
     it('disables submit button when text is empty', () => {
@@ -171,7 +187,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('My instructions');
     });
 
-    it('calls onStop when STOP is clicked during processing', async () => {
+    it('calls onStop when Stop is clicked during processing', async () => {
       const onStop = vi.fn();
 
       render(() => <InstructionsCard onSubmit={() => {}} onStop={onStop} isProcessing={true} />);
@@ -214,22 +230,6 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
       const card = screen.getByTestId('instructions-card');
       expect(card.getAttribute('data-submission-state')).toBe('submitting');
-    });
-
-    it('shows pulsing dots when submitting', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
-    });
-
-    it('shows pulsing dots when unconfirmed', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
     });
 
     it('shows unconfirmed indicator when in unconfirmed state', () => {
