@@ -15,8 +15,12 @@ last_updated: 2026-11-24
 > and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup);
 > ☐ amended (proposed 2026-11-24, awaiting the operator) for
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
-> four capacities and the [balance square](#the-balance-square), not
-> implemented: the implemented dialog draws the three factor bars until then.
+> four capacities and the [balance square](#the-balance-square). The WebUI
+> dialog implements them (2026-11-24): the square
+> (`webui/shared/src/components/charts/BalanceSquare.tsx`), the four factor
+> rows and the operator's drill-down; the tray popup's 96 px square is ☐
+> planned. No server computes the balance or the operator supply yet (G2, G3,
+> G7, G8), so production shows their designed unavailable states.
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. The WebUI presentation
 > is implemented against the data the server serves today; every read below
 > marked **gap** shows its designed unavailable state until the server adds it.
@@ -285,7 +289,8 @@ presentation draws it:
 
 #### The balance square
 
-_Proposed 2026-11-24, awaiting the operator._ The operator asked:
+_Proposed 2026-11-24, awaiting the operator; implemented in the WebUI dialog
+(152 px) the same day, the tray's 96 px one planned._ The operator asked:
 
 <!-- cspell:disable -->
 
@@ -433,7 +438,12 @@ hours is the plot's headline figure.
 
 #### Operator
 
-_Proposed 2026-11-24 ([Operator-Capacity.md](Operator-Capacity.md))._
+_Proposed 2026-11-24 ([Operator-Capacity.md](Operator-Capacity.md));
+implemented in the WebUI dialog: the plots below in this order, each showing
+its unavailable panel while its source is a gap (Attention always, until the
+local daemon's attention store exists). "Waiting for input" draws the last
+hour recorded while the page is open (A4) until the activity history (G1)
+carries `waiting`._
 
 | Plot                           | What it shows                                                                                                                                                   | Source                                                |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
@@ -812,7 +822,10 @@ library), in `webui/shared/src/components/charts/`:
   wait instead of the median), the CPU profile (healthy with one offline,
   under-used, overloaded, 500 machines with a tenth offline, 3 machines none
   offline, all offline, unavailable), the dialog in each scenario and each
-  drill-down (compute also on 500 and on a healthy fleet), in the `dark` and
+  drill-down (compute also on 500 and on a healthy fleet; the operator's), the
+  balance square (`square-balanced`, `-operator-bound`, `-two-binding`,
+  `-unknown-operator`, `-zero`, `-over-edge`, and `square-sizes` at 96 and
+  152 px with the unavailable outline), and `strip-fits`, in the `dark` and
   `light` themes and one further theme of the registry, for the visual review
   ([left-sidebar.md § 9](../Design-System/WebUI/left-sidebar.md#9-review-groups-and-captures)).
 - **Tray**: Fleet-Popup.md's testing strategy, plus a factor bar opening the
