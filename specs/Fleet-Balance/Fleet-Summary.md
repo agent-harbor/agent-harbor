@@ -367,6 +367,10 @@ example      I 22, C 14, B 6, O 16 → T 6: backlog 1.0 h (on the dashed square,
   are not adjacent) is what the dashed square and the printed values put
   back. The square adds what four bars do not show at a glance: whether the
   fleet is even.
+- **Initials.** Each factor's initial (O, I, C, B) sits outside the box at
+  its corner, in the secondary text colour at 9 px, so the square reads
+  without the rows beside it; the rows and the accessible name carry the
+  full names.
 - **A glance graphic.** No axes, ticks, grid lines or history in it. Its
   sizes: 96 px in the tray popup, 152 px in the WebUI dialog. It is not in the
   sidebar strip (the operator removed the balance cell, 2026-11-24).
@@ -558,7 +562,13 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
 - **G7 — response-time history** (proposed 2026-11-24). G6's exit records
   gain `responder` (`operator`, `manager`, `auto_answer`) and the present
   seconds of the wait; the history groups them per step. The current
-  statistic of G6 stays the glance's source.
+  statistic of G6 stays the glance's source. Response:
+  `{"from", "to", "step_seconds", "steps": [{"at", "count",
+"median_seconds", "p90_seconds", "present_median_seconds", "by_responder":
+{"operator", "manager", "auto_answer"}}]}` (the latencies `null` in a step
+  with no answered request); the target comes from the snapshot's `operator`
+  block. The WebUI reads it at this path today and shows its unavailable
+  panel while a server answers `404`.
 - **G8 — attention signals** (proposed 2026-11-24). Front-ends report
   per-minute aggregates to the local daemon, which serves them here and on
   its metrics surfaces; the hub never serves another person's

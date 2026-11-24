@@ -96,16 +96,23 @@ export interface ResponseTimes {
   p90_seconds: number | null;
 }
 
-/** The operator drill-down's series (Fleet-Summary.md § Drill-downs → Operator, G7). */
+/**
+ * The operator drill-down's series (Fleet-Summary.md § Drill-downs → Operator),
+ * read from G7, `GET /api/v1/inbox/response-times/history?from=&to=&step=`:
+ * per step the answered requests' `count`, `median_seconds`, `p90_seconds`,
+ * `present_median_seconds` and `by_responder`.
+ */
 export interface OperatorHistory {
-  /** Median, 90th percentile and present median answer time per hour, in seconds. */
+  /** Answered requests per step. */
+  count: SeriesPoint[];
+  /** Median, 90th percentile and present median answer time per step, in seconds. */
   p50: SeriesPoint[];
   p90: SeriesPoint[];
   present_p50: SeriesPoint[];
-  /** The response target (s), `null` without one. */
+  /** Who answered, per step: the operator, the fleet manager, automatic answers. */
+  by_responder: Array<{ t: number; operator: number; manager: number; auto_answer: number }>;
+  /** The response target (s) when the history carries it; else the snapshot's operator block gives it. */
   target_seconds: number | null;
-  /** Requests answered per day by the operator, the fleet manager and automatic answers. */
-  answered: Array<{ day: number; operator: number; manager: number; automatic: number }>;
 }
 
 /** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
