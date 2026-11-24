@@ -179,8 +179,9 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
   );
 
   const diffs = () => (
+    // pt-2: the first file's header keeps a gap from the summary above it.
     <div
-      class="grid min-w-0 grid-cols-1"
+      class="grid min-w-0 grid-cols-1 pt-2"
       classList={{
         '@6xl:grid-cols-2': !pinned() && shown().length > 1,
         '@7xl:grid-cols-2': pinned() && shown().length > 1,
