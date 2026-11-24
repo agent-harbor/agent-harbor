@@ -29,7 +29,7 @@
  * ```
  */
 
-import { ApiClientError } from './errors.js';
+import { ApiClientError, assertDeliveryAccepted } from './errors.js';
 import type {
   ApproveBudgetRequest,
   ApproveBudgetResponse,
@@ -3401,16 +3401,25 @@ export class ApiClient {
    * @param sessionId - Session ID the question is parked on
    * @param requestId - The originating request id (`SessionAgentQuestionEvent.request`)
    * @param answer - The per-kind answer payload
+   * @throws AnswerNotAcceptedError when the server answers `accepted: false`
+   *   (its `message` and `reason` are on the error)
    */
   async answerQuestion(
     sessionId: string,
     requestId: string,
     answer: AgentQuestionAnswer,
   ): Promise<void> {
-    await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
-      method: 'POST',
-      body: JSON.stringify({ response: answer } satisfies RespondToFeedbackRequest),
-    });
+    const body = await this.request<unknown>(
+      `/sessions/${sessionId}/feedback/${requestId}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ response: answer } satisfies RespondToFeedbackRequest),
+      },
+    );
+    // A 200 that says `accepted: false` delivered nothing (a native TUI
+    // session whose recorder could not take the answer, a question no longer
+    // held): it is a failure carrying the server's reason, never a success.
+    assertDeliveryAccepted(body);
   }
 
   /**
@@ -3499,10 +3508,16 @@ export class ApiClient {
     feedbackId: string,
     request: RespondToFeedbackRequest,
   ): Promise<RespondToFeedbackResponse> {
-    return this.request(`/tasks/${taskId}/feedback/${feedbackId}/respond`, {
-      method: 'POST',
-      body: JSON.stringify(request),
-    });
+    const body = await this.request<RespondToFeedbackResponse>(
+      `/tasks/${taskId}/feedback/${feedbackId}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
+    // `accepted: false` is a refusal with the server's reason (see answerQuestion).
+    assertDeliveryAccepted(body);
+    return body;
   }
 
   /**

@@ -12,14 +12,32 @@
 import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
-import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
+import type {
+  LaunchCodingTaskChoice,
+  LaunchOptions,
+} from '../../components/task-feed/draft/LaunchOptionsModal';
+import {
+  CODING_TASK_SEND_TO,
+  NO_REPOSITORY_ID,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
+import { buildDraftTaskRequest } from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
+import {
+  SchedulingVM,
+  resolveBrowserTimezone,
+  type SchedulingState,
+} from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
+import {
+  buildScheduledTaskBody,
+  scheduledTaskIdOf,
+} from '@agent-harbor/webui-shared/viewmodel/scheduled-launch';
+import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
-import { HomeNotFoundError, HomeProblemError } from './types';
+import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
 
@@ -92,6 +110,86 @@ export function createHomePageVM(
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [sending, setSending] = createSignal(false);
 
+  // WHOME-AREQ4 / POP-29: a coding task launched from the input, with what the
+  // dialog's Account, Fleet and Scheduling sections chose for it.
+  const launch = services.launch;
+  const [codingTask, setCodingTask] = createSignal<LaunchCodingTaskChoice>();
+  const [launchOptions, setLaunchOptions] = createSignal<LaunchOptions>();
+  const schedulingVM = launch
+    ? new SchedulingVM({
+        validateSchedule: launch.validateSchedule,
+        initialTimezone: resolveBrowserTimezone(),
+      })
+    : undefined;
+  const [schedule, setSchedule] = createSignal<SchedulingState | undefined>(undefined);
+  if (schedulingVM) {
+    const unsubscribe = schedulingVM.subscribe(state =>
+      setSchedule(state.enabled ? { ...state } : undefined),
+    );
+    onCleanup(() => void unsubscribe());
+  }
+
+  // FB-8 / HOME-21: the open questions of the conversation's forks, the strip
+  // at the top of the centre column, as the task page shows a session's.
+  const [questions, setQuestions] = createSignal<FeedbackResponseItem[]>([]);
+  const [questionsUnavailable, setQuestionsUnavailable] = createSignal<string>();
+  const [openQuestionId, setOpenQuestionId] = createSignal<string | null>(null);
+  const [questionError, setQuestionError] = createSignal<{
+    id: string;
+    message: string;
+    response: unknown;
+  } | null>(null);
+  const [questionRetrying, setQuestionRetrying] = createSignal<string | null>(null);
+  let questionsSeq = 0;
+  const refreshQuestions = async () => {
+    const id = params.conversationId();
+    const seq = ++questionsSeq;
+    if (!id) {
+      setQuestions([]);
+      setQuestionsUnavailable(undefined);
+      return;
+    }
+    try {
+      const items = await api.listConversationQuestions(id);
+      if (seq !== questionsSeq || params.conversationId() !== id) return;
+      setQuestions(items);
+      setQuestionsUnavailable(undefined);
+    } catch (e) {
+      if (seq !== questionsSeq) return;
+      setQuestions([]);
+      // A missing route is a designed state; a 404 on the record is the
+      // conversation's own (shown by the page); anything else is said.
+      if (e instanceof HomeQuestionsUnavailable) setQuestionsUnavailable(e.message);
+      else if (!(e instanceof HomeNotFoundError))
+        setQuestionsUnavailable(`The questions could not be read: ${message(e)}`);
+    }
+  };
+  /** Sends an answer; true once the server recorded it. */
+  const answerQuestion = async (feedbackId: string, response: unknown): Promise<boolean> => {
+    const item = questions().find(q => q.id === feedbackId);
+    if (!item) return false;
+    try {
+      await api.answerQuestion(item, response);
+      setQuestionError(null);
+      setQuestions(list => list.filter(q => q.id !== feedbackId));
+      void refreshQuestions();
+      return true;
+    } catch (e) {
+      setQuestionError({ id: feedbackId, message: message(e), response });
+      return false;
+    }
+  };
+  const retryQuestion = async (feedbackId: string): Promise<boolean> => {
+    const failed = questionError();
+    if (!failed || failed.id !== feedbackId || questionRetrying()) return false;
+    setQuestionRetrying(feedbackId);
+    try {
+      return await answerQuestion(feedbackId, failed.response);
+    } finally {
+      setQuestionRetrying(null);
+    }
+  };
+
   // A read applies only if no later read started meanwhile: a slow poll must
   // not undo a settle that finished after it began.
   let conversationSeq = 0;
@@ -128,7 +226,9 @@ export function createHomePageVM(
   };
 
   const refresh = () =>
-    Promise.all([sidebar.refresh(), refreshConversation()]).then(() => undefined);
+    Promise.all([sidebar.refresh(), refreshConversation(), refreshQuestions()]).then(
+      () => undefined,
+    );
 
   const timers = new Set<ReturnType<typeof setTimeout>>();
   onCleanup(() => timers.forEach(clearTimeout));
@@ -141,7 +241,9 @@ export function createHomePageVM(
       const timer = setInterval(() => {
         if (inFlight) return;
         inFlight = true;
-        void refreshConversation().finally(() => (inFlight = false));
+        void Promise.all([refreshConversation(), refreshQuestions()]).finally(
+          () => (inFlight = false),
+        );
       }, services.pollMs);
       onCleanup(() => clearInterval(timer));
     }
@@ -153,7 +255,12 @@ export function createHomePageVM(
       setPending([]);
       setConversationError(undefined);
       setActionError(undefined);
+      setQuestions([]);
+      setQuestionsUnavailable(undefined);
+      setOpenQuestionId(null);
+      setQuestionError(null);
       void refreshConversation();
+      void refreshQuestions();
     }),
   );
 
@@ -187,6 +294,10 @@ export function createHomePageVM(
     setActionError(undefined);
     if (!id) {
       const target = sendTo() ?? DEFAULT_SEND_TO;
+      if (target === CODING_TASK_SEND_TO && launch) {
+        await launchCodingTask(text);
+        return;
+      }
       if (target === 'web-chat' || target === 'coding-task') {
         setNotice(
           `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
@@ -236,6 +347,86 @@ export function createHomePageVM(
     } finally {
       setSending(false);
     }
+  };
+
+  /**
+   * Sends the message as a coding task (WHOME-AREQ4): `POST /api/v1/tasks`
+   * with the dialog's agent, repository, branch, Account rows and fleet target,
+   * or, with the Scheduling section on, `POST /api/v1/scheduled-tasks` with
+   * that task as its target (POP-29). Opens the task's (or the scheduled
+   * task's) page; a refusal returns the message to the input with the reason.
+   */
+  const launchCodingTask = async (text: string) => {
+    if (!launch) return;
+    const chosen = codingTask();
+    const catalog = launch.catalog();
+    const agent = chosen?.agent || catalog?.source.agents[0];
+    if (!agent) {
+      setActionError(
+        "Choose the coding task's agent in the settings (no agent is configured on this server).",
+      );
+      setDraft({ text });
+      return;
+    }
+    const repositoryId = chosen?.repository ?? NO_REPOSITORY_ID;
+    const repo = catalog?.source.repositories.find(r => r.id === repositoryId);
+    const options = launchOptions();
+    setSending(true);
+    try {
+      const request = buildDraftTaskRequest({
+        prompt: text,
+        repository:
+          repositoryId === NO_REPOSITORY_ID || !repo
+            ? { id: NO_REPOSITORY_ID, name: 'No repository', mode: 'none' }
+            : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
+        branch: chosen?.branch || repo?.defaultBranch || 'main',
+        agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
+        ...(options?.extras ? { extras: options.extras } : {}),
+        accountChoices: options?.accountChoices ?? [],
+        ...(options?.fleetServer
+          ? {
+              fleet: {
+                server: options.fleetServer,
+                ...(options.fleetExecutor ? { executor: options.fleetExecutor } : {}),
+                requires: options.fleetRequires,
+              },
+            }
+          : {}),
+      });
+      const scheduled = schedulingVM?.enabled ? schedulingVM.state : undefined;
+      if (scheduled) {
+        const created = await launch.createScheduledTask(
+          buildScheduledTaskBody({ prompt: text, task: request, state: scheduled }),
+        );
+        const scheduledId = scheduledTaskIdOf(created);
+        clearSendTo();
+        services.navigate(
+          scheduledId ? `/scheduled-tasks/${encodeURIComponent(scheduledId)}` : '/scheduled-tasks',
+        );
+        return;
+      }
+      const created = await launch.createTask(request);
+      const first = created.session_ids[0];
+      clearSendTo();
+      if (first) services.navigate(`/tasks/${encodeURIComponent(first)}`);
+      else setNotice('The coding task was created; the server named no session for it yet.');
+      void sidebar.refresh();
+    } catch (e) {
+      setActionError(
+        `The coding task was not ${schedulingVM?.enabled ? 'scheduled' : 'started'}: ${launchErrorMessage(e)}`,
+      );
+      setDraft({ text });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const clearSendTo = () => {
+    setSendTo(undefined);
+    setSendToModel('');
+    setCodingTask(undefined);
+    setLaunchOptions(undefined);
+    schedulingVM?.setEnabled(false);
   };
 
   const setConversationState = async (settle: boolean) => {
@@ -297,17 +488,37 @@ export function createHomePageVM(
 
     sendTo,
     sendToModel,
-    clearSendTo: () => {
-      setSendTo(undefined);
-      setSendToModel('');
-    },
+    clearSendTo,
     settingsOpen,
     openSettings: () => setSettingsOpen(true),
     closeSettings: () => setSettingsOpen(false),
     applySettings: (options: LaunchOptions) => {
       if (options.sendTo) setSendTo(options.sendTo as SendTo);
       setSendToModel(options.sendToModel ?? '');
+      setCodingTask(options.codingTask);
+      setLaunchOptions(options);
     },
+    /** The coding task the dialog chose, and its launch (POP-29); absent: not offered. */
+    launch,
+    codingTask,
+    launchOptions,
+    schedulingVM,
+    /** The Scheduling section's state while it is on: the chip says when the task fires. */
+    schedule,
+
+    /** The open questions of the conversation's forks (FB-8). */
+    questions,
+    /** Why the questions cannot be shown (no route on this server, or a read error). */
+    questionsUnavailable,
+    openQuestionId,
+    setOpenQuestionId,
+    questionError,
+    questionRetrying,
+    answerQuestion,
+    retryQuestion,
+    /** Who asks a question: its fork session. */
+    questionAsker: (item: FeedbackResponseItem) =>
+      item.sessionId ? `Manager fork ${item.sessionId}` : 'The Manager',
 
     /**
      * The sidebar shown at the full width (WHOME-AREQ3, the operator's design
@@ -323,3 +534,17 @@ export function createHomePageVM(
 }
 
 export type HomePageVM = ReturnType<typeof createHomePageVM>;
+
+/** A launch refusal in words: the server's detail, else the error's message. */
+function launchErrorMessage(error: unknown): string {
+  const body = (error as { body?: { message?: string; detail?: string; error?: string } } | null)
+    ?.body;
+  const apiError = (error as { apiError?: { detail?: string } } | null)?.apiError;
+  return (
+    body?.message ??
+    body?.detail ??
+    body?.error ??
+    apiError?.detail ??
+    (error instanceof Error ? error.message : String(error))
+  );
+}

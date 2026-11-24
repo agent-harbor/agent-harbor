@@ -6719,6 +6719,13 @@ export interface RespondToFeedbackResponse {
   response: unknown;
   /** Optional user response comment */
   comment?: string;
+  /**
+   * `false` when the server took the request but could not deliver the answer;
+   * the client throws `AnswerNotAcceptedError` for it, so a caller never sees it.
+   */
+  accepted?: boolean;
+  /** Why the answer was not accepted (a machine-readable code), with `accepted: false`. */
+  reason?: string;
 }
 
 // =============================================================================

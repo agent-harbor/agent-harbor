@@ -30,9 +30,11 @@ import {
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
-import type { Turn as TurnRecord } from './types';
+import type { Conversation, Turn as TurnRecord } from './types';
+import { CODING_TASK_SEND_TO } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   operator: 'You',
@@ -70,6 +72,66 @@ function Turn(props: { turn: TurnRecord; index: number }) {
         }
       />
     </div>
+  );
+}
+
+/**
+ * The event a conversation was started on (HOME-22): the first row of the
+ * feed, a system row with the event glyph, naming the event and linking to
+ * its source. A server that sends only `originReason` is shown that sentence.
+ */
+function OriginEventRow(props: { conversation: Conversation }) {
+  const event = () => props.conversation.originEvent ?? null;
+  const text = () => event()?.title ?? props.conversation.originReason ?? '';
+  return (
+    <Show when={props.conversation.origin !== 'operator' && text()}>
+      <div
+        class="flex items-start gap-2 px-3 py-2 text-[13px] text-secondary"
+        role="note"
+        data-testid="home-origin-event"
+        data-origin={props.conversation.origin}
+      >
+        <svg
+          class="mt-0.5 h-4 w-4 flex-none text-status-waiting-text"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <Show
+            when={props.conversation.origin === 'schedule'}
+            fallback={<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />}
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </Show>
+        </svg>
+        <span class="min-w-0">
+          <span class="text-muted">
+            {props.conversation.origin === 'schedule' ? 'Scheduled' : 'Event'} ·{' '}
+          </span>
+          <Show when={event()?.url} fallback={<span class="text-primary">{text()}</span>}>
+            {url => (
+              <a
+                class="text-primary underline decoration-bdr underline-offset-2 hover:text-heading"
+                href={url()}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="home-origin-event-link"
+              >
+                {text()}
+              </a>
+            )}
+          </Show>
+          <Show when={event() && props.conversation.originReason}>
+            <span class="block text-xs text-secondary">{props.conversation.originReason}</span>
+          </Show>
+        </span>
+      </div>
+    </Show>
   );
 }
 
@@ -365,6 +427,36 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             <Show when={vm.error()}>
               {error => <PageNotice tone="error" role="alert" text={error()} />}
             </Show>
+            {/* FB-8 / HOME-21: the conversation's open questions, at the top of
+                the column as the task page shows a session's. */}
+            <Show when={vm.conversationId() && !vm.missing()}>
+              <div class="relative flex-none" data-testid="home-questions">
+                <OpenQuestions
+                  questions={vm.questions()}
+                  openId={vm.openQuestionId()}
+                  onOpen={vm.setOpenQuestionId}
+                  asker={vm.questionAsker}
+                  error={vm.questionError()}
+                  retrying={vm.questionRetrying()}
+                  onRetry={vm.retryQuestion}
+                  onRespond={vm.answerQuestion}
+                />
+                <Show
+                  when={
+                    vm.questions().length === 0 &&
+                    vm.questionsUnavailable() &&
+                    (vm.conversation()?.waiting.feedbackRequests ?? 0) > 0
+                  }
+                >
+                  <PageNotice
+                    tone="warning"
+                    role="note"
+                    text={`${vm.conversation()!.waiting.feedbackRequests} question${vm.conversation()!.waiting.feedbackRequests === 1 ? '' : 's'} wait${vm.conversation()!.waiting.feedbackRequests === 1 ? 's' : ''} in this conversation, but they cannot be shown here: ${vm.questionsUnavailable()} Answer from the inbox.`}
+                    testId="home-questions-unavailable"
+                  />
+                </Show>
+              </div>
+            </Show>
 
             <div
               ref={element => onCleanup(stick.attach(element))}
@@ -378,6 +470,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 {/* The turns as the task page's feed rows: one background, no
                     cards (WHOME-AREQ7, the operator 2026-11-19). */}
                 <div class="flex w-full flex-col">
+                  <Show when={vm.conversation()}>{c => <OriginEventRow conversation={c()} />}</Show>
                   <For each={vm.turns()}>
                     {(turn, index) => <Turn turn={turn} index={index()} />}
                   </For>
@@ -422,6 +515,22 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       <span>
                         Send to: {sendToLabel(target())}
                         {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
+                        <Show when={target() === CODING_TASK_SEND_TO && vm.codingTask()}>
+                          {task => (
+                            <>
+                              {` · ${task().agent}`}
+                              {task().repository !== 'none'
+                                ? ` · ${vm.launch?.catalog()?.source.repositories.find(r => r.id === task().repository)?.name ?? task().repository}${task().branch ? `@${task().branch}` : ''}`
+                                : ''}
+                              {vm.launchOptions()?.fleetServer
+                                ? ` · on ${vm.launchOptions()!.fleetServer}`
+                                : ''}
+                            </>
+                          )}
+                        </Show>
+                        <Show when={target() === CODING_TASK_SEND_TO && vm.schedule()}>
+                          {state => ` · scheduled ${state().cronExpression} ${state().timezone}`}
+                        </Show>
                       </span>
                       <button
                         type="button"
@@ -481,7 +590,21 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           sendTo={{
             choices: SEND_TO_CHOICES,
             initial: vm.sendTo() ?? 'auto',
+            // WHOME-AREQ4: a coding task's agent, repository and branch.
+            ...(vm.launch?.catalog() ? { codingTask: vm.launch.catalog()!.source } : {}),
+            ...(vm.codingTask() ? { initialCodingTask: vm.codingTask()! } : {}),
           }}
+          // POP-29: Account (from the coding task's agent), Fleet and Scheduling
+          // apply to a coding task; Schedule only records the choice, the next
+          // message is what is scheduled.
+          {...(vm.launch?.fleet() ? { fleet: vm.launch.fleet()! } : {})}
+          {...(vm.schedulingVM
+            ? {
+                schedulingVM: vm.schedulingVM,
+                onSchedule: (options: Parameters<typeof vm.applySettings>[0]) =>
+                  vm.applySettings(options),
+              }
+            : {})}
         />
       </Show>
     </div>

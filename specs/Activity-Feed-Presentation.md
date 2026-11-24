@@ -306,6 +306,10 @@ they expand as a hex dump plus text column."
   agent run without the command-trace shim), the stages are parsed from the
   command and are not buttons, no byte counters are drawn, and one quiet
   line says `stage results not recorded`, as the prototype's FST-28 says.
+  The per-stage records come from the `tool_result`'s `pipeline_stages`, which
+  the command tracer fills ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts),
+  proposed 2026-11-24; nothing fills it yet, so every pipeline is drawn from
+  its parsed stages today).
 - **Keyboard.** The stages and counters are in the tab order; Enter or
   Space toggles; Escape closes the panel that holds focus.
 - _Observed by:_ a component test over a synthetic four-stage pipeline with

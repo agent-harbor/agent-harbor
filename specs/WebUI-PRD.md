@@ -298,6 +298,14 @@ settings that apply (the Manager's model, the web chat services, or the agents,
 repository and branch of a coding task). A choice made there applies to the
 next message and is shown as a chip above the input box until cleared.
 
+Built for **Coding task** (branch `ux-gaps`, 2026-11-24; the operator: "You should build
+the gaps that were identified."): the dialog offers the task's Agent (the agent catalog),
+Repository ("No repository" and `GET /repos`) and Branch, then the Account row of that agent
+(WPAR-AREQ4), Fleet and Scheduling (POP-29); the next message is sent as
+`POST /api/v1/tasks` and opens the task, or, with Scheduling on, as `POST
+/api/v1/scheduled-tasks` and opens the scheduled task. Web chat from this page is still not
+wired (the input says so and keeps the text).
+
 ### WHOME-AREQ5: Messages go through the router unless a mode is forced
 
 With **Send to: Auto**, every message sent from the new-conversation input
@@ -1036,11 +1044,19 @@ Accessed via an Options button, the Advanced Options Modal provides:
 /api/v1/scheduled-tasks/validate-schedule`) ships in S.3 with
 coverage in
 `crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs`.
-The WebUI component + debounced wiring + Playwright spec
-(`webui_options_dialog_previews_next_fires`) are deferred to a
-follow-up milestone; the implementing sub-agent did not have a
-browser session. See `milestones/Scheduled-Tasks.milestones.org`
-§S.8 \*\*\* Deferred work for the integration plan.
+The WebUI section, its debounced preview and the Schedule path are
+built (branch `ux-gaps`, 2026-11-24; the operator: "You should build the
+gaps that were identified."): the dashboard's draft card and the home
+page's Send to: Coding task mount it, and Schedule posts
+`/api/v1/scheduled-tasks` with the task as `target: {kind: "task",
+task_payload_json}` and opens `/scheduled-tasks/{id}`
+(`webui/shared/src/viewmodel/scheduled-launch.ts`; tests
+`scheduled-launch.test.ts`, `home-gaps.test.tsx`). Not built of the list
+below: the RRULE/ISO-duration/natural-language inputs (the field is a
+cron expression), the searchable timezone picker (a text field with the
+browser's zone), the retention fields, the Name field (the name is the
+prompt's slug) and the Playwright spec
+(`webui_options_dialog_previews_next_fires`).
 
 When the operator expands the Scheduling sub-section of the Advanced
 Options Modal, the task entry card becomes a **Scheduled Task** editor:

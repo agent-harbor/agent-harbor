@@ -22,6 +22,8 @@ export interface ConversationSummary {
   origin: ConversationOrigin;
   /** Free text from the Manager for an event or schedule origin. */
   originReason: string | null;
+  /** The event an `event` conversation was started on (HOME-22); absent from older servers. */
+  originEvent?: ConversationOriginEvent | null;
   /** The conversation this one was split from (FM-AREQ45). */
   splitFrom: string | null;
   state: ConversationState;
@@ -150,6 +152,27 @@ export interface TreeSession {
 
 /** Where a message from the input box goes (WHOME-AREQ4). */
 export type SendTo = 'auto' | 'manager' | 'web-chat' | 'coding-task';
+
+/**
+ * The event a conversation was started on (HOME-22): what happened, where it
+ * can be seen, and when. Proposed as `ConversationSummary.originEvent` (specs/
+ * REST-Service/API.md § Manager Conversations); a server that sends only
+ * `originReason` is shown that sentence instead.
+ */
+export interface ConversationOriginEvent {
+  /** The event's kind as the Manager names it (`release-gate`, `ci`, `schedule`, `issue`). */
+  kind: string;
+  /** One line naming the event ("Release gate failed on macOS · 0.6.17"). */
+  title: string;
+  /** The event's source (the CI run, the issue); absent when it has no page. */
+  url?: string | null;
+  at?: string | null;
+}
+
+/** The conversation's questions cannot be listed: the server has no route for them yet. */
+export class HomeQuestionsUnavailable extends Error {
+  override name = 'HomeQuestionsUnavailable';
+}
 
 /** A record the server (or the fixture) does not have: a 404 on a record route. */
 export class HomeNotFoundError extends Error {
