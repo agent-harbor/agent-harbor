@@ -1922,17 +1922,25 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Spec Changes
     - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
-      sessions run" and § The evaluation scheduler (which Manager evaluates a
-      fleet item, its claim on the owning server, the per-server claimant,
-      delivery to the owning server).
-    - =specs/Inbox-Prioritization.md= § A fleet's inbox through the local
-      daemon: the item's owning server, request id and manager block; local
-      sessions are not repeated from the hub.
-    - =specs/REST-Service/API.md=: the Manager-decision route, the fleet route
-      of Send Prompt, the daemon-channel request kind.
+      sessions run" and § The evaluation scheduler, "Sessions on other
+      servers" (which Manager evaluates a fleet item, its claim on the owning
+      server, the per-server claimant, what the owner supplies, delivery to
+      the owning server, consent), with the "Which boundary", "Delivering to
+      the same wait" and "Its claim" bullets of "How it is built".
+    - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
+      through the local daemon: the item's owning server, request id, manager
+      block and manager role; local sessions are not repeated from the hub;
+      the scheduler reads the merged inbox; a degraded server's items keep
+      their claims.
+    - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
+      decision (new), the inbox item's new fields, § Claim an inbox item (the
+      owning server, the per-server claimant, the relay to a direct session's
+      origin), the fleet route of § Send Prompt to Existing Session, and the
+      daemon-channel request kinds =managerDecision=, =claimItem= and
+      =releaseClaim=.
 
 *** Deliverables
-    - [ ] S1 Spec changes above, approval pending; fm-mgr told.
+    - [X] S1 Spec changes above, approval pending; fm-mgr told.
     - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
       owning server, request id and manager block; the server's own sessions
       win over the hub's copy; a degraded server's items keep their claims;

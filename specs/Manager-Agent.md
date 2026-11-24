@@ -72,6 +72,15 @@ every session's events, and acts on them, through the hub and the daemons, whate
 host the Manager runs on and whatever hosts the sessions run on. Nothing in its
 behaviour depends on where a session runs or how its notifications travel.
 
+☐ Proposed, approval pending (FM25, 2026-11-24): what this means for the
+evaluation scheduler. A Manager on the hub and a Manager on a user's daemon
+both see every fleet session's waits and answer them. Either one acts on a
+session only within what its `manager` block consents to (FM-AREQ8). The Manager decides on its
+own host, and only its decision crosses the hub and the daemons to the server
+that owns the session
+([The evaluation scheduler](#the-evaluation-scheduler), "Sessions on other
+servers").
+
 ### FM-AREQ3: Fleet-wide operational problems are solved proactively
 
 Problems that affect many sessions — disk space, the aftermath of outages, tooling
@@ -3069,6 +3078,68 @@ was given, and so it does not schedule evaluations.
     for a claim: the operator outranks every Manager, and their answer ends
     the item and with it the claim.
 
+- **Sessions on other servers** (☐ Proposed, approval pending, FM25,
+  2026-11-24; the operator, 2026-11-24, verbatim: "the hub and the daemons form
+  a communication substrate that should abstract details like where sessions
+  are running, how notifications are delivered, etc."). A scheduler evaluates
+  the sessions of other servers as it evaluates its own:
+  - **Which items.** The scheduler evaluates every item of its server's merged
+    inbox
+    ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)):
+    its own sessions' items, and the items of every server it is connected to.
+    On a daemon those are, for example, the hub's items, which include the
+    direct sessions other daemons register with the hub. On the hub they are
+    its own sessions, and the direct sessions are among them. Each item has an
+    **owning server**: the server named by the item's `server`, or the
+    scheduler's own server for an item without one. The table above applies
+    unchanged, and so does "One Manager per workspace" (below).
+  - **The Manager on the hub and the Manager on a daemon both work.** Which
+    host runs the Manager changes nothing in what it sees or decides.
+  - **Consent.** The Manager acts on a session only within what its
+    `manager` block consents to (FM-AREQ8). For another server's item the scheduler reads the
+    block from the item (`manager`), and the timing mode from the same block.
+    A session without a block is evaluated under the narrowest boundary, as
+    "Which boundary" (below) says. The owner checks consent again when the
+    decision arrives (below).
+  - **The claim is taken on the owning server**
+    ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
+    there), because a claim held on another server stops no one. An item the
+    owner holds claimed is passed over, as a local one is. The claim of a
+    direct session's item is taken at the session's origin, which the hub
+    relays it to. So the hub's scheduler and the origin's scheduler never
+    both decide the item.
+  - **The claimant names its server.** Each scheduler claims under its own
+    key, which names the scheduler's server. The key is a structure so that a
+    tenant can be added to it later; on the wire it is the string
+    `evaluation-scheduler:<device id>`
+    ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item)),
+    and a field added to the key is added to that string. It is not one name
+    shared by every server, because two servers' schedulers would then both
+    hold one claim. A
+    Manager session's hold, which uses the session's id as the claimant
+    (`InboxClaims::hold_session`, "Evaluating in a spawned session" below),
+    keeps working unchanged.
+  - **What the owner supplies.** For another server's item, the scheduler
+    takes the session's history (the agent messages it shows the Manager), the
+    consent and timing mode (the item's `manager`), and the still-waiting check
+    before delivery (the owner's inbox: the same item id, kind and
+    `requestId`) from the owner, never from its own database. An item of a
+    server that could not be read (`degraded`) has not left the inbox: it
+    keeps its claim and its evaluation record, and nothing is delivered to it
+    until the owner is read again.
+  - **Only the decision crosses the substrate.** The evaluation runs where
+    the Manager runs (a seeded Manager's forks stay on its pinned executor).
+    The scheduler sends the decision to the owning server with
+    [`POST /api/v1/sessions/{id}/manager-decision`](REST-Service/API.md#deliver-a-manager-decision).
+    The owner never runs the Manager again. It checks that the claim is held
+    by the sending claimant, that the session still waits on the item, and
+    that the session's own `manager` block permits the action. Then it
+    delivers the decision as its own scheduler would (§ How a decision is
+    delivered). For a direct session, the hub sends the decision down the
+    daemon channel to the session's origin, which delivers it through the
+    session's recorder. Delivery does not assume that the Manager session runs
+    on the scheduler's host.
+
 - **The Manager is a regular session** (operator decision, 2026-11-10). The
   scheduler does not decide with an in-process LLM client. Its Manager is an
   ordinary agent session, launched through one of the supported third-party
@@ -3350,7 +3421,9 @@ These points the decisions above leave to the implementation:
   That covers a direct session and a task that named no set. The
   engine-derived default of `all` is not applied: the server does not know the
   engine a session ran under. A session with no stored timing mode is
-  evaluated as `elapsed`.
+  evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
+  server's item, the stored settings are the item's `manager`, as the owner
+  serves them ("Sessions on other servers" above).
 - **What it does not evaluate.** A login request is never evaluated: the
   Manager cannot log in for the operator. Nor is a question of the Manager's
   own sessions, except under `manager.self-answer` (§ The Manager's own
@@ -3364,7 +3437,10 @@ These points the decisions above leave to the implementation:
   cannot be read, nothing fires until a read succeeds. An item that leaves
   the inbox and comes back under the same id while it is evaluated is not
   evaluated twice at once, and only a decision the Manager made counts toward
-  the decision-time percentile of the fire margin.
+  the decision-time percentile of the fire margin. ☐ Proposed, approval
+  pending (FM25): for another server's item, the scheduler reads the owner's
+  inbox for this check, and the owner checks again when the decision arrives
+  (`409 no_longer_waiting`).
 - **An evaluation that does not decide.** When the Manager or the store fails,
   the operator opens the item while it is decided, or the wait changes under
   it, the evaluation reached no decision on this wait and its point on the
@@ -3397,6 +3473,13 @@ These points the decisions above leave to the implementation:
   another Manager holds is passed over as an evaluation
   that did not decide: it is retried a minute later. When the scheduler sees
   an item leave the inbox it ends the item's claim, whoever holds it.
+  ☐ Proposed, approval pending (FM25): the claimant is the scheduler's
+  per-server key, not `evaluation-scheduler`. For another server's item, the
+  claim is taken and released on the owning server. When such an item leaves
+  the inbox, the scheduler releases only its own claim there; the owner ends
+  the item's other claims, as it does for its own items. An item of a
+  `degraded` server has not left the inbox, so its claim is kept ("Sessions on
+  other servers" above).
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.

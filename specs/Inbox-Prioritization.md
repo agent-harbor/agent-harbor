@@ -641,6 +641,29 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable.
 
+☐ Proposed, approval pending (FM25, 2026-11-24;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"Sessions on other servers"). The merged inbox is also what the daemon's
+evaluation scheduler reads, so that a Manager anywhere sees every fleet
+session's waits:
+
+- **What an item carries for the Manager.** Every item, local or merged,
+  carries what a scheduler on another server needs to evaluate it:
+  - `server`, the item's owning server (above);
+  - `requestId`, the request the agent parked under, when it has one;
+  - `manager`, the session's `manager` block (`autoAnswer`,
+    `autoAnswerTiming`), when the session has one;
+  - `managerRole`, the `ah.manager.role` label of a Manager's own session.
+- **A server's own sessions are not repeated from the hub.** A direct
+  session the daemon registered with the hub is listed by the hub too, under
+  the same item id (the id is the session and the start of its wait). The
+  daemon lists it once, as its own item, and leaves out the hub's copy.
+- **The scheduler reads this inbox.** It evaluates the merged list, and not
+  only the daemon's own items.
+- **A degraded server's items keep their claims.** Items left out because
+  their server could not be read have not left the inbox. The scheduler keeps
+  their claims and evaluation records until the server is read again.
+
 ## Navigation: Prev and Next beside the Bell
 
 ☐ The Input Required Modal is retired. A modal shrinks the screen the operator

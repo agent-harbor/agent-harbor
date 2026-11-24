@@ -2594,6 +2594,13 @@ and `project_id` query filters.
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
 - `enteredAt` is when the agent stopped, or when the feedback was requested.
+- ☐ Proposed, approval pending (FM25, 2026-11-24): `requestId` (the feedback
+  request the agent parked under, which an answer to the item resolves; not an
+  LLM request id), `manager` (the session's `manager` block) and
+  `managerRole` (the `ah.manager.role` label of a Manager's own session), each
+  present when the session has one. A Manager's scheduler on another server
+  reads them
+  ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `nextChangeAt` is the next instant the order or an explanation changes on
@@ -2653,6 +2660,92 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
+- ☐ Proposed, approval pending (FM25, 2026-11-24;
+  [Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "Sessions on other servers"):
+  - A scheduler claims a fleet item here, on the server that owns it, and not
+    on its own server. Its claimant is its per-server key, on the wire
+    `evaluation-scheduler:<device id>` (the device id of the scheduler's
+    machine), not one name shared by every server. The key is a structure, so
+    a tenant can be added to it later as a further segment of the string.
+  - A claim on a direct session's item, and its release, are relayed to the
+    session's origin down its reverse stream (request kinds `claimItem` and
+    `releaseClaim`, § Daemon channel). The origin's answer is relayed
+    unchanged. So the origin's own scheduler and every other scheduler see one
+    claim. While no reverse stream of the origin is live, the answer is `503`
+    `{"code": "origin_unreachable"}`, and no claim is taken.
+
+<a id="deliver-a-manager-decision"></a>
+
+#### Deliver a Manager decision
+
+☐ Proposed, approval pending (FM25, 2026-11-24;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+"Sessions on other servers").
+
+- `POST /api/v1/sessions/{id}/manager-decision`
+
+A Manager's scheduler on another server sends the decision it made about an
+item of this server's session. Only the decision crosses servers. This server
+does not run the Manager: it is the authority over the session's wait and
+consent, and it delivers the decision as its own scheduler would.
+
+Request:
+
+```json
+{
+  "itemId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000",
+  "requestId": "fb-01HVZ6…",
+  "kind": "blocked_question",
+  "action": { "action": "answer_blocking_question", "answer": "JWT (Recommended)" },
+  "claimant": "evaluation-scheduler:<device id>",
+  "operationId": "sdo-01HVZ6…"
+}
+```
+
+- `itemId`, `kind` and `requestId` (when the item has one) name the wait the
+  decision was made for, as `GET /api/v1/inbox` listed them. `action` is the
+  Manager's decision (`ManagerAction`). `claimant` is the key the decision's
+  claim was taken under. `operationId` is optional. With it, a retry names
+  the same delivery, and the delivery is done at most once.
+- The server checks, in order:
+  1. The claim on `itemId` is held by `claimant`. Otherwise the answer is
+     `409` `{"code": "claim_not_held", "claim": <the current claim, if any>}`.
+  2. The session still waits on the item (the same id, kind and `requestId`,
+     and a status that does not end the wait). Otherwise the answer is `409`
+     `{"code": "no_longer_waiting"}`.
+  3. The session's own `manager` block permits the action. This is checked
+     against the block stored with the session, not the one the caller read.
+     An action outside the block is not delivered. The answer is `200` with
+     `outcome: "deferred"` and `reason: "not_consented"`.
+- Then it delivers the decision through `Session::deliver`
+  ([Manager-Agent.md → How a decision is delivered](../Manager-Agent.md#how-a-decision-is-delivered)),
+  as from the Manager.
+- **A direct session** is delivered by its origin. The server sends the
+  request down the origin's reverse stream (request kind `managerDecision`,
+  § Daemon channel) with the caller's `operationId`, or one it generates.
+  The origin makes the checks above itself and delivers the decision
+  through the session's recorder. It never relays it further. The server
+  relays the origin's status and body unchanged. `503`
+  `{"code": "origin_unreachable", "operationId"}` and
+  `{"code": "origin_no_answer", "operationId"}` mean what they mean for a
+  prompt (§ Send Prompt to Existing Session).
+
+Response `200 OK`:
+
+```json
+{
+  "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "itemId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000",
+  "operationId": "sdo-01HVZ6…",
+  "outcome": "delivered"
+}
+```
+
+- `outcome` is `delivered` or `deferred`. A deferred decision carries
+  `reason`.
+- `404` for a session the caller cannot see. `400` for a body without
+  `itemId`, `kind`, `action` or `claimant`.
 
 <a id="viewing-heartbeat"></a>
 
@@ -2902,6 +2995,13 @@ Behavior:
     the caller retries the same operation.
   - A session placed on an enrolled executor is not relayed yet: its enrollment channel has no
     prompt message, and the server answers `structured_prompt_unavailable` (same issue).
+- ☐ Proposed, approval pending (FM25, 2026-11-24): **a fleet session on a daemon** (a session
+  of a connected server, `[servers.<name>]`, that the daemon serves on its merged session list)
+  is delivered by that server. The daemon sends the request to the server's own
+  `POST /api/v1/sessions/{id}/prompt` with the catalog entry's credential and relays the server's
+  status and body. This is the same route as a priority change of a fleet session
+  ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+  The daemon refuses an invalid body itself. It answers `503` when the server is not reachable.
 - Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
 
 Participant attribution (`from`):
@@ -3399,6 +3499,8 @@ them identically:
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
+  - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine (§ Deliver a Manager decision). `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
+  - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine (§ Claim an inbox item). The same session rule as for `prompt` applies.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
@@ -3406,7 +3508,7 @@ them identically:
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt`: `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
+  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and, ☐ proposed, approval pending, FM25, `managerDecision`, `claimItem` and `releaseClaim`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
   `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
