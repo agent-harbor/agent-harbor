@@ -13,9 +13,10 @@
 
 import { createSignal, Show, onMount } from 'solid-js';
 import type { PortalUsageStats, PortalQuotas } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalUsageChartProps {
   /** Initial usage data (for SSR) */
@@ -143,6 +144,7 @@ function StatCard(props: {
 }
 
 export function PortalUsageChart(props: PortalUsageChartProps) {
+  const api = usePortalApi();
   const [usage, setUsage] = createSignal<PortalUsageStats | null>(props.initialUsageData ?? null);
   const [quotas, setQuotas] = createSignal<PortalQuotas | null>(props.initialQuotasData ?? null);
   const [loading, setLoading] = createSignal(!props.initialUsageData);
@@ -156,10 +158,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
     setError(null);
 
     try {
-      const [usageData, quotasData] = await Promise.all([
-        portalApiClient.getUsageStats(),
-        portalApiClient.getQuotas(),
-      ]);
+      const [usageData, quotasData] = await Promise.all([api.getUsageStats(), api.getQuotas()]);
 
       setUsage(usageData);
       setQuotas(quotasData);
