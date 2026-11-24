@@ -119,6 +119,34 @@
   color: var(--text-primary);
 }
 
+/*
+ * FST-B-52: the spacing knob, a personal per-GUI-style setting
+ * (`ui.activity.styles.<style>.spacing`): the prose line height, the gap
+ * between paragraphs (and lists, quotes, tables, code blocks), and what is
+ * added to every gap between rows (4 px in a turn, 12 px between turns,
+ * 8 px at dividers; work lines in a strip stay flush). Comfortable is the
+ * default (the operator, 2026-11-23: "just a little bit more vertical
+ * whitespace"); Tight is the earlier density.
+ */
+.cr-feed,
+.cr-feed[data-spacing='comfortable'] {
+  --feed-line-height: 1.6;
+  --feed-paragraph-gap: 6px;
+  --feed-row-gap: 2px;
+}
+
+.cr-feed[data-spacing='tight'] {
+  --feed-line-height: 1.5;
+  --feed-paragraph-gap: 4px;
+  --feed-row-gap: 0px;
+}
+
+.cr-feed[data-spacing='relaxed'] {
+  --feed-line-height: 1.7;
+  --feed-paragraph-gap: 8px;
+  --feed-row-gap: 4px;
+}
+
 /* ---- Rows ---------------------------------------------------------------- */
 
 .cr {
@@ -243,28 +271,27 @@
 }
 
 /*
- * FST-B-40: a human bubble's time sits BELOW the avatar, in the avatar
- * column (right-aligned on the avatar's right edge), never in front of it:
- * the rail is only as wide as the avatar, so the bubble gets the width.
- * Absolutely placed, it adds no height (it hangs into the gap under a
- * one-line bubble). Without an avatar (a continuation message that is the
- * newest) it takes the avatar's place.
+ * FST-B-40 / FST-B-49: a human bubble's time sits BELOW the avatar, in the
+ * avatar column (right-aligned on the avatar's right edge, so every avatar
+ * keeps one x), never in front of it. The rail is a column in the flow —
+ * the avatar, a 4 px gap (6 px from the mark's edge), the time — as wide
+ * as the time, 12 px clear of the bubble's border; the row grows to hold
+ * it, so the time is never clipped or drawn over the next entry. Without
+ * an avatar (a continuation message that is the newest) the time takes
+ * the avatar's place.
  */
 .cr-feed:not([data-time-variant='t2']) .cr-grid > .cr-rail[data-at='bubble'][data-flow] {
-  width: var(--cr-rail);
-}
-
-.cr-feed:not([data-time-variant='t2']) .cr-rail[data-at='bubble'][data-flow] > .cr-time {
-  position: absolute;
-  top: 0;
-  right: 0;
-  height: 24px;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 4px;
+  height: auto;
+  margin-left: 12px;
 }
 
 .cr-feed:not([data-time-variant='t2'])
   .cr-rail[data-at='bubble'][data-flow][data-marked]
   > .cr-time {
-  top: 24px;
   height: 16px;
 }
 
@@ -541,10 +568,10 @@
   font-size: var(--content-prose-size, 14px);
 }
 
-/* FST-B-46: the content prose size and line, shared with the composer. */
+/* FST-B-46: the content prose size; FST-B-52: the line height of the spacing knob. */
 .cr-prose .ah-markdown {
   font-size: var(--content-prose-size, 14px) !important;
-  line-height: var(--content-prose-line, 1.55) !important;
+  line-height: var(--feed-line-height, var(--content-prose-line, 1.55)) !important;
 }
 
 .cr-prose--sub,
@@ -568,9 +595,9 @@
 .cr-prose .ah-markdown h3 {
   font-size: 14px;
 }
-.cr-prose .ah-markdown :is(p, ul, ol) {
-  margin-top: 4px;
-  margin-bottom: 4px;
+.cr-prose .ah-markdown :is(p, ul, ol, blockquote, table, .md-code, .md-table-wrap) {
+  margin-top: var(--feed-paragraph-gap, 4px);
+  margin-bottom: var(--feed-paragraph-gap, 4px);
 }
 .cr-prose .ah-markdown ul {
   list-style: disc;
@@ -1243,31 +1270,71 @@ button.cr-divider-label:hover {
 }
 
 /*
- * The cross-type group's title (FST-B-18): one sentence of counts, never
- * cut — in a narrow column it wraps to a second line (the header grows
- * downward; its first line keeps its place).
+ * FST-B-48: a Compact group's title is the most detailed candidate of its
+ * ladder that fits the line (FitTitle). The wrap takes the line's free
+ * space (the title then the chevron inside it); the candidates are measured
+ * once in an invisible, inert copy; only the last one is cut with an ellipsis.
  */
-.cr-line:has(> .cr-verb--group) {
-  height: auto;
-  min-height: 24px;
-  align-items: flex-start;
-}
-
-.cr-verb--group {
+.cr-fit-wrap {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
   min-width: 0;
-  flex-shrink: 1;
-  padding: 3px 0;
-  line-height: 18px;
-  white-space: normal;
 }
 
-/* A one-kind run names its subjects (FST-B-39): its short title stays whole; the subjects truncate. */
-.cr-verb--group:has(+ .cr-subject) {
-  flex-shrink: 0;
+.cr-fit {
+  position: relative;
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cr-fit-shown {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.cr-line:has(> .cr-verb--group) > .cr-detail {
+.cr-fit-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.cr-fit-candidate {
+  display: block;
+  width: max-content;
+  white-space: nowrap;
+}
+
+.cr-fit-verb {
+  font-weight: 500;
+}
+
+/* A file name, a pattern or a command name: the code face. */
+.cr-fit-name {
+  font-family: var(--font-jetbrains-mono);
+  font-size: var(--content-code-size, 12.5px);
+}
+
+/* A full command line (production's CommandLine) inline in the sentence, on one line. */
+.cr-fit-cmd {
+  display: inline-flex;
+  vertical-align: baseline;
+  max-width: none;
+}
+
+.cr-fit-cmd > div,
+.cr-fit-cmd > div > div {
+  display: inline;
+  white-space: pre !important;
+}
+
+.cr-line:has(> .cr-fit-wrap) > .cr-detail {
   width: auto;
   min-width: 0;
   flex-shrink: 0;

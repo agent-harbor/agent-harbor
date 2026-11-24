@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -503,20 +503,17 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   is ONE collapsed one-line group row — a run of several kinds, a run of
   one kind and a run of a single call alike. Nothing distinguishes a lone
   call: "a sing read file should look the same as the multiple collapsed
-  files". The title always counts (FST-B-18's grammar, one style for one
-  call and for many): "Read 1 file", "Read 3 files", "Ran 1 command",
-  "Read 2 files, ran 1 command"; a run of ONE kind also names its
-  subjects as production's per-kind groups do ("Read 1 file
-  Chat.tsx", "Read 3 files a.rs, b.rs, +1", "Ran 2 commands cargo test,
-  +1"); a mixed run names none (its title already counts each kind). The
-  row has the same dot, chevron, dimming (FST-B-16) and members' indent
-  as any group; opened, its members (one for a single call) appear in
-  their one-line form, each expandable once (FST-B-11). Detailed and Full
-  are unchanged (one row per call).
+  files". Its title is the width-fitted ladder of FST-B-48 (amended
+  2026-11-23; the counts — "Read 1 file", "Read 3 files" — are now the
+  ladder's last rung, and the "Read 1 file Chat.tsx" subject form is
+  gone). The row has the same dot, chevron, dimming (FST-B-16) and
+  members' indent as any group; opened, its members (one for a single
+  call) appear in their one-line form, each expandable once (FST-B-11).
+  Detailed and Full are unchanged (one row per call).
   _Check:_ in Compact no top-level row of the agent or a sub-agent is a
   lone call or a production per-kind group
   (`feed-styles/__tests__/chat-coalesce.test.ts`); a lone read renders as
-  "Read 1 file" with the file's name and opens to its one member.
+  "Read utils.rs" (FST-B-48) and opens to its one member.
 
 - **FST-B-40 A human message is its bubble and its avatar.** No name
   (nor "You") leads a human bubble, an answer folded into a question, or
@@ -525,8 +522,7 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   avatar's tooltip and the bubble's accessible name keep the name). The
   message's time sits BELOW the avatar, in the avatar column,
   right-aligned on the avatar's right edge, 11 px — never in front of it —
-  so the bubble runs up to the avatar column; it hangs into the gap under
-  a one-line bubble and adds no height. A continuation message (no
+  so the bubble runs up to the avatar column (spacing: FST-B-49). A continuation message (no
   avatar) that is the newest shows its time in the avatar's place.
   Supersedes FST-B-1's inline operator name and FST-B-38's `t4` "after
   the author label" (`t4` now leads the bubble's first line with it).
@@ -646,6 +642,140 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   one ended. A lane that never joins back is a sub-agent whose result
   the main thread never received in the capture (still running, or
   killed).
+
+### R4.14 Group titles that fit the line (2026-11-23)
+
+"The collapsing should be Read {filename}, Read {file}, {file}, .., Read
+N files (when there is not enough room), etc. The same goes for commands
+(which can detailed first, then reduced to only the command name and
+pipelines featuring only the command name before fully collapsing to N
+commands)"
+
+- **FST-B-48 A group's title is the most detailed form that fits.** A
+  Compact group row (FST-B-39) shows the first candidate of its title
+  ladder that fits its line, most detailed first; it re-picks when the
+  column's width changes (a resize, a sidebar toggled) and moves nothing
+  else (the title box takes the line's free space, the chevron right
+  after the title). The ladder (`groupTitleLadder`,
+  `feed-styles/group-title.ts`, pure and unit-tested) per kind:
+  - files read or edited: every name (`Read utils.rs`, `Read utils.rs,
+config.toml, lib.rs`; at most six before `+N`) → fewer names and
+    `+N` (`Read utils.rs, config.toml, +1`, … `Read utils.rs, +2`) → the
+    count (`Read 3 files`). A single file is just `Read utils.rs`;
+  - searches: their patterns → `+N` → `searched N patterns`;
+  - commands: the full command lines (at most three), drawn by
+    production's CommandLine (FST-B-32: highlighting, status colours,
+    inlay byte counters; a multi-line command's first line and `…`) →
+    the command names only, a pipeline or chain as its names joined by
+    its operators (`Ran cargo, rg | sort | head`) → `+N` → `Ran N
+commands`;
+  - other tools: their names → `+N` → `used N tools`.
+    A mixed run joins one segment per kind in order of first appearance
+    (`Read utils.rs, edited lib.rs, ran cargo test`) and, step by step,
+    degrades the segment that is currently the longest, until every
+    segment is its count (`Read 3 files, edited 2 files, ran 5 commands`).
+    Names and commands are in the code face; verbs in the sentence face.
+    The row measures each candidate's natural width once (an invisible,
+    inert copy, again when the fonts load) and a ResizeObserver reads the
+    free width: no per-frame reflow. Only the last candidate is ever cut,
+    with an ellipsis. The full sentence is the row's tooltip; `title` (the
+    counts) stays the row's text for the Executive summary.
+    _Check:_ `group-title.test.ts`; at 1600 px the synthetic session's
+    runs show their file names and command lines, at 900 px names and
+    counts, and no title but a last-rung one is cut; resizing the window
+    re-picks the titles in place.
+
+- **FST-B-49 Room around the time under a human avatar.** "The time stamp
+  is to close to both the border of the user message and the avatar
+  above it". The time under a human's avatar (FST-B-40) sits 6 px below
+  the mark (a 4 px gap under the 24 px avatar box, more than the mark's 3
+  px padding) and at least 12 px clear of the bubble's border; the time
+  and the avatar keep one right edge with every other avatar
+  (FST-B-36). The avatar column is in the flow (the avatar, the gap, the
+  time), and the row grows to hold it, so the time is never clipped nor
+  drawn over the next entry. This amends FST-B-40's "adds no height".
+  _Check:_ the mark's bottom to the time's top ≥ 6 px; the bubble's
+  right edge to the time's left ≥ 12 px; the time's right edge equals
+  the mark's; the time's box is inside its row
+  (`chat-round-2/avatar-time-zoom-*.png`).
+
+- **FST-B-50 Dividers span the column.** "The N hidden events line is
+  currently not spanning the entire width of the central column (it
+  should be)". The `N hidden events` divider and the system dividers
+  (FST-B-5) draw their rule from the feed's left content edge to its
+  right content edge, over the avatar column (they had an 84 px blank
+  before them), with the label centred on the column; a pinned time
+  still sits at the right as on any row. Production's `· N hidden ·`
+  marker has no rule, so nothing changes there.
+  _Check:_ the divider's box equals the feed's content box horizontally
+  and the label's centre is the column's centre
+  (`chat-round-2/hidden-events-*.png`).
+
+- **FST-B-51 The scenarios show the markdown renderer.** "The agent
+  messages in the scenarios should feature more markdown features to
+  demonstrate our markdown rendering (quoted symbols, tables, code
+  snipepts, etc)". The synthetic multi-author session (the
+  `authors-and-models` fixture; the recorded sessions stay untouched, as
+  editing them would re-record) carries two realistic agent messages
+  that between them use: h3 and h4 headings, bold and italic, inline
+  code and quoted symbols (`RetryBudget::attempts`, `src/sync.rs`),
+  fenced blocks in Rust, TypeScript, shell and diff (Shiki-highlighted),
+  a table with left- and right-aligned columns, a numbered list with
+  nested bullets, a blockquote, a GFM task list and a link. Code blocks
+  render at the content code size (12.5 px, FST-B-46); a table or code
+  line wider than the column scrolls inside its own box.
+  _Check:_ `chat-round-2/markdown-*.png` in both themes; every code
+  block's computed size is 12.5 px; no table widens the column.
+
+- **FST-B-52 A spacing knob, Comfortable by default.** "I think we can
+  afford just a little bit more vertical whitespace between
+  lines/paragraphs in the compact mode (we can also have a configuration
+  knob for it)". The chat feed's vertical rhythm comes from three
+  variables on its root, set by a per-GUI-style personal setting,
+  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; production has no
+  store for it yet, so the In Page stories' **Spacing** arg stands in):
+
+  | Spacing                 | `--feed-line-height` | `--feed-paragraph-gap` | `--feed-row-gap` |
+  | ----------------------- | -------------------: | ---------------------: | ---------------: |
+  | Tight (the old density) |                  1.5 |                   4 px |             0 px |
+  | Comfortable (default)   |                  1.6 |                   6 px |             2 px |
+  | Relaxed                 |                  1.7 |                   8 px |             4 px |
+
+  The line height is the agent's and the humans' prose; the paragraph
+  gap separates paragraphs, lists, quotes, tables and code blocks; the
+  row gap is added to every gap between rows (4 px in a turn, 12 px
+  between turns, 8 px at dividers — FST-B-6); work lines inside one strip
+  stay flush (24 px lines). Every style defaults to Comfortable.
+  _Check:_ the `…--chat-authors-and-models-tight`, the default and
+  `…-relaxed` stories (`chat-round-2/spacing-*.png`); the computed line
+  height of a prose paragraph is 1.5 / 1.6 / 1.7 × 14 px.
+
+- **FST-B-53 Pipe bytes in the recorded scenarios.** The operator
+  (2026-11-24, verbatim): "But I'm looking at the Prototypes / In Page /
+  Chat Feed Coverage story and I don't see them". Root cause: the
+  `webui_feed_coverage` recording carries no `pipeline_stages` — the
+  recorder does not capture per-stage byte counts for an agent's shell
+  calls (its Bash `tool_result` has only the final output and an unknown
+  exit code, 4294967295) — so the model splits the command itself with
+  every `outputBytes` unknown, and CommandLine draws no hint (FST-28:
+  nothing is invented). The collapsing was not the cause (an opened
+  group's row had no hints either). Fixes, the recordings untouched:
+  - the stories' events pass through `withProvenPipeBytes`
+    (`feed-styles/recordings.ts`): a `… | sort | uniq -c` tail's recorded
+    output gives back exactly what `uniq -c` and `sort` read, so those two
+    pipes get their exact byte counts and text; every other pipe stays
+    unknown;
+  - the command ladder (FST-B-48) reduces plain commands and chains to
+    their names before a pipeline, so the line with the hints is the last
+    full line to go.
+    At 1600 px with both sidebars open the coverage run's full pipeline
+    line (614 px) is wider than its 545 px title, so the title shows names
+    and the hints appear when the group is opened; at 1920 px the title
+    itself shows them. The real fix is the recorder capturing the stages
+    (`pipeline_stages`) for shell calls — out of this round (it re-records).
+    _Check:_ `feed-styles/__tests__/pipe-bytes.test.tsx` (the coverage
+    scenario renders `data-pipe-bytes` in the title and in the opened
+    group's command row).
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 

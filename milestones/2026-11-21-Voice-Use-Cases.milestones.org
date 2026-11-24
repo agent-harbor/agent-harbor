@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); the revision-3 drafts D1.2 and D2 (vuc-drafts-for-approval-2026-11-23-r3.md). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23: T4 KEEP (completed); T2, T3 and T5 DROP, BLOCKED until the operator decides whether a DROP closes them as findings and T6 combines T4 only (vuc-second-wave-proposal-2026-11-23.md, Decisions 1-3, with three Voice-Transcription spec gaps). Waiting on the operator also: thresholds for R1, R4, I1, I2, I4 (same file); D1 and D2 approved 2026-11-24 and applied (VUC-S14); next the closing-phrase measurement (VUC-R6), the third C1 run (VUC-C9) and the prototype phrases (VUC-R7), thresholds to be proposed to the operator first. gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463 for reboots). E4 waits on the webcam library choice and per-run approval; R5's recordings are with the operator.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -509,6 +509,50 @@
       description: The commit hooks on this milestone's specs pass
       status: passing 2026-11-23 on m4
 
+** VUC-S14: Expected questions, the delegation contract and how dictation ends
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-C1 VUC-R2 VUC-R3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Voice-Channel.md: the call brief's optional Expected questions; the delegation item allows a clearly tentative answer, then the thinking assistant, and neither asks for nor forbids a mention of the brief
+    - [x] Voice-Read-Back.md: calls and short inputs end on end_silence_ms = 1500; dictation ends on an explicit end or a closing phrase (end, go ahead now, confirm first; pause 400 ms, hold 800 ms, longest match); auto_submit and override_phrases; "go ahead" replaces "send it" in confirm_words
+    - [x] Voice-Activation.md, Voice-Dictation-Intents.md and Communication-Channels.md agree
+
+*** Spec Changes
+    - spec: specs/Voice-Channel.md
+      sections: The call brief; Live Responder Prompt Contract (the delegation item)
+      summary: The brief gains optional Expected questions that prepare answers without bounding the call; anything beyond the brief's Facts or needing analysis goes to the thinking assistant, with a tentative answer only when the brief gives evidence, a correction if the finding differs, an acknowledgement otherwise, and tests that check what is stated, not whether the brief is mentioned.
+      commits: a72cfffae45
+      approval: Expected questions approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; D1.1, vuc-drafts-for-approval-2026-11-23-r2.md); the delegation item approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; revision 4, vuc-drafts-for-approval-2026-11-24-r4.md)
+    - spec: specs/Voice-Read-Back.md
+      sections: Goals; When the Read-Back Comes (with Closing phrases); Going Ahead or Waiting for OK (new); Answering a Read-Back; Committing; Measurements; Configuration; Acceptance Gates
+      summary: end_silence_ms = 1500 for calls and short inputs (VUC-R2) and no silence rule for dictation, which ends on an explicit end or a closing phrase; three phrase kinds with a pause, a hold and longest-match precedence; auto_submit (default false) with per-dictation overrides gated by override_phrases; confirm_words "go ahead" instead of "send it".
+      commits: 1d0da684219
+      approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; revision 4, vuc-drafts-for-approval-2026-11-24-r4.md)
+    - spec: specs/Voice-Activation.md
+      sections: Activation Modes (Click-to-talk)
+      summary: Click-to-talk ends on a second press or a spoken closing phrase.
+      commits: 3197dd263e2
+      approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; revision 4, vuc-drafts-for-approval-2026-11-24-r4.md)
+    - spec: specs/Voice-Dictation-Intents.md
+      sections: What OK Commits
+      summary: A dictation reaches its destination on OK or at once when it goes ahead; a project or spec draft is never approved by either.
+      commits: 2015ca75fa7
+      approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; revision 4, vuc-drafts-for-approval-2026-11-24-r4.md)
+    - spec: specs/Communication-Channels.md
+      sections: Voice Channel ([voice.memo])
+      summary: [voice.memo] auto_submit is the per-surface override of [voice.readback] auto_submit.
+      commits: c4cbe0beb67
+      approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; revision 4, vuc-drafts-for-approval-2026-11-24-r4.md)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Channel.md specs/Voice-Read-Back.md specs/Voice-Activation.md specs/Voice-Dictation-Intents.md specs/Communication-Channels.md
+      description: The commit hooks on this milestone's specs pass
+      status: passing 2026-11-24 on m4
+
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
    :status: completed
@@ -651,6 +695,24 @@
 
 *** Outstanding Tasks
     - [ ] Thresholds set by the operator before the two weeks start
+
+** VUC-C9: Expected questions raise coverage (VUC-C1, run 3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-C1 VUC-S14
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The brief writer fills Expected questions; a pre-registered third run of VUC-C1's coverage measurement on the same 12 situations, with run 2's grader
+
+*** Verification
+    - test_name: vuc_c9_expected_questions_coverage
+      description: Questions answered from the brief alone, against run 2's 53 of 60, and the talker summary's size; the delegation contract's three cases (answered, tentative then corrected, acknowledged only) checked on what the responder states
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Propose the threshold to the operator and pre-register it before the run
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
@@ -874,6 +936,40 @@
       description: R1-R4's metrics on his speech, against the synthetic results
       status: pending
 
+** VUC-R6: Closing phrases (Voice-Read-Back.md)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-S14 VUC-T1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The closing-phrase detector (end, go ahead now, confirm first; end_command_pause_ms, end_command_hold_ms, longest match, a trailing "it" or "this") on a pre-registered corpus of dictations whose text contains the phrases' words, through T1's STT
+
+*** Verification
+    - test_name: vuc_r6_closing_phrases
+      description: False ends (a phrase taken inside dictated text) and missed ends, by kind, over a sweep of the pause and the hold around 400 and 800 ms, and the extra wait after a true closing phrase
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Propose the threshold and the host to the operator and pre-register them before the run
+
+** VUC-R7: The prototypes follow the approved phrases
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-S14
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The R3 parser's default confirm_words: "send it" replaced by "go ahead" (=PoC/voice-mode/readback/answers.py=); R3's results stay on record as measured with the old words
+    - [ ] The R5 recording script's "send it" lines say "go ahead"
+
+*** Verification
+    - test_name: vuc_r7_parser_confirm_words
+      description: The parser's tests pass with "go ahead" as a confirm word, and "send it" is no longer one
+      status: pending
+
 ** VUC-I1: Intent parsing (Voice-Dictation-Intents.md)
    :PROPERTIES:
    :status: planned
@@ -1069,7 +1165,7 @@
 ** VUC-F1: Findings and spec updates
    :PROPERTIES:
    :status: planned
-   :depends_on: VUC-C4 VUC-C8 VUC-W2 VUC-T6 VUC-R5 VUC-I3 VUC-I4 VUC-E5 VUC-E7
+   :depends_on: VUC-C4 VUC-C8 VUC-W2 VUC-T6 VUC-R5 VUC-I3 VUC-I4 VUC-E5 VUC-E7 VUC-C9 VUC-R6 VUC-R7
    :complexity: small
    :END:
 
