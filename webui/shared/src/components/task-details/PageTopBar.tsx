@@ -346,32 +346,30 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           onKeyDown={onKeyDown}
           data-testid={`${props.testId ?? 'top-bar-search'}-input`}
         />
-        <kbd class="hidden flex-none rounded border border-bdr bg-surface-hover px-1 font-mono text-[10px] leading-4 text-muted lg:inline">
-          {isMac() ? '⌘K' : 'Ctrl K'}
-        </kbd>
+        <kbd class="kbd hidden lg:inline-flex">{isMac() ? '⌘K' : 'Ctrl K'}</kbd>
       </label>
       <Show when={showList()}>
         <div
           id={listId}
-          class="popup-surface absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
+          class="popup-surface popup-list absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
           role="listbox"
           aria-label="Search results"
           data-testid={`${props.testId ?? 'top-bar-search'}-results`}
         >
           <Show when={state().kind === 'loading'}>
-            <div class="px-3 py-2 text-xs text-muted" role="status">
+            <div class="popup-item-meta px-2.5 py-1.5" role="status">
               Searching…
             </div>
           </Show>
           <Show when={state().kind === 'error' && (state() as { message: string }).message}>
             {message => (
-              <div class="px-3 py-2 text-xs text-status-error" role="alert">
+              <div class="px-2.5 py-1.5 text-xs text-status-error" role="alert">
                 The search failed: {message()}
               </div>
             )}
           </Show>
           <Show when={state().kind === 'results' && items().length === 0}>
-            <div class="px-3 py-2 text-xs text-muted">No matches</div>
+            <div class="popup-item-meta px-2.5 py-1.5">No matches</div>
           </Show>
           <For each={items()}>
             {(item, index) => (
@@ -379,22 +377,21 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
                 id={`${listId}-${index()}`}
                 role="option"
                 aria-selected={index() === active()}
-                class={`flex cursor-pointer items-start gap-2 rounded px-3 py-1.5 ${
-                  index() === active() ? 'bg-surface-hover' : 'hover:bg-surface-hover/60'
-                }`}
+                class="popup-item cursor-pointer items-start"
+                data-highlighted={index() === active() ? '' : undefined}
                 onPointerMove={() => setActive(index())}
                 onPointerDown={event => event.preventDefault()}
                 onClick={() => choose(item)}
                 data-testid="top-bar-search-result"
               >
                 <div class="min-w-0 flex-1">
-                  <div class="truncate text-xs text-primary">{item.title}</div>
+                  <div class="truncate">{item.title}</div>
                   <Show when={item.detail}>
-                    <div class="truncate font-mono text-[10px] text-muted">{item.detail}</div>
+                    <div class="popup-item-meta truncate font-mono">{item.detail}</div>
                   </Show>
                 </div>
                 <Show when={item.kind}>
-                  <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[9px] tracking-wide text-muted uppercase">
+                  <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[11px] font-medium text-secondary">
                     {item.kind}
                   </span>
                 </Show>
