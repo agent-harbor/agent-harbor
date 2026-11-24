@@ -94,7 +94,7 @@ export function PopupMenu(props: {
       ref={menu}
       role="menu"
       aria-label={props.label}
-      class={`popup-surface fixed z-50 min-w-[13rem] rounded-md border border-bdr-subtle py-1 text-xs shadow-lg ${props.class ?? ''}`}
+      class={`popup-surface popup-list fixed z-50 min-w-[13rem] ${props.class ?? ''}`}
       style={style()}
       data-testid={props.testId}
       onKeyDown={event => {
@@ -126,7 +126,7 @@ export function MenuItem(props: {
       type="button"
       role={props.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
       aria-checked={props.checked}
-      class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-primary hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
+      class="popup-item"
       data-testid={props.testId}
       onClick={() => props.onSelect()}
     >
@@ -137,7 +137,7 @@ export function MenuItem(props: {
       </Show>
       <span class="flex-1">{props.children}</span>
       <Show when={props.hint}>
-        <span class="font-mono text-[10px] text-muted">{props.hint}</span>
+        <kbd class="kbd">{props.hint}</kbd>
       </Show>
     </button>
   );
@@ -155,7 +155,7 @@ export function MenuLink(props: {
       role="menuitem"
       href={props.href}
       download=""
-      class="block w-full px-3 py-1.5 text-left text-primary no-underline hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
+      class="popup-item no-underline"
       data-testid={props.testId}
       onClick={() => props.onSelect()}
     >
@@ -164,7 +164,7 @@ export function MenuLink(props: {
   );
 }
 
-export const MenuSeparator = () => <div class="my-1 border-t border-bdr-subtle" role="separator" />;
+export const MenuSeparator = () => <div class="popup-divider mx-0" role="separator" />;
 
 export interface TrafficToolbarProps {
   query: string;
