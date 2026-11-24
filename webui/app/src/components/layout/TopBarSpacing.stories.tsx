@@ -6,19 +6,33 @@
  * toggle, the hamburger and the workspace crumb are one gap apart, so the
  * menu sits evenly between its neighbors (the operator, 2026-11-24). The
  * production `PageTopBar` with the production toggle, menu and crumbs, at a
- * narrow and a wide width and with the macOS window-controls inset; the play
+ * narrow and a wide width and under each OS's window controls (macOS,
+ * Windows, Linux at the right and at the left). Each window-controls bar gets
+ * its safe area from the production function (`windowControlsGeometry` and
+ * `setWindowControlsGeometry`, src/lib/window-controls.ts) fed the simulated
+ * overlay's rect for a window as wide as the bar, so the bar is laid out as
+ * the app lays it out, with stand-in controls drawn over it. The play
  * function measures the two gaps and fails when they differ by more than
- * half a pixel.
+ * half a pixel, and checks no control of a bar sits under the window controls.
  */
 
 import { For } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, within } from 'storybook/test';
 
-import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  PageTopBar,
+  TopBarIconButton,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { TaskDetailsSidebarToggleButton } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 
+import { setWindowControlsGeometry, windowControlsGeometry } from '../../lib/window-controls';
 import { StorybookProviders } from '../../stories/MockProviders';
+import {
+  SimulatedWindowControls,
+  simulatedTitlebarAreaRect,
+  type WindowControlsVariant,
+} from '../../stories/window-controls-simulation';
 import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 import { HamburgerMenu } from './HamburgerMenu';
 import { PageTitleCrumbs } from './PageWorkspaceSwitcher';
@@ -50,45 +64,87 @@ function leadingGaps(
   });
 }
 
-const BARS: Array<[string, number, boolean]> = [
-  ['narrow', 520, false],
-  ['wide', 1200, false],
-  ['macOS inset', 1200, true],
+const BARS: Array<[string, number, WindowControlsVariant | null]> = [
+  ['narrow', 520, null],
+  ['wide', 1200, null],
+  ['macOS', 1200, 'macos'],
+  ['Windows', 1200, 'windows'],
+  ['Linux right', 1200, 'linux-right'],
+  ['Linux left', 1200, 'linux-left'],
 ];
 
-/** The three bars; the play function checks the gaps are equal. */
+/** Marks a bar's box with the variant's safe area, as the app marks its root. */
+function applyControls(element: HTMLElement, width: number, variant: WindowControlsVariant | null) {
+  if (!variant) return;
+  setWindowControlsGeometry(
+    windowControlsGeometry(simulatedTitlebarAreaRect(variant, width), width),
+    element,
+  );
+}
+
+/** The bar's controls that sit under the window controls (none, when the safe area works). */
+function controlsUnderWindowControls(root: ParentNode): string[] {
+  const hits: string[] = [];
+  for (const box of root.querySelectorAll<HTMLElement>('[data-spacing-variant]')) {
+    const controls = box.querySelector<HTMLElement>('[data-testid="simulated-window-controls"]');
+    if (!controls) continue;
+    const c = controls.getBoundingClientRect();
+    for (const el of box.querySelectorAll<HTMLElement>('header button, header a')) {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0) continue;
+      if (r.left < c.right && r.right > c.left && r.top < c.bottom && r.bottom > c.top) {
+        hits.push(
+          `${box.dataset['spacingVariant']}: ${el.getAttribute('aria-label') ?? el.textContent}`,
+        );
+      }
+    }
+  }
+  return hits;
+}
+
+/** The bars; the play function checks the gaps are equal and the window controls cover nothing. */
 export const LeadingGaps: Story = {
   render: () => (
     <StorybookProviders>
       <div class="space-y-4 bg-surface-page p-4" data-testid="top-bar-spacing">
         <For each={BARS}>
-          {([label, width, inset]) => (
+          {([label, width, variant]) => (
             <div
               style={{ width: `${width}px` }}
               data-spacing-bar={label}
-              {...(inset ? { 'data-window-controls': 'macos-inset' } : {})}
+              {...(variant ? { 'data-spacing-variant': variant } : {})}
             >
               <div class="mb-1 text-[11px] text-secondary">{label}</div>
-              <PageTopBar
-                testId={`spacing-${label.replace(/\W+/g, '-')}`}
-                left={
-                  <>
-                    <TaskDetailsSidebarToggleButton
-                      side="left"
-                      label="Toggle the conversations and branches sidebar"
-                      active
-                      onClick={() => {}}
+              <div class="relative" ref={el => applyControls(el, width, variant)}>
+                <PageTopBar
+                  testId={`spacing-${label.replace(/\W+/g, '-')}`}
+                  left={
+                    <>
+                      <TaskDetailsSidebarToggleButton
+                        side="left"
+                        label="Toggle the conversations and branches sidebar"
+                        active
+                        onClick={() => {}}
+                      />
+                      <HamburgerMenu sections={[]} isActive={() => false} />
+                    </>
+                  }
+                  crumbs={
+                    <PageTitleCrumbs
+                      services={createFakeWorkspaceSwitcher()}
+                      title="New conversation"
                     />
-                    <HamburgerMenu sections={[]} isActive={() => false} />
-                  </>
-                }
-                crumbs={
-                  <PageTitleCrumbs
-                    services={createFakeWorkspaceSwitcher()}
-                    title="New conversation"
-                  />
-                }
-              />
+                  }
+                  actions={
+                    <TopBarIconButton label="Panels" onClick={() => {}}>
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+                        <rect x="2" y="3" width="12" height="10" rx="1" />
+                      </svg>
+                    </TopBarIconButton>
+                  }
+                />
+                {variant ? <SimulatedWindowControls variant={variant} position="absolute" /> : null}
+              </div>
             </div>
           )}
         </For>
@@ -104,5 +160,6 @@ export const LeadingGaps: Story = {
         `${g.bar}: ${JSON.stringify(g)}`,
       ).toBeLessThanOrEqual(0.5);
     }
+    await expect(controlsUnderWindowControls(canvasElement)).toEqual([]);
   },
 };

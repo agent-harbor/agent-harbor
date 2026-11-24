@@ -306,7 +306,13 @@ its services, and its stand-in in `stand-ins/`. The other storied admin and port
 (tenants, audit logs; the portal dashboard, API keys, documentation,
 support) are page Views over components that read the admin or portal API
 through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
-which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`.
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`. The
+platform's admin pages (customers, a customer, the executor fleet, revenue)
+are page Views over the `@agent-harbor/platform-contract/admin` pages, given
+the admin calls through `useAdminPlatformApi`
+(`pages/admin/platform-services-context.tsx`); a story gives them
+`createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
+platform submodule they show the contract's notice.
 
 ### Components Needing ViewModel Extraction
 
