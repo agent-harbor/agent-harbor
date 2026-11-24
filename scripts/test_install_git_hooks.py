@@ -847,6 +847,14 @@ class ConcurrentInstallTests(HookFixture):
         Returns one line per displacement seen: an install that reported moving
         a hook to `.legacy`, or a `.legacy` file left after a round.
         """
+        # A waiter that gives up on the lock fails these cases for the wrong
+        # reason: the install exits non-zero and the round never gets to look
+        # for a displacement, so a lock budget shorter than the host needs
+        # hides the very race this helper exists to catch. The window these
+        # cases race in is widened by AH_TEST_PREK_WRITE_DELAY, not by the
+        # lock wait, so a budget wide enough to outlast contention costs them
+        # no sensitivity. A caller that wants a specific budget still wins.
+        env.setdefault("AH_GIT_HOOKS_LOCK_TIMEOUT", str(COMMAND_BOUND_SECONDS))
         displaced: list[str] = []
         command = ["scripts/install-git-hooks.sh", "--install-hooks"]
         for round_index in range(rounds):
@@ -2840,7 +2848,26 @@ class RealPrekStrandedShimTests(HookFixture):
             worktree = self.tmp / f"linked-{index}"
             self.run_ok(["git", "worktree", "add", "-q", "--detach", str(worktree)], **self.real_env)
             checkouts.append(worktree)
-        env = {**self.env(), **self.real_env}
+        # Bound the lock wait explicitly rather than inheriting the
+        # installer's 30 s default. Four checkouts serialise through one lock
+        # each round, so the last waiter waits for the three real-prek installs
+        # ahead of it: measured on a loaded m4 a round costs about 33 s (20
+        # rounds in 668 s), so the default lost by a hair, on host speed. Host
+        # speed is not what this case measures -- it measures that concurrent
+        # installs strand nothing. Every case that sets this variable today
+        # sets it SHORT (1 s to 10 s) to test the timeout's own behaviour; this
+        # one needs the opposite, a budget wide enough that contention is never
+        # mistaken for a wedged holder. `install_concurrently` takes the same
+        # budget for the same reason, so no concurrency case here depends on
+        # host speed. COMMAND_BOUND_SECONDS is the
+        # budget one install already gets from `communicate` below, so a wait
+        # that outlives it is caught there as a hang instead of being reported
+        # as lock contention.
+        env = {
+            **self.env(),
+            **self.real_env,
+            "AH_GIT_HOOKS_LOCK_TIMEOUT": str(COMMAND_BOUND_SECONDS),
+        }
         for round_index in range(20):
             processes = [
                 subprocess.Popen(
