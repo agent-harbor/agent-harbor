@@ -3433,6 +3433,180 @@ itself proof that the config parses and the filterset compiles.
       bought an order of magnitude; the remaining 21 cells are what is left of
       the same cause.
 
+* Draw 27 (=691fc1f8ff=): nine of ten, and the darwin regression has a cause with a PID
+
+  One change rode this draw -- =lint='s cap raised from 240 to 420 -- and it
+  settled that question: *=lint= SUCCESS in 1 h 43 m* (19:20:48 -> 21:03:55),
+  the first verdict it has reached rather than being cut at four hours as in
+  draws 21 and 26.
+
+  Nine of the ten required contexts went green: both devshells, both package
+  builds, all three deploys, =lint=, =webui=. =Rust tests= was the tenth.
+
+  =Deploy WebUI / deploy-site= had to be re-run once: its first attempt was
+  cut at its 60-minute cap after 59 m 43 s wedged in =Setup Nix= -- the Attic
+  stall, operator item (20), which nothing in this PR touches. Every sibling
+  job in deploy run 45247424658 had concluded first, so the single job was
+  re-run per the standing rule, and attempt 2 succeeded in 13 minutes.
+
+** Linux: 22141 of 22142, and the cell lost the tighter of two nested budgets
+
+   =Run library-unit tests (shard 1/1)=: *22142 tests run: 22141 passed (6
+   slow, 1 leaky), 1 failed, 89 skipped*, in 1193.512 s. A healthy host: six
+   slow cells out of 22142.
+
+   The one failure was
+   =ah-recorder passthrough_recorder::tests::coordinated_session_feed_drains_before_ahr_finalization=,
+   at 3.252 s:
+
+   #+begin_example
+   recorder did not request native watcher shutdown: Elapsed(())
+   native event producer panicked: JoinError::Panic(Id(1), "recorder did not
+     request native watcher shutdown: Elapsed(())", ...)
+   test log available at .../ah-recorder-coordinated-session-feed-...log (0 bytes)
+   #+end_example
+
+   The test gives =recorder.run()= 8 s and the producer task that *watches*
+   that run 3 s. The shutdown request it waits for happens inside the run, so
+   the tighter of two nested budgets fires first and reports the host's
+   scheduling of a =sh -c 'exit 0'= spawn rather than the feed coordination
+   the cell exists to prove. Fixed by giving both one =RUN_BUDGET=, which
+   cannot drift apart again; a recorder that never asks for shutdown is still
+   bounded, by whichever of the two fires.
+
+** Darwin: the serialization held, the host did not, and the cause has a PID
+
+   The =ah-heavy-darwin-663= group worked for a third draw: the package build
+   finished at 21:04:29 and the shard started at 21:04:35. =Run complete
+   plugin-host package tests= -- the step that failed four draws running at
+   170-199 minutes -- passed in *9 m 49 s*. Every m3 job of this repository
+   was checked across every run created after 18:00Z: the shard had the host
+   to itself for its whole 21:04 -> 22:41 window.
+
+   It still failed: *21194 tests run: 21152 passed (77 slow, 14 leaky), 11
+   failed, 31 timed out*, in 2724.367 s.
+
+   Set that beside the last darwin leg that passed, draw 20 (run 44775167107,
+   job 136423632649), which ran the *same 21194 cells*:
+
+   | draw | wall clock | slow | leaky | failed | timed out |
+   |---+---+---+---+---+---|
+   | 20 (2026-11-20) | 1139.198 s | 8 | 1 | 0 | 0 |
+   | 27 (2026-11-23) | 2724.367 s | 77 | 14 | 11 | 31 |
+
+   Same commit tree for these cells, same two-runner host, no sibling of this
+   repository on it -- and 2.4x the wall clock with ten times the slow cells.
+   Per cell, where draw 20's log gives a number to compare against:
+
+   | cell | draw 20 | draw 27 |
+   |---+---+---|
+   | =ah-vm-recipe cache::tests::dependency_boundary_separates_source_and_warmup_invalidation= | 33.638 s | 361.451 s (10.7x) |
+   | =ah-vm-recipe cache::tests::layer3_semantic_identity_excludes_transport_and_covers_material_inputs= | 161.472 s | TIMEOUT at 720 s (>=4.5x) |
+   | =ah-source-snapshot tests::builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files= | under its 30 s slow mark | TIMEOUT at 240 s (>=8x) |
+
+   Thirty-one of the 42 lost cells expired at 60.0-60.8 s, and they are
+   spread across nine unrelated crates -- =session_git= x10, =ah-vm-recipe=
+   x9, =review::merge= x4, =ah-source-snapshot= x3, =ah-repo=,
+   =ah-proc-contain=, =ah-core=, =exec-image-compat=. What the eleven panics
+   have in common is sharper still: every one of them is a *wall-clock or
+   subprocess-spawn* assertion.
+
+   #+begin_example
+   an `ah` invocation that finds a crashed session's lease must cost at most
+     1s plus 2s of measurement noise; this one cost 12.429998917s
+   ACP initialize timed out after 1 seconds  (log: 68 bytes)
+   child PID was not captured
+   the shim recorded its payload: Os { code: 2, kind: NotFound }
+   command should complete before timeout: Timeout
+   #+end_example
+
+   So the question was what is on that host. Sampled on m3 at 00:13Z:
+
+   #+begin_example
+   hw.ncpu 16   hw.physicalcpu 16   hw.memsize 128 GiB
+   load average: 86.90, 55.26, 42.76
+   179.3%  31612304 KB  10-17:55  root  fseventsd
+    99.6%      1552 KB  01-21:09  _github-runner-agent-harbor  /bin/sh
+    99.7%      1440 KB    22:14   _github-runner-agent-harbor  /bin/sh
+    32.9%   8041344 KB  07:26:10  root  qemu-system-aarch64
+    17.8%     64816 KB  23-08:22  root  syspolicyd
+   #+end_example
+
+   A load average of *86.90 on 16 CPUs*. And the two shells at 100% are this
+   repository's own:
+
+   #+begin_example
+   19024  /bin/sh -c while :; do printf '%065536d' 0 > '/Users/Shared/.aht-174b7f6e/run-17200/.tmpvWvF3e/busy.bin'; done
+   41459  /bin/sh -c while :; do printf '%065536d' 0 > '/Users/Shared/.aht-5de313cf/run-95880/.tmp6snBE8/busy.bin'; done
+   #+end_example
+
+   That is the busy-loop fixture of =ah-agents='
+   =command_trace_bridge::live_anti_halting= tests
+   (=crates/ah-agents/src/command_trace_bridge.rs=, "Rewrites a 64 KiB file
+   over and over from the shell itself"), orphaned by the darwin shards of
+   *draw 23* (run 44948279554) and *draw 24* (run 45064123773), reparented to
+   PID 1, and still spinning 45 h and 22 h later. Sixty-seven core-hours, two
+   of the host's sixteen cores -- and an unbounded stream of 64 KiB writes
+   into a directory =fseventsd= watches, which is the most plausible reason
+   that process sits at 179% CPU and *31.6 GB resident* after ten days.
+
+*** Why nothing caught them
+
+    =ah-test-process-tree= is built for exactly this and says so in its own
+    documentation -- three nets, process group, parent links, an environment
+    marker swept until nothing carries it -- torn down on drop, and on
+    =SIGTERM/SIGINT/SIGHUP/SIGQUIT=, "which is how cargo-nextest ends a test
+    that overruns its =slow-timeout=". And then:
+
+    #+begin_quote
+    A test process killed with =SIGKILL= runs no teardown; whatever it started
+    still carries its marker, which every marker starts with =MARKER_PREFIX=,
+    so =ps -E -ww -A | grep AH_TEST_PROCESS_TREE_= (macOS; =/proc/*/environ=
+    on Linux) finds it.
+    #+end_quote
+
+    The gap is documented and the diagnostic is spelled out, but nothing ran
+    it. On an ephemeral runner that costs nothing -- the machine goes away. On
+    these persistent self-hosted ones it costs a core until the host is
+    rebooted, and the loss is *self-feeding*: a timed-out test leaves an
+    orphan, the orphan slows the host, the slower host times out more tests.
+    Draws 23 and 24 each left one; draw 27 then lost 42 cells.
+
+*** What this draw lands
+
+    =scripts/sweep-leaked-test-processes.sh=, run in the Rust tests job
+    *before it measures anything* -- the CPU counterpart of the disk floor
+    guard that was already there. It considers only processes of the invoking
+    user (both =KERN_PROCARGS2= and =/proc/<pid>/environ= answer for the
+    caller's own uid alone, which is every process a test starts), matches the
+    marker as a complete assignment rather than a bare prefix so a process
+    that merely mentions it in its arguments is never signalled, stops
+    everything before killing anything as the crate's own teardown does, and
+    takes only a process older than six hours -- far outside any live test,
+    including one belonging to a concurrent job on the same host, since
+    =.config/nextest.toml= gives no test more than 900 s. It reports, warns,
+    and never fails the job.
+
+    The two orphans above need no operator action: they are 45 h and 22 h old
+    and owned by the runner user, so the next darwin leg's own sweep kills
+    them.
+
+*** What it does not fix
+
+    The sweep recovers two of sixteen cores. The load average was 86.90, and
+    the rest of it is not this repository's: =fseventsd= at 179% with 31.6 GB
+    resident after ten days (which a reboot or =launchctl kickstart -k=
+    clears, and which no CI change reaches), a =qemu-system-aarch64= guest at
+    32.9% with 8 GB resident, a =nim= build for another project, a =nixbld=
+    build 14 h old, and a dozen =ah= processes days old. =syspolicyd= at 17.8%
+    is the spawn tax every freshly built test binary pays on macOS, and the
+    spawn-shaped panics above are what that looks like from inside a test.
+
+    So operator items (24) and (26) stand, now with the number they were
+    missing: *two runners and a VM host on one 16-CPU machine, carrying a load
+    average of 86.90*. The repository side of this is done; what is left is
+    host capacity, and no cap, bound or budget in this branch can buy it.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3446,7 +3620,7 @@ itself proof that the config parses and the filterset compiles.
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
-  | (5) | relax =dev='s protection once, as was done for #662 | operator | *blocking, and now the likely path*: draw 25 put nine of the ten green in one draw, and the tenth is a host-capacity limit ((24)) that no change here can reach |
+  | (5) | relax =dev='s protection once, as was done for #662 | operator | *not needed, read on 2026-11-23*: =dev='s protection is ten required contexts, =strict: true=, =required_approving_review_count: 0=, =require_code_owner_reviews: false=, =enforce_admins: true=, no push restrictions, no lock. =strict= is already satisfied -- =dev= (=d99fdcbdc6=) is an ancestor of the promotion head, zero commits behind -- so a green tenth context makes the PR =CLEAN= with nothing to relax. The blocker was only ever the red =Rust tests=, which is (24)/(26) |
   | (6)/(13) | memory for the incus runners, or fewer concurrent heavy builds | operator | answered and no longer blocking: pinned to =bare-metal=, 3072 MiB per compiler, green since draw 15 |
   | (9) | the unbound =migration-promotion-gate= and its 17 statements | operator | open, characterised above |
   | (10) | the 18 h timeout on a scarce gpu-server slot | operator | open |
@@ -3463,8 +3637,9 @@ itself proof that the config parses and the filterset compiles.
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
   | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes; draw 24 the same again at 3 h 19 min. Four draws, four times. The build is not cacheable between draws because the package carries the commit. *Draw 24 also settled what this item is really about*: the darwin library-unit step took 22 minutes in draw 21 and 2 h 47 min in draw 24 for the same 21194 tests -- and draw 24's ran entirely AFTER the sibling build had finished, so the starvation came from m3's other thirteen runners, not from this PR. A repository-side concurrency group now stops the pair sharing the host (landed in draw 25), and draw 25 proved it is not enough: held `pending` until the build finished, the shard still lost 13 of 150 plugin-host cells and *208 of 21194 library-unit cells to wall clock*, on a host sampled at nine concurrent `Runner.Worker` processes, two VMs and `fseventsd` at 177%. *The org has exactly two `nix-darwin` runners and both are on m3.* So the ask is capacity, and it is not something this repository can express: either the darwin leg gets a host that is not also serving the rest of the pool, or the promotion merges with `Rust tests` red as #662 did, which is item (5). Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
-  | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput |
+  | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput. *Draw 27 put a number on the darwin half*: m3 is a *16-CPU* machine carrying two =nix-darwin= runners and VM guests, and it was sampled at a *load average of 86.90*. The same 21194-cell suite that passed in 1139 s with 8 slow cells on 2026-11-20 took 2724 s with 77 slow and lost 42 cells; one cell went from 33.6 s to 361.5 s. Two of those sixteen cores were this repository's own leak, now swept in-job; the other fourteen are the host's other tenants |
   | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |
+  | (28) | m3's =fseventsd= is a runaway: *179% CPU and 31.6 GB resident* after ten days 18 h, sampled 2026-11-24 | operator | new, draw 27. The likely cause is now fixed in this repository -- two orphaned test fixtures rewriting a 64 KiB file in a tight loop inside =/Users/Shared/.aht-*= for 45 h and 22 h, which this draw's sweep removes -- but the 31.6 GB already accumulated does not shrink on its own. Needs a reboot or =launchctl kickstart -k system/com.apple.fseventsd=. Every file-watching test on that host pays for it, and so does every =git status= |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
@@ -3473,7 +3648,11 @@ itself proof that the config parses and the filterset compiles.
   =stop_daemon()= waits in the areq2 viewer tests, which turn a hang into
   nextest's kill rather than a message.
 
-  *What blocks the merge is (5).* (6) is answered: =Build package |
+  *What blocks the merge is (24)/(26), host capacity -- not (5).* The read of
+  =dev='s protection above shows there is nothing to relax: ten required
+  contexts, no required review, and the branch already up to date.
+
+  (6) is answered: =Build package |
   x86_64-linux=, which had failed ten draws here across three host classes and
   every draw on =dev= since 11 October, has been green on every draw since the
   runner pin and the per-compiler bound landed. All ten required contexts have
