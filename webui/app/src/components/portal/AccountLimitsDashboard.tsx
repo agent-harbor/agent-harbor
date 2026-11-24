@@ -825,6 +825,33 @@ function AccountDetail(props: {
           <p data-testid={`account-limits-expiry-weekly-${testId()}`}>
             {props.card.expiry.weeklyResetLabel}, {props.card.expiry.unspentLabel}
           </p>
+          {/* EWS10: whether the weekly-reset ordering decided the latest binding, and
+              its reason; nothing when the answer carries no `latest_binding`. */}
+          <Show when={props.card.expiry.binding}>
+            {binding => (
+              <p
+                data-testid={`account-limits-binding-${testId()}`}
+                data-ordering-decided={binding().orderingDecided ? 'true' : 'false'}
+              >
+                <Show when={binding().orderingLabel}>
+                  {label => (
+                    <>
+                      <span
+                        class="font-medium text-primary"
+                        data-testid={`account-limits-binding-ordering-${testId()}`}
+                      >
+                        {label()}
+                      </span>
+                      {', '}
+                    </>
+                  )}
+                </Show>
+                <span data-testid={`account-limits-binding-reason-${testId()}`}>
+                  {binding().reasonLabel}
+                </span>
+              </p>
+            )}
+          </Show>
         </div>
         {/* AL48: the 5-hour limit's verdict and its evidence. */}
         <Show when={props.card.fiveHourLimitNote}>
