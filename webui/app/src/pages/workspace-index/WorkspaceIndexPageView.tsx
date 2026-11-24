@@ -117,7 +117,7 @@ const SORT_CLASS =
 
 /** An item card: the one card surface (the session cards'), in both themes. */
 const CARD_CLASS = (selected: boolean) =>
-  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
+  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border p-inset-card text-left transition-colors ${
     selected
       ? 'border-brand-primary bg-surface-hover'
       : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
@@ -288,12 +288,14 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         </section>
       </Show>
 
-      <details class="rounded border border-bdr-subtle" open>
-        <summary class="cursor-pointer select-none px-3 py-2 text-xs text-secondary">
+      {/* No frame inside the sidebar (the border rule: no nested frames): one
+          rule above, as the issue's text, and the body under its summary. */}
+      <details class="border-t border-bdr-subtle pt-3" open>
+        <summary class="cursor-pointer select-none text-xs text-secondary">
           Spec section: {props.areq.section.heading.replace(TRAILING_TAG, '')}{' '}
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
-        <div class="border-t border-bdr-subtle px-3 py-2">
+        <div class="pt-2">
           <Markdown
             source={prepareProse(withoutStatusTags(props.areq.section.text))}
             class="text-sm"
@@ -448,9 +450,12 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       {/*
         The toolbar in two rows, the left sidebar's header block (WSI-7): row
         one (New Conversation's height) the tabs, the count and the sort; row
-        two the filter box; one bottom rule on the left header's y.
+        two the filter box; one bottom rule on the left header's y. The
+        toolbar and the card grid share one inset (`inset-panel`, the
+        sidebars'), so the filter box's edges and the grid's outer card edges
+        coincide (the border rule: close edges align exactly).
       */}
-      <div class="flex flex-col gap-2 border-b border-bdr-subtle p-2">
+      <div class="flex flex-col gap-2 border-b border-bdr-subtle p-inset-panel">
         <div class="flex min-w-0 items-center gap-3">
           {/* The page-level switch: the app's one underline tab (`.tab`). */}
           <div role="tablist" aria-label="Index" class="flex flex-none gap-1">
@@ -526,8 +531,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         </fieldset>
       </div>
 
-      {/* The scroll padding keeps the list's 12 px inset on a card brought into view. */}
-      <div class="min-h-0 flex-1 scroll-py-3 overflow-y-auto p-3">
+      {/* The toolbar's inset; the scroll padding keeps it on a card brought into view. */}
+      <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">
         <Switch>
           <Match when={vm.unavailable()}>
             {kind => (
@@ -576,14 +581,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           <Match when={vm.loading() && total() === 0}>
             {/* Card-shaped skeletons in the grid's columns (WSI-42). */}
             <div
-              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2"
+              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid"
               aria-busy="true"
               aria-label="Loading"
               data-testid="workspace-index-loading"
             >
               <For each={[0, 1, 2, 3, 4, 5]}>
                 {i => (
-                  <div class="flex flex-col gap-2 rounded-md border border-bdr-subtle bg-surface-card px-3 py-2.5 motion-safe:animate-pulse">
+                  <div
+                    class={`flex flex-col gap-2 rounded-md border p-inset-card motion-safe:animate-pulse ${SESSION_CARD_SURFACE}`}
+                  >
                     <div class="flex items-center justify-between">
                       <span class="h-[1.125rem] w-14 rounded bg-surface-skeleton" />
                       <span class="h-3 w-16 rounded bg-surface-skeleton" />
@@ -608,7 +615,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           aria-label={TAB_TITLES[vm.tab()]}
           aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
           tabindex="0"
-          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2 focus:outline-none"
+          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid focus:outline-none"
           data-testid="workspace-index-list"
           hidden={!!vm.error() || shown() === 0}
         >

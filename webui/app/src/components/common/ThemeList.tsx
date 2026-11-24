@@ -171,13 +171,17 @@ export function ThemeList(props: ThemeListProps) {
               tabindex={isMenu() || !checked() ? '-1' : '0'}
               aria-checked={checked()}
               aria-label={choice.label}
+              // A page card is the one frame (settings.md SET-51): the name row
+              // on the card's inset, the preview full bleed under it (clipped
+              // by the card's corners, no frame of its own), the choice the
+              // card's brand edge and tint.
               class={
                 isMenu()
                   ? 'popup-item flex-col items-start gap-1 p-1.5'
-                  : `focus-visible-ring flex flex-col items-start gap-1 rounded-lg border p-1.5 text-left text-[13px] text-primary transition-colors hover:bg-surface-hover ${
+                  : `focus-visible-ring flex flex-col items-stretch overflow-hidden rounded-lg border text-left text-[13px] text-primary transition-colors ${
                       checked()
-                        ? 'border-brand-primary shadow-[inset_0_0_0_1px_var(--brand-primary)]'
-                        : 'border-bdr-interactive'
+                        ? 'border-brand-primary bg-[color-mix(in_oklab,var(--brand-primary)_12%,transparent)] shadow-[inset_0_0_0_1px_var(--brand-primary)]'
+                        : 'border-bdr hover:bg-surface-hover'
                     }`
               }
               style={isMenu() ? { width: `${THEME_ITEM_WIDTH_PX}px` } : {}}
@@ -185,7 +189,10 @@ export function ThemeList(props: ThemeListProps) {
               data-testid={`${local.itemTestIdPrefix}-${choice.value}`}
               onClick={() => setSetting(choice.value)}
             >
-              <span class="flex w-full min-w-0 items-center gap-1.5">
+              <span
+                class="flex w-full min-w-0 items-center gap-1.5"
+                classList={{ 'px-1.5 py-1.5': !isMenu() }}
+              >
                 <span class="flex h-4 w-4 flex-none items-center justify-center">
                   <Show when={checked()}>
                     <svg
@@ -207,6 +214,7 @@ export function ThemeList(props: ThemeListProps) {
               </span>
               <ThemePreview
                 theme={choice.value === 'system' ? resolveTheme('system') : choice.value}
+                {...(isMenu() ? { class: 'rounded-md' } : {})}
               />
             </button>
           );

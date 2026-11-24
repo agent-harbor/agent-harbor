@@ -27,12 +27,12 @@ use ah_rest_api_contract::{
 use ah_rest_client::{RestClient, RestClientError, auth::AuthConfig};
 
 fn auth_from_env() -> AuthConfig {
-    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_TOKEN") {
         if !token.is_empty() {
             return AuthConfig::with_api_key(token);
         }
     }
-    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_BEARER") {
         if !token.is_empty() {
             return AuthConfig::with_bearer(token);
         }

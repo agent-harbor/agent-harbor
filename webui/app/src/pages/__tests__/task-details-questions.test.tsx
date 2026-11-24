@@ -238,12 +238,12 @@ describe("the task page's twelve questions", () => {
         <div ref={el => ((dock = el), (el.getBoundingClientRect = rect(820, 1000)))} />
       </div>
     ));
-    const strip = screen.getByTestId('feedback-requests');
-    strip.getBoundingClientRect = rect(0, 120);
+    screen.getByTestId('feedback-requests-rows').getBoundingClientRect = rect(0, 114);
     window.dispatchEvent(new Event('resize'));
-    // 820 (the dock's top) - 120 (the strip's bottom) - 8 (the gap).
+    // 820 (the dock's top) - 114 (the rows' bottom): the form's edges settle
+    // on the rows' bottom edge and the dock's top (POP-54).
     await waitFor(() =>
-      expect(screen.getByTestId('feedback-request-form-fb-many-1').style.maxHeight).toBe('692px'),
+      expect(screen.getByTestId('feedback-request-form-fb-many-1').style.maxHeight).toBe('706px'),
     );
   });
 

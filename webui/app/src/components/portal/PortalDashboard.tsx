@@ -12,10 +12,10 @@
 
 import { createResource, Show, Suspense } from 'solid-js';
 import { A } from '@solidjs/router';
-import { portalApiClient } from '~/services/portal/api';
 import type { PortalDashboardSummary } from '~/services/portal/types';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalDashboardProps {
   /** Initial dashboard data (for SSR) */
@@ -139,12 +139,13 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
 }
 
 export function PortalDashboard(props: PortalDashboardProps) {
+  const api = usePortalApi();
   /**
    * Fetch dashboard summary data.
    */
   async function fetchDashboardData() {
     try {
-      return await portalApiClient.getDashboardSummary();
+      return await api.getDashboardSummary();
     } catch (err) {
       console.error('Failed to fetch dashboard data:', err);
       throw err;

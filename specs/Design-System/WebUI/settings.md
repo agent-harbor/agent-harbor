@@ -138,8 +138,9 @@ Top workflows the surfaces must make fast:
   `:focus-visible` only. No control removes the outline without a ring
   (`focus:outline-none` with `focus:ring-1 ring-brand/30` is a 1 px, ~1.5:1
   ring today on every Settings select: fails).
-- **SET-15 Select.** A custom chevron (14 px, ≥ 3:1) inside the right
-  padding, value text 14 px `--text-primary`, min-width fits the longest
+- **SET-15 Select.** The one shared chevron (two strokes in
+  `--text-secondary`, a theme token, ≥ 4.5:1 in every theme; app.css)
+  inside the right padding, value text 14 px `--text-primary`, min-width fits the longest
   option; the native option list follows the theme (`color-scheme`). Selects
   that open a custom listbox use the shared popup surface
   ([WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
@@ -263,10 +264,17 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     "System (dark/light)" first, then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
-    one, and the live `ThemePreview` of the UI in that theme. Cards are 8 px
-    rounded with the `--border-interactive` boundary (≥ 3:1), the chosen one
-    a 2 px `--brand-primary` border (the check and the border, not colour
-    alone); hover fills `--surface-hover`; focus shows the 2 px focus ring.
+    one, and the live `ThemePreview` of the UI in that theme. The card is
+    the one frame (the border rule, [Design-System.md](../Design-System.md#borders)):
+    8 px rounded with the structural hairline (`--border-default`), the name
+    row on the card's 6 px inset, and the preview full bleed under it,
+    clipped by the card's corners, with no frame of its own and none around
+    its sample card (the page, card, button, input and chips are fills of
+    that theme). The chosen card is the card's own edge and fill: a 2 px
+    `--brand-primary` border and a 12 % brand tint, with the leading check
+    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    focus ring. (Until 2026-11-24 the card had the control edge and the
+    preview its own hairline frame 7 px inside it, four frames deep.)
   - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s
     (`aria-checked`), one tab stop (the chosen card, roving tabindex); every
     arrow key moves to the previous or next card (wrapping) and chooses it,
@@ -281,6 +289,15 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     ThemePreview items (as a radio group laid out for a page, e.g. a grid of
     preview cards), sharing the VM/state with the menu so a choice in one
     shows in the other. Delete the native select."
+- **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
+  style settings of
+  [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16
+  (operator, 2026-11-23: "the user should be able to specify rules such as
+  \"I want to use the executive summary UI if the screen size is smaller than
+  X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
+  get a section here when they are built; today the default style is saved
+  from the feed's `[GUI [E]]` control (ETS-AREQ3) and nothing else is
+  configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
   phrases, call state, transcript) inside a `max-w-4xl` column. Its controls

@@ -308,9 +308,9 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { title: 'Sign In/Password' },
       { title: 'Pages/Arena' },
       { title: 'Pages/Leaderboard' },
-      { title: 'Pages/Portal API Keys' },
-      // Pages.stories.tsx: the new-task, empty-state, admin and portal pages.
-      { title: 'Pages' },
+      // The admin and tenant portal pages.
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { title: 'Pages/Org Chart' },
     ],
@@ -339,7 +339,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-auth-deviceverification--default', // auth
       'pages-arena--battle-complete', // arena
       'pages-leaderboard--coding-leaderboard', // leaderboard
-      'pages-portal-api-keys--default', // portal
+      'pages-portal--api-keys', // portal
     ],
   },
 
@@ -545,8 +545,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     description: 'Portal, admin and marketplace pages',
     sizes: PAGE_SIZES,
     entries: [
-      { title: 'Pages' },
-      { title: 'Pages/Portal API Keys' },
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { titlePrefix: 'Components/Portal/' },
       { titlePrefix: 'Components/Marketplace/' },

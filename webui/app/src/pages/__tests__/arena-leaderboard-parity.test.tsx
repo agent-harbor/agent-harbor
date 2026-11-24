@@ -43,7 +43,10 @@ async function signatureOf(page: () => JSX.Element, ready: () => void): Promise<
     </MetaProvider>
   ));
   await waitFor(ready);
-  return structuralSignature(await screen.findByTestId('app-frame'));
+  // The page's region of the frame: the bar's live chips (the executor summary
+  // settling) are the shell's, not the page's.
+  const frame = await screen.findByTestId('app-frame');
+  return structuralSignature(frame.querySelector('main#main')!);
 }
 
 const story = (s: { render?: (args: never, context: never) => JSX.Element }) => (): JSX.Element =>

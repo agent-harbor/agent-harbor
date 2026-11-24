@@ -85,11 +85,26 @@ close to each other, but not aligned".
    (`border-bdr`, about 1.2–1.7:1), never the control edge. Chips, tags,
    badges and key caps (`.chip`, `.kbd`) are a fill without an edge. A
    card's state (waiting, failed, proposed) is an accent bar or a chip, not a
-   full-colour frame.
+   full-colour frame. The one segmented control (`.segmented`: the composer's
+   GUI/TUI/LLM switch, Advanced Launch "Send to", the Share menu, the Arena
+   think levels, the raw-LLM view) reads as a switch with one edge: its
+   track is an edgeless fill (12 % of the primary text over the surface it
+   sits on, ≥ 1.2:1 against every surface in every theme), and its selected
+   segment is a brand-tinted fill with heading text and weight, edged by a
+   1 px brand hairline (≥ 3:1 against the track) with a soft shadow. The
+   track never has an edge of its own, so no two edges run side by side;
+   keyboard focus shows the focus ring.
 5. **Close edges align exactly, or one goes.** Two parallel edges within
    12 px of each other share the same coordinate, taken from the same inset
    or gutter token (see [Insets and gutters](#insets-and-gutters)); when they
    cannot, one of them is removed.
+6. **A ghost control keeps a ≥ 3:1 indicator.** A control drawn without an
+   edge (a ghost button, a borderless select inside a framed field such as
+   the launcher's Repository and Branch selects) is identified by its icon
+   or chevron and by a fill on hover and keyboard focus
+   (`bg-surface-hover`). Every select, native or TomSelect, draws the one
+   chevron in `--text-secondary` (a theme token, ≥ 4.5:1 on every surface),
+   never a fixed colour.
 
 WCAG 2.2 SC 1.4.11 (non-text contrast) asks 3:1 only for the visual
 information needed to _identify_ a component or its state. A container is
@@ -98,13 +113,13 @@ surroundings (a filled button, a chip) is identified by that fill. So the
 3:1 edge is required on a component's identifying boundary only when nothing
 else (its fill contrast) identifies it.
 
-| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface |
-| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ----------------------- |
-| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1               |
-| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline |
-| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                   |
-| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1                   |
-| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                   |
+| Token                  | Tailwind                 | Tier                                                                                   | Contrast on its surface   |
+| ---------------------- | ------------------------ | -------------------------------------------------------------------------------------- | ------------------------- |
+| `--border-default`     | `border-bdr`             | Structural hairline: cards, panels, tables, grouped lists, section rules, row dividers | 1.2–1.7:1                 |
+| `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline   |
+| `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                     |
+| `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1, ≥ the control edge |
+| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                     |
 
 The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
 bg-surface-elevated`) is the one card look: session, AREQ, approval,
@@ -206,7 +221,9 @@ palette classes.
 - Secondary (`.btn-secondary`): no fill, so the control edge
   (`--border-interactive`, ≥ 3:1) is its affordance.
 - Ghost (`.btn-ghost`): no edge, a hover fill; for dense rows and for
-  actions inside a framed field.
+  actions inside a framed field. A ghost select (inside the launcher) is
+  the same: no edge, the `--text-secondary` chevron, the hover fill on hover
+  and focus.
 - Danger (`.btn-danger`): the error tone as edge and text.
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
 
@@ -224,16 +241,26 @@ palette classes.
 One token per distance, so edges that are close line up exactly (the border
 rule, point 5). Tailwind spacing tokens (`@theme` in `webui/app/src/app.css`):
 
-| Token         | Value | Utility examples                  | Used by                                                                                   |
-| ------------- | ----- | --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids         |
-| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold      |
-| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content     |
-| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns |
+| Token         | Value | Utility examples                  | Used by                                                                                                                        |
+| ------------- | ----- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `inset-panel` | 8 px  | `p-inset-panel`, `px-inset-panel` | Both sidebars: the top row, the filter box, the tab bar, the lists and card grids; the workspace index's toolbar and card grid |
+| `inset-card`  | 10 px | `p-inset-card`                    | Compact cards (AREQ, approval, milestone, test cards) and the inner blocks they hold                                           |
+| `gutter-page` | 24 px | `px-gutter-page`                  | Full-page routes (settings, arena, leaderboard, portal): heading, tab bar and content                                          |
+| `gutter-grid` | 8 px  | `gap-gutter-grid`                 | Every card or chip grid, rows and columns alike; a chip grid uses the card grid's columns                                      |
+
+Bordered controls side by side (a button beside the search box in the top
+bar) are 8 px apart or merged into one group. A popup edge settles onto a
+nearby parallel edge or 8 px from it (the shared popup helper,
+[modals-and-popups.md POP-54](WebUI/modals-and-popups.md)).
 
 A tab bar starts its first tab's underline at the same gutter as the
 content under it. A nested block (a diff inside a changed-files panel, a
-select above it) uses one inset for both, so their edges coincide.
+select above it) uses one inset for both, so their edges coincide; a framed
+block inside a card keeps that inset under it too (the diff box sits 12 px
+inside the changed-files card on its sides and its bottom), never a second
+line a few px under its own. A view in the centre column (the raw-LLM
+toolbar and filter) takes the centre's 12 px gutter, the composer's, and a
+filter box has no rule of its own a few px under it.
 
 ## Responsive Breakpoints
 

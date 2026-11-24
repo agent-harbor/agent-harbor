@@ -521,6 +521,23 @@ export function PlatformProvider(props: { children: JSX.Element }) {
 }
 
 /**
+ * A platform context with fixed capabilities and no session reads: what a
+ * page story or a component test renders a capability-gated page under (a
+ * hosted deployment's auth pages, say) without a server answering
+ * `/api/v1/platform/capabilities`.
+ */
+export function FixedPlatformProvider(props: {
+  capabilities: PlatformCapabilities;
+  children: JSX.Element;
+}) {
+  const value: PlatformContextValue = {
+    ...DEFAULT_CONTEXT_VALUE,
+    capabilities: () => props.capabilities,
+  };
+  return <PlatformContext.Provider value={value}>{props.children}</PlatformContext.Provider>;
+}
+
+/**
  * Hook to access platform capabilities.
  */
 export function usePlatform(): PlatformContextValue {

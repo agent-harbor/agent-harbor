@@ -12,6 +12,7 @@ import { useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
+import { createRestComposerAutocomplete } from '../../lib/composer-autocomplete';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import {
@@ -31,6 +32,7 @@ import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
 interface Shared {
   api: RestHomeApi;
   models: () => string[];
+  autocomplete: ReturnType<typeof createRestComposerAutocomplete>;
   launch: HomeLaunchServices;
 }
 
@@ -129,7 +131,7 @@ function sharedServices(): Shared {
     () => setModels([]),
   );
   const launch = createRoot(() => liveLaunch(agentsRead));
-  const built = { api, models, launch };
+  const built = { api, models, launch, autocomplete: createRestComposerAutocomplete(apiClient) };
   // On the server every request would share it; build one per render there.
   if (typeof window !== 'undefined') shared = built;
   return built;
@@ -141,7 +143,7 @@ const DEPLOYMENT_NOTE = (import.meta.env['VITE_HOME_DEMO_NOTE'] as string | unde
 export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
-  const { api, models, launch } = sharedServices();
+  const { api, models, launch, autocomplete } = sharedServices();
   // The same app menu the task page's top bar builds from the platform's capabilities.
   const { capabilities, webSession } = usePlatform();
   // The sidebar's history search is mirrored in `?q=`, as on the task page.
@@ -163,6 +165,8 @@ export function createLiveHomeServices(
     ),
     pollMs: HOME_POLL_MS,
     models,
+    // The composer's completion over the REST routes (WAC-AREQ6).
+    autocomplete,
     launch,
     changes,
     // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.

@@ -10,6 +10,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  acceptOperatorHistory,
   acceptExecutorCpu,
   acceptResponseTimes,
   waitingFromInbox,
@@ -146,6 +147,37 @@ describe('the waiting, response-time and CPU reads', () => {
       ['mac-01', null],
     ]);
     expect(acceptExecutorCpu({})).toBeNull();
+  });
+});
+
+describe('the response-time history (G7)', () => {
+  it('reads the spec shape: per step the count, the latencies and who answered', () => {
+    const h = acceptOperatorHistory({
+      steps: [
+        {
+          at: '2026-11-24T09:00:00Z',
+          count: 4,
+          median_seconds: 260,
+          p90_seconds: 830,
+          present_median_seconds: 220,
+          by_responder: { operator: 4, manager: 3, auto_answer: 1 },
+        },
+        {
+          at: '2026-11-24T10:00:00Z',
+          count: 0,
+          median_seconds: null,
+          p90_seconds: null,
+          present_median_seconds: null,
+        },
+      ],
+    });
+    expect(h?.p50.map(p => p.v)).toEqual([260, null]);
+    expect(h?.present_p50[0]).toEqual({ t: Date.UTC(2026, 10, 24, 9), v: 220 });
+    expect(h?.by_responder[0]).toMatchObject({ operator: 4, manager: 3, auto_answer: 1 });
+    expect(h?.by_responder[1]).toMatchObject({ operator: 0, manager: 0, auto_answer: 0 });
+    expect(h?.target_seconds).toBeNull();
+    // The old draft's shape is not this endpoint's.
+    expect(acceptOperatorHistory({ hours: [] })).toBeNull();
   });
 });
 

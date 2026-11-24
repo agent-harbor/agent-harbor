@@ -5158,7 +5158,7 @@ pub struct ExecutorConnectionContext {
 /// if one is set. A value that does not decode is an error, never a silently
 /// absent key.
 pub fn executor_credential_key_from_env() -> Result<Option<ah_local_db::ExecutorCredentialKey>> {
-    match std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
+    match ah_proc_contain::server_secrets::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             ah_local_db::ExecutorCredentialKey::decode(&raw).map(Some).with_context(|| {
                 format!(

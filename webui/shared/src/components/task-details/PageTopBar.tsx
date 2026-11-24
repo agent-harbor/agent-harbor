@@ -105,7 +105,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
           {crumbs()}
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>

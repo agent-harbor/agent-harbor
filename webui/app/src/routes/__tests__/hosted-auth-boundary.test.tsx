@@ -166,12 +166,13 @@ describe('hosted auth route boundary', () => {
     // The capabilities, whether the server requires sign-in (WSIGN-AREQ1), the
     // header's inbox (Inbox Prioritization M5), and the left sidebar's tree,
     // open on every page (WUI-SH-10: conversations, initiatives, sessions,
-    // history, the fleet pulse); never the user session.
+    // history, the fleet pulse, whose "N/M executors" reads the executor
+    // summary that a local server serves too); never the user session.
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const urls = fetchMock.mock.calls.map(call => String(call[0]));
     expect(urls.filter(url => url.includes('/api/v1/user/me'))).toEqual([]);
     const allowed =
-      /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in|manager\/conversations|initiatives|sessions|chat-history|metrics\/tokens|fleet)/;
+      /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in|manager\/conversations|initiatives|sessions|chat-history|metrics\/tokens|fleet|executors\/summary(\?|$))/;
     expect(urls.filter(url => !allowed.test(url))).toEqual([]);
   });
 

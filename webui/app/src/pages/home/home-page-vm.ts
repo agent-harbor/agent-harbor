@@ -32,6 +32,7 @@ import {
   scheduledTaskIdOf,
 } from '@agent-harbor/webui-shared/viewmodel/scheduled-launch';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
@@ -60,6 +61,25 @@ function settleRefusal(error: unknown): string | undefined {
   if (!Array.isArray(waiting) || waiting.length === 0) return undefined;
   return `Settle refused: proposed AREQs wait in this conversation (${waiting.join(', ')}).`;
 }
+
+/** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10). */
+export interface FiredMessage {
+  /** The row's own key (the conversation's id is known only once it started). */
+  key: string;
+  /** What was sent, kept for Retry. */
+  text: string;
+  /** The conversation's title once it started; the message until then. */
+  title: string;
+  /** What it started: a Manager conversation, or a coding task (scheduled or not). */
+  kind: 'conversation' | 'coding-task' | 'scheduled-task';
+  state: 'sending' | 'started' | 'failed';
+  /** The page of what it started, once it started. */
+  href?: string;
+  error?: string | undefined;
+}
+
+/** No agent is configured for a coding task: the message says what to do. */
+class NoAgentError extends Error {}
 
 export function createHomePageVM(
   services: HomeServices,
@@ -352,70 +372,156 @@ export function createHomePageVM(
   };
 
   /**
+   * The messages fired with Ctrl+Enter (⌘+Enter) from the new-conversation
+   * page, newest first (WHOME-AREQ10, the operator 2026-11-24: "sends the
+   * tasks for execution while keeping the user on the same page"). Each
+   * shows whether it started, a link to what it started, or why it failed.
+   */
+  const [fired, setFired] = createSignal<FiredMessage[]>([]);
+  let firedSeq = 0;
+  const patchFired = (key: string, patch: Partial<FiredMessage>) =>
+    setFired(list => list.map(f => (f.key === key ? { ...f, ...patch } : f)));
+
+  const fire = async (key: string, text: string, kind: FiredMessage['kind']) => {
+    try {
+      if (kind === 'conversation') {
+        const started = await api.startConversation({ message: text });
+        patchFired(key, {
+          state: 'started',
+          href: conversationPath(started.id),
+          title: started.title || text,
+          error: undefined,
+        });
+        void sidebar.refresh();
+      } else {
+        // The dialog's choices stay for the next message: rapid fire repeats them.
+        const { path, scheduled } = await createCodingTask(text);
+        patchFired(key, {
+          state: 'started',
+          ...(path ? { href: path } : {}),
+          kind: scheduled ? 'scheduled-task' : 'coding-task',
+          error: undefined,
+        });
+      }
+    } catch (e) {
+      patchFired(key, {
+        state: 'failed',
+        error:
+          kind === 'conversation' || e instanceof NoAgentError ? message(e) : launchErrorMessage(e),
+      });
+    }
+  };
+
+  /**
+   * Sends without leaving the page (WHOME-AREQ10): on the new-conversation
+   * page the message starts its conversation in the background and the input
+   * is cleared for the next one; in an open conversation it is a plain send
+   * (there is nowhere to go). Several may be in flight at once.
+   */
+  const sendAndStay = (text: string) => {
+    if (params.conversationId()) {
+      void send(text);
+      return;
+    }
+    setNotice(undefined);
+    setActionError(undefined);
+    const target = sendTo() ?? DEFAULT_SEND_TO;
+    const coding = target === CODING_TASK_SEND_TO && !!launch;
+    if (!coding && (target === 'web-chat' || target === 'coding-task')) {
+      setNotice(
+        `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
+      );
+      setDraft({ text });
+      return;
+    }
+    const key = `fired-${++firedSeq}`;
+    const kind: FiredMessage['kind'] = coding ? 'coding-task' : 'conversation';
+    setFired(list => [{ key, text, title: text, kind, state: 'sending' as const }, ...list]);
+    void fire(key, text, kind);
+  };
+
+  /**
    * Sends the message as a coding task (WHOME-AREQ4): `POST /api/v1/tasks`
    * with the dialog's agent, repository, branch, Account rows and fleet target,
    * or, with the Scheduling section on, `POST /api/v1/scheduled-tasks` with
    * that task as its target (POP-29). Opens the task's (or the scheduled
    * task's) page; a refusal returns the message to the input with the reason.
    */
-  const launchCodingTask = async (text: string) => {
-    if (!launch) return;
+  /**
+   * Creates the coding task the dialog describes (WHOME-AREQ4): `POST
+   * /api/v1/tasks`, or with the Scheduling section on `POST
+   * /api/v1/scheduled-tasks` (POP-29). Answers where its page is; throws
+   * the refusal, or when no agent is configured.
+   */
+  const createCodingTask = async (text: string): Promise<{ path?: string; scheduled: boolean }> => {
     const chosen = codingTask();
-    const catalog = launch.catalog();
+    const catalog = launch!.catalog();
     const agent = chosen?.agent || catalog?.source.agents[0];
     if (!agent) {
-      setActionError(
+      throw new NoAgentError(
         "Choose the coding task's agent in the settings (no agent is configured on this server).",
       );
-      setDraft({ text });
-      return;
     }
     const repositoryId = chosen?.repository ?? NO_REPOSITORY_ID;
     const repo = catalog?.source.repositories.find(r => r.id === repositoryId);
     const options = launchOptions();
+    const request = buildDraftTaskRequest({
+      prompt: text,
+      repository:
+        repositoryId === NO_REPOSITORY_ID || !repo
+          ? { id: NO_REPOSITORY_ID, name: 'No repository', mode: 'none' }
+          : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
+      branch: chosen?.branch || repo?.defaultBranch || 'main',
+      agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
+      ...(options?.extras ? { extras: options.extras } : {}),
+      accountChoices: options?.accountChoices ?? [],
+      ...(options?.fleetServer
+        ? {
+            fleet: {
+              server: options.fleetServer,
+              ...(options.fleetExecutor ? { executor: options.fleetExecutor } : {}),
+              requires: options.fleetRequires,
+            },
+          }
+        : {}),
+    });
+    const scheduled = schedulingVM?.enabled ? schedulingVM.state : undefined;
+    if (scheduled) {
+      const created = await launch!.createScheduledTask(
+        buildScheduledTaskBody({ prompt: text, task: request, state: scheduled }),
+      );
+      const scheduledId = scheduledTaskIdOf(created);
+      return {
+        path: scheduledId
+          ? `/scheduled-tasks/${encodeURIComponent(scheduledId)}`
+          : '/scheduled-tasks',
+        scheduled: true,
+      };
+    }
+    const created = await launch!.createTask(request);
+    const first = created.session_ids[0];
+    void sidebar.refresh();
+    return { ...(first ? { path: `/tasks/${encodeURIComponent(first)}` } : {}), scheduled: false };
+  };
+
+  /**
+   * Sends the message as a coding task (WHOME-AREQ4) and opens the task's
+   * (or the scheduled task's) page; a refusal returns the message to the
+   * input with the reason.
+   */
+  const launchCodingTask = async (text: string) => {
+    if (!launch) return;
     setSending(true);
     try {
-      const request = buildDraftTaskRequest({
-        prompt: text,
-        repository:
-          repositoryId === NO_REPOSITORY_ID || !repo
-            ? { id: NO_REPOSITORY_ID, name: 'No repository', mode: 'none' }
-            : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
-        branch: chosen?.branch || repo?.defaultBranch || 'main',
-        agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
-        ...(options?.extras ? { extras: options.extras } : {}),
-        accountChoices: options?.accountChoices ?? [],
-        ...(options?.fleetServer
-          ? {
-              fleet: {
-                server: options.fleetServer,
-                ...(options.fleetExecutor ? { executor: options.fleetExecutor } : {}),
-                requires: options.fleetRequires,
-              },
-            }
-          : {}),
-      });
-      const scheduled = schedulingVM?.enabled ? schedulingVM.state : undefined;
-      if (scheduled) {
-        const created = await launch.createScheduledTask(
-          buildScheduledTaskBody({ prompt: text, task: request, state: scheduled }),
-        );
-        const scheduledId = scheduledTaskIdOf(created);
-        clearSendTo();
-        services.navigate(
-          scheduledId ? `/scheduled-tasks/${encodeURIComponent(scheduledId)}` : '/scheduled-tasks',
-        );
-        return;
-      }
-      const created = await launch.createTask(request);
-      const first = created.session_ids[0];
+      const { path } = await createCodingTask(text);
       clearSendTo();
-      if (first) services.navigate(`/tasks/${encodeURIComponent(first)}`);
+      if (path) services.navigate(path);
       else setNotice('The coding task was created; the server named no session for it yet.');
-      void sidebar.refresh();
     } catch (e) {
       setActionError(
-        `The coding task was not ${schedulingVM?.enabled ? 'scheduled' : 'started'}: ${launchErrorMessage(e)}`,
+        e instanceof NoAgentError
+          ? e.message
+          : `The coding task was not ${schedulingVM?.enabled ? 'scheduled' : 'started'}: ${launchErrorMessage(e)}`,
       );
       setDraft({ text });
     } finally {
@@ -448,12 +554,31 @@ export function createHomePageVM(
    * Manager conversations and the sessions whose titles hold every word of
    * the query, read through the page's API, conversations first.
    */
+  /**
+   * The composer's completion (WAC-AREQ2): a new conversation completes as a
+   * new task (no repository named: the server's default for the workspace);
+   * an open conversation as a running session, against the fork serving it.
+   */
+  const autocomplete = services.autocomplete
+    ? new AutocompleteVM({
+        service: services.autocomplete,
+        context: () => {
+          const id = params.conversationId();
+          const session = detail()?.currentSessionId;
+          return id && session ? { mode: 'session', sessionId: session } : { mode: 'new-task' };
+        },
+      })
+    : undefined;
+  onCleanup(() => autocomplete?.dispose());
+
   const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
     treeSearchCompletions(services.api, query);
 
   return {
     /** The top bar search: its completions, and opening one (its page). */
     searchCompletions,
+    /** The composer's autocomplete (WAC-AREQ1); absent without a service. */
+    autocomplete,
     openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
     /** The left sidebar, the same as the task page's. */
     sidebar,
@@ -481,6 +606,21 @@ export function createHomePageVM(
     sending,
     draft,
     send: (text: string) => void send(text),
+    /** Ctrl+Enter (⌘+Enter): send and stay on the page (WHOME-AREQ10). */
+    sendAndStay,
+    /** What Ctrl+Enter fired from this page, newest first (WHOME-AREQ10). */
+    fired,
+    /** Sends a failed fired message again, in its row. */
+    retryFired: (key: string) => {
+      const item = fired().find(f => f.key === key);
+      if (!item || item.state !== 'failed') return;
+      patchFired(key, { state: 'sending', error: undefined });
+      void fire(key, item.text, item.kind === 'conversation' ? 'conversation' : 'coding-task');
+    },
+    /** Removes a row from the fired list. */
+    dismissFired: (key: string) => setFired(list => list.filter(f => f.key !== key)),
+    /** Removes the rows of the messages that started. */
+    clearFired: () => setFired(list => list.filter(f => f.state !== 'started')),
     settle: () => void setConversationState(true),
     reopen: () => void setConversationState(false),
 
@@ -531,6 +671,8 @@ export function createHomePageVM(
     setFullWidth,
     newConversation: () => services.navigate(HOME_PATH),
     openConversation: (id: string) => services.navigate(conversationPath(id)),
+    /** Opens a page by its path (a fired message's conversation or task). */
+    openPath: (path: string) => services.navigate(path),
     openSession: (id: string) => services.navigate(`/tasks/${encodeURIComponent(id)}`),
   };
 }
