@@ -25,6 +25,9 @@ path = "src/bin/ah-remote-exec.rs"
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
+# Reads a server secret through `server_secrets::var`, which survives the
+# server taking its secrets out of its environment at start-up.
+ah-proc-contain = { workspace = true }
 ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

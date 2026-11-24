@@ -4252,6 +4252,7 @@ fn scrub_internal_env_vars() {
     #[cfg(unix)]
     let _ = launch_tree_signal_sender();
     crate::agent_launchers::withhold_shield_values_from_the_environment();
+    crate::telemetry::withhold_vendor_credentials_from_the_environment();
     for var in INTERNAL_ENV_VARS {
         std::env::remove_var(var);
     }
@@ -4645,7 +4646,12 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
 ///
 /// Command-specific entries are deliberate settings produced by the selected
 /// agent adapter, so they override the runtime allowlist and may introduce new
-/// keys. A command-level removal wins over both sources.
+/// keys. A command-level removal wins over both sources. No telemetry vendor
+/// credential gets in by either route: every variable the parent's
+/// `[telemetry.otel]` table names and the presets' defaults
+/// (`ah_otel::vendor::credential_env_names_in`) are removed last, as the other
+/// launch arms withhold them (specs/OpenTelemetry-Observability-Export.md
+/// § "Exporter Lifecycle").
 #[cfg(target_os = "linux")]
 fn build_sandbox_process_environment<I, J>(parent: I, command_entries: J) -> Vec<(String, String)>
 where
@@ -4653,6 +4659,10 @@ where
     J: IntoIterator<Item = (String, Option<String>)>,
 {
     let mut environment = BTreeMap::new();
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    let telemetry_credentials = ah_otel::vendor::credential_env_names_in(&|name| {
+        parent.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    });
 
     for (key, value) in parent {
         if sandbox_parent_env_is_allowed(&key) {
@@ -4678,6 +4688,9 @@ where
                 environment.remove(&key);
             }
         }
+    }
+    for name in &telemetry_credentials {
+        environment.remove(name);
     }
 
     environment.into_iter().collect()
@@ -5170,7 +5183,8 @@ impl AgentStartArgs {
     fn direct_browser_profiles(&self) -> Option<Vec<String>> {
         use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
         if !self.sandbox
-            || std::env::var(SESSION_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+            || ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
+                .is_ok_and(|token| !token.trim().is_empty())
         {
             return None;
         }
@@ -6159,6 +6173,10 @@ impl AgentStartArgs {
         if let Some(cwd) = prepared.as_std().get_current_dir() {
             wrapper.current_dir(cwd);
         }
+        // The wrapper exports, so it gets the telemetry vendors' credentials the
+        // launch withheld from its own environment, and removes them from the
+        // agent it starts (`llm_api_proxy::otel`).
+        wrapper.envs(crate::telemetry::withheld_vendor_credentials());
         for (key, value) in prepared.as_std().get_envs() {
             if let Some(value) = value {
                 wrapper.env(key, value);
@@ -11483,7 +11501,11 @@ impl AgentStartArgs {
                 // slirp uplink, as a per-port exception. The main REST port
                 // never is (its other routes take the tenant-zero path).
                 let daemon_access = sandbox_daemon_session_access(
-                    std::env::var(ah_rest_server::data_auth::SESSION_TOKEN_ENV).ok().as_deref(),
+                    ah_proc_contain::server_secrets::var(
+                        ah_rest_server::data_auth::SESSION_TOKEN_ENV,
+                    )
+                    .ok()
+                    .as_deref(),
                     std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV).ok().as_deref(),
                     egress_plan.allow_internet,
                 );
