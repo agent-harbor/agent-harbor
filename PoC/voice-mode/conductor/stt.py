@@ -30,7 +30,7 @@ DEFAULT_SPEECH_URL = "http://127.0.0.1:8771"
 # (TCPConnector keepalive_timeout,
 # https://docs.aiohttp.org/en/stable/client_reference.html#tcpconnector).
 # A request sent as the server closes the connection then fails with
-# ServerDisconnectedError: VUC-R6 lost two of about 1300 requests that way,
+# ServerDisconnectedError: VUC-R6 lost two of 585 requests that way,
 # each exactly 5.0 s after the previous reply. Dropping idle connections
 # well before the server does removes the race.
 KEEPALIVE_SECS = 3.0

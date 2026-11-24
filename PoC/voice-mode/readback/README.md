@@ -92,3 +92,11 @@ python3 r6_bench.py run --stamp <stamp> --repeat 2          # m1-mini, conductor
 python3 r6_bench.py export --stamp <stamp> --prereg-commit <sha> --export results/<date>-m1-mini-r6-closing-phrases
 python3 check_closing_phrase_results.py results/<date>-m1-mini-r6-closing-phrases.json
 ```
+
+**Result (2026-11-24, m1-mini, voice-stt on gpu-server-002):** the pick is
+pause 200 ms, hold 1200 ms: 0 of 40 false ends, 0 of 30 missed, no wrong
+kind, extra wait 1.25 s median (p10 1.23, p90 1.27): **PASS**
+([results/2026-11-24-m1-mini-r6-closing-phrases.md](results/2026-11-24-m1-mini-r6-closing-phrases.md)).
+Two runs, identical decisions. The spec's 400 / 800 ms fails (2 false ends,
+8 missed). The conductor's VAD counts its 0.2 s speech-onset latency as
+silence, so a hold of 800 ms ends on pauses of about 650 ms.
