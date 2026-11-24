@@ -838,9 +838,19 @@ leader, and the status bar's left group shows the bell with its count
 a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
 (placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
 SVSB-AREQ14). While
-no inbox source is attached (a session with no server inbox, and every session
-until `ah inbox` ships) the two widgets are absent and `Alt+]`/`Alt+[` are the
-agent's like any other key. They are listed in the palette while available.
+no inbox source is attached the two widgets are absent and `Alt+]`/`Alt+[` are
+the agent's like any other key. They are listed in the palette while available.
+
+**Not yet wired.** The widgets, the keys, the bell's inbox list and Next's
+focus of an item's own pane are implemented (`SwitchableSession` in
+`crates/ah-tui/src/switchable.rs`), but no production viewer attaches an
+inbox source: `SwitchableSession::set_inbox_source` is called only from
+tests, and the live recorder (`crates/ah-tui/src/record.rs`) attaches none.
+So today every session behaves as one with no inbox source. The server's
+inbox exists (`GET /api/v1/inbox`, read by `ah inbox list`); planned is an
+inbox source adapter over it through the daemon, attached by the live
+recorder and the session viewers
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)).
 
 #### LRK-AREQ8: The mouse follows the agent's mouse tracking
 
