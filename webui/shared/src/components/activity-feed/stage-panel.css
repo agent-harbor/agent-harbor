@@ -7,22 +7,16 @@
  * `--cmd-*` tokens (app.css): nothing here restyles it, so the same command
  * looks the same in production and here. This file places it in the feed
  * header (first line clear of the header's meta; breaks between segments
- * only) and styles the stage panel. Tokens only, both themes.
+ * only) and styles the stage panel. Tokens only, one definition for every
+ * theme.
  */
 
 [data-activity-feed] {
   --af-pipe-running: var(--cmd-running);
   --af-pipe-skipped: var(--cmd-skipped);
-  --af-pipe-op: var(--cmd-op);
-  --af-pipe-panel-bg: color-mix(in oklab, var(--text-primary) 4%, transparent);
-  --af-pipe-panel-edge: color-mix(in oklab, var(--text-primary) 13%, transparent);
-  --af-pipe-hover: color-mix(in oklab, var(--text-primary) 8%, transparent);
-}
-
-:root.light [data-activity-feed] {
-  --af-pipe-panel-bg: color-mix(in oklab, var(--text-primary) 3%, transparent);
-  --af-pipe-panel-edge: color-mix(in oklab, var(--text-primary) 15%, transparent);
-  --af-pipe-hover: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --af-pipe-panel-bg: color-mix(in oklab, var(--text-primary) 3.5%, transparent);
+  --af-pipe-panel-edge: color-mix(in oklab, var(--text-primary) 14%, transparent);
+  --af-pipe-hover: color-mix(in oklab, var(--text-primary) 7%, transparent);
 }
 
 /* ---- The line ------------------------------------------------------------ */
@@ -202,7 +196,7 @@
 }
 
 .af-pipe-chip[data-stage-status='ok'] {
-  color: var(--status-success);
+  color: var(--status-success-text);
   background: color-mix(in oklab, var(--status-success) 12%, transparent);
 }
 .af-pipe-chip[data-stage-status='failed'] {

@@ -16,6 +16,8 @@ import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
+import { FEEDBACK_KIT_TOKENS } from '@agent-harbor/webui-shared/lib/feedback-postmessage';
+
 const KIT = resolve(__dirname, '../../../../assets/feedback-kit');
 const CLIENT = readFileSync(join(KIT, 'feedback-client.js'), 'utf8');
 const CSS = readFileSync(join(KIT, 'feedback-kit.css'), 'utf8');
@@ -61,14 +63,18 @@ function open(html: string) {
   };
   // The parent's init. jsdom's postMessage leaves `source` empty, so the
   // message is dispatched as a browser delivers it: from the parent window.
-  const init = async (theme: 'dark' | 'light', source: Window | null = dom.window.parent) => {
+  const init = async (
+    theme: 'dark' | 'light',
+    source: Window | null = dom.window.parent,
+    extra: Record<string, unknown> = {},
+  ) => {
     dom.window.dispatchEvent(
       new dom.window.MessageEvent('message', {
         data: {
           protocol: 'ah.feedback.v1',
           type: 'ah.feedback.init',
           feedbackId: FEEDBACK_ID,
-          payload: { theme },
+          payload: { theme, ...extra },
         },
         source,
       }),
@@ -229,6 +235,32 @@ describe('feedback-client.js: the parent', () => {
     await page.init('light');
     expect(page.dom.window.eval('AhFeedback.context()')).toEqual({ theme: 'light' });
     expect(page.document.documentElement.getAttribute('data-theme')).toBe('light');
+  });
+
+  it("takes the theme's id and resolved tokens, and only colour values for --ah-* names", async () => {
+    const page = open(form('<p>x</p>'));
+    await page.init('dark', undefined, {
+      themeId: 'fjord',
+      tokens: {
+        '--ah-page': '#353c4a',
+        '--ah-brand-light': 'rgb(136 192 208 / 0.1)',
+        '--ah-text': 'red; background: url(x)',
+        '--other': '#fff',
+      },
+    });
+    const root = page.document.documentElement;
+    expect(root.getAttribute('data-theme')).toBe('dark');
+    expect(root.getAttribute('data-theme-id')).toBe('fjord');
+    expect(root.style.getPropertyValue('--ah-page')).toBe('#353c4a');
+    expect(root.style.getPropertyValue('--ah-brand-light')).toBe('rgb(136 192 208 / 0.1)');
+    expect(root.style.getPropertyValue('--ah-text')).toBe('');
+    expect(root.style.getPropertyValue('--other')).toBe('');
+  });
+
+  it("the host sends every one of the kit's tokens", () => {
+    const declared = new Set([...CSS.matchAll(/(--ah-[a-z0-9-]+):/g)].map(m => m[1]));
+    const colours = [...declared].filter(name => !/^--ah-(radius|gap|font)/.test(name!));
+    expect(Object.keys(FEEDBACK_KIT_TOKENS).sort()).toEqual(colours.sort());
   });
 });
 

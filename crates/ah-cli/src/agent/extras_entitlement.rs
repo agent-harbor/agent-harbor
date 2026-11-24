@@ -177,7 +177,7 @@ pub fn platform_org_from_env() -> Option<String> {
 pub fn platform_token_from_env() -> Option<String> {
     ah_proc_contain::launch_secrets::held()
         .and_then(|held| held.platform_token.clone())
-        .or_else(|| std::env::var(PLATFORM_TOKEN_ENV).ok())
+        .or_else(|| ah_proc_contain::server_secrets::var(PLATFORM_TOKEN_ENV).ok())
         .filter(|v| !v.trim().is_empty())
 }
 

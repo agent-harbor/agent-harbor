@@ -24,7 +24,7 @@
  */
 
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';

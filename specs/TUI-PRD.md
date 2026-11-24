@@ -211,7 +211,7 @@ section says only where the TUI differs.
   `Ctrl+X Ctrl+E`. There is no separate reword step (operator decision,
   2026-11-21, Q6: "AREQ editing in the TUI is inline, like the WebUI
   (RS-AREQ11): no Reword dialog/key"; see
-  [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-reword-in-place-approve-with-one-click)).
+  [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)).
 - **Same names.** The changes pane's tabs are Requirements, Specs,
   Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
   Questions in the conversation, not in the pane (RS-AREQ12).

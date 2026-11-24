@@ -19,7 +19,7 @@ import {
   formatFileCount,
   groupByReason,
   type ContextFileInfo,
-} from '../context-files-vm';
+} from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 // =============================================================================
 // Fixtures

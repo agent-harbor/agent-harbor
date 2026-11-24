@@ -1957,9 +1957,14 @@ impl Server {
             )
             .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
             .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // WHOME-AREQ2: initiatives with per-campaign progress, from the
-            // workspace's milestones files.
-            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Active branches with per-campaign progress, from the
+            // workspace's milestones files (API.md § Active branches);
+            // `/initiatives` is its deprecated alias until the WebUI moves.
+            .route(
+                "/active-branches",
+                get(handlers::areqs::list_active_branches),
+            )
+            .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
             // Conversations; Manager-Agent.md FM-AREQ45..48).
             .route(
@@ -1988,6 +1993,11 @@ impl Server {
             .route(
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
+            )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
             )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
@@ -2216,6 +2226,12 @@ impl Server {
             .route(
                 "/sessions/:id/permissions/:req_id",
                 post(handlers::running_agent::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(handlers::session_question_answer::respond_to_session_question),
             )
             // Logs and events
             .route(

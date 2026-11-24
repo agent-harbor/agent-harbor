@@ -10,14 +10,14 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionCardView } from './SessionCardView';
-import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
+import { SessionCardView } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import type { SessionCardViewProps } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import {
   formatSessionDate,
   getRepoName,
   shouldShowActivity,
   truncatePrompt,
-} from '../../../viewmodel/session-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 
 // =============================================================================
 // Helper to build view props from a minimal description

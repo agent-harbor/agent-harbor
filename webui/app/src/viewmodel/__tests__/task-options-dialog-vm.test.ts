@@ -32,8 +32,8 @@ import {
   calculateTotalAgents,
   getLaunchButtonText,
   canLaunchTask,
-} from '../task-options-dialog-vm';
-import type { SelectorRepository } from '../repository-selector-vm';
+} from '@agent-harbor/webui-shared/viewmodel/task-options-dialog-vm';
+import type { SelectorRepository } from '@agent-harbor/webui-shared/viewmodel/repository-selector-vm';
 
 // =============================================================================
 // Test Fixtures

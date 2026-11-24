@@ -1692,20 +1692,20 @@
     - [x] WebUI: =InstructionsCard.tsx= component (needs creation per M2)
 
 *** Verification
-    - test_name: test_instructions_card_button_layout: verifies Send/Stop button layout
-      description: Verifies button order: [MODELS] ... [GO | OPTIONS]
+    - test_name: renders options button / renders submit button (was test_instructions_card_button_layout)
+      description: The card's action bar has the options and Go buttons. Moved 2026-11-24: the InstructionsCardVM test was removed with the unused ViewModel; the production InstructionsCard is tested here.
       status: passing
-      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
+      file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
 
-    - test_name: test_instructions_card_optimistic_submit: verifies optimistic UI on submit
-      description: Verifies submitted instructions show spinner until confirmed
+    - test_name: disables input when submitting (was test_instructions_card_optimistic_submit)
+      description: A submitted instruction disables the input until the server confirms. Moved 2026-11-24 with the InstructionsCardVM removal.
       status: passing
-      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
+      file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
 
-    - test_name: test_instructions_card_stop_button_during_run: verifies stop button appears during run
-      description: Verifies STOP button replaces GO during agent execution
+    - test_name: shows Stop label in the danger style when processing (was test_instructions_card_stop_button_during_run)
+      description: The Stop button replaces Go during a run. Moved 2026-11-24 with the InstructionsCardVM removal.
       status: passing
-      file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
+      file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
 
 *** Implementation Details
     The existing =draft_card.rs= already implements much of this (lines 1-340).
@@ -2188,10 +2188,10 @@
      - [X] Support image paste and screenshot capture
 
 *** Verification
-    - test_name: test_model_performance_tps_calculation: verifies TPS and response time metrics
-      description: Verifies TPS calculated from response stream timing (deferred - requires backend API)
+    - test_name: shows cost, spending rate and context in the status row order, in the real figure (was test_model_performance_tps_calculation)
+      description: Superseded 2026-11-24: the ContextWindowIndicator's model-performance figures were replaced by the instructions card's spend-rate and context chips (TDP-AREQ24), tested here.
       status: passing
-      file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
+      file: webui/app/src/viewmodel/__tests__/status-chips-vm.test.ts
 
     - test_name: test_file_context_line_range_selection: verifies line range selection and token impact
       description: Verifies line range picker returns correct ranges
@@ -2377,10 +2377,10 @@
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_sub_session_creation_on_fork: verifies sub-session creation with fork point
-      description: Verifies forking creates new sub-session
+    - test_name: createSubSession creates new sub-session (was test_sub_session_creation_on_fork)
+      description: Forking creates a sub-session. Moved 2026-11-24: the SessionTabsVM test was removed with the unused ViewModel; the session breadcrumbs ViewModel is tested here.
       status: passing
-      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
+      file: webui/app/src/viewmodel/__tests__/session-breadcrumbs-vm.test.ts
 
     - test_name: test_sub_session_name_generation: verifies name is generated from branching prompt
       description: Verifies sub-session names summarize branching prompt
@@ -2463,10 +2463,10 @@
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_conversation_export_markdown: verifies markdown export format
-      description: Verifies export generates valid markdown with all messages
+    - test_name: puts the downloads in the Share popup (was test_conversation_export_markdown)
+      description: Superseded 2026-11-24: the conversation is downloaded as Markdown / HTML / PDF from the Share popup; the ConversationExportVM and ExportDialog were removed.
       status: passing
-      file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
+      file: webui/app/src/pages/__tests__/task-details-top-bar.test.tsx
 
     - test_name: test_code_block_copy_button: verifies content extraction for copying
       description: Verifies clicking code block copy button copies content

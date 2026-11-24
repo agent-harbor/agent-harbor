@@ -17,13 +17,13 @@ import {
   type FeaturePriority,
 } from '@agent-harbor/webui-shared/viewmodel/feature-catalog-vm';
 
-import { FeatureCatalog } from './FeatureCatalog';
+import { FeatureCatalog } from '@agent-harbor/webui-shared/components/task-details/FeatureCatalog';
 import {
   AFTER_FEATURES,
   BEFORE_FEATURES,
   CATALOG_DIR,
   featureOrg,
-} from '../changes-sidebar/spec-renderers/fixtures/whiteboard-session';
+} from '../../stand-ins/whiteboard-session';
 
 const parse = (specs: typeof AFTER_FEATURES): FeatureEntry[] =>
   specs.map(s => parseFeatureFile(`${CATALOG_DIR}/${s.id}.org`, featureOrg(s))!);

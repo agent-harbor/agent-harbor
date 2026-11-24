@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
-import { ActivityTimelineVM } from '~/viewmodel/activity-timeline-vm';
+import { ActivityTimelineVM } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');

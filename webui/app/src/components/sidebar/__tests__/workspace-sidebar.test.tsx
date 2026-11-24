@@ -13,13 +13,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
-import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
-import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
+import {
+  CARD_GRID,
+  SESSION_CARD_FRAME,
+} from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,
   type StandInSidebarOptions,
-} from '../stand-in';
+} from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
   CARD_MIN_WIDTH,
@@ -112,14 +115,24 @@ describe('the workspace tree reads', () => {
           state: 'running',
           completed: 1,
           total: 4,
+          deliverables: { done: 5, total: 20 },
+          currentMilestone: 'M2: Routing',
           sessions: [],
         },
       ],
     });
+    // A campaign's milestones are counted, not listed as its deliverables.
     expect(plan.milestones.map(m => [m.title, m.status, m.deliverables.length])).toEqual([
-      ['A', 'completed', 3],
-      ['B', 'in_progress', 4],
+      ['A', 'completed', 0],
+      ['B', 'in_progress', 0],
     ]);
+    expect(plan.milestones[0]!.progress).toEqual({ milestones: { done: 3, total: 3 } });
+    expect(plan.milestones[0]!.current).toBeUndefined();
+    expect(plan.milestones[1]!.progress).toEqual({
+      milestones: { done: 1, total: 4 },
+      deliverables: { done: 5, total: 20 },
+    });
+    expect(plan.milestones[1]!.current).toBe('M2: Routing');
     expect(plan.currentMilestone).toBe('b');
   });
 });
@@ -326,7 +339,7 @@ describe('the left sidebar', () => {
     fireEvent.click(row('sess-typeahead')!.querySelector('[data-row-title]')!);
     expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-typeahead');
     fireEvent.click(screen.getByTestId('sidebar-new-conversation'));
-    expect(navigate).toHaveBeenLastCalledWith('/home');
+    expect(navigate).toHaveBeenLastCalledWith('/');
   });
 
   it('opens the progress popup from a pie, with the plan of that row', async () => {
@@ -352,6 +365,12 @@ describe('the left sidebar', () => {
     expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
       '129 of 202 deliverables · 21 of 35 milestones',
     );
+    // Each campaign's card words its counts as the summary does.
+    expect(
+      within(viewer)
+        .getAllByTestId('milestone-progress')
+        .map(el => el.textContent),
+    ).toContain('71 of 132 deliverables · 9 of 19 milestones · now FM18: WebUI Home');
     // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
     fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
@@ -538,17 +557,17 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in as many 20 rem columns as fit (the dashboard grid), 8 px apart', async () => {
-    const { sidebar, loaded } = setup();
+  it('lays the cards out on the dashboard masonry grid (20 rem columns, 8 px apart) only as cards', async () => {
+    const { vm, sidebar, loaded } = setup();
     await loaded();
-    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
-    for (const cls of [
-      '@min-[600px]:grid',
-      '@min-[600px]:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))]',
-      '@min-[600px]:items-start',
-      '@min-[600px]:gap-2',
-    ])
-      expect(grid.classList).toContain(cls);
+    const grid = () => sidebar.querySelector('[data-group="conversations"] > div')!;
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(CARD_GRID.split(' ')).toEqual(
+      expect.arrayContaining(['columns-[20rem]', 'gap-2', '*:mb-2', '*:break-inside-avoid']),
+    );
+    for (const cls of CARD_GRID.split(' ')) expect(grid().classList).toContain(cls);
+    vm.setWidth(320);
+    expect(grid().classList).not.toContain('columns-[20rem]');
   });
 
   it('shows cards at the full width whatever was measured', async () => {

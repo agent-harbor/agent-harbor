@@ -23,14 +23,14 @@ import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/ro
 import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { TaskDetailsServicesProvider } from '../task-details/services-context';
 import type { TaskDetailsServices } from '../task-details/services';
 

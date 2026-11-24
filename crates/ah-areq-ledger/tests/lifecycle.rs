@@ -227,3 +227,54 @@ fn an_approved_areq_with_no_stage_change_becomes_stuck() {
         "P-AREQ1 and S-AREQ1; nothing terminal or proposed"
     );
 }
+
+#[test]
+fn a_cards_provenance_approver_overrides_and_origin_reach_its_entry() {
+    use ah_rest_api_contract::areq_ledger::{AreqApprover, AreqPerson, AreqProvenance};
+    let fx = Fixture::new();
+    fx.commit_file(
+        "product",
+        "agents",
+        "specs/Policy.md",
+        "# Policy\n\n### Q-AREQ1: By policy [status:approved by policy:judgement] [origin:agent] [approved-by:policy:judgement]\n\nOrigin: operator, 2026-11-19, conversation conv_7\n\"approve the plain ones\"\n\nPlain ones are approved.\n\n### Q-AREQ2: Overridden [status:approved] [origin:developer] [approved-by:zahary/founder]\n\nNew words.\n\nOverridden: zahary/founder over ivan/developer, 2026-11-20: \"no\"\n",
+    );
+    let ledger = ledger(&fx, &mut StageClock::default(), now());
+    let q1 = entry(&ledger, "product:Q-AREQ1");
+    assert_eq!(q1.stage, AreqStage::Approved);
+    assert_eq!(q1.provenance, Some(AreqProvenance::Agent));
+    assert_eq!(
+        q1.approved_by,
+        Some(AreqApprover::Policy {
+            policy: "judgement".into()
+        })
+    );
+    assert_eq!(q1.conversation_id.as_deref(), Some("conv_7"));
+    assert!(q1.origin.as_deref().unwrap().contains("approve the plain ones"));
+    assert_eq!(q1.text, "Plain ones are approved.");
+    let q2 = entry(&ledger, "product:Q-AREQ2");
+    assert_eq!(q2.provenance, Some(AreqProvenance::Developer));
+    assert_eq!(
+        q2.approved_by,
+        Some(AreqApprover::Person(AreqPerson {
+            person: "zahary".into(),
+            role: Some("founder".into())
+        }))
+    );
+    assert_eq!(q2.overrides.len(), 1);
+    assert_eq!(q2.overrides[0].message, "\"no\"");
+    // On the wire: the approver is `{ "policy" }` or `{ "person", "role" }`.
+    let json = serde_json::to_value(q1).unwrap();
+    assert_eq!(
+        json["approvedBy"],
+        serde_json::json!({ "policy": "judgement" })
+    );
+    assert_eq!(json["provenance"], "agent");
+
+    // `approvedByPolicy` lists the agent-added one only.
+    let filter = ah_areq_ledger::AreqFilter {
+        approved_by_policy: true,
+        ..Default::default()
+    };
+    let keys: Vec<_> = filter.apply(&ledger).items.into_iter().map(|e| e.key).collect();
+    assert_eq!(keys, vec!["product:Q-AREQ1"]);
+}

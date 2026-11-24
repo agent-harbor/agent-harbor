@@ -217,7 +217,7 @@
     },
     "ContributionOpenParams": {
       "type": "object",
-      "description": "Core -> Host: open a contribution into a host-allocated box.",
+      "description": "Core -> Host: open a contribution into a host-allocated box. Protocol 1.4: a session viewer that shows a status row widget (a session-viewer.status-bar slot) opens it with its viewer id, the viewed session's id (session) and the view (view), when it starts showing the widget and again whenever either changes; the host delivers it to the plugin's tenant-tier worker as a contribution event of type open.",
       "required": ["contributionId", "surface", "box"],
       "properties": {
         "contributionId": { "type": "string" },
@@ -226,7 +226,9 @@
         "box": { "$ref": "#/$defs/Size" },
         "scope": { "type": "string" },
         "timeRange": { "type": "string" },
-        "theme": { "type": "string" }
+        "theme": { "type": "string" },
+        "session": { "type": "string" },
+        "view": { "type": "string", "enum": ["native-live", "post-record", "activity"] }
       },
       "additionalProperties": true
     },
@@ -267,10 +269,11 @@
     },
     "ContributionCloseParams": {
       "type": "object",
-      "description": "Core -> Host: the contribution box was removed.",
+      "description": "Core -> Host: the contribution box was removed. Protocol 1.4: with viewer, that session viewer stopped showing the status row widget; the plugin no longer addresses content to it.",
       "required": ["contributionId"],
       "properties": {
-        "contributionId": { "type": "string" }
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" }
       },
       "additionalProperties": true
     },

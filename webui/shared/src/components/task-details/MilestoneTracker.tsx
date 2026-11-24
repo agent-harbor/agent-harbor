@@ -284,14 +284,16 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                       <span class="font-mono text-xs text-muted">{milestone.id}</span>
                     </Show>
                     <span class="min-w-0 text-sm font-medium text-primary">{milestone.title}</span>
-                    {/* Status badge */}
-                    <span class={`chip ${statusChipClass(color())}`}>
-                      {(props.statusText?.[milestone.id] ?? milestone.status).replace(/_/g, ' ')}
+                    {/* The status badge and the current indicator, kept together
+                        when a long title wraps them onto a second line. */}
+                    <span class="inline-flex shrink-0 items-center gap-2">
+                      <span class={`chip ${statusChipClass(color())}`}>
+                        {(props.statusText?.[milestone.id] ?? milestone.status).replace(/_/g, ' ')}
+                      </span>
+                      <Show when={isCurrent()}>
+                        <span class="chip chip-brand">Current</span>
+                      </Show>
                     </span>
-                    {/* Current indicator */}
-                    <Show when={isCurrent()}>
-                      <span class="chip chip-brand">Current</span>
-                    </Show>
                     <Show when={props.annotations?.[milestone.id]}>
                       {a => (
                         <span
@@ -325,11 +327,25 @@ export function MilestoneTracker(props: MilestoneTrackerProps): JSX.Element {
                     </div>
                   </Show>
 
+                  {/* A plan of its own (a branch's campaign): its counts, in the
+                      summary's words. */}
+                  <Show when={milestone.progress}>
+                    {p => (
+                      <div
+                        class="mt-1 text-[11px] tabular-nums text-muted"
+                        data-testid="milestone-progress"
+                      >
+                        {progressText(p())}
+                        {milestone.current ? ` · now ${milestone.current}` : ''}
+                      </div>
+                    )}
+                  </Show>
+
                   {/* Deliverables */}
                   <Show when={milestone.deliverables.length > 0}>
                     <div class="mt-2">
-                      <div class="text-[11px] text-muted mb-1">
-                        Deliverables ({deliverableText()})
+                      <div class="text-[11px] tabular-nums text-muted mb-1">
+                        {deliverableText()}
                       </div>
                       <div class="space-y-0.5">
                         <For each={milestone.deliverables}>

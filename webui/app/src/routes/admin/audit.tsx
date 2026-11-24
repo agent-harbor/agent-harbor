@@ -14,15 +14,14 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { AuditLogViewer } from '~/components/admin';
+
+import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
 
 export default function AuditLogsPage() {
   return (
     <>
       <Title>Audit Logs - Agent Harbor Admin</Title>
-
-      {/* The viewer carries the page's one heading, beside its Export action. */}
-      <AuditLogViewer />
+      <AuditLogsPageView />
     </>
   );
 }

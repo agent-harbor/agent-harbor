@@ -1,0 +1,307 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `POST /api/v1/sessions/{id}/feedback/{request}/respond`: a person's answer
+//! to a question a session is held on (specs/Agent-Question-Automation.md
+//! AQA-AREQ1 and AQA-AREQ2; specs/REST-Service/API.md § Answer a held
+//! question).
+//!
+//! - A `request` that is one of the session's feedback requests is answered as
+//!   the task-scoped route answers it.
+//! - Any other `request` is a question the session's recorder parked (a native
+//!   TUI's question, `<session>:native-question:<n>`): the answer is mapped
+//!   onto the parked question's option labels and handed to the recorder as
+//!   `DeliverQuestionAnswer`, which drives it into the agent's terminal,
+//!   marks the session attended and resumes it as `Human`.
+//!
+//! A refusal that is not the caller's fault is `200 { accepted: false,
+//! reason, message }`; the WebUI shows `message` (AQA-AREQ3).
+
+use ah_domain_types::session_event::SessionAgentQuestionOption;
+use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
+use ah_rest_api_contract::{RespondToFeedbackRequest, SessionEvent};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+};
+use serde_json::{Value, json};
+
+use crate::ServerResult;
+use crate::error::ServerError;
+use crate::handlers::sessions::require_tenant_session;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::state::AppState;
+
+/// `200 { accepted: false, reason, message }`.
+fn refusal(session_id: &str, request: &str, reason: &str, message: impl Into<String>) -> Value {
+    json!({
+        "sessionId": session_id,
+        "request": request,
+        "accepted": false,
+        "reason": reason,
+        "message": message.into(),
+    })
+}
+
+/// The parked question `request` names, if the session is still held on it:
+/// its last `agent_question` with that request, not followed by a resume.
+pub(crate) fn held_question<'a>(
+    events: &'a [SessionEvent],
+    request: &str,
+) -> Option<&'a ah_rest_api_contract::SessionAgentQuestionEvent> {
+    let index = events.iter().rposition(|event| {
+        matches!(event, SessionEvent::AgentQuestion(question) if question.request == request.as_bytes())
+    })?;
+    let resumed = events[index + 1..]
+        .iter()
+        .any(|event| matches!(event, SessionEvent::SessionResumed(_)));
+    if resumed {
+        return None;
+    }
+    match &events[index] {
+        SessionEvent::AgentQuestion(question) => Some(question),
+        _ => None,
+    }
+}
+
+/// What the recorder types for `answer` (the WebUI's per-kind payload, or a
+/// bare string): an option's label for a choice (several labels one per
+/// line, in the order given), the text for a free-form answer, and for a confirmation the
+/// label of the option that allows (or rejects), else `Yes` / `No`.
+pub(crate) fn answer_text(
+    answer: &Value,
+    options: &[SessionAgentQuestionOption],
+) -> Result<String, String> {
+    let label_of = |id: &str| {
+        options
+            .iter()
+            .find(|option| option.id.as_deref() == Some(id) || option.label == id)
+            .map(|option| option.label.clone())
+            .ok_or_else(|| format!("the question offers no option `{id}`"))
+    };
+    match answer {
+        Value::String(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        Value::Object(map) => {
+            if let Some(Value::String(text)) = map.get("text") {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err("the answer's text is empty".into());
+                }
+                return Ok(text.to_string());
+            }
+            if let Some(Value::Array(ids)) = map.get("optionIds") {
+                let labels = ids
+                    .iter()
+                    .map(|id| id.as_str().ok_or_else(|| "an option id is not a string".to_string()))
+                    .map(|id| id.and_then(&label_of))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if labels.is_empty() {
+                    return Err("the answer chooses no option".into());
+                }
+                return Ok(labels.join("\n"));
+            }
+            if let Some(Value::Bool(confirm)) = map.get("confirm") {
+                let chosen = options.iter().find(|option| match option.permission {
+                    Some(kind) => kind.allows() == *confirm,
+                    None => false,
+                });
+                return Ok(match (chosen, options.first(), confirm) {
+                    (Some(option), _, _) => option.label.clone(),
+                    (None, Some(first), true) => first.label.clone(),
+                    (None, _, true) => "Yes".into(),
+                    (None, _, false) => {
+                        options.get(1).map_or_else(|| "No".to_string(), |o| o.label.clone())
+                    }
+                });
+            }
+            Err("the answer is not `{text}`, `{optionIds}` or `{confirm}`".into())
+        }
+        _ => Err("the answer is empty".into()),
+    }
+}
+
+/// Handler: `POST /api/v1/sessions/{id}/feedback/{request}/respond`.
+pub async fn respond_to_session_question(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    Json(request): Json<RespondToFeedbackRequest>,
+) -> ServerResult<Json<Value>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // A feedback request of this session: the task-scoped route's answer.
+    if let Ok(fid) = request_id.parse::<i64>() {
+        let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
+        if let Some(record) = store.get(FeedbackRequestId(fid)).await? {
+            if record.session_id.as_deref() == Some(session_id.as_str()) {
+                let answered = crate::handlers::feedback::respond_to_feedback(
+                    Extension(tenant_ctx),
+                    Extension(principal),
+                    Extension(authenticated),
+                    State(state),
+                    Path((record.task_id.clone(), request_id.clone())),
+                    Json(request),
+                )
+                .await;
+                return match answered {
+                    Ok(Json(response)) => {
+                        let mut body = serde_json::to_value(response).map_err(|error| {
+                            ServerError::Internal(format!("serialize the feedback answer: {error}"))
+                        })?;
+                        body["accepted"] = Value::Bool(true);
+                        body["sessionId"] = Value::String(session_id);
+                        body["request"] = Value::String(request_id);
+                        Ok(Json(body))
+                    }
+                    Err(ServerError::Conflict(message)) => Ok(Json(refusal(
+                        &session_id,
+                        &request_id,
+                        "question_not_held",
+                        message,
+                    ))),
+                    Err(error) => Err(error),
+                };
+            }
+        }
+    }
+
+    // A question the session's recorder parked.
+    let events = state.session_store.get_session_events(&session_id).await.map_err(|error| {
+        ServerError::Internal(format!(
+            "read the events of session {session_id}: {error:#}"
+        ))
+    })?;
+    let Some(question) = held_question(&events, &request_id) else {
+        return Ok(Json(refusal(
+            &session_id,
+            &request_id,
+            "question_not_held",
+            "This question is not waiting for an answer any more.",
+        )));
+    };
+    let options: Vec<SessionAgentQuestionOption> =
+        serde_json::from_slice(&question.options_json).unwrap_or_default();
+    let text = answer_text(&request.response, &options).map_err(ServerError::BadRequest)?;
+    let Some(controller) = state.task_controller.as_ref() else {
+        return Ok(Json(refusal(
+            &session_id,
+            &request_id,
+            "no_recorder",
+            "This server runs no sessions, so nothing can take the answer.",
+        )));
+    };
+    if let Err(error) = controller.deliver_question_answer(&session_id, &text).await {
+        return Ok(Json(refusal(
+            &session_id,
+            &request_id,
+            "no_recorder",
+            format!("The session's recorder could not take the answer: {error:#}"),
+        )));
+    }
+    Ok(Json(json!({
+        "sessionId": session_id,
+        "request": request_id,
+        "accepted": true,
+        "deliverer": "human",
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::session_event::PermissionOptionKind;
+
+    fn option(
+        id: &str,
+        label: &str,
+        permission: Option<PermissionOptionKind>,
+    ) -> SessionAgentQuestionOption {
+        serde_json::from_value(json!({ "id": id, "label": label }))
+            .map(|mut o: SessionAgentQuestionOption| {
+                o.permission = permission;
+                o
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn answers_map_onto_the_labels_the_recorder_types() {
+        let options = vec![
+            option("a", "Developer ID", None),
+            option("b", "Ad-hoc", None),
+        ];
+        assert_eq!(
+            answer_text(&json!({ "optionIds": ["b"] }), &options).unwrap(),
+            "Ad-hoc"
+        );
+        assert_eq!(
+            answer_text(&json!({ "optionIds": ["a", "Ad-hoc"] }), &options).unwrap(),
+            "Developer ID\nAd-hoc"
+        );
+        assert_eq!(
+            answer_text(&json!({ "text": " ship it " }), &options).unwrap(),
+            "ship it"
+        );
+        assert_eq!(answer_text(&json!("plain"), &options).unwrap(), "plain");
+        assert!(answer_text(&json!({ "optionIds": ["zzz"] }), &options).is_err());
+        assert!(answer_text(&json!({ "optionIds": [] }), &options).is_err());
+        assert!(answer_text(&json!({}), &options).is_err());
+    }
+
+    #[test]
+    fn a_question_is_held_until_the_session_resumes() {
+        use ah_rest_api_contract::{SessionAgentQuestionKind, SessionDeliverer};
+        let options = vec![option("a", "Yes", None)];
+        let asked = SessionEvent::agent_question(
+            "s:native-question:1",
+            SessionAgentQuestionKind::SingleChoice,
+            "Proceed?",
+            &options,
+            1,
+        );
+        let events = vec![asked.clone()];
+        let held = held_question(&events, "s:native-question:1").expect("held");
+        let parsed: Vec<SessionAgentQuestionOption> =
+            serde_json::from_slice(&held.options_json).unwrap();
+        assert_eq!(parsed[0].label, "Yes");
+        assert!(held_question(&events, "s:native-question:2").is_none());
+        let resumed = vec![
+            asked.clone(),
+            SessionEvent::session_resumed(SessionDeliverer::Human, 2),
+        ];
+        assert!(held_question(&resumed, "s:native-question:1").is_none());
+        // Asked again after a resume: held again.
+        let again = vec![
+            asked.clone(),
+            SessionEvent::session_resumed(SessionDeliverer::Human, 2),
+            asked,
+        ];
+        assert!(held_question(&again, "s:native-question:1").is_some());
+    }
+
+    #[test]
+    fn a_confirmation_chooses_the_gate_option_that_allows_or_rejects() {
+        let gate = vec![
+            option("y", "Allow once", Some(PermissionOptionKind::AllowOnce)),
+            option("n", "Reject", Some(PermissionOptionKind::RejectOnce)),
+        ];
+        assert_eq!(
+            answer_text(&json!({ "confirm": true }), &gate).unwrap(),
+            "Allow once"
+        );
+        assert_eq!(
+            answer_text(&json!({ "confirm": false }), &gate).unwrap(),
+            "Reject"
+        );
+        assert_eq!(
+            answer_text(&json!({ "confirm": true }), &[]).unwrap(),
+            "Yes"
+        );
+        assert_eq!(
+            answer_text(&json!({ "confirm": false }), &[]).unwrap(),
+            "No"
+        );
+    }
+}

@@ -12,8 +12,12 @@
 
 import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
 
-import { sumPlanProgress, type Milestone, type PlanProgress } from '../../viewmodel/milestone-vm';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import {
+  sumPlanProgress,
+  type Milestone,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
   type CampaignNode,
@@ -170,7 +174,11 @@ export function campaignPlan(campaign: CampaignNode): ProgressPlan {
   });
 }
 
-/** An initiative's plan: one milestone per campaign, its deliverables the campaign's milestones. */
+/**
+ * An initiative's plan: one milestone per campaign, with the campaign's counts
+ * (its milestones and deliverables, which its record counts but does not list)
+ * and the milestone under way.
+ */
 export function initiativePlan(initiative: InitiativeNode): ProgressPlan {
   const milestones = initiative.campaigns.map(
     (campaign): Milestone => ({
@@ -182,13 +190,11 @@ export function initiativePlan(initiative: InitiativeNode): ProgressPlan {
           : campaign.state === 'running'
             ? 'in_progress'
             : 'planned',
-      deliverables: Array.from({ length: campaign.total }, (_, index) => ({
-        text:
-          index === campaign.completed && campaign.currentMilestone
-            ? campaign.currentMilestone
-            : `Milestone ${index + 1} of ${campaign.total}`,
-        done: index < campaign.completed,
-      })),
+      deliverables: [],
+      progress: campaignProgress(campaign),
+      ...(campaign.currentMilestone && campaign.completed < campaign.total
+        ? { current: campaign.currentMilestone }
+        : {}),
     }),
   );
   const current = initiative.campaigns.find(campaign => campaign.state === 'running');

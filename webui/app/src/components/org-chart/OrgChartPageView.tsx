@@ -15,6 +15,7 @@ import { highlightedChain, type OrgChartVM } from '~/viewmodel/org-chart-vm';
 import { EscalationPathHighlighter } from './EscalationPathHighlighter';
 import { HeartbeatTimeline } from './HeartbeatTimeline';
 import { OrgInspectionDrawer } from './OrgInspectionDrawer';
+import { ShellSidePanel } from '../layout/ShellSidePanel';
 import { OrgTopologyGraph } from './OrgTopologyGraph';
 import { SpendBreakerGauge } from './SpendBreakerGauge';
 
@@ -43,7 +44,7 @@ export const OrgChartPageView = (props: OrgChartPageViewProps) => {
     <div class="flex h-full flex-col overflow-hidden lg:flex-row" data-testid="org-chart-view">
       <div class="min-w-0 flex-1 space-y-6 overflow-y-auto p-6">
         <header class="space-y-2">
-          <h2 class="text-xl font-semibold text-heading">Org &amp; Heartbeat</h2>
+          <h2 class="text-xl font-semibold text-heading">Roles, agents and heartbeats</h2>
           <Show when={state().workspaces.length > 1}>
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace
@@ -142,13 +143,24 @@ export const OrgChartPageView = (props: OrgChartPageViewProps) => {
           )}
         </Show>
       </div>
-      <Show when={state().chart && state().selection}>
-        <OrgInspectionDrawer
-          chart={state().chart!}
-          selection={state().selection!}
-          onClose={() => props.vm.select(state().selection)}
-        />
-      </Show>
+      {/* The inspector is the page's side panel, in the shell's right sidebar
+          (WUI-SH-11); a click on a node shows it. */}
+      <ShellSidePanel label="inspector" revealOn={state().selection}>
+        <Show
+          when={state().chart && state().selection}
+          fallback={
+            <p class="p-4 text-sm text-secondary" data-testid="inspection-empty">
+              Select a role or a person in the chart to inspect it.
+            </p>
+          }
+        >
+          <OrgInspectionDrawer
+            chart={state().chart!}
+            selection={state().selection!}
+            onClose={() => props.vm.select(state().selection)}
+          />
+        </Show>
+      </ShellSidePanel>
     </div>
   );
 };

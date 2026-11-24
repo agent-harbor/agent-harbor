@@ -16,9 +16,13 @@
  *   the dots and rings (`--status-<state>`) >= 3:1, and the coloured states
  *   distinct hues;
  * - UI boundaries (the control edge, the popup edge, the focus/brand ring)
- *   >= 3:1 on the surfaces they separate;
+ *   >= 3:1 on the surfaces they separate, the popup edge never weaker than
+ *   the control edge; the structural hairline of cards
+ *   and panels (--border-default) 1.2-1.7:1, well under them;
  * - the accents that carry text (questions, the manager, the command line,
- *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1.
+ *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1;
+ * - the command line's roles distinct colours, its string apart from the
+ *   command name's status colours; the muted text a grey, not a link hue.
  *
  * It also holds each added theme to the whole token set: its block sets
  * every token the dark block sets, so no token leaks from the base theme.
@@ -37,7 +41,11 @@ const CSS = readFileSync(resolve(__dirname, '../app.css'), 'utf8').replace(/\/\*
 
 type Tokens = Record<string, string>;
 
-/** The custom properties of every top-level rule whose selector is exactly `selector`. */
+/**
+ * The custom properties of every top-level rule whose selector list has
+ * `selector` (a block is also keyed for a scoped preview: `:root,
+ * :where([data-theme])`).
+ */
 function tokensOf(selector: string): Tokens | null {
   const tokens: Tokens = {};
   let found = false;
@@ -48,7 +56,11 @@ function tokensOf(selector: string): Tokens | null {
     if (ch === '{') {
       if (depth === 0) {
         const head = CSS.slice(start, i).trim();
-        if (head.replace(/"/g, "'") === selector) {
+        const selectors = head
+          .replace(/"/g, "'")
+          .split(',')
+          .map(part => part.trim());
+        if (selectors.includes(selector)) {
           found = true;
           const end = CSS.indexOf('}', i);
           for (const decl of CSS.slice(i + 1, end).split(';')) {
@@ -134,9 +146,39 @@ function oklab(rgb: Rgb): [number, number, number] {
   ];
 }
 
+/** The inverse of `oklab`, clamped to sRGB. */
+function fromOklab([l, a, b]: [number, number, number]): Rgb {
+  const l3 = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m3 = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s3 = (l - 0.0894841775 * a - 1.291485548 * b) ** 3;
+  const linear = [
+    4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+    -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+    -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3,
+  ];
+  return linear.map(x => {
+    const c = Math.min(1, Math.max(0, x));
+    return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
+  }) as Rgb;
+}
+
+/** An opaque colour, or `color-mix(in oklab, <a> N%, <b>)` of two. */
+function parseMixedColour(value: string): Rgb {
+  const m =
+    /^color-mix\(in oklab,\s*(#\w+|rgb\([^)]*\))\s+([\d.]+)%,\s*(#\w+|rgb\([^)]*\))\)$/.exec(
+      value.trim(),
+    );
+  if (!m) return parseColour(value);
+  const p = Number(m[2]) / 100;
+  const a = oklab(parseColour(m[1]!));
+  const b = oklab(parseColour(m[3]!));
+  return fromOklab([0, 1, 2].map(i => a[i]! * p + b[i]! * (1 - p)) as [number, number, number]);
+}
+
 const SURFACES = [
   '--surface-page',
   '--surface-section',
+  '--surface-chrome',
   '--surface-card',
   '--surface-elevated',
   '--surface-overlay',
@@ -148,6 +190,7 @@ const SURFACES = [
 const STATUS_SURFACES = [
   '--surface-page',
   '--surface-section',
+  '--surface-chrome',
   '--surface-card',
   '--surface-popup',
   '--surface-hover',
@@ -156,6 +199,7 @@ const STATUS_SURFACES = [
 const BOUNDARY_SURFACES = [
   '--surface-page',
   '--surface-section',
+  '--surface-chrome',
   '--surface-card',
   '--surface-popup',
   '--surface-input',
@@ -182,12 +226,131 @@ const CMD_TEXT = [
   '--cmd-var',
   '--cmd-redir',
 ];
+/** Shiki's token colours (app.css, `--syntax-token-*`), on the surfaces code is drawn on and the diff rows. */
+const SYNTAX_TEXT = [
+  '--syntax-foreground',
+  '--syntax-token-keyword',
+  '--syntax-token-string',
+  '--syntax-token-constant',
+  '--syntax-token-function',
+  '--syntax-token-parameter',
+  '--syntax-token-punctuation',
+  '--syntax-token-comment',
+];
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
 /** The `:root` tokens that are layout, not colour: the same in every theme. */
 const NOT_THEMED = /^--(card-|content-|center-column-|window-)/;
+/** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
+const DERIVED = /^--syntax-/;
 
-/** The minimum OKLab distance between two status hues. */
+/**
+ * The minimum OKLab distance (Euclidean, L in 0-1) between two status
+ * colours, and between the brand and a status colour: about where two small
+ * marks (a 6 px dot, a chip's word) still read as different colours side by
+ * side. Fjord's old running/paused (0.026) and Nocturne's brand/queued (0)
+ * did not.
+ */
 const MIN_HUE_DISTANCE = 0.08;
+/**
+ * Success and waiting sit next to each other on a yellow-green axis that
+ * colour-vision deficiencies shorten further: Solar Dark's old olive pair
+ * (0.083) passed 0.08 and still read as one colour.
+ */
+const MIN_SUCCESS_WAITING_DISTANCE = 0.1;
+/**
+ * The brand (a selected row's marker, Go, Approve, links) and a status dot
+ * beside it: Solar Light's and Onyx's old running (0.090, 0.093) passed 0.08
+ * and still read as one blue family with the brand.
+ */
+const MIN_BRAND_STATUS_DISTANCE = 0.1;
+/**
+ * The status colours compared pairwise: the six hues and the two greys
+ * (neutral is skipped's). The two greys are not held apart from each other:
+ * their words and glyphs tell paused from skipped.
+ */
+const DISTINCT_STATES = [...HUED_STATES, 'paused', 'skipped'];
+const GREYS = ['paused', 'skipped'];
+
+/**
+ * The luminance ratio between a divider (--border-default) and the hovered
+ * or selected row it crosses: Fjord's old divider was the hover fill itself
+ * (1:1), so a hovered row lost its rules.
+ */
+const MIN_DIVIDER_ON_HOVER = 1.1;
+
+/**
+ * The segmented control (app.css `.segmented`) reads as a switch in every
+ * theme with one edge: its edgeless track (a tint of the primary text over
+ * the surface it sits on) stands off each of those surfaces (light's old
+ * --surface-inset track was 1.06-1.10:1 against the white surface), and the
+ * selected segment's hairline stands off the track as a UI boundary
+ * (its old edgeless fill was 1.31:1).
+ */
+const MIN_SEGMENTED_TRACK = 1.2;
+const SEGMENTED_SURFACES = [
+  '--surface-page',
+  '--surface-section',
+  '--surface-card',
+  '--surface-elevated',
+  '--surface-popup',
+  '--surface-input',
+];
+/** A declaration of the first rule whose selector starts with `head` (nested rules too). */
+function declarationOf(head: RegExp, property: string): string {
+  const m = new RegExp(`${head.source}[^{]*\\{([^}]*)\\}`).exec(CSS);
+  if (!m) throw new Error(`no rule ${head.source}`);
+  const d = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`).exec(m[1]!);
+  if (!d) throw new Error(`${head.source} has no ${property}`);
+  return d[1]!.trim();
+}
+const SEGMENTED_TRACK = declarationOf(/\.segmented\s*(?=\{)/, 'background-color');
+const SEGMENTED_SELECTED_EDGE = /inset 0 0 0 1px (var\(--[\w-]+\))/.exec(
+  declarationOf(/\.segmented-item:is\(\s*\[aria-pressed='true'\]/, 'box-shadow'),
+)![1]!;
+
+/**
+ * The structural hairline (--border-default, `border-bdr`): the edge of a card,
+ * a panel, a table and a section rule, on the fills they sit on (the section)
+ * and carry (the elevated card). Visible (>= 1.2:1; Light's old #e2e8f0 was
+ * 1.18:1 on a card) and well under the control edge's 3:1, so a container
+ * never reads as a control and nested frames do not draw strong double lines
+ * (the operator, 2026-11-24: "too heavy on high-contrast borders").
+ */
+const STRUCTURE_BAND: [min: number, max: number] = [1.2, 1.7];
+const STRUCTURE_SURFACES = ['--surface-section', '--surface-elevated'];
+
+/**
+ * How far a diff row's tint moves the section's colour (OKLab a/b, the hue
+ * plane): Fjord's old added rows (13 % of its pale green, 0.014; then 22 %,
+ * 0.023) read as plain grey and as a neutral highlight.
+ */
+const MIN_DIFF_TINT = 0.025;
+
+/**
+ * The command line's argument roles (Shiki's keyword, string, constant,
+ * function and parameter colours too): each its own colour.
+ */
+const CMD_ARGS = [
+  '--cmd-flag',
+  '--cmd-string',
+  '--cmd-path',
+  '--cmd-op',
+  '--cmd-var',
+  '--cmd-redir',
+];
+const MIN_CMD_ROLE_DISTANCE = 0.06;
+/**
+ * The command name takes its stage's status colour (CommandLine.tsx); its
+ * string argument sits right after it, so the two differ by a status's
+ * distance: Onyx's string and succeeded name were both #98c379.
+ */
+const CMD_NAMES = ['--cmd-ok', '--cmd-fail', '--cmd-running'];
+
+/**
+ * The muted text (timestamps, metadata) is a grey: OKLab chroma at most this.
+ * Nocturne's old periwinkle (0.065) read as link text.
+ */
+const MAX_MUTED_CHROMA = 0.06;
 
 type Pair = [fg: string, bg: string, min: number];
 
@@ -203,6 +366,7 @@ function pairs(): Pair[] {
     4.5,
   );
   all(['--text-inverse'], ['--brand-primary'], 4.5);
+  all(['--action-primary-text'], ['--action-primary', '--action-primary-hover'], 4.5);
   all(
     STATES.map(s => `--status-${s}-text`),
     STATUS_SURFACES,
@@ -214,10 +378,23 @@ function pairs(): Pair[] {
     3,
   );
   all(['--border-interactive', '--border-popup', '--brand-primary'], BOUNDARY_SURFACES, 3);
+  // A control inside a hovered or selected row (a list's input, a row's button).
+  all(['--border-interactive'], ['--surface-hover'], 3);
   all(['--question-fg'], ['--surface-page', '--surface-section', '--surface-card'], 4.5);
   all(['--question-edge'], ['--surface-page', '--surface-section'], 3);
   all(['--manager-accent'], ['--surface-section', '--surface-popup'], 4.5);
   all(CMD_TEXT, ['--surface-page', '--surface-section', '--surface-card'], 4.5);
+  all(
+    SYNTAX_TEXT,
+    [
+      '--surface-page',
+      '--surface-section',
+      '--surface-card',
+      '--surface-elevated',
+      '--surface-popup',
+    ],
+    4.5,
+  );
   all(['--terminal-fg'], ['--terminal-bg'], 4.5);
   all(LANES, ['--surface-section'], 3);
   return out;
@@ -229,7 +406,7 @@ describe('themes', () => {
       if (theme.id === 'dark' || theme.id === 'light') continue;
       expect(tokensOf(blockSelector(theme)), theme.id).not.toBeNull();
     }
-    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*\{/g)].map(m => m[1]);
+    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*[,{]/g)].map(m => m[1]);
     for (const id of keyed)
       expect(
         THEMES.map(t => t.id),
@@ -237,8 +414,25 @@ describe('themes', () => {
       ).toContain(id);
   });
 
+  it('every block also applies to a scoped element (the theme picker previews)', () => {
+    // The dark base and its syntax colours (not the layout-only `:root` blocks).
+    const scopedDark = tokensOf(':where([data-theme])')!;
+    expect(DARK).toMatchObject(scopedDark);
+    expect(scopedDark).toHaveProperty('--surface-page');
+    expect(scopedDark).toHaveProperty('--syntax-token-keyword');
+    expect(tokensOf(':where([data-theme].light)')).toEqual(LIGHT);
+    for (const theme of THEMES) {
+      if (theme.id === 'dark' || theme.id === 'light') continue;
+      expect(tokensOf(`[data-theme='${theme.id}']`), theme.id).toEqual(
+        tokensOf(blockSelector(theme)),
+      );
+    }
+  });
+
   it('an added theme sets every token the dark theme sets', () => {
-    const required = Object.keys(DARK).filter(name => !NOT_THEMED.test(name));
+    const required = Object.keys(DARK).filter(
+      name => !NOT_THEMED.test(name) && !DERIVED.test(name),
+    );
     for (const theme of THEMES) {
       if (theme.id === 'dark' || theme.id === 'light') continue;
       const own = tokensOf(blockSelector(theme))!;
@@ -255,7 +449,7 @@ describe('themes', () => {
       const colour = (name: string) => {
         const value = tokens[name];
         if (value === undefined) throw new Error(`${name} is not defined`);
-        return parseColour(resolveVar(tokens, value));
+        return parseMixedColour(resolveVar(tokens, value));
       };
 
       it('meets the contrast minimums', () => {
@@ -266,17 +460,128 @@ describe('themes', () => {
         expect(failures).toEqual([]);
       });
 
-      it('gives each coloured status a distinct hue', () => {
+      const distance = (x: string, y: string) => {
+        const [la, aa, ba] = oklab(colour(x));
+        const [lb, ab, bb] = oklab(colour(y));
+        return Math.hypot(la - lb, aa - ab, ba - bb);
+      };
+
+      it('gives each status a colour of its own, apart from the brand', () => {
         const close: string[] = [];
-        for (const [i, a] of HUED_STATES.entries()) {
-          for (const b of HUED_STATES.slice(i + 1)) {
-            const [la, aa, ba] = oklab(colour(`--status-${a}`));
-            const [lb, ab, bb] = oklab(colour(`--status-${b}`));
-            const distance = Math.hypot(la - lb, aa - ab, ba - bb);
-            if (distance < MIN_HUE_DISTANCE) close.push(`${a}/${b}: ${distance.toFixed(3)}`);
+        const check = (x: string, y: string, min = MIN_HUE_DISTANCE) => {
+          const d = distance(x, y);
+          if (d < min) close.push(`${x}/${y}: ${d.toFixed(3)} < ${min}`);
+        };
+        for (const [i, a] of DISTINCT_STATES.entries()) {
+          for (const b of DISTINCT_STATES.slice(i + 1)) {
+            if (GREYS.includes(a) && GREYS.includes(b)) continue;
+            check(`--status-${a}`, `--status-${b}`);
           }
+          check('--brand-primary', `--status-${a}`, MIN_BRAND_STATUS_DISTANCE);
         }
+        check('--status-success', '--status-waiting', MIN_SUCCESS_WAITING_DISTANCE);
         expect(close).toEqual([]);
+      });
+
+      it("gives the command line's roles colours of their own", () => {
+        const close: string[] = [];
+        const check = (x: string, y: string, min: number) => {
+          const d = distance(x, y);
+          if (d < min) close.push(`${x}/${y}: ${d.toFixed(3)} < ${min}`);
+        };
+        for (const [i, a] of CMD_ARGS.entries())
+          for (const b of CMD_ARGS.slice(i + 1)) check(a, b, MIN_CMD_ROLE_DISTANCE);
+        for (const name of CMD_NAMES) check('--cmd-string', name, MIN_HUE_DISTANCE);
+        expect(close).toEqual([]);
+      });
+
+      it('keeps the muted text a grey', () => {
+        const [, a, b] = oklab(colour('--text-muted'));
+        expect(Math.hypot(a, b), '--text-muted chroma').toBeLessThanOrEqual(MAX_MUTED_CHROMA);
+      });
+
+      /** A diff row's tint (`color-mix(in …, <colour> N%, transparent)`) over the section. */
+      const diffRow = (name: string): Rgb => {
+        const value = resolveVar(tokens, tokens[name]!);
+        const m = /^color-mix\(in \w+,\s*(.+?)\s+([\d.]+)%,\s*transparent\)$/.exec(value);
+        if (!m) throw new Error(`${name} is not a tint: ${value}`);
+        const tint = parseColour(m[1]!);
+        const alpha = Number(m[2]) / 100;
+        const under = colour('--surface-section');
+        return tint.map((c, i) => Math.round(c * alpha + under[i]! * (1 - alpha))) as Rgb;
+      };
+
+      it('keeps code legible on the diff rows, and their tints visible', () => {
+        const failures: string[] = [];
+        for (const row of ['--diff-add-bg', '--diff-del-bg']) {
+          const bg = diffRow(row);
+          for (const fg of [...SYNTAX_TEXT, '--text-primary', '--text-secondary']) {
+            const ratio = contrast(colour(fg), bg);
+            if (ratio < 4.5) failures.push(`${fg} on ${row}: ${ratio.toFixed(2)}`);
+          }
+          const [, a1, b1] = oklab(bg);
+          const [, a2, b2] = oklab(colour('--surface-section'));
+          const tint = Math.hypot(a1 - a2, b1 - b2);
+          if (tint < MIN_DIFF_TINT)
+            failures.push(`${row} tint ${tint.toFixed(3)} < ${MIN_DIFF_TINT}`);
+        }
+        expect(failures).toEqual([]);
+      });
+
+      it('draws cards and panels with a hairline, not the control edge', () => {
+        const [min, max] = STRUCTURE_BAND;
+        const outside = STRUCTURE_SURFACES.map(bg => ({
+          bg,
+          ratio: contrast(colour('--border-default'), colour(bg)),
+        }))
+          .filter(p => p.ratio < min || p.ratio > max)
+          .map(p => `--border-default on ${p.bg}: ${p.ratio.toFixed(2)} not in ${min}-${max}`);
+        expect(outside).toEqual([]);
+      });
+
+      it('draws the popup edge at least as strong as the control edge', () => {
+        // A popup is drawn over controls: its edge must not read weaker than
+        // the inputs around it (Design-System.md "Borders", point 3).
+        const weaker = BOUNDARY_SURFACES.map(bg => ({
+          bg,
+          popup: contrast(colour('--border-popup'), colour(bg)),
+          control: contrast(colour('--border-interactive'), colour(bg)),
+        }))
+          .filter(p => p.popup < p.control)
+          .map(
+            p =>
+              `--border-popup on ${p.bg}: ${p.popup.toFixed(2)} < control ${p.control.toFixed(2)}`,
+          );
+        expect(weaker).toEqual([]);
+      });
+
+      it('draws the segmented control as a switch: a visible track, an edged selection', () => {
+        const m = /^color-mix\(in srgb,\s*(.+?)\s+([\d.]+)%,\s*transparent\)$/.exec(
+          resolveVar(tokens, SEGMENTED_TRACK),
+        );
+        if (!m) throw new Error(`.segmented track is not a tint: ${SEGMENTED_TRACK}`);
+        const tint = parseColour(m[1]!);
+        const alpha = Number(m[2]) / 100;
+        const edge = parseColour(resolveVar(tokens, SEGMENTED_SELECTED_EDGE));
+        const failures: string[] = [];
+        for (const surface of SEGMENTED_SURFACES) {
+          const under = colour(surface);
+          const track = tint.map((c, i) => Math.round(c * alpha + under[i]! * (1 - alpha))) as Rgb;
+          const off = contrast(track, under);
+          if (off < MIN_SEGMENTED_TRACK)
+            failures.push(`track on ${surface}: ${off.toFixed(2)} < ${MIN_SEGMENTED_TRACK}`);
+          const selected = contrast(edge, track);
+          if (selected < 3)
+            failures.push(`selected edge on the track over ${surface}: ${selected.toFixed(2)} < 3`);
+        }
+        expect(failures).toEqual([]);
+      });
+
+      it('keeps a row divider visible on a hovered row', () => {
+        const ratio = contrast(colour('--border-default'), colour('--surface-hover'));
+        expect(ratio, '--border-default on --surface-hover').toBeGreaterThanOrEqual(
+          MIN_DIVIDER_ON_HOVER,
+        );
       });
     });
   }

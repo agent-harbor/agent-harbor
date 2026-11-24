@@ -57,6 +57,7 @@ const COMPONENT = ['1280'];
 const TOP_BAR_POPUPS: GroupEntry[] = [
   // The bar on its own (top-bar.md section 9).
   'shell-top-bar--hamburger-open',
+  { id: 'shell-top-bar--hamburger-open-narrow', sizes: ['mobile'] },
   'shell-top-bar--priority-menu-open',
   'shell-top-bar--workspace-switcher-open',
   'shell-top-bar--strip-popup-commit',
@@ -65,10 +66,6 @@ const TOP_BAR_POPUPS: GroupEntry[] = [
   { id: 'components-workspaceswitcher--with-template-picker', sizes: COMPONENT },
   {
     id: 'components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote',
-    sizes: COMPONENT,
-  },
-  {
-    id: 'prototypes-manager-followup-final-chevron-popup-ctrl-m--manager-popup-open',
     sizes: COMPONENT,
   },
   // The same popups in the page.
@@ -147,10 +144,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'shell-top-bar--status-bar-inbox-open',
       'shell-top-bar--status-bar-all-shortcuts-open',
       'pages-taskdetails--row-menu-open',
-      { id: 'task-details-conversationsearch--open-no-search', sizes: COMPONENT },
-      { id: 'task-details-subsessionmenu--basic-hierarchy', sizes: COMPONENT },
-      { id: 'task-details-milestonesviewer--open', sizes: COMPONENT },
-      { id: 'components-taskdetails-memorybrowser--single-file-open', sizes: COMPONENT },
       { id: 'common-modelsdropdown--default', sizes: COMPONENT },
       { id: 'components-workspacetemplatepicker--default', sizes: COMPONENT },
       'pages-home--advanced-launch-open',
@@ -158,14 +151,9 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'components-workspaceswitcher--with-index-counters', sizes: COMPONENT },
       { id: 'components-layout-accountmenu--local-mode-open', sizes: COMPONENT },
       { id: 'components-layout-accountmenu--platform-mode-open', sizes: COMPONENT },
-      { id: 'components-layout-notificationpanel--default', sizes: COMPONENT },
-      { id: 'components-layout-globalsearchpanel--with-results', sizes: COMPONENT },
-      { id: 'task-details-exportdialog--default', sizes: COMPONENT },
       { id: 'task-feed-launchoptionsmodal--with-extras', sizes: COMPONENT },
       { id: 'task-details-sessionbreadcrumbs--dropdown-open', sizes: COMPONENT },
-      { id: 'task-details-llmrequestdetailmodal--session-tied-request', sizes: COMPONENT },
       { id: 'task-details-outputinspectionmodal--build-failure', sizes: COMPONENT },
-      { id: 'components-taskdetails-contextwindowindicator--expanded-tooltip', sizes: COMPONENT },
       { id: 'common-tooltip--on-icon-button', sizes: COMPONENT },
     ],
   },
@@ -238,7 +226,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-taskdetails--recorded-claude-code-raw-llm', sizes: PAGE_SIZES },
       { id: 'pages-taskdetails--recorded-feed-coverage-raw-llm', sizes: PAGE_SIZES },
       { title: 'Components/LlmTraffic/RawLlmView', sizes: ['1280'] },
-      { title: 'Task Details/DesktopSessionViewer', sizes: ['1280'] },
     ],
   },
 
@@ -263,10 +250,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-taskdetails--feedback-answer-fails', sizes: ['900', '1600'] },
       { id: 'pages-home--conversation-started-by-an-event', sizes: ['1600'] },
       { title: 'Components/TaskDetails/FeedbackResponse', sizes: COMPONENT },
-      { title: 'Task Details/Cards/FeedbackRequestCard', sizes: COMPONENT },
-      { title: 'Components/TaskDetails/FeedbackBadge', sizes: COMPONENT },
       { title: 'Components/FeedbackBadge', sizes: COMPONENT },
-      { title: 'Common/FeedbackInbox', sizes: COMPONENT },
     ],
   },
 
@@ -277,7 +261,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     entries: [
       // Pie rings: the sidebar, the top bar, the context indicator.
       { title: 'Components/TaskDetails/ProgressDot' },
-      { title: 'Components/TaskDetails/ContextWindowIndicator' },
       'shell-top-bar--task-page',
       'components-workspacesidebar--default',
       // Avatars and model marks.
@@ -294,8 +277,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       // Cards across contexts (dashboard.md section 9).
       { title: 'Components/SessionCard' },
       'task-feed-taskcard--compact-running',
-      { title: 'Components/TaskDetails/MilestoneProgressBar' },
-      { title: 'Common/TaskPhaseIndicator' },
     ],
   },
 
@@ -327,9 +308,9 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { title: 'Sign In/Password' },
       { title: 'Pages/Arena' },
       { title: 'Pages/Leaderboard' },
-      { title: 'Pages/Portal API Keys' },
-      // Pages.stories.tsx: the new-task, empty-state, admin and portal pages.
-      { title: 'Pages' },
+      // The admin and tenant portal pages.
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { title: 'Pages/Org Chart' },
     ],
@@ -358,7 +339,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-auth-deviceverification--default', // auth
       'pages-arena--battle-complete', // arena
       'pages-leaderboard--coding-leaderboard', // leaderboard
-      'pages-portal-api-keys--default', // portal
+      'pages-portal--api-keys', // portal
     ],
   },
 
@@ -529,8 +510,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-taskdetails--advanced-launch-open', sizes: PAGE_SIZES },
       { id: 'pages-home--advanced-launch-open', sizes: PAGE_SIZES },
       { title: 'Task Feed/LaunchOptionsModal' },
-      { title: 'Task Details/ExportDialog' },
-      { title: 'Task Details/LlmRequestDetailModal' },
       { title: 'Task Details/OutputInspectionModal' },
       { title: 'Components/Layout/ChannelOnboardingWizard' },
     ],
@@ -543,7 +522,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { title: 'Pages/Settings' },
       { title: 'Components/Settings/ExtrasDefaultEditors', sizes: COMPONENT },
       { title: 'Components/Portal/ChannelSettings', sizes: COMPONENT },
-      { title: 'Portal/ConfigurationPanel', sizes: COMPONENT },
     ],
   },
 
@@ -567,8 +545,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     description: 'Portal, admin and marketplace pages',
     sizes: PAGE_SIZES,
     entries: [
-      { title: 'Pages' },
-      { title: 'Pages/Portal API Keys' },
+      { title: 'Pages/Admin' },
+      { title: 'Pages/Portal' },
       { title: 'Admin/FleetDashboard' },
       { titlePrefix: 'Components/Portal/' },
       { titlePrefix: 'Components/Marketplace/' },

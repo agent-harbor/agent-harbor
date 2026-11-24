@@ -70,7 +70,7 @@ test('test_workstation_launches_on_chosen_fleet_executor', async ({ page }) => {
     const draftId = ((await seeded.json()) as { id: string }).id;
     log.record(`seeded draft ${draftId}`);
 
-    await page.goto(`${workstation.restUrl}/`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${workstation.restUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 120_000,
     });

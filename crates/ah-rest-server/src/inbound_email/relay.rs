@@ -196,7 +196,9 @@ impl RelaySecrets {
 
     /// Read the three variables from the process environment.
     pub fn from_process_env() -> Result<Self, String> {
-        let read = |name| std::env::var(name).ok().map(Zeroizing::new);
+        // Through `server_secrets::var`: a daemon took these out of its
+        // environment at start-up.
+        let read = |name| ah_proc_contain::server_secrets::var(name).ok().map(Zeroizing::new);
         let mailgun = read(MAILGUN_SIGNING_KEY_ENV);
         let sendgrid = read(SENDGRID_VERIFICATION_KEY_ENV);
         let postmark = read(POSTMARK_BASIC_AUTH_ENV);

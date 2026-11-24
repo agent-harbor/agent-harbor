@@ -19,12 +19,13 @@ import {
   parseFeatureFile,
   parseFeatureIndex,
   priorityBand,
-  priorityEditsMessage,
+  catalogReviewMessage,
   priorityGroups,
   stepPriority,
   summarizeChanges,
   upstreamOf,
   downstreamOf,
+  type FeatureComment,
   type FeatureEntry,
 } from './feature-catalog-vm';
 
@@ -223,18 +224,20 @@ describe('the semantic diff', () => {
   });
 });
 
-describe('staged priority edits go to the Manager as one turn', () => {
-  it('lists each change, highest priority first; nothing staged is no turn', () => {
+describe('staged priorities and comments go to the Manager as one turn (SSR-AREQ16)', () => {
+  it('lists each priority change, highest first; nothing staged is no turn', () => {
     const features = [f('a', 'P5'), f('b', 'P3')];
     expect(
-      priorityEditsMessage({
+      catalogReviewMessage({
         catalogDir: 'specs/X/features',
         features,
         staged: { a: 'P1', b: 'P7' },
       }),
     ).toBe(
       [
-        'Re-prioritise the feature catalog `specs/X/features/`:',
+        'Review of the feature catalog `specs/X/features/`:',
+        '',
+        'Re-prioritise:',
         '',
         '- `a` (a): P5 → P1',
         '- `b` (b): P3 → P7',
@@ -242,6 +245,32 @@ describe('staged priority edits go to the Manager as one turn', () => {
         'Set `:priority:` in each feature file and rebuild `Feature-Index.org`.',
       ].join('\n'),
     );
-    expect(priorityEditsMessage({ catalogDir: 'd', features, staged: { a: 'P5' } })).toBe('');
+    expect(catalogReviewMessage({ catalogDir: 'd', features, staged: { a: 'P5' } })).toBe('');
+  });
+
+  it('carries comments on a feature, a criterion and a selection, in the AREQ comments’ phrasing', () => {
+    const features = [f('a-b', 'P5')];
+    const comments: FeatureComment[] = [
+      { id: '1', featureId: 'a-b', on: 'feature', quote: null, text: 'Split this in two.' },
+      {
+        id: '2',
+        featureId: 'a-b',
+        on: 'criterion',
+        quote: 'Loads in 2 s',
+        text: 'Say on which device.',
+      },
+      { id: '3', featureId: 'a-b', on: 'selection', quote: 'live\n cursors', text: 'Why?' },
+    ];
+    expect(catalogReviewMessage({ catalogDir: 'd', features, staged: {}, comments })).toBe(
+      [
+        'Review of the feature catalog `d/`:',
+        '',
+        'Comments:',
+        '',
+        '- On `a-b` (a b): Split this in two.',
+        '- On `a-b` (a b), acceptance criterion "Loads in 2 s": Say on which device.',
+        '- On `a-b` (a b), regarding "live cursors": Why?',
+      ].join('\n'),
+    );
   });
 });

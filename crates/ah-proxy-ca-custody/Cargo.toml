@@ -13,6 +13,9 @@ description = "Where the private keys of Agent Harbor's LLM proxy CAs are kept: 
 # Kept free of C dependencies so it type-checks for aarch64-apple-darwin from
 # a Linux host (`cargo check --target aarch64-apple-darwin -p ah-proxy-ca-custody`).
 [dependencies]
+# Reads a server secret through `server_secrets::var`, which survives the
+# server taking its secrets out of its environment at start-up.
+ah-proc-contain = { workspace = true }
 # The OS keystore plumbing the chat-history master key uses: the native store
 # installer and the bounded, prompt-aware keystore calls.
 ah-vault = { workspace = true }

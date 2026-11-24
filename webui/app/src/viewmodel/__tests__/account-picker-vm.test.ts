@@ -24,7 +24,7 @@ import {
   matchField,
   percentLeft,
   type AccountPickerChoice,
-} from '../account-picker-vm';
+} from '@agent-harbor/webui-shared/viewmodel/account-picker-vm';
 
 const NOW = 1_762_503_000_000;
 const MINUTE = 60_000;

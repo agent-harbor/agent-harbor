@@ -19,7 +19,7 @@ import {
   getStatusColor,
   formatDeliverableCounts,
   formatVerificationCounts,
-} from '../milestone-progress-vm';
+} from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
 import type { MilestoneProgressResponse } from '~/lib/api';
 
 // =============================================================================

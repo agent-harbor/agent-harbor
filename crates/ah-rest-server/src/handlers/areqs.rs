@@ -54,6 +54,8 @@ pub fn parse_filter(raw: Option<&str>) -> ServerResult<AreqFilter> {
             "repo" => filter.repo = Some(value.into_owned()),
             "conversation" => filter.conversation = Some(value.into_owned()),
             "undelivered" => filter.undelivered = flag("undelivered", &value)?,
+            "approvedByPolicy" => filter.approved_by_policy = flag("approvedByPolicy", &value)?,
+            "branch" => filter.branch = Some(value.into_owned()),
             "stuck" => filter.stuck = flag("stuck", &value)?,
             "global" => filter.global = flag("global", &value)?,
             "q" => filter.query = Some(value.into_owned()).filter(|q| !q.trim().is_empty()),
@@ -220,31 +222,30 @@ pub async fn reject_areq(
 }
 
 #[derive(Debug, serde::Deserialize)]
-pub struct InitiativesQuery {
-    /// `active` (the default: initiatives with a running or planned
-    /// campaign) or `all`.
+pub struct ActiveBranchesQuery {
+    /// `active` (the default: branches with a running or planned campaign
+    /// or a live session) or `all`.
     pub state: Option<String>,
 }
 
-/// `GET /api/v1/initiatives`: initiatives with per-campaign progress
-/// (`specs/WebUI-PRD.md` `WHOME-AREQ2` item 2).
-pub async fn list_initiatives(
+/// `GET /api/v1/active-branches`, and its deprecated alias
+/// `GET /api/v1/initiatives` (`specs/REST-Service/API.md` § Active
+/// branches): each active branch with per-campaign progress.
+pub async fn list_active_branches(
     State(state): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<InitiativesQuery>,
-) -> ServerResult<Json<ah_rest_api_contract::areq_ledger::InitiativeListResponse>> {
-    use ah_rest_api_contract::areq_ledger::CampaignState;
-    let mut response = state.config.areq_ledger.initiatives().await?;
-    match query.state.as_deref() {
-        None | Some("") | Some("active") => {
-            response.items.retain(|i| i.state != CampaignState::Completed);
-        }
-        Some("all") => {}
+    axum::extract::Query(query): axum::extract::Query<ActiveBranchesQuery>,
+) -> ServerResult<Json<ah_rest_api_contract::areq_ledger::ActiveBranchListResponse>> {
+    use ah_areq_ledger::active_branches::BranchStates;
+    let states = match query.state.as_deref() {
+        None | Some("") | Some("active") => BranchStates::Active,
+        Some("all") => BranchStates::All,
         Some(other) => {
             return Err(ServerError::BadRequest(format!(
                 "`state` is active or all, not `{other}`"
             )));
         }
-    }
+    };
+    let response = state.config.areq_ledger.active_branches(states).await?;
     Ok(Json(response))
 }
 
@@ -255,9 +256,11 @@ mod tests {
     #[test]
     fn filters_parse_repeated_and_comma_separated_stages() {
         let filter = parse_filter(Some(
-            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger",
+            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger&approvedByPolicy=true&branch=manager-ux",
         ))
         .unwrap();
+        assert!(filter.approved_by_policy);
+        assert_eq!(filter.branch.as_deref(), Some("manager-ux"));
         assert_eq!(
             filter.stages,
             vec![AreqStage::Proposed, AreqStage::Approved, AreqStage::Planned]

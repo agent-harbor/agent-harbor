@@ -26,7 +26,7 @@ import {
   type FleetHost,
   ALL_OS_TYPES,
   ALL_HOST_STATUSES,
-} from '../fleet-vm';
+} from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
 
 // =============================================================================
 // Test Fixtures

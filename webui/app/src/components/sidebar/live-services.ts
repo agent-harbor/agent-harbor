@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar's live services (WTA-AREQ4), the same for the home page and
- * the task page: the tree over the REST API (with the home fixture for the
- * routes the server does not have yet), the app-wide history list, the
+ * the task page: the tree over the REST API (never fixture data: a route the
+ * server lacks is an error the sidebar shows), the app-wide history list, the
  * milestones of `GET /api/v1/tasks/{id}/milestones`, the session cards' reads
  * and actions (the dashboard's, `pages/dashboard/live-services.ts`), and the
  * router's navigation.
@@ -17,13 +17,13 @@ import { apiClient } from '../../lib/api.js';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveFleetPulseServices } from '../fleet-pulse/live-services';
+import type { ExecutorSummaryService } from '../../services/executor-summary';
 import {
   emptyHistoryFacets,
   normalizeHistoryFacets,
   type HistoryFacets,
 } from '@agent-harbor/webui-shared/lib/history-completion';
 import { HOME_POLL_MS } from '../../pages/home/config';
-import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import { sessionToTreeSession } from '../../pages/home/home-tree';
 import { createRestHomeApi, type RestHomeApi } from '../../pages/home/rest-api';
 import {
@@ -47,8 +47,7 @@ import {
 
 /**
  * One home API per browser tab: `/home`, `/c/:id` and `/tasks/:id` are
- * separate routes, and a conversation started on one must still be there on
- * the others while it lives in the fixture.
+ * separate routes that read the same conversations and tree.
  */
 let sharedApi: RestHomeApi | undefined;
 
@@ -57,7 +56,6 @@ export function sharedHomeApi(): RestHomeApi {
   if (sharedApi) return sharedApi;
   const api = createRestHomeApi({
     fetch: createAuthAwareFetch(),
-    fallback: createFixtureHomeApi(),
     listSessions: async () =>
       (await apiClient.listSessions({ perPage: 200 })).items.map(sessionToTreeSession),
   });
@@ -180,6 +178,7 @@ export function routerUrlQuery(
 export function createLiveWorkspaceSidebarServices(
   navigate: (path: string) => void,
   urlQuery?: SidebarUrlQuery,
+  executors?: ExecutorSummaryService,
 ): WorkspaceSidebarServices {
   const api = sharedHomeApi();
   // The inbox's order (GET /api/v1/inbox) orders the Active branches. Read in
@@ -199,12 +198,11 @@ export function createLiveWorkspaceSidebarServices(
       cancel: id => apiClient.cancelSession(id),
     },
     navigate,
-    fleet: createLiveFleetPulseServices(navigate),
+    fleet: createLiveFleetPulseServices(navigate, executors),
     pollMs: HOME_POLL_MS,
     ...(inbox
       ? { inboxPriority: (id: string) => inbox.itemFor(id)?.effectivePriority ?? undefined }
       : {}),
-    mocked: api.mocked,
     ...(urlQuery ? { urlQuery } : {}),
   };
 }

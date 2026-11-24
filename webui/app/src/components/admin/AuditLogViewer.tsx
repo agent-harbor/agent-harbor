@@ -12,8 +12,9 @@
 
 import { createSignal, Show, For, onMount, createMemo } from 'solid-js';
 import type { AuditLogEntry, AuditLogQuery, AuditLogResponse } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface AuditLogViewerProps {
   /** Optional tenant ID to pre-filter */
@@ -36,6 +37,7 @@ const EVENT_TYPE_COLORS: Record<string, string> = {
 };
 
 export function AuditLogViewer(props: AuditLogViewerProps) {
+  const api = useAdminApi();
   const [entries, setEntries] = createSignal<AuditLogEntry[]>(props.initialData?.entries ?? []);
   const [total, setTotal] = createSignal(props.initialData?.total ?? 0);
   const [loading, setLoading] = createSignal(!props.initialData);
@@ -91,7 +93,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
     setError(null);
 
     try {
-      const response = await adminApiClient.queryAuditLogs(buildQuery());
+      const response = await api.queryAuditLogs(buildQuery());
       setEntries(response.entries);
       setTotal(response.total);
     } catch (err) {
@@ -198,7 +200,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       query.limit = 1000;
       query.offset = 0;
 
-      const response = await adminApiClient.queryAuditLogs(query);
+      const response = await api.queryAuditLogs(query);
 
       // Build CSV content
       const headers = [
@@ -270,7 +272,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-xl font-semibold text-heading">Audit Logs</h2>
+          <h2 class="text-xl font-semibold text-heading">Security and admin events</h2>
           <p class="mt-1 text-sm text-secondary">
             Review security events, access decisions, and administrative actions across all tenants.
           </p>

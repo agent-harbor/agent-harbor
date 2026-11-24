@@ -72,8 +72,9 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
   const edge = () => (
     <div
       // The activity strip is a control (its marks open popups), not part of
-      // the window's drag area (TOP-58).
-      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
+      // the window's drag area (TOP-58). The Windows/Linux controls span the
+      // bar's full height, so the strip stops short of them too (TOP-57).
+      class={`relative window-inset:ml-[var(--window-controls-inset-start)] window-inset:mr-[var(--window-controls-inset-end)] ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''} ${edgeContent() ? 'window-no-drag' : ''}`}
       data-testid={`${testId()}-edge`}
       data-placement={edgeAt()}
     >
@@ -81,31 +82,42 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
     </div>
   );
   return (
-    // `window-titlebar`: in the macOS app the bar is the window's drag area and
-    // its row starts after the OS window controls (TOP-57..TOP-59,
-    // src/lib/window-controls.ts in the app). The lights are centred on the row.
+    // `window-titlebar`: in the desktop app the bar is the window's drag area
+    // and leaves room for the OS window controls at either end (TOP-57..TOP-59,
+    // src/lib/window-controls.ts in the app): the macOS lights at the start,
+    // the Windows/Linux buttons at the end, wherever the overlay reports them.
     <header
-      // With the strip under the row there is no top edge: the macOS inset keeps
-      // its 10 px above the row, so the row stays on the lights' axis (y = 32,
-      // TOP-57) as with the strip on top.
-      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${
+      // With the strip under the row there is no top edge: under the window
+      // controls the bar keeps its 10 px above the row, so the row stays where
+      // it is with the strip on top (the macOS lights' axis, y = 32, TOP-57).
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-chrome ${
         edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
       } ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
-        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:pl-[var(--window-controls-inset-start)]"
+        class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3 window-inset:pl-[max(var(--window-controls-inset-start),0.5rem)] window-inset:pr-[max(var(--window-controls-inset-end),0.5rem)] sm:window-inset:pl-[max(var(--window-controls-inset-start),0.75rem)] sm:window-inset:pr-[max(var(--window-controls-inset-end),0.75rem)]"
         data-testid={`${testId()}-main`}
       >
-        <Show when={left()}>
-          <div class="flex flex-none items-center gap-0.5">{left()}</div>
-        </Show>
-        <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
-          {crumbs()}
+        {/* The leading controls and the crumbs share one gap (the
+            `topbar-leading` spacing token), so the menu sits evenly between
+            the sidebar toggle and the workspace crumb's chevron (TOP-68). */}
+        <div
+          class="flex min-w-0 flex-1 items-center gap-topbar-leading"
+          data-testid={`${testId()}-leading`}
+        >
+          <Show when={left()}>
+            <div class="flex flex-none items-center gap-topbar-leading">{left()}</div>
+          </Show>
+          <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
+            {crumbs()}
+          </div>
         </div>
         <Show when={actions()}>
-          <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
+          {/* 8 px between the bar's controls (a bordered button and the bordered
+              search box never sit 2 px apart: the border rule, TOP-67). */}
+          <div class="flex flex-none items-center gap-2" data-testid={`${testId()}-controls`}>
             {actions()}
           </div>
         </Show>

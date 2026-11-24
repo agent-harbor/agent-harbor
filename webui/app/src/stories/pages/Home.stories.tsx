@@ -9,7 +9,7 @@
  * empty, a server error, a missing conversation, the mock banner, the
  * deployment note, a real workspace's number of active branches, and the changes
  * sidebar's placeholder. Every story injects the changes stand-in
- * (`changes-mock.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
+ * (`stand-ins/changes.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
  * workspace switcher, as the /home demo shows them.
  */
 
@@ -17,8 +17,11 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import { HomePageView } from '../../pages/home/HomePageView';
-import type { Initiative } from '../../pages/home/types';
-import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import { HomeQuestionsUnavailable, type Initiative } from '../../pages/home/types';
+import { createFixtureLaunch } from '../../stand-ins/home-launch';
+import { AnswerNotAcceptedError } from '@agent-harbor/rest-client';
+import { createMockChangesApi } from '../../stand-ins/changes';
+import { createFixtureHomeApi } from '../../stand-ins/home';
 import { page } from './home-page';
 
 const meta = {
@@ -80,12 +83,225 @@ export const AdvancedLaunchOpen: Story = {
   },
 };
 
+/** Types into the composer, as the operator does, with the caret at the end. */
+async function typeInComposer(canvasElement: HTMLElement, text: string) {
+  const input = (await within(canvasElement).findByTestId(
+    'instructions-input',
+  )) as HTMLTextAreaElement;
+  await userEvent.click(input);
+  await userEvent.type(input, text);
+  return input;
+}
+
+/**
+ * The new conversation's composer completing a file (WAC-AREQ2, new-task
+ * mode, HOME-49): `@` lists the repository's files.
+ */
+export const AutocompleteOpen: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await typeInComposer(canvasElement, 'Review @autoc');
+    await expect(await within(canvasElement).findByTestId('autocomplete-list')).toBeVisible();
+  },
+};
+
+/** `/` on the new-conversation page: the repository's workflows (a new task's). */
+export const AutocompleteWorkflows: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await typeInComposer(canvasElement, '/');
+    await expect(await within(canvasElement).findByTestId('autocomplete-list')).toBeVisible();
+  },
+};
+
+/**
+ * Rapid fire (WHOME-AREQ10, HOME-48): three messages sent with Ctrl+Enter,
+ * the page kept, each listed with a link to its conversation; the third
+ * fails and offers Retry.
+ */
+export const RapidFire: Story = {
+  render: () => {
+    let calls = 0;
+    const base = createFixtureHomeApi();
+    return page({
+      api: {
+        startConversation: req =>
+          ++calls === 3
+            ? Promise.reject(new Error('POST /api/v1/manager/conversations: 503'))
+            : base.startConversation(req),
+      },
+    });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    for (const text of [
+      'Fix the flaky session-git test',
+      'Draft the 0.9 release notes',
+      'Audit the autocomplete spec',
+    ]) {
+      const input = await typeInComposer(canvasElement, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+    }
+    await expect(await canvas.findByTestId('home-fired-error')).toBeVisible();
+    await expect((await canvas.findAllByTestId('home-fired-link')).length).toBe(2);
+  },
+};
+
+const openDialog = async (canvasElement: HTMLElement) => {
+  await userEvent.click(await within(canvasElement).findByTestId('options-button'));
+  return within(canvasElement.ownerDocument.body);
+};
+
+/**
+ * Send to: Coding task (WHOME-AREQ4, POP-29): the task's agent, repository and
+ * branch, its Account row (the account picker, synthetic accounts), Fleet over
+ * the connected servers, and Scheduling.
+ */
+export const AdvancedLaunchCodingTask: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await expect(await body.findByTestId('launch-coding-task')).toBeVisible();
+    await expect(await body.findByTestId('launch-account-section')).toBeVisible();
+    await expect(await body.findByTestId('launch-fleet-section')).toBeVisible();
+    await expect(await body.findByTestId('scheduling-section')).toBeVisible();
+  },
+};
+
+/** A coding task scheduled hourly: the preview lists the next fires, Apply reads Schedule. */
+export const AdvancedLaunchScheduling: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await userEvent.click(await body.findByTestId('scheduling-enable-toggle'));
+    await userEvent.type(await body.findByTestId('scheduling-cron-input'), '0 9 * * 1-5');
+    await expect(await body.findByTestId('launch-options-apply')).toHaveTextContent('Schedule');
+  },
+};
+
+/** The account picker opened from the coding task's Account row. */
+export const AdvancedLaunchAccountPicker: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await userEvent.click(await body.findByTestId('launch-account-row-0'));
+    await expect(await body.findByRole('dialog', { name: /account/i })).toBeVisible();
+  },
+};
+
+/** No server is connected and none of the catalog's agents is configured: the designed states. */
+export const AdvancedLaunchNothingConfigured: Story = {
+  render: () => page({ launch: createFixtureLaunch({ servers: [], agents: [] }) }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await expect(await body.findByTestId('launch-coding-task-no-agents')).toBeVisible();
+    await expect(await body.findByTestId('launch-fleet-none')).toBeVisible();
+  },
+};
+
+/** A page with no launch services: the dialog says a coding task cannot start here. */
+export const AdvancedLaunchCodingTaskUnavailable: Story = {
+  render: () => page({ launch: null }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await expect(await body.findByTestId('launch-coding-task-unavailable')).toBeVisible();
+  },
+};
+
+/** A coding task chosen in the dialog: the chip above the input names it until cleared. */
+export const CodingTaskChosen: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await userEvent.selectOptions(
+      await body.findByTestId('launch-coding-repository'),
+      'repo-agent-harbor',
+    );
+    await userEvent.selectOptions(await body.findByTestId('launch-fleet-server'), 'hub');
+    await userEvent.click(await body.findByTestId('launch-options-apply'));
+    await expect(await within(canvasElement).findByTestId('home-send-to-chip')).toHaveTextContent(
+      'Coding task',
+    );
+  },
+};
+
 /** A Manager conversation with turns from two forks (TDP-AREQ17). */
 export const Conversation: Story = { render: () => page({ conversationId: 'conv-areq-ledger' }) };
 
-/** A conversation the Manager started on an event, with a feedback request waiting. */
+/**
+ * A conversation the Manager started on an event (HOME-22): the event row with
+ * a link to its source, then the Manager's turn, and its waiting question at
+ * the top of the column (FB-8, HOME-21).
+ */
 export const ConversationStartedByAnEvent: Story = {
   render: () => page({ conversationId: 'conv-release-0617' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByTestId('home-origin-event')).toHaveTextContent(
+      'Release gate failed on macOS',
+    );
+    await expect(await canvas.findByTestId('feedback-requests')).toBeVisible();
+  },
+};
+
+/** The event conversation's question opened: its form drops down over the chat. */
+export const ConversationQuestionOpen: Story = {
+  render: () => page({ conversationId: 'conv-release-0617' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('feedback-request-fb-signing-identity'));
+    await expect(
+      await canvas.findByTestId('feedback-request-form-fb-signing-identity'),
+    ).toBeVisible();
+  },
+};
+
+/**
+ * The server took the answer but did not deliver it (`accepted: false`): the
+ * row says "Not sent" with the server's reason and a Retry (FB-6).
+ */
+export const ConversationAnswerNotAccepted: Story = {
+  render: () =>
+    page({
+      conversationId: 'conv-release-0617',
+      api: {
+        answerQuestion: async () => {
+          throw new AnswerNotAcceptedError(
+            'The session has no recorder to take the answer.',
+            'no_recorder',
+            { accepted: false, reason: 'no_recorder' },
+          );
+        },
+      },
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('feedback-request-fb-signing-identity'));
+    await userEvent.click(await canvas.findByText(/Developer ID Application/));
+    await userEvent.click(await canvas.findByTestId('feedback-response-submit'));
+    await expect(await canvas.findAllByText(/no recorder to take the answer/)).not.toHaveLength(0);
+  },
+};
+
+/** A server without the conversation questions route: the strip's place says so. */
+export const ConversationQuestionsUnavailable: Story = {
+  render: () =>
+    page({
+      conversationId: 'conv-release-0617',
+      api: {
+        listConversationQuestions: async () => {
+          throw new HomeQuestionsUnavailable(
+            "This server cannot list a conversation's questions yet.",
+          );
+        },
+      },
+    }),
 };
 
 /** Nothing read yet: every read is still pending. */
@@ -166,4 +382,30 @@ export const ChangesSidebarMaximized: Story = {
 /** No changes sidebar supplied: the right column's placeholder. */
 export const NoChangesSidebar: Story = {
   render: () => page({ conversationId: 'conv-areq-ledger', changes: null }),
+};
+
+/**
+ * Rapid fire of coding tasks (WHOME-AREQ10): Send to Coding task chosen in
+ * the dialog, then two tasks fired with Ctrl+Enter; each row links to its
+ * task's page, and the dialog's choices stay for the next one.
+ */
+export const RapidFireCodingTasks: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = await openDialog(canvasElement);
+    await userEvent.click(await body.findByTestId('launch-send-to-coding-task'));
+    await userEvent.selectOptions(
+      await body.findByTestId('launch-coding-repository'),
+      'repo-agent-harbor',
+    );
+    await userEvent.click(await body.findByTestId('launch-options-apply'));
+    for (const text of ['Fix the flaky session-git test', 'Add the prompt-history route']) {
+      const input = await typeInComposer(canvasElement, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+    }
+    await expect((await within(canvasElement).findAllByTestId('home-fired-link')).length).toBe(2);
+    await expect(within(canvasElement).getByTestId('home-send-to-chip')).toHaveTextContent(
+      'Coding task',
+    );
+  },
 };

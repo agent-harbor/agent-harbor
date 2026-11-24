@@ -40,7 +40,11 @@ export interface ModelsDropdownProps {
   selectedModels?: ModelEntry[];
   /** Callback when selection changes */
   onSelectionChange?: (models: ModelEntry[]) => void;
-  /** Compact mode for InstructionsCard action bar */
+  /**
+   * The composer toolbar's picker (the instructions card, the dashboard
+   * launcher): 28 px and a ghost — no edge of its own inside the composer's
+   * frame, a hover fill, the brand ring while open.
+   */
   compact?: boolean;
   /** Placeholder text when no models selected */
   placeholder?: string;
@@ -97,15 +101,16 @@ const fewerLabel = (name: string) => `Fewer ${name} agents`;
 const moreLabel = (name: string) => `More ${name} agents`;
 
 /**
- * A selected agent: [− count +] name [×] in one chip with the >= 3:1
- * interactive edge (an arena pair in the warning hue).
+ * A selected agent: [− count +] name [×] in one tonal chip, no edge: it sits
+ * inside the picker's bordered field, where a second frame 2 px inside the
+ * first only added a line (an arena pair in the warning hue).
  */
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
   const isArena = () => isArenaMode(props.model.model);
   const name = () => modelChoiceLabel(props.model.model);
   return (
     <li
-      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-bdr-interactive bg-surface-input'}`}
+      class={`flex h-6 flex-none items-center rounded-full border ${isArena() ? 'border-status-warning bg-status-warning/10' : 'border-transparent bg-surface-hover'}`}
     >
       <button
         type="button"
@@ -352,7 +357,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 border bg-surface-input cursor-pointer ${compact() ? 'min-h-7 rounded-md px-1.5 py-px' : 'min-h-8 rounded-lg px-3 py-1'} ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`}
+        class={`flex items-center gap-2 border cursor-pointer ${
+          compact()
+            ? `min-h-7 rounded-md px-1.5 py-px ${isOpen() ? 'border-transparent bg-surface-hover ring-1 ring-brand-primary' : 'border-transparent hover:bg-surface-hover'}`
+            : `min-h-8 rounded-lg bg-surface-input px-3 py-1 ${isOpen() ? 'border-brand-primary ring-1 ring-brand-primary/30' : 'border-bdr-interactive hover:border-[color-mix(in_oklab,var(--border-interactive)_60%,var(--text-primary))]'}`
+        }`}
         role="group"
         aria-label="Selected models"
         onClick={e => {

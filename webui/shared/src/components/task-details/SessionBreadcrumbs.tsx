@@ -11,10 +11,11 @@
  */
 
 import { Present } from '../common/Present';
-import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import {
   anchoredPopupPosition,
   anchoredPopupStyle,
+  followAnchor,
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
@@ -121,15 +122,33 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
   // nav's sideways clip, which truncates a long title, never cuts its rows.
   let trigger: HTMLButtonElement | undefined;
   const [navigatorAt, setNavigatorAt] = createSignal<AnchoredPopupPosition | null>(null);
-  const toggleNavigator = () => {
-    const open = !isDropdownOpen();
-    setNavigatorAt(
-      open && trigger
-        ? anchoredPopupPosition(trigger, NAVIGATOR_WIDTH_PX, { side: 'below' })
-        : null,
+  let navigator: HTMLDivElement | undefined;
+  const toggleNavigator = () => setIsDropdownOpen(open => !open);
+  // Placed by the shared popup helper and kept there while open; its edges
+  // settle against the column and the rows under it (POP-54).
+  createEffect(() => {
+    if (!isDropdownOpen()) {
+      setNavigatorAt(null);
+      return;
+    }
+    const place = (height?: number) => {
+      if (!trigger) return;
+      setNavigatorAt(
+        anchoredPopupPosition(trigger, NAVIGATOR_WIDTH_PX, {
+          side: 'below',
+          ...(height !== undefined ? { height } : {}),
+        }),
+      );
+    };
+    place();
+    onCleanup(
+      followAnchor(
+        () => trigger,
+        place,
+        () => navigator,
+      ),
     );
-    setIsDropdownOpen(open);
-  };
+  });
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
   const hasWorkspace = () => props.workspaceName !== undefined;
@@ -266,6 +285,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
+                      ref={navigator}
                       class={`z-50 flex flex-col overflow-hidden popup-surface ${
                         navigatorAt() ? 'fixed' : 'absolute top-full left-0 mt-1 w-[360px]'
                       }`}

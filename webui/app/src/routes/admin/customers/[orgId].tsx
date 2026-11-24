@@ -5,17 +5,20 @@
  * Admin Customer Detail page (thin route shell, M12).
  *
  * Renders the real `CustomerDetailPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/admin` seam, injecting the admin `apiClient`
- * slice + the `:orgId` route param. The org overview + cross-tenant fetch live
+ * `@agent-harbor/platform-contract/admin` seam
+ * (pages/admin/CustomerDetailPageView), handing it the admin calls
+ * (`useAdminPlatformApi`) and the `:orgId` route param. The org overview + cross-tenant fetch live
  * in the commercial component. Access is gated by the `/admin` layout's
  * `HostedAuthGate requireAdmin`; the backend endpoint is operator-audience-gated.
  */
 
 import { useParams } from '@solidjs/router';
-import { CustomerDetailPage } from '@agent-harbor/platform-contract/admin';
-import { apiClient } from '~/lib/api';
+
+import { CustomerDetailPageView } from '~/pages/admin/CustomerDetailPageView';
+import { useAdminPlatformApi } from '~/pages/admin/platform-services-context';
 
 export default function AdminCustomerDetailRoute() {
   const params = useParams();
-  return <CustomerDetailPage api={apiClient} orgId={params['orgId'] ?? ''} />;
+  const api = useAdminPlatformApi();
+  return <CustomerDetailPageView api={api} orgId={params['orgId'] ?? ''} />;
 }

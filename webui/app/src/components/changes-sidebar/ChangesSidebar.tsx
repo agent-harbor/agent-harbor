@@ -65,7 +65,7 @@ import {
   changesFilterValues,
   parseChangesQuery,
 } from './changes-query';
-import { HistorySearch } from '../task-details/HistorySearch';
+import { HistorySearch } from '@agent-harbor/webui-shared/components/task-details/HistorySearch';
 import {
   ADVANCED_PANEL_FRAME,
   AdvancedPanelClear,
@@ -469,7 +469,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           left sidebar's (under its New Conversation button), so the two line up
           (the operator, 2026-11-19). */}
       <div
-        class="@container flex min-h-[42px] items-end border-b border-bdr px-2"
+        class="@container flex min-h-[42px] items-end border-b border-bdr px-inset-panel"
         data-testid="changes-tab-bar"
       >
         {/* One row at every width (RSB-3): below 560 px the tabs take their short
@@ -544,7 +544,9 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           component); grouping is in its advanced panel. What waits on the
           operator is the task page's centre column's, above the instructions
           card. */}
-      <div class="border-b border-bdr-subtle p-2">
+      {/* No rule under it: the filter box's edge ends the header (one boundary
+          per separation, Design-System.md "Borders"). */}
+      <div class="p-inset-panel">
         <HistorySearch
           language={filterLanguage()}
           value={filter()}
@@ -572,7 +574,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       </div>
 
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
-      <div class="@container min-h-0 flex-1 overflow-y-auto p-2">
+      <div class="@container min-h-0 flex-1 overflow-y-auto px-inset-panel pb-inset-panel">
         {/* The page's own Code view does not wait for the changes service. */}
         <Show
           when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
@@ -1043,7 +1045,9 @@ function ChangesFilterPanel(props: {
   );
 }
 
-const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
+/** Every card or chip grid of the sidebar: one gutter, one set of columns (Design-System.md, "Insets and gutters"). */
+const CARD_GRID =
+  'grid grid-cols-1 gap-gutter-grid @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
 /** The prose cards' grid: columns of at least --card-min, one below --card-split (app.css). */
 const PROSE_CARD_GRID = 'prose-card-grid';
 
@@ -1108,11 +1112,13 @@ function AreqsTab(props: {
           when={inScope().length > 0}
           fallback={<p class="text-xs text-muted">No AREQ changes in this scope.</p>}
         >
-          <ul class="grid grid-cols-1 gap-1 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4">
+          {/* The approval cards' grid and gutter, so their columns line up;
+              tonal rows, no frame (Design-System.md, "Borders"). */}
+          <ul class={PROSE_CARD_GRID}>
             <For each={inScope()}>
               {({ group, scoped }) => (
                 <li
-                  class={`${SIDEBAR_CARD} min-w-0 px-2 py-1`}
+                  class="min-w-0 rounded-lg bg-surface-elevated px-inset-card py-1"
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
@@ -1237,8 +1243,8 @@ function FilesTab(props: {
             return (
               <ChangedFilesPanel
                 testId={`scope-group-${g.key}`}
-                // The card edge of the AREQ cards (one card style, >= 3:1 in both themes).
-                class="overflow-hidden rounded-lg border border-bdr-interactive"
+                // The AREQ cards' surface (one card style: the structural hairline).
+                class={`overflow-hidden ${SIDEBAR_CARD}`}
                 title={g.label}
                 subtitle={g.subtitle}
                 {...(g.stageLabel ? { status: g.stageLabel } : {})}
