@@ -477,6 +477,53 @@ async fn get_historical_events(
     Ok(events)
 }
 
+/// Assert that `events` (serialized `SessionEvent`s, in replay order) have
+/// non-decreasing `timestamp` values, the order the REST history is served in
+/// (`specs/REST-Service/API.md` § "Stream Task Events": historical session
+/// events are "ordered by event timestamp"). An event without a numeric
+/// `timestamp` fails rather than reading as 0. On failure the message lists
+/// every event's type and timestamp, so a run that breaks the order shows
+/// where.
+fn assert_chronologically_ordered(label: &str, events: &[serde_json::Value]) {
+    let stamped: Vec<(&str, Option<u64>)> = events
+        .iter()
+        .map(|event| {
+            (
+                event_type(event),
+                event.get("timestamp").and_then(|t| t.as_u64()),
+            )
+        })
+        .collect();
+    let listing = || {
+        stamped
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, timestamp))| format!("  #{index} {kind} {timestamp:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (index, (kind, timestamp)) in stamped.iter().enumerate() {
+        assert!(
+            timestamp.is_some(),
+            "Replayed event #{index} ({kind}) of {label} has no numeric timestamp:\n{}",
+            listing()
+        );
+    }
+    for (index, pair) in stamped.windows(2).enumerate() {
+        assert!(
+            pair[1].1 >= pair[0].1,
+            "Replayed events of {label} should be chronologically ordered: \
+             #{} {} {:?} follows #{index} {} {:?}:\n{}",
+            index + 1,
+            pair[1].0,
+            pair[1].1,
+            pair[0].0,
+            pair[0].1,
+            listing()
+        );
+    }
+}
+
 /// Extract the `"type"` tag from a serialized `SessionEvent` Value.
 fn event_type(v: &serde_json::Value) -> &str {
     v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown")
@@ -699,14 +746,7 @@ async fn session_recording_full_pipeline() -> Result<()> {
     );
 
     // Verify replayed events are internally consistent (ascending timestamps).
-    for window in replayed_events.windows(2) {
-        let ts0 = window[0].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
-        let ts1 = window[1].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
-        assert!(
-            ts1 >= ts0,
-            "Replayed events should be chronologically ordered"
-        );
-    }
+    assert_chronologically_ordered("the session", &replayed_events);
 
     // Verify that specific content survived the round-trip.
     // Find the first tool_use event (if any) and compare its tool_name field.
@@ -970,15 +1010,7 @@ async fn multi_session_recording_and_replay() -> Result<()> {
         ("session 1", &replayed_events_1),
         ("session 2", &replayed_events_2),
     ] {
-        for window in events.windows(2) {
-            let ts0 = window[0].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
-            let ts1 = window[1].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
-            assert!(
-                ts1 >= ts0,
-                "Replayed events for {} should be chronologically ordered",
-                label
-            );
-        }
+        assert_chronologically_ordered(label, events);
     }
 
     // Verify the two sessions have different event content (they used different

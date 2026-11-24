@@ -19527,6 +19527,70 @@ mod tests {
         );
     }
 
+    /// A session's end-of-session repository inventory sample, whose contract
+    /// carries whole seconds, at `seconds`.
+    fn inventory_sample(seconds: u64) -> SessionEvent {
+        SessionEvent::SessionRepoInventorySample(
+            ah_rest_api_contract::SessionRepoInventorySampleEvent {
+                session_id: b"inventory-session".to_vec(),
+                repo_fingerprint: "a".repeat(64).into_bytes(),
+                tracked_code_loc: 10,
+                tracked_doc_loc: 2,
+                tracked_test_count: None,
+                timestamp: seconds,
+            },
+        )
+    }
+
+    /// The `timestamp` each event of `history` is served with.
+    fn served_timestamps(history: &[SessionEvent]) -> Vec<u64> {
+        history
+            .iter()
+            .map(|event| {
+                public_session_event_json(event)["timestamp"]
+                    .as_u64()
+                    .expect("a served event has a numeric timestamp")
+            })
+            .collect()
+    }
+
+    /// An event stamped in whole seconds (a badge attribution
+    /// `SessionRepoInventorySample`, written at session finalization) is
+    /// ordered at the millisecond time it is served at, the start of its
+    /// second, among the millisecond events of its history: the served
+    /// history is "ordered by event timestamp" (`specs/REST-Service/API.md`
+    /// § "Stream Task Events"; `specs/Spend-Circuit-Breakers.md`, "Every
+    /// other event is ordered by its `timestamp`"). Keyed by its raw seconds
+    /// it went first, before the session's earliest status, and the served
+    /// `timestamp`s went backwards after it — what
+    /// `tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs`
+    /// observed (issue 2026-11-19).
+    #[test]
+    fn history_orders_a_seconds_stamped_event_at_its_served_millisecond_time() {
+        let running = SessionEvent::status(SessionStatus::Running, 1_795_495_388_382);
+        let sample = inventory_sample(1_795_495_389);
+        let completed = SessionEvent::status(SessionStatus::Completed, 1_795_495_389_921);
+        let expected = vec![running.clone(), sample.clone(), completed.clone()];
+
+        // One store, recording order.
+        let recording_only = merge_session_event_sources(Vec::new(), expected.clone());
+        assert_eq!(recording_only, expected);
+        // The recording's sample among SQL rows.
+        let merged = merge_session_event_sources(
+            vec![running.clone(), completed.clone()],
+            vec![sample.clone()],
+        );
+        assert_eq!(merged, expected);
+
+        for history in [&recording_only, &merged] {
+            let served = served_timestamps(history);
+            assert!(
+                served.windows(2).all(|pair| pair[0] <= pair[1]),
+                "the served history goes back in time: {served:?}"
+            );
+        }
+    }
+
     /// A log line the agent wrote that only its recording holds (no SQL row),
     /// at `timestamp`.
     fn recording_only_log(timestamp: u64) -> SessionEvent {
