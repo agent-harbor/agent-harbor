@@ -29,16 +29,17 @@ from them (TDP-AREQ1).
 ☐ Amended (operator, 2026-11-18 and 2026-11-19; TDP-AREQ18 to TDP-AREQ21). The
 header is **one row**; the info row under it is gone. The operator: "The header
 of the task details page have gone overcrowded by agent edits since the last
-time I worked on its design." The row, left to right:
+time I worked on its design." The row, left to right (the slot numbers are
+those of 2026-11-18; the title moved before the pie on 2026-11-24, below):
 
 | Slot | Content                                                                                  | Shown on                                              |
 | ---- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | 1    | Left sidebar toggle (WebUI-PRD.md WHOME-AREQ3)                                           | every page                                            |
 | 2    | Hamburger menu (`HamburgerMenu`, TDP-AREQ8)                                              | every page                                            |
-| 3    | Workspace selector, the first breadcrumb item (TDP-AREQ2)                                | every page                                            |
+| 3    | Workspace selector, the first breadcrumb item, with its counters (TDP-AREQ2, TOP-60)     | every page                                            |
+| 6    | Title, the only `flex-1 min-w-0` element; plain text, not a dropdown (TDP-AREQ18)        | every page                                            |
 | 4    | Pie: progress and activity; opens the progress popup (TDP-AREQ19)                        | a branch or a session                                 |
 | 5    | Priority chevrons, horizontal (TDP-AREQ5)                                                | a branch or a session                                 |
-| 6    | Title, the only `flex-1 min-w-0` element; plain text, not a dropdown (TDP-AREQ18)        | every page                                            |
 | 7    | Active-agent icons (TDP-AREQ18)                                                          | a branch or a session                                 |
 | 8    | A separator, then the icon buttons: Share (with the downloads), Open in IDE (TDP-AREQ18) | Share: every page; Open in IDE: a branch or a session |
 | 9    | Search box with its completion popup (TDP-AREQ20)                                        | every page                                            |
@@ -54,7 +55,7 @@ alternative implementations. Let's try to drop the black background on the
 issues and areqs counters in the top bar." The row's order is now 1, 2, 3, 6,
 4, 5, 7, 8, 9, 10: the title before the pie and the priority, and slot 3 also
 shows the workspace's live-issue and outstanding-AREQ counters, without a chip
-fill ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusproposed),
+fill (built; the table above lists the slots in this order) ([Workspace-Index.md → WSIX-AREQ8](Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved),
 [top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
 
 The session timeline is a thin strip along the top edge of the viewport, above
@@ -337,13 +338,13 @@ Neither link is in the top bar.
 
 ### TDP-AREQ7: The session timeline is a discreet activity strip on the top bar
 
-◐ Implemented except the live-page hover test and the feed anchors for the diff, summary and question links (milestone M4); the move to the viewport's top edge and the subtler tones of the 2026-11-18 amendment are ☐ not yet.
+◐ Implemented except the live-page hover test and the feed anchors for the diff, summary and question links (milestone M4). The move to the viewport's top edge and the subtler tones of the 2026-11-18 amendment are built (`ActivityStrip`, `PageTopBar`'s `edge` slot).
 
 The session timeline is a thin strip along the top edge of the viewport, above
 the header row. It shows, first, when the task was active and when it was idle;
 hovering it names the nearest event and links to the thing it is about.
 
-☐ Amended (operator, 2026-11-18): the strip is flush with the top edge of the
+✓ Amended (operator, 2026-11-18; built): the strip is flush with the top edge of the
 viewport, above the header row ("Let's try the timeline flushed to the top edge
 of the viewport"), not along the header's bottom border. The operator, on the
 strip: "I like the idea behind the thin timeline border-like indicator that
@@ -351,8 +352,8 @@ separate the top bar from the rest of the page, but it needs to be made more
 beautiful with better choices of colors. It can also has better mouse over
 interactions like the earlier versions of the timeline."; "I think the timeline
 can be more subtle both the line itself and the events." The bar and the event
-ticks are drawn in low-contrast tones of the theme (active a muted cyan, idle a
-fainter hatch, ticks dimmer than the bar; default; operator may revise), and
+ticks are drawn in low-contrast tones of the theme (active a brand tint, idle a
+muted hatch, ticks dimmer than the bar; default; operator may revise), and
 the hover interactions are the popup, nearest event, links and keyboard below,
 as the earlier timeline (`SessionTimelineScrubber`) offered them. The 6 px
 height and the hit area below are kept.
@@ -380,7 +381,9 @@ height and the hit area below are kept.
   with the top edge of the viewport, above the header row, 16 px tall on hover
   for hit-testing. The strip is one bar over the session's span (start to end,
   or to now while running), in low-contrast tones of the theme: active time is
-  a muted cyan fill, idle time a fainter hatched fill, a span outside any
+  a brand tint (`bg-brand/75`, full brand on hover or focus), idle time a muted
+  hatched fill, both on an interactive-border track so it keeps a 3:1 edge at
+  rest, a span outside any
   session a gap. Events are small ticks on the bar, dimmer than the bar, only
   where they fit; the strip never carries text. The strip is hidden for a
   session with no recorded moments and no span, so a new task shows no empty
@@ -399,9 +402,13 @@ height and the hit area below are kept.
   recorded moment links to the agent's screen then (**click-to-seek**, read-only,
   with the "Read-only snapshot" banner), a compaction to its summary, a session
   or sub-agent to that session, a question to its card. A moment with a
-  filesystem snapshot also offers **Create Branch** in the popup (the action
-  that starts a new session from that moment's files and conversation with a
-  new instruction; the popup says so in one line). Left and Right arrow keys
+  filesystem snapshot is a **fork point** and also offers **Fork here** in the
+  popup and on a right-click (the action that starts a new session, a fork,
+  from that moment's files and conversation with a new instruction; the popup
+  says so in one line). The UI says "Fork", not "Branch", for this
+  session-level action (operator naming decision, 2026-11-18: "Create Branch"
+  → "Fork here", "branch point" → "fork point"); internal ids and routes
+  (`/sessions/:id/branch`) are unchanged. Left and Right arrow keys
   step between events when the strip is focused; Enter opens the first link;
   Escape closes the popup. The popup stays open while the pointer moves into
   it.
@@ -409,7 +416,7 @@ height and the hit area below are kept.
   data (feedback interval, turn end to prompt, `idleSpans` precedence,
   Manager continuation not idle), `nearestEvent` (ties, outside reach, empty),
   and link building per event kind; a component test for the popup's links,
-  Create Branch on snapshot moments only, and the keyboard contract; Storybook
+  Fork here on snapshot moments only, and the keyboard contract; Storybook
   stories for a mostly idle, a mostly active, an empty and a running session; a
   Playwright test that hovers the strip on the live page, sees the popup and
   follows a link.
@@ -720,7 +727,7 @@ before releasing a list that has a descendant and asserts the descendant is
 never read. When the session has
 descendants, the late list moves focus to the leaf, as it always did, but now
 behind the page that is already shown, and only if the operator has not acted
-yet. Once they have clicked, pressed a key, scrolled, set a branch point,
+yet. Once they have clicked, pressed a key, scrolled, set a fork point,
 started a timeline seek or chosen a session, focus stays on the session they
 are looking at and nothing they did is reset; the late list still fills the
 selector in. The choice lasts for that route id. A refetch of the task's sessions keeps
@@ -826,7 +833,9 @@ above, with the changes sidebar in its branch scope.
 
 ### TDP-AREQ18: The top bar is one decluttered row shared by every page
 
-☐ Proposed (operator, 2026-11-18). The operator: "The header of the task details
+✓ Implemented (`PageTopBar`, `SessionBreadcrumbs`, `PageTitleCrumbs`; the
+title-first order of 2026-11-24, TOP-63). Operator request of 2026-11-18. The
+operator: "The header of the task details
 page have gone overcrowded by agent edits"; "Share and open in IDE can be turned
 into right aligned icons in the top bar perhaps"; "I don't quite like the share
 and open in IDE buttons in their current position. Where else can we put them?
@@ -850,8 +859,10 @@ one header View, the row of the [Header model](#header-model-shared-by-tdp-areq2
 - **No progress bar.** The top bar has no progress bar and no "N/M" count. The
   pie of
   [WebUI-PRD.md → WHOME-AREQ8](WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)
-  stands before the priority chevrons and the title and opens the progress
-  popup (TDP-AREQ19).
+  follows the title and stands before the priority chevrons, and opens the
+  progress popup (TDP-AREQ19). Title first (operator, 2026-11-24: "We can
+  also move the title before the progress bar circle and the priority
+  setter"; [top-bar.md](Design-System/WebUI/top-bar.md) TOP-63).
 - **The title.** Its maximum width is at least 40 rem (it was 22 rem; default;
   operator may revise), and it still truncates first when the row is short. It
   is plain text with the full title in a tooltip, not a dropdown trigger; the
@@ -860,7 +871,8 @@ one header View, the row of the [Header model](#header-model-shared-by-tdp-areq2
   is a dropdown and what it shows, and has not chosen yet).
 - **No copy button** beside the title. The branch name, with its own copy
   button, is in the progress popup (TDP-AREQ19).
-- **Active-agent icons** come right after the title, before the separator. Each
+- **Active-agent icons** come after the priority chevrons, before the
+  separator. Each
   is no larger than the header's other icons (default: 16 px; operator may
   revise) and is drawn as a plain role-colored glyph, without the ring and
   pulse decorations of 2026-11-18.
@@ -1134,9 +1146,14 @@ opened feedback request/question item."
     "All 12" lists them, Next onto the 7th shows page 3); a story with many
     questions; a story per rich example above.
 
-### TDP-AREQ23: The central column is a cardless chat feed on one background
+<a id="tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background"></a>
 
-☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "Back when I
+### TDP-AREQ23: The central column is a cardless activity feed on one background
+
+✓ Implemented (the activity feed of
+[activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-\*,
+the one background and the quiet scrollbars since 5a63a90c6e). Operator
+requests of 2026-11-18 and 2026-11-19. The operator: "Back when I
 spent some time working on the design on the task details page, I had created
 some designs for the actual activity feed that were "cardless". The content
 looked a bit more like a modern chat app with the operators and agent messages
@@ -1149,11 +1166,17 @@ subtle borders between the sections. The scrollbars rails were disappearing
 into the background and I think the scrollbars were completely auto-hidden when
 the mouse in not over the relevant section."
 
-- **Cardless feed.** The GUI view renders the feed as a chat: each operator and
-  agent message starts with a leading avatar and has no card border, as in the
-  reference design (the Storybook design of April 2026, intro of this spec,
-  and the Activity Card Types of
-  [WebUI-PRD.md → Task Details Page](WebUI-PRD.md#task-details-page)). Shell
+- **Cardless feed.** The GUI view renders the activity feed (not "the chat":
+  operator, 2026-11-24, FST-B-56) with no card border around a message, as in
+  the reference design (the Storybook design of April 2026, intro of this
+  spec, and the Activity Card Types of
+  [WebUI-PRD.md → Task Details Page](WebUI-PRD.md#task-details-page)). An
+  avatar is drawn only where the author or the model changes, floated at that
+  entry's top-right with the text wrapping around it, with no avatar column
+  ([FST-B-36](Design-System/WebUI/activity-feed-gui.md); operator,
+  2026-11-23: "Didn't one your previous designs somehow rendering the avatars
+  inline only where they are needed?"); a human message is its bubble and its
+  avatar, with no leading name (FST-B-40). Shell
   commands use that design's unified command display (status-colored command
   names, inline pipe byte counts, no separate pipeline badges).
 - **Model-family avatar.** An agent message's avatar is the logo of its model's

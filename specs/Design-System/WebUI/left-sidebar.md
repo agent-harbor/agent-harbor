@@ -26,7 +26,7 @@ owns the list, the header block, the reflow and the `sidebars` group.
 [TDP-AREQ13](../../WebUI-Task-Details-Page.md#tdp-areq13-the-highlighted-session-is-the-focused-session),
 [TDP-AREQ19](../../WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
 (the pie's popup),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), the Left Column and the Session Graph of
 [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-page), and
 the history filter language of
@@ -172,8 +172,9 @@ Top workflows:
   line, WSID-AREQ1).
 - **LSB-13** **The pie** (one component everywhere, WHOME-AREQ8): a 10 px
   ring drawn as a coloured outline with an empty centre; its colour is the
-  state (green running, yellow waiting, red failed/stalled, neutral idle,
-  done tone completed) and the progress is an arc of a subtly different
+  state's status token (running `--status-active` blue, starting violet,
+  waiting `--status-waiting` amber, paused slate, stuck orange, failed red,
+  idle and done neutral grey, done a filled disc; `status-tone.ts`) and the progress is an arc of a subtly different
   shade of the same hue: the deliverables checked over all the row's
   deliverables, the milestones when no deliverable is known (WHOME-AREQ8;
   operator, 2026-11-24: "We can count the deliverables for the circles.");

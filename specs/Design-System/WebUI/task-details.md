@@ -228,7 +228,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 ## 5. Colour and contrast (across regions)
 
 - **TDP-32** One calm background for the four regions
-  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)),
+  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
   separated by one 1 px border token that is visible (≥ 1.15:1) but quiet
   (≤ 1.6:1); tonal separation of a whole region is allowed only if the
   master brief adopts it for every page.
