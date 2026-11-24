@@ -205,6 +205,9 @@ class Registration:
     state: str = "active"
     registered_at: str = ""
     registered_by: str = ""
+    #: The handle of the session's manager (§5.1), optional: it is sent a copy
+    #: of any notice the session certainly did not get.
+    manager: str = ""
     last_landed_snapshot: str | None = None
     last_landed_merge: str | None = None
     last_landed_at: str | None = None
@@ -270,6 +273,7 @@ class Bounce:
     session: str = ""
     log: str | None = None
     at: str = ""
+    manager: str = ""
 
     def to_toml(self) -> str:
         return dump_toml({"schema": "agent-harbor.landing.bounce.v1", **dataclasses.asdict(self)})
@@ -404,12 +408,13 @@ class Store:
 # ==============================================================================
 
 
-def register(store: Store, branch: str, session: str, by: str, now: float | None = None) -> Registration:
+def register(store: Store, branch: str, session: str, by: str, now: float | None = None,
+             manager: str = "") -> Registration:
     """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields."""
 
     existing = store.registration(branch)
     reg = existing or Registration(repo=store.repo, branch=branch, session=session)
-    reg.session, reg.state = session, "active"
+    reg.session, reg.state, reg.manager = session, "active", manager
     reg.registered_at = _iso(now if now is not None else _now())
     reg.registered_by = by
     store.put_registration(reg, f"landing: register {store.repo} {branch}")
@@ -422,6 +427,48 @@ def close(store: Store, branch: str) -> None:
         raise LandQueueError(f"{branch} is not registered")
     reg.state = "closed"
     store.put_registration(reg, f"landing: close {store.repo} {branch}")
+
+
+def unknown_handle(ah: Sequence[str], hub: str, handle: str, timeout: float = 60) -> bool | None:
+    """Whether the hub certainly does not know ``handle`` (§1): True, False, or None when it cannot say.
+
+    Asks ``ah session show --server <hub> <handle>``, the lookup the hub's
+    prompt route resolves a handle with. Only its 404 means unknown; any
+    other failure (the hub down, a timeout, no ``ah``) leaves it unverified.
+    """
+
+    try:
+        done = subprocess.run([*ah, "session", "show", "--server", hub, handle],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode == 0:
+        return False
+    return True if "(HTTP 404)" in (done.stdout + done.stderr) else None
+
+
+def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str]) -> str | None:
+    """Checks a registration's handles with the hub: a refusal to print, or None.
+
+    Warns on stderr and lets the registration through when the hub cannot
+    answer, so a registration never depends on the hub being up; refuses
+    one the hub answers 404 for, whose notices would go nowhere.
+    """
+
+    if not hub:
+        print("land-queue: handles not verified: no --hub (or $AH_LANDING_HUB) names the fleet hub", file=sys.stderr)
+        return None
+    for what, handle in handles.items():
+        if not handle:
+            continue
+        unknown = unknown_handle(ah, hub, handle.split()[0])
+        if unknown is None:
+            print(f"land-queue: {what} {handle} not verified: the hub {hub} did not answer", file=sys.stderr)
+        elif unknown:
+            return (f"the hub {hub} knows no session {handle.split()[0]} (the {what}), so the queue's notices could "
+                    f"not reach it. Give the handle `ah session show --server {hub} <handle>` finds, "
+                    f"or pass --unverified to register a session that does not exist yet.")
+    return None
 
 
 def _default_app_key() -> Path | None:
@@ -829,6 +876,8 @@ class Candidate:
     #: When it joined the queue: first seen, or when its branch interval ran
     #: out (§3.8), whichever is later. Arrival order and lag are read from it.
     first_seen: float
+    #: The registration's manager handle, copied a notice the session missed.
+    manager: str = ""
 
     def short(self) -> str:
         return f"{self.branch}@{self.sha[:12]}"
@@ -862,6 +911,7 @@ class Queue:
             "landing_landed_total": 0,
             "landing_lost_races_total": 0,
             "landing_push_rejections_total": 0,
+            "landing_notify_manager_copies_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
             "landing_queue_errors_total": 0,
@@ -1083,7 +1133,7 @@ class Queue:
             if is_ancestor(self.c.checkout, sha, base):
                 self.state["handled"][reg.branch] = sha  # already in agents: nothing to land
                 continue
-            cand = Candidate(reg.branch, sha, reg.session, first_seen)
+            cand = Candidate(reg.branch, sha, reg.session, first_seen, reg.manager)
             problem = self.eligibility(reg, sha, base)
             if problem is not None:
                 reason, detail = problem
@@ -1501,7 +1551,7 @@ class Queue:
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
         for m in fresh:
             self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}",
-                       "landed", m.candidate.sha)
+                       "landed", m.candidate.sha, manager=m.candidate.manager)
 
     def workspace_root(self) -> Path:
         """The reprobuild workspace that holds the queue's checkout and record store.
@@ -1557,6 +1607,7 @@ class Queue:
             session=cand.session,
             log=str(log) if log else None,
             at=_iso(self.c.clock()),
+            manager=cand.manager,
         )
 
     def publish_bounces(self, bounces: Sequence[Bounce]) -> None:
@@ -1588,13 +1639,14 @@ class Queue:
             key = f'landing_bounces_total{{reason="{b.reason}"}}'
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
-            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot)
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot,
+                       manager=b.manager)
         for b in bounces:
             if b not in fresh:
                 self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> bool:
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "") -> bool:
         """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
         The registration's ``session`` starts with the session's handle,
@@ -1605,47 +1657,68 @@ class Queue:
         delivery id is :func:`notice_operation_id`, so the same notice sent
         twice is one delivery at the hub. A failure of any kind is counted
         and logged and never raised: the outcome the notice reports stands.
+
+        When the session certainly did not get it (no route reached it, the
+        hub or daemon does not know it) and the registration names a
+        ``manager``, the manager is sent a copy that says whose it is. A
+        failure that may hide a delivery (a conflict, a timeout) is not
+        copied, so no one is told twice.
         """
 
         if not session or (self.c.ah is None and self.c.notify is None):
             return False
         address = session.split()[0]
+        operation_id = notice_operation_id(kind, snapshot, message)
+        outcome = self._attempt(address, message, operation_id, what)
+        if outcome == "unreachable" and manager and manager.split()[0] != address:
+            copy = (f"Landing-queue notice for {address}, which could not be reached; you are its manager.\n\n"
+                    + message)
+            if self._attempt(manager.split()[0], copy, notice_operation_id(kind + ".manager", snapshot, copy),
+                             f"{what} (copy to the manager)") == "ok":
+                self.metrics["landing_notify_manager_copies_total"] += 1
+        return outcome == "ok"
+
+    def _attempt(self, address: str, message: str, operation_id: str, what: str) -> str:
+        """One notice to one handle, counted and logged on failure: "ok", "unreachable" or "failed"."""
+
         failures: list[str] = []
         try:
-            ok = self._deliver(address, message, notice_operation_id(kind, snapshot, message), failures)
+            outcome = self._deliver(address, message, operation_id, failures)
         except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
             failures.append(f"{type(error).__name__}: {error}")
-            ok = False
-        if not ok:
+            outcome = "failed"
+        if outcome != "ok":
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
-        return ok
+        return outcome
 
-    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> bool:
+    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> str:
+        """Delivers one notice: "ok", "unreachable" (certainly not delivered) or "failed" (may hide one)."""
+
         host, _, window = address.partition(":")
         local = _same_host(host, self.c.host)
         if not local:
             if self.c.ah is None:
-                return False
+                return "failed"
             if not self.c.hub:
                 failures.append("no --hub is configured for a session on another host")
-                return False
-            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures) == "ok"
+                return "failed"
+            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
         outcome = "unreachable"
         if self.c.ah is not None:
             base = self._daemon_base_url(failures)
             if base:
                 outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
         if outcome == "ok":
-            return True
+            return "ok"
         # tmux only when the daemon certainly did not take it: no daemon, one
         # that does not answer or does not know the session, or one with no
         # transport to it. A conflict, an uncertain delivery or a timeout may
         # hide a delivery, and typing it again would send it twice (§5.1).
         if outcome != "unreachable" or not self.c.notify or not window:
-            return False
+            return outcome
         argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
-        return self._run_notifier(argv, failures)[0]
+        return "ok" if self._run_notifier(argv, failures)[0] else "failed"
 
     def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
                 failures: list[str]) -> str:
@@ -2334,6 +2407,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--branch", required=name != "status")
         if name == "register":
             p.add_argument("--session", required=True, help="the session's handle, <host>:<window>@<manager>, which notices are addressed to (§5.1)")
+            p.add_argument("--manager", default="", help="the manager session's handle, sent a copy of any notice the session certainly did not get (§5.1)")
+            p.add_argument("--hub", default=os.environ.get("AH_LANDING_HUB") or None,
+                           help="the `ah` server-catalog name of the fleet hub the handles are checked with")
+            p.add_argument("--ah", default="ah", help="the ah executable (split on spaces)")
+            p.add_argument("--unverified", action="store_true", help="register without checking the handles with the hub")
     run = sub.add_parser("run")
     run.add_argument("--checkout", type=Path, required=True)
     run.add_argument("--store", type=Path)
@@ -2374,9 +2452,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         store = Store(args.store or _default_store(), args.repo)
         if args.command == "register":
+            if not args.unverified:
+                refusal = _verify_handles(args.ah.split(), args.hub, {"session": args.session, "manager": args.manager})
+                if refusal:
+                    print(f"land-queue: not registered: {refusal}", file=sys.stderr)
+                    return 1
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
-            reg = register(store, args.branch, args.session, by)
-            print(f"registered {reg.repo} {reg.branch} -> {reg.session}")
+            reg = register(store, args.branch, args.session, by, manager=args.manager)
+            print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")
