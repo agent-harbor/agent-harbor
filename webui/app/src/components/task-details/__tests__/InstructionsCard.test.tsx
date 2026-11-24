@@ -311,7 +311,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-yellow-500/50')).toBe(true);
+      expect(card.classList.contains('border-status-waiting/50')).toBe(true);
     });
   });
 

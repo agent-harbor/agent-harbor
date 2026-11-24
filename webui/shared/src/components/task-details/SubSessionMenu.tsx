@@ -18,8 +18,7 @@
  * - Current session highlighting with cyan accent
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Tertiary: #111827 (bg-surface-overlay)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
@@ -303,7 +302,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                       }
                     >
                       <svg
-                        class="w-3.5 h-3.5 text-yellow-400"
+                        class="w-3.5 h-3.5 text-status-waiting-text"
                         fill="none"
                         stroke="currentColor"
                         viewBox="0 0 24 24"

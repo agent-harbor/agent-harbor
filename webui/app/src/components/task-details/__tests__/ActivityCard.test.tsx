@@ -333,20 +333,20 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('applies type-specific accent colors to header label', () => {
       const typeColors: Record<ActivityCardTypeLabel, string> = {
-        thought: 'text-purple-400',
-        ran: 'text-cyan-400',
-        edited: 'text-green-400',
-        read: 'text-blue-400',
+        thought: 'text-[var(--lane-7)]',
+        ran: 'text-[var(--lane-1)]',
+        edited: 'text-[var(--lane-4)]',
+        read: 'text-[var(--lane-5)]',
         deleted: 'text-status-error-text',
-        plan: 'text-yellow-400',
-        user: 'text-orange-400',
+        plan: 'text-[var(--lane-3)]',
+        user: 'text-[var(--lane-8)]',
         completed: 'text-status-success-text',
-        feedback: 'text-teal-400',
+        feedback: 'text-[var(--lane-9)]',
         'agent-question': 'text-question-fg',
-        'sub-agent': 'text-indigo-400',
-        delegation: 'text-teal-400',
-        orchestration: 'text-amber-400',
-        'llm-request': 'text-sky-400',
+        'sub-agent': 'text-[var(--lane-10)]',
+        delegation: 'text-[var(--lane-9)]',
+        orchestration: 'text-[var(--lane-3)]',
+        'llm-request': 'text-[var(--lane-11)]',
         started: 'text-brand',
       };
 
@@ -364,7 +364,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         // The accent color is applied to the type label span in the header (fallback path)
         const card = screen.getByTestId('activity-card');
         const header = card.querySelector('header');
-        const coloredSpan = header?.querySelector(`.${expectedColor.replace('/', '\\/')}`);
+        const coloredSpan = header?.querySelector(`.${expectedColor.replace(/[[\]()/]/g, '\\$&')}`);
         expect(coloredSpan).toBeTruthy();
 
         cleanup();

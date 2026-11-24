@@ -14,13 +14,7 @@
  * **M0.6 Implementation**: Base card component for activity timeline.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-surface-page)
- * - Background Tertiary: #111827 (bg-surface-overlay)
- * - Surface: #1f2937 (bg-gray-850)
- * - Borders: #1f2937 (gray-800)
- * - Text Primary: #ffffff
- * - Text Secondary: #d1d5db (gray-300)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Cards: bg-surface-overlay, border border-bdr, rounded-lg
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
@@ -99,7 +93,7 @@ export interface ActivityCardProps {
 // =============================================================================
 
 /** Tailwind class for subtle file-list separators (used by ReadCard and EditedCard). */
-export const FILE_LIST_SEPARATOR = 'border-b border-white/[0.1] last:border-b-0';
+export const FILE_LIST_SEPARATOR = 'border-b border-bdr last:border-b-0';
 
 // =============================================================================
 // Helper Functions
@@ -177,22 +171,22 @@ export function CardKindIcon(props: { type: ActivityCardTypeLabel; class?: strin
  */
 function getCardAccentColor(type: ActivityCardTypeLabel): string {
   const colors: Record<ActivityCardTypeLabel, string> = {
-    thought: 'text-purple-400',
-    ran: 'text-cyan-400',
-    edited: 'text-green-400',
-    read: 'text-blue-400',
+    thought: 'text-[var(--lane-7)]',
+    ran: 'text-[var(--lane-1)]',
+    edited: 'text-[var(--lane-4)]',
+    read: 'text-[var(--lane-5)]',
     deleted: 'text-status-error-text',
-    plan: 'text-yellow-400',
-    user: 'text-orange-400',
+    plan: 'text-[var(--lane-3)]',
+    user: 'text-[var(--lane-8)]',
     completed: 'text-status-success-text',
-    feedback: 'text-teal-400',
+    feedback: 'text-[var(--lane-9)]',
     // The agent is STOPPED on this question: the question accent, apart
     // from an async feedback card (teal).
     'agent-question': 'text-question-fg',
-    'sub-agent': 'text-indigo-400',
-    delegation: 'text-teal-400',
-    orchestration: 'text-amber-400',
-    'llm-request': 'text-sky-400',
+    'sub-agent': 'text-[var(--lane-10)]',
+    delegation: 'text-[var(--lane-9)]',
+    orchestration: 'text-[var(--lane-3)]',
+    'llm-request': 'text-[var(--lane-11)]',
     started: 'text-brand',
   };
   return colors[type] ?? 'text-secondary';
@@ -264,7 +258,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
             <span
               class={AVATAR_DISC_CLASS}
               style={avatarDiscStyle(
-                props.type === 'user' ? 'var(--color-orange-400)' : 'var(--brand-primary)',
+                props.type === 'user' ? 'var(--lane-8)' : 'var(--brand-primary)',
                 'xs',
               )}
               aria-hidden="true"

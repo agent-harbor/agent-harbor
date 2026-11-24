@@ -171,7 +171,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
             <div class="flex items-center space-x-2">
               <div class="flex items-center space-x-1 text-xs text-secondary">
                 <div
-                  class="h-2 w-2 rounded-full bg-green-400"
+                  class="h-2 w-2 rounded-full bg-status-success"
                   title="Context: 2.3K tokens | TPS: 45 | Cost: $0.02"
                 />
                 <span class="hidden sm:inline">2.3K</span>
@@ -227,7 +227,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
             <div class="relative flex-1">
               <textarea
                 ref={textareaRef}
-                class="flex-1 resize-none rounded-l border border-bdr bg-surface-card px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
+                class="flex-1 resize-none rounded-l border border-bdr bg-surface-card px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-brand-primary"
                 placeholder="Type your message... (Enter to send, Shift+Enter for new line)"
                 rows="2"
                 value={content()}
@@ -243,7 +243,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
                       <div
                         class={`cursor-pointer px-3 py-1 text-sm ${
                           index() === autocompleteState().selectedIndex
-                            ? 'bg-cyan-500 text-heading'
+                            ? 'bg-brand-primary text-inverse'
                             : 'hover:bg-surface-hover'
                         }`}
                         onClick={() => {
@@ -265,8 +265,10 @@ export const MessageComposer = (props: MessageComposerProps) => {
             </div>
 
             <button
-              class={`rounded-r px-4 py-2 text-heading focus:outline-none focus:ring-2 focus:ring-blue-500 ${
-                isSendEnabled() ? 'bg-blue-600 hover:bg-blue-700' : 'cursor-not-allowed bg-gray-400'
+              class={`rounded-r px-4 py-2 focus:outline-none focus:ring-2 focus:ring-brand-primary ${
+                isSendEnabled()
+                  ? 'bg-brand-primary text-inverse hover:bg-brand-hover'
+                  : 'cursor-not-allowed bg-surface-hover text-muted'
               }`}
               onClick={handleSendClick}
               disabled={!isSendEnabled()}
