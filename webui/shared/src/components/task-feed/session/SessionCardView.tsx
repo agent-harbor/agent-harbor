@@ -61,8 +61,9 @@ export const SESSION_CARD_SURFACE = 'border-bdr-interactive bg-surface-elevated'
 /**
  * The frame's surface by what the person has to do about the card, shared
  * with the `TaskCard`: selected (a brand border and ring, no glow; DASH-24),
- * waiting on the person (the waiting tone), failed (a red left accent) or
- * done (no fill), else `SESSION_CARD_SURFACE`.
+ * waiting on the person (the waiting tone), failed (a red left accent), else
+ * `SESSION_CARD_SURFACE` — a done or paused card too: its status chip says
+ * so; a page-coloured card read as a hole, an amber one as a request.
  */
 export function sessionCardSurface(state: {
   selected?: boolean;
@@ -72,7 +73,6 @@ export function sessionCardSurface(state: {
   if (state.selected) return 'border-brand ring-1 ring-brand bg-brand/[0.06]';
   if (state.waiting) return 'border-status-waiting bg-status-waiting/[0.06]';
   if (state.status === 'failed') return `${SESSION_CARD_SURFACE} border-l-2 border-l-status-error`;
-  if (state.status === 'completed') return 'border-bdr-interactive bg-transparent';
   return SESSION_CARD_SURFACE;
 }
 
@@ -269,7 +269,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
   const surfaceClass = () =>
     sessionCardSurface({
       selected: Boolean(props.isSelected),
-      waiting: Boolean(props.awaitingInput) || isPaused(),
+      waiting: Boolean(props.awaitingInput),
       status: props.sessionStatus,
     });
 
@@ -319,11 +319,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 pl-6 text-xs"
         data-testid="session-card-status-line"
       >
-        <span
-          class={`rounded border px-1.5 py-0.5 font-medium ${statusPillClass(props.sessionStatus)}`}
-        >
-          {statusLabel(props.sessionStatus)}
-        </span>
+        <span class={statusPillClass(props.sessionStatus)}>{statusLabel(props.sessionStatus)}</span>
         <span class="min-w-0 truncate text-secondary">{props.agentType} (x1)</span>
 
         <Show when={props.awaitingInput}>
