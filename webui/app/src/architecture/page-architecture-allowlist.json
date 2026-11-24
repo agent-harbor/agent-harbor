@@ -1,13 +1,9 @@
 {
   "route": [
     "routes/admin/settings.tsx",
-    "routes/admin/tenants/new.tsx",
     "routes/auth/callback.tsx",
-    "routes/auth/login.tsx",
     "routes/auth/passkey.tsx",
     "routes/auth/password.tsx",
-    "routes/auth/reset-password.tsx",
-    "routes/auth/signup.tsx",
     "routes/portal/account-limits.tsx",
     "routes/portal/billing.tsx",
     "routes/portal/credentials.tsx",
