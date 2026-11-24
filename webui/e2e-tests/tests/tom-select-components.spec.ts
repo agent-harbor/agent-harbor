@@ -5,6 +5,7 @@
 
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { ModelsDropdownDriver } from '../test-helpers/models-dropdown';
 
 /**
  * TOM Select Integration Tests
@@ -12,7 +13,7 @@ import { MockServerClient, TestContext } from '../test-helpers/mock-server';
  * Validates TOM Select (https://tom-select.js.org/) widget integration as specified in WebUI-PRD.md:
  * - Repository selector with fuzzy search
  * - Branch selector with fuzzy search
- * - Model selector with multi-select and instance counters
+ * - Model selector (the shared ModelsDropdown, not a Tom Select) with instance counters
  * - Keyboard navigation within dropdowns
  * - Proper popup positioning and backdrop
  * - Smooth animations and user experience
@@ -485,218 +486,169 @@ test.describe('TOM Select Components', () => {
     });
   });
 
-  // TaskFeedDraftsSection currently mounts DraftTaskCard without
-  // availableModels, so the dashboard E2E fixture has no model options to
-  // exercise. Component-level model selector behavior remains covered by
-  // the WebUI unit suite.
-  test.describe.skip('Model Selector (Multi-Select)', () => {
-    test('renders TOM Select multi-select widget', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
+  // The agent picker is not a Tom Select: the launcher renders the shared
+  // ModelsDropdown (the instructions card's picker). It is driven here beside
+  // the draft card's other selectors. The dashboard lists the server's agents
+  // as "<Agent> <version>" values shown by display name: "Codex latest" is
+  // "Codex", "Claude-code latest" is "Claude Code".
+  test.describe('Model Selector (ModelsDropdown)', () => {
+    let models: ModelsDropdownDriver;
 
-      await expect(modelSelector).toBeVisible();
-      const wrapper = modelSelector.locator('.ts-wrapper');
-      await expect(wrapper).toBeVisible();
-
-      const control = wrapper.locator('.ts-control');
-      await expect(control).toContainText('Models');
+    test.beforeEach(async ({ page }) => {
+      models = new ModelsDropdownDriver(page.getByTestId('draft-task-card').first());
+      await expect(models.root).toBeVisible();
     });
 
-    test('opens popup with model list and instance counters', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
-
-      // Verify popup/dropdown is visible
-      const popup = visibleDropdown(page);
-      await expect(popup).toBeVisible();
-
-      // Verify models are listed
-      await expect(popup).toContainText('Claude 3.5 Sonnet');
-      await expect(popup).toContainText('Claude 3 Haiku');
-      await expect(popup).toContainText('GPT-4');
-      await expect(popup).toContainText('GPT-3.5 Turbo');
-
-      // Verify each model has +/- buttons
-      const plusButtons = popup.locator('button[aria-label*="Increment"]');
-      expect(await plusButtons.count()).toBeGreaterThan(0);
+    test('renders the placeholder with no agent chosen', async () => {
+      await expect(models.control).toContainText('Models');
+      await expect(models.chips).toHaveCount(0);
+      await expect(models.toggle).toHaveAttribute('aria-expanded', 'false');
+      await expect(models.list).toHaveCount(0);
     });
 
-    test('increment button increases instance count', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('opens a list of agents with always-visible instance counters', async ({ page }) => {
+      await models.open();
 
-      // Find Claude 3.5 Sonnet increment button
-      const incrementBtn = page.locator(
-        'button[aria-label="Increment Claude 3.5 Sonnet instances"]',
-      );
+      await expect(models.option('Codex')).toBeVisible();
+      await expect(models.option('Claude Code')).toBeVisible();
+      const codex = models.option('Codex');
+      await expect(models.count(codex)).toHaveText('0');
 
-      // Verify initial count is 0
-      const claudeCount = page.locator(
-        '.ts-dropdown .option[data-value="Claude 3.5 Sonnet"] .count-display',
-      );
-      await expect(claudeCount).toHaveText('0');
-
-      // Click increment
-      await incrementBtn.click();
-
-      // Verify count increased to 1
-      await expect(claudeCount).toHaveText('1');
+      // The − and + are shown without hovering the row, and stay on hover.
+      await page.mouse.move(0, 0);
+      await expect(models.optionDecrement(codex)).toBeVisible();
+      await expect(models.optionIncrement(codex)).toBeVisible();
+      await codex.hover();
+      await expect(models.optionDecrement(codex)).toBeVisible();
     });
 
-    test('decrement button decreases instance count', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('increment and decrement change the instance count', async () => {
+      await models.open();
+      const codex = models.option('Codex');
 
-      // Increment to 2
-      const incrementBtn = page.locator(
-        'button[aria-label="Increment Claude 3.5 Sonnet instances"]',
-      );
-      await incrementBtn.click();
-      await incrementBtn.click();
+      await models.optionIncrement(codex).click();
+      await models.optionIncrement(codex).click();
+      await expect(models.count(codex)).toHaveText('2');
+      await expect(codex).toHaveAttribute('aria-selected', 'true');
 
-      // Verify count is 2
-      const countDisplay = page.locator(
-        '.ts-dropdown .option[data-value="Claude 3.5 Sonnet"] .count-display',
-      );
-      await expect(countDisplay).toHaveText('2');
-
-      // Decrement
-      const decrementBtn = page.locator(
-        'button[aria-label="Decrease Claude 3.5 Sonnet instances"]',
-      );
-      await decrementBtn.click();
-
-      // Verify count decreased to 1
-      await expect(countDisplay).toHaveText('1');
+      await models.optionDecrement(codex).click();
+      await expect(models.count(codex)).toHaveText('1');
     });
 
-    test('decrement button disabled at zero instances', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('decrement at zero instances keeps zero and chooses nothing', async () => {
+      await models.open();
+      const codex = models.option('Codex');
 
-      const decrementBtn = page.locator(
-        'button[aria-label="Decrease Claude 3.5 Sonnet instances"]',
-      );
-
-      // Should be disabled when count is 0
-      await expect(decrementBtn).toBeDisabled();
+      await models.optionDecrement(codex).click();
+      await expect(models.count(codex)).toHaveText('0');
+      await expect(codex).toHaveAttribute('aria-selected', 'false');
+      await expect(models.chips).toHaveCount(0);
     });
 
-    test('multiple models can be selected simultaneously', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('choosing an agent shows its chip with −, + and ×', async () => {
+      await models.open();
+      await models.option('Codex').click();
+      await models.close();
 
-      // Select multiple models
-      await page.locator('button[aria-label="Increment Claude 3.5 Sonnet instances"]').click();
-      await page.locator('button[aria-label="Increment GPT-4 instances"]').click();
-
-      // Close popup
-      await page.locator('body').click();
-
-      // Verify two badges are rendered with counts
-      const badges = modelSelector.locator('.ts-control .model-badge');
-      await expect(badges).toHaveCount(2);
-      await expect(badges.first().locator('.count-badge')).toContainText('×1');
-      await expect(badges.nth(1).locator('.count-badge')).toContainText('×1');
+      await expect(models.chips).toHaveCount(1);
+      await expect(models.count(models.chip('Codex'))).toHaveText('1');
+      await expect(models.chipDecrement('Codex')).toBeVisible();
+      await expect(models.chipIncrement('Codex')).toBeVisible();
+      await expect(models.chipRemove('Codex')).toBeVisible();
     });
 
-    test('model selector shows singular when one model selected', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('chip − and + adjust the count; × and stepping to zero remove it', async () => {
+      await models.open();
+      await models.optionIncrement(models.option('Codex')).click();
+      await models.optionIncrement(models.option('Claude Code')).click();
+      await models.close();
+      await expect(models.chips).toHaveCount(2);
 
-      // Select one model
-      await page.locator('button[aria-label="Increment Claude 3.5 Sonnet instances"]').click();
+      await models.chipIncrement('Codex').click();
+      await expect(models.count(models.chip('Codex'))).toHaveText('2');
+      await models.chipDecrement('Codex').click();
+      await expect(models.count(models.chip('Codex'))).toHaveText('1');
 
-      // Close popup
-      await page.locator('body').click();
+      await models.chipRemove('Codex').click();
+      await expect(models.chip('Codex')).toHaveCount(0);
+      await expect(models.chips).toHaveCount(1);
 
-      // Verify a single badge with ×1 is shown
-      const badge = modelSelector.locator('.ts-control .model-badge').first();
-      await expect(badge).toBeVisible();
-      await expect(badge.locator('.count-badge')).toContainText('×1');
+      await models.chipDecrement('Claude Code').click();
+      await expect(models.chips).toHaveCount(0);
+      await expect(models.control).toContainText('Models');
     });
 
-    test('zero instances removes model from selection', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('several agents can be chosen with different counts', async () => {
+      await models.open();
+      await models.optionIncrement(models.option('Codex')).click();
+      await models.optionIncrement(models.option('Codex')).click();
+      await models.optionIncrement(models.option('Claude Code')).click();
+      await models.close();
 
-      // Increment then decrement back to 0
-      const incrementBtn = page.locator(
-        'button[aria-label="Increment Claude 3.5 Sonnet instances"]',
-      );
-      const decrementBtn = page.locator(
-        'button[aria-label="Decrease Claude 3.5 Sonnet instances"]',
-      );
-
-      await incrementBtn.click();
-      await decrementBtn.click();
-
-      // Close popup
-      await page.locator('body').click();
-
-      // Verify no models selected and placeholder restored
-      await expect(modelSelector.locator('.ts-control .text-gray-500')).toHaveText('Models');
+      await expect(models.chips).toHaveCount(2);
+      await expect(models.count(models.chip('Codex'))).toHaveText('2');
+      await expect(models.count(models.chip('Claude Code'))).toHaveText('1');
     });
 
-    test('instance counters persist when reopening popup', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('instance counts persist when the list is reopened', async () => {
+      await models.open();
+      await models.optionIncrement(models.option('Codex')).click();
+      await models.optionIncrement(models.option('Codex')).click();
+      await models.optionIncrement(models.option('Claude Code')).click();
+      await models.close();
 
-      // Set counts
-      await page.locator('button[aria-label="Increment Claude 3.5 Sonnet instances"]').click();
-      await page.locator('button[aria-label="Increment Claude 3.5 Sonnet instances"]').click();
-      await page.locator('button[aria-label="Increment GPT-4 instances"]').click();
-
-      // Close popup
-      await page.keyboard.press('Escape');
-
-      // Reopen popup
-      await modelSelector.click();
-
-      // Verify counts persisted
-      const claudeCount = page.locator(
-        '.ts-dropdown .option[data-value="Claude 3.5 Sonnet"] .count-display',
-      );
-      const gptCount = page.locator('.ts-dropdown .option[data-value="GPT-4"] .count-display');
-
-      await expect(claudeCount).toHaveText('2');
-      await expect(gptCount).toHaveText('1');
+      await models.open();
+      await expect(models.count(models.option('Codex'))).toHaveText('2');
+      await expect(models.count(models.option('Claude Code'))).toHaveText('1');
     });
 
-    test('fuzzy search filters model list', async ({ page }) => {
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+    test('the filter narrows the list by value or display name', async () => {
+      await models.open();
 
-      // TOM Select should have search input
-      const searchInput = visibleDropdown(page).locator('input[type="text"]').first();
-      await searchInput.fill('claude');
+      await models.filter.fill('claude-code');
+      await expect(models.option('Claude Code')).toBeVisible();
+      await expect(models.option('Codex')).toHaveCount(0);
 
-      const dropdown = visibleDropdown(page);
-      await expect(dropdown).toContainText('Claude 3.5 Sonnet');
-      await expect(dropdown).toContainText('Claude 3 Haiku');
-      await expect(dropdown).not.toContainText('GPT-4');
+      await models.filter.fill('codex');
+      await expect(models.options).toHaveCount(1);
+      await expect(models.option('Codex')).toBeVisible();
+
+      await models.filter.fill('no such agent');
+      await expect(models.options).toHaveCount(0);
+      await expect(models.list).toContainText('No models match filter');
+    });
+
+    test('Enter toggles and Right/Left step the highlighted agent', async () => {
+      await models.open();
+      await models.filter.fill('codex');
+      const codex = models.option('Codex');
+
+      await models.filter.press('Enter');
+      await expect(models.count(codex)).toHaveText('1');
+      await models.filter.press('ArrowRight');
+      await expect(models.count(codex)).toHaveText('2');
+      await models.filter.press('ArrowLeft');
+      await expect(models.count(codex)).toHaveText('1');
+      await models.filter.press('Enter');
+      await expect(models.count(codex)).toHaveText('0');
+      await expect(models.chips).toHaveCount(0);
     });
   });
 
   test.describe('TOM Select Features', () => {
     test('popup positioning does not overflow viewport', async ({ page }) => {
-      test.skip(
-        true,
-        'Dashboard draft cards currently receive no availableModels, so model dropdown positioning cannot be exercised here',
-      );
       // Scroll to bottom of page
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
 
-      // Open selector near bottom
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
+      // Open the agent list (the draft card's tallest popup)
+      const models = new ModelsDropdownDriver(page.getByTestId('draft-task-card').first());
+      await models.open();
 
-      // Get dropdown position
-      const dropdown = visibleDropdown(page);
-      const dropdownBox = await dropdown.boundingBox();
+      // Verify the list is within the viewport
+      const listBox = await models.list.boundingBox();
       const viewportSize = page.viewportSize();
-
-      // Verify dropdown is within viewport
-      expect(dropdownBox!.y + dropdownBox!.height).toBeLessThanOrEqual(viewportSize!.height);
+      expect(listBox!.y).toBeGreaterThanOrEqual(0);
+      expect(listBox!.y + listBox!.height).toBeLessThanOrEqual(viewportSize!.height);
     });
 
     test('backdrop displays when dropdown open', async ({ page }) => {
