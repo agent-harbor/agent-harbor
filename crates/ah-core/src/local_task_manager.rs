@@ -70,6 +70,8 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
+        TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
+        TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
     }
 }
 
@@ -3054,6 +3056,17 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring a PtyExitSignal frame on local task manager socket"
+                    );
+                }
+                Ok(
+                    TaskManagerMessage::SessionControlAckRequest(_)
+                    | TaskManagerMessage::SessionControlAck(_),
+                ) => {
+                    // Acknowledgements of session-socket commands travel
+                    // between a recorder and its followers only.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring a session-socket acknowledgement frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {

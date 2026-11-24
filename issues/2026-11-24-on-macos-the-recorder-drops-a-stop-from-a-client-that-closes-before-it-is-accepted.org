@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-24), pending landing
   :owner: Native-Session-Migration (m3:session-migration), 2026-11-24
   :recorded: 2026-11-24
   :observed_in: agent-harbor =session-migration= on m3 (macOS, Darwin 25.5), while fixing =issues/2026-11-19-recorder-integration-expects-the-recorded-command-to-lead-the-pty-session-not-the-command-supervisor.org=
@@ -121,3 +121,57 @@
   =RecorderHandle::teardown_fallbacks()= empty. If a macOS expected-failure
   marker for this defect exists in the e2e tests when the fix lands, the
   fix must remove it in the same change.
+
+* Resolution
+
+  Fixed 2026-11-24 by option (i), pending landing. The attestation is
+  unchanged and still fail-closed.
+
+  - Wire (=crates/ah-core/src/task_manager_wire.rs=): two variants appended
+    to =TaskManagerMessage=. =SessionControlAckRequest(id)= (follower →
+    recorder) asks the recorder to answer for every frame the connection sent
+    before it; =SessionControlAck { id, verdict, reason }= (recorder → that
+    connection only, only when asked) answers /applied/, /refused/ (the peer
+    may not steer) or /not applied/ (with the reason).
+  - Recorders: =setup_session_socket= (=crates/ah-tui/src/record.rs=) and the
+    passthrough recorder's =serve_follower_inner= answer the request through
+    a per-connection queue, written between whole output frames, so the
+    answer does not wait behind the backlog replay.
+  - Client (=crates/ah-core/src/session_control.rs=, =send_acknowledged= and
+    =send_acknowledged_blocking=): writes the frames, a =PassthroughPing= and
+    the request, then keeps the connection, discarding output, until the
+    answer. The client is still connected when the recorder accepts and
+    attests it, so =LOCAL_PEEREPID= reads its pid. Every wait is bounded: 5 s
+    overall; an end of stream (a PTY recorder that predates the request closes
+    on it) ends the wait at once, and a pong without an answer (a passthrough
+    recorder that predates it) ends it 250 ms after the pong, both as
+    /unconfirmed/.
+  - Callers moved to it: the REST executor's session-socket fallback
+    (=TaskExecutor::deliver_terminal_control=, which now reports a refused or
+    unapplied frame as an error), and every e2e harness client
+    (=RecorderHandle::inject_input=, =deliver_question_answer=,
+    =signal_recorded_process_tree=, =signal_recorded_process_tree_sync=;
+    =NativeTuiHarness::inject_bytes_via_recorder= (its 800 ms backlog drain is
+    gone) and =deliver_human_answer= (its half-close is gone)). No other
+    production client writes a frame and closes: the remaining session-socket
+    clients are long-lived followers, and every production stop goes over the
+    recorder-control connection.
+  - A client that still closes right after its write is still refused on
+    macOS; that is the attestation working (option (ii) was rejected).
+  - Spec: =specs/Auto-Daemonization.md=, the session socket's steering rule,
+    describes the acknowledgement.
+  - Tests: =test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept=
+    (=tests/e2e-tests/acp-client-runs-scenario/tests/recorder_integration.rs=)
+    holds the real recorder with =SIGSTOP= while =RecorderHandle::kill= sends
+    its =Signal(15)= and resumes it a second later; it failed on the unchanged
+    code (fixture never got =SIGTERM=, fallbacks
+    =[KilledUnresponsiveRecorder, KilledSurvivorsAfterRecorderExit]=) and
+    passes with the fix. The macOS expected-failure marker (the constant
+    and its one use) is removed, so the harness-cleanup
+    check of =test_recorder_kill_terminates_and_reaps_recorded_process_tree=
+    is hard on every platform again. Unit tests cover the recorder's answers
+    (=crates/ah-tui/src/record/session_socket_tests.rs=, moved out of
+    =record.rs= to keep it under the 1 MiB large-file guard;
+    =serve_follower_duplex.rs=), the
+    client's outcomes (=session_control.rs=), and, on macOS, that a client
+    closed before accept is still refused.

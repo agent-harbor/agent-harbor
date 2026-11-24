@@ -83,7 +83,10 @@ use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
 use ah_core::session_identity::{SpawnIdentity, guard_agent_spawn};
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_core::task_manager_wire::{
+    SESSION_CONTROL_APPLIED, SESSION_CONTROL_NOT_APPLIED, SessionControlAckPayload,
+    TaskManagerMessage,
+};
 use ah_domain_types::redact_cli_args_for_diagnostics;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
@@ -1243,6 +1246,10 @@ where
     .await
 }
 
+/// Why a session-socket frame was not applied when the recording no longer
+/// takes input (it is ending).
+const SESSION_LOOP_GONE: &str = "the recording session is no longer taking input";
+
 /// Write one frame to a follower and flush it. `false` when the follower is
 /// gone, or did not take the frame within `send_timeout` when one is given.
 async fn write_follower_frame<W>(
@@ -1334,6 +1341,13 @@ async fn serve_follower_inner<S>(
                 pending = Some(swap);
                 break;
             }
+            // A command-only client waits for its acknowledgement, not for
+            // the backlog: it goes out between whole frames, at once.
+            while let Ok(direct) = direct_rx.try_recv() {
+                if writer.write_all(&direct).await.is_err() {
+                    return;
+                }
+            }
             if writer.write_all(&frame).await.is_err() {
                 warn!("Failed to send backlog frame to follower, disconnecting");
                 return;
@@ -1412,6 +1426,9 @@ async fn serve_follower_inner<S>(
     // Using the typed [`FollowerToServer`] reader keeps framing identical
     // to the pre-refactor `TaskManagerMessage::read_from` path.
     let reader_future = async move {
+        // Why a frame since the last acknowledgement request was not applied,
+        // if one was not (`ah_core::session_control`).
+        let mut not_applied: Option<String> = None;
         loop {
             match FollowerToServer::read_from(&mut reader).await {
                 Ok(FollowerToServer::Keystrokes(bytes)) => {
@@ -1419,11 +1436,16 @@ async fn serve_follower_inner<S>(
                         "Received {} bytes of injected input from follower",
                         bytes.len()
                     );
-                    let _ = inject_tx.send(bytes);
+                    if inject_tx.send(bytes).is_err() {
+                        not_applied.get_or_insert_with(|| SESSION_LOOP_GONE.to_string());
+                    }
                 }
                 Ok(FollowerToServer::Resize { cols, rows }) => {
                     if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
                         warn!(%error, "Ignoring invalid resize from follower");
+                        not_applied.get_or_insert_with(|| {
+                            format!("invalid PTY resize {cols}x{rows}: {error}")
+                        });
                         continue;
                     }
                     debug!("Received resize from follower: {}x{}", cols, rows);
@@ -1435,7 +1457,9 @@ async fn serve_follower_inner<S>(
                         &tx,
                         &TaskManagerMessage::PtyResize((cols, rows)),
                     );
-                    let _ = resize_tx.send((cols, rows));
+                    if resize_tx.send((cols, rows)).is_err() {
+                        not_applied.get_or_insert_with(|| SESSION_LOOP_GONE.to_string());
+                    }
                 }
                 Ok(FollowerToServer::Ping(id)) => {
                     debug!(id, "Received passthrough latency ping from follower");
@@ -1454,11 +1478,40 @@ async fn serve_follower_inner<S>(
                         break;
                     }
                 }
-                Ok(FollowerToServer::Other(_)) => {
+                Ok(FollowerToServer::Other(message)) => match *message {
+                    TaskManagerMessage::SessionControlAckRequest(id) => {
+                        // This socket attests no peer, so a connection is
+                        // never refused here; the frames before the request
+                        // were handled in order above.
+                        let answer = match not_applied.take() {
+                            Some(reason) => SessionControlAckPayload::new(
+                                id,
+                                SESSION_CONTROL_NOT_APPLIED,
+                                &reason,
+                            ),
+                            None => SessionControlAckPayload::new(id, SESSION_CONTROL_APPLIED, ""),
+                        };
+                        let frame = TaskManagerMessage::SessionControlAck(answer)
+                            .to_length_prefixed_bytes();
+                        let _ = direct_tx.send(frame);
+                    }
+                    TaskManagerMessage::Signal(_) => {
+                        not_applied.get_or_insert_with(|| {
+                            "a passthrough recording takes no signals over its session socket"
+                                .to_string()
+                        });
+                    }
+                    TaskManagerMessage::DeliverQuestionAnswer(_) => {
+                        not_applied.get_or_insert_with(|| {
+                            "a passthrough recording takes no question answers over its session socket"
+                                .to_string()
+                        });
+                    }
                     // Ignore other message types from follower (matches
                     // pre-refactor behavior — frames the recorder isn't expecting
                     // are discarded but the framing stays aligned).
-                }
+                    _ => {}
+                },
                 Err(_) => {
                     debug!("Follower input closed; owned output future remains active");
                     // Don't abort the writer! The follower might just be read-only.
