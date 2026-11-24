@@ -274,6 +274,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         }
       `}
       data-testid="instructions-card"
+      data-popup-boundary
       data-submission-state={props.submissionState ?? 'idle'}
       data-fork-mode={props.isForkMode ?? false}
     >
