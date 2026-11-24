@@ -4,10 +4,9 @@
  */
 
 import { useLocation } from '@solidjs/router';
-import { Show, type JSX } from 'solid-js';
+import { Show } from 'solid-js';
 
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
 import { Breadcrumbs } from './Breadcrumbs';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
@@ -29,8 +28,6 @@ const defaultWorkspace: Workspace = {
 };
 
 export interface NavbarProps {
-  /** Live input inbox, supplied by the application session context. */
-  inputRequired?: JSX.Element;
   /** Available workspaces for the switcher. Falls back to a single default. */
   workspaces?: Workspace[];
   /** Currently active workspace. Falls back to defaultWorkspace. */
@@ -43,10 +40,6 @@ export interface NavbarProps {
   templatePicker?: WorkspaceSwitcherProps['templatePicker'];
   /** The switcher rows' issue and AREQ counts; see `WorkspaceSwitcherProps.loadIndexSummary`. */
   loadIndexSummary?: WorkspaceSwitcherProps['loadIndexSummary'];
-  /** Number of unread notifications (0 hides badge). */
-  unreadNotificationCount?: number;
-  /** Called when the notification bell is clicked. */
-  onNotificationClick?: () => void;
 }
 
 export const Navbar = (props: NavbarProps) => {
@@ -94,39 +87,10 @@ export const Navbar = (props: NavbarProps) => {
       crumbs={<Breadcrumbs />}
       actions={
         <nav class="flex min-w-0 items-center gap-1" aria-label="Primary">
-          <Show
-            when={props.inputRequired}
-            fallback={
-              <button
-                type="button"
-                class={`relative ${barIconButtonClass()}`}
-                onClick={() => props.onNotificationClick?.()}
-                aria-label={`Notifications${(props.unreadNotificationCount ?? 0) > 0 ? ` (${props.unreadNotificationCount} unread)` : ''}`}
-              >
-                <svg
-                  class="h-4 w-4"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    d="M14.857 17.082a23.848 23.848 0 0 0 5.454-1.31A8.967 8.967 0 0 1 18 9.75V9A6 6 0 0 0 6 9v.75a8.967 8.967 0 0 1-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 0 1-5.714 0m5.714 0a3 3 0 1 1-5.714 0"
-                  />
-                </svg>
-                <Show when={(props.unreadNotificationCount ?? 0) > 0}>
-                  <span class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-bold tabular-nums text-on-brand">
-                    {props.unreadNotificationCount! > 99 ? '99+' : props.unreadNotificationCount}
-                  </span>
-                </Show>
-              </button>
-            }
-          >
-            {props.inputRequired}
-          </Show>
-
+          {/* No inbox controls here: the inbox (its bell and Next in inbox)
+              is the status bar's on every page, this one included (the
+              footer draws it when the page has no bar of its own); Prev and
+              Next in a top bar were task navigation on pages with no task. */}
           <ExecutorSummary />
           {/*
             The standalone /remote-view route was retired with the globally

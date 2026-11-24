@@ -37,9 +37,6 @@ vi.mock('../../components/layout/Navbar', () => ({
 vi.mock('../../components/layout/Footer', () => ({
   Footer: () => <footer data-testid="app-footer">App footer</footer>,
 }));
-vi.mock('../../components/common/InboxNavigation', () => ({
-  InboxNavigation: () => <div data-testid="inbox-navigation" />,
-}));
 vi.mock('../../components/platform/HostedAuthGate', () => ({
   HostedAuthGate: (props: { children: JSX.Element }) => <>{props.children}</>,
 }));

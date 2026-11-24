@@ -10,7 +10,6 @@
 
 import type { JSX } from 'solid-js';
 
-import { InboxNavigation } from '../components/common/InboxNavigation';
 import { AppFrame } from '../components/layout/AppFrame';
 import { Navbar } from '../components/layout/Navbar';
 import { FakeInboxProvider } from './fixtures/inbox';
@@ -18,7 +17,7 @@ import { FakeInboxProvider } from './fixtures/inbox';
 export function AppPageFrame(props: { children: JSX.Element }): JSX.Element {
   return (
     <FakeInboxProvider>
-      <AppFrame navbar={<Navbar inputRequired={<InboxNavigation />} />}>{props.children}</AppFrame>
+      <AppFrame navbar={<Navbar />}>{props.children}</AppFrame>
     </FakeInboxProvider>
   );
 }

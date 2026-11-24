@@ -6,7 +6,6 @@ import { useLocation, type RouteSectionProps } from '@solidjs/router';
 import { Show } from 'solid-js';
 
 import { Navbar } from '../components/layout/Navbar';
-import { InboxNavigation } from '../components/common/InboxNavigation';
 import { AppFrame } from '../components/layout/AppFrame';
 import { HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
@@ -40,7 +39,6 @@ export default function AppLayout(props: RouteSectionProps) {
           navbar={
             <Show when={!hasOwnTopBar(location.pathname)}>
               <Navbar
-                inputRequired={<InboxNavigation />}
                 templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
                 loadIndexSummary={loadWorkspaceIndexSummary}
               />
