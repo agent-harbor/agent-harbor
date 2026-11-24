@@ -100,12 +100,11 @@ function mirrorSegments(text: string, terms: readonly MirrorTerm[]): MirrorSegme
 }
 
 /**
- * The one look of a sidebar's text input (the filter boxes, the changed-files
- * search): the input fill, the >= 3:1 interactive boundary and the brand edge
- * on focus, on the input itself or on a frame around it.
+ * A sidebar's text input (the filter boxes, the changed-files search): the
+ * app's one text field (`.input`), on the input itself or on a frame around
+ * it, sized by its contents.
  */
-export const SIDEBAR_INPUT_FRAME =
-  'rounded-lg border border-bdr-interactive bg-surface-input focus-within:border-brand';
+export const SIDEBAR_INPUT_FRAME = 'input h-auto rounded-lg p-0';
 
 export function HistorySearch(props: HistorySearchProps): JSX.Element {
   let inputRef: HTMLInputElement | undefined;

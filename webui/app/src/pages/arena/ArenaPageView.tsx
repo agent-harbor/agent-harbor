@@ -102,7 +102,7 @@ function AnswerPane(props: {
       <div class="mb-3 flex items-center gap-2">
         <h2 class="text-sm font-semibold text-heading">{props.label}</h2>
         <Show when={props.revealed && props.revealedModel}>
-          <span class="rounded bg-surface-hover px-2 py-0.5 text-xs text-secondary">
+          <span class="rounded border border-bdr-interactive px-2 py-0.5 text-xs font-medium text-primary">
             {props.revealedModel}
           </span>
           <Show when={props.eloChange !== undefined}>
@@ -169,7 +169,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               props.category === 'research' ? 'Enter your research brief…' : 'Enter your question…'
             }
             aria-label={props.category === 'research' ? 'Research brief' : 'Question'}
-            class="w-full rounded-lg border border-bdr-interactive bg-surface-input p-4 text-sm text-primary placeholder:text-muted focus:border-brand focus:ring-1 focus:ring-brand focus:outline-none"
+            class="input w-full p-4 text-sm"
             rows={4}
             disabled={props.battle.phase !== 'idle'}
           />
