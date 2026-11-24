@@ -3574,6 +3574,17 @@ itself proof that the config parses and the filterset compiles.
 
 *** What this draw lands
 
+    #+begin_quote
+    *Superseded by draw 28.* The script below matches an environment marker
+    that macOS does not show for the binary that leaked (=/bin/sh= is an Apple
+    platform binary, and the kernel redacts the environment in
+    =KERN_PROCARGS2= for one), and it duplicated
+    =scripts/cleanup-test-processes.sh=, which the test runner already calls at
+    suite startup and exit. The measurements and the replacement -- one arm in
+    that script, matching the private test-run namespace in the process's
+    arguments -- are in the draw 28 section.
+    #+end_quote
+
     =scripts/sweep-leaked-test-processes.sh=, run in the Rust tests job
     *before it measures anything* -- the CPU counterpart of the disk floor
     guard that was already there. It considers only processes of the invoking
@@ -3607,6 +3618,140 @@ itself proof that the config parses and the filterset compiles.
     average of 86.90*. The repository side of this is done; what is left is
     host capacity, and no cap, bound or budget in this branch can buy it.
 
+* Draw 28 (=f4d59a0d8d=): the TypeScript cap holds, two host guards take four required contexts, and the sweep was looking for something macOS does not show
+
+  Pushed at 00:51Z with three commits on top of draw 27: the TypeScript cap at
+  90, the leaked-process sweep, and draw 27's write-up. Two of the three were
+  answered within the draw, one of them against me.
+
+** What the draw settles
+
+  *The TypeScript cap was the right change.* Draw 27 lost =embed-protocol= and
+  =loop-driver= at exactly 30 minutes; in this draw both passed, as did =embed=
+  and =sdk=, and no leg was cut at the cap. The two legs that did fail,
+  =ah-lib= and =milestones-file=, failed in =Setup Nix= with a host message,
+  not at a bound (below). =webui= was green in 69 minutes. Nothing in the
+  repository asserts the old cap, so draw 23's self-inflicted =lint= break did
+  not repeat.
+
+  *Four required contexts were lost to two host guards, and neither is a
+  verdict on this branch.* Both guards say so themselves, in the job log:
+
+  - =Build devshell \vert{} x86_64-linux= (29 min), =Deploy WebUI /
+    deploy-site= (22 min) and =Deploy Website / deploy-site= (34 min), all on
+    =nixos-ci-bare-002=, each killed with exit 143 while still copying paths
+    from =cache.nixos.org=:
+
+    #+begin_example
+    nixos-ci-bare-002: the runner pool zfs_root/root/var/lib/incus-storage has
+    6.5 GiB free (guard floor 9 GiB), so the host stopped this job, the largest
+    writer on the pool, before the disk filled. This is an infrastructure
+    failure, not a verdict on the change: re-run the job.
+    #+end_example
+
+    The same message fired at 9.0 GiB against a 9 GiB floor, at 10.4 GiB
+    against 21, at 11.7 GiB against 16 and at 14.2 GiB against 19 -- the floor
+    is per job, so the five killings are five different jobs each judged
+    against its own expected write. The two TypeScript legs above are the
+    other two. Sampled 50 minutes later the dataset was back to 34.9 GiB free
+    and the pool at 90 % capacity with 350 GiB free and 81 % fragmentation, so
+    the guard did its work and the host recovered by killing this draw.
+
+  - =Deploy Docs site / deploy-site= (9 min), on =nixos-ci-bare-001=, exit 137
+    in =Setup Nix= during =Start Attic watch-store=:
+
+    #+begin_example
+    nixos-ci-bare-001: this job reached 12 GiB memory cap and the kernel
+    OOM-killed 1 process(es) in it.
+    #+end_example
+
+    =Sandbox isolation \vert{} x86_64-linux= went the same way.
+
+  Those are items (15) and (21), not new findings; what is new is that between
+  them they can take four of the ten required contexts in a single draw
+  without any of the ten having been evaluated. Six whole workflow runs were
+  cancelled in the same window as collateral.
+
+  *The darwin build is item (24) again, undiminished.* =Build package \vert{}
+  aarch64-darwin= started at 00:51:24Z on =m3-agent-harbor-002= and was still
+  in its =Build, push to Attic, and collect metadata= step 3 h 30 min later,
+  with =Rust tests \vert{} aarch64-darwin= held =pending= behind it by the
+  =ah-heavy-darwin-663= group the whole time. For comparison draw 27's build
+  released the group at 21:04:29 and the shard started six seconds later.
+
+** The sweep committed in draw 28 could not have worked, and why
+
+  Draw 27 found two orphaned busy loops on m3 and this branch answered with
+  =scripts/sweep-leaked-test-processes.sh=, matching the environment marker
+  =ah-test-process-tree= documents. Both halves of that were wrong, and
+  checking the fix against the live orphans before trusting it is what showed
+  it.
+
+  *macOS does not show that marker.* =ps -E= reads the environment from
+  =KERN_PROCARGS2=, and the kernel redacts it there for an Apple platform
+  binary. =/bin/sh= is one, and =/bin/sh= is exactly what the fixture leaves
+  behind, because the loop's work (=printf=) is a shell builtin and so the
+  shell itself is the long-lived process. Measured on m3 on 2026-11-24, in one
+  scan:
+
+  | process | =ps -E -ww= line |
+  |---------+------------------|
+  | the two orphans (=/bin/sh -c=) | 116 characters -- argv, no environment at all |
+  | =Runner.Listener= (a nix-store binary) | 2804 characters, environment included |
+
+  The redaction is not about age, uid or orphanhood: as root the orphans still
+  showed nothing, and a probe spawned seconds earlier showed a marked
+  =/bin/sleep= at 13 characters with no environment beside a nix-store =sleep=
+  at 2913 characters carrying its marker. The crate's documented recipe, =ps
+  -E -ww -A \vert{} grep AH_TEST_PROCESS_TREE_=, therefore finds a leak on
+  Linux and never on macOS -- and macOS is where this one happened. That
+  sentence in =crates/ah-test-process-tree/src/lib.rs= now says so.
+
+  *And the sweep duplicated a facility that was already running.*
+  =scripts/cleanup-test-processes.sh= is called by =scripts/run-test-suite.sh=
+  at suite startup (with =AH_TEST_TMPDIR= cleared, which makes it a
+  stale-process scan over the whole worktree) and again at exit, it carries a
+  suite-owner identity protocol with PID-reuse guards and bounded
+  re-collection, and it has some two dozen regression tests. It attributes a
+  candidate by its *arguments*: each arm names a program together with the
+  private test-run namespace =.aht-<md5 of the worktree root>/run-<pid>= that
+  only this worktree's suite writes into. =ah agent record=,
+  =ah daemon serve=, =ah server start=, =ah-fs-snapshots-daemon=, the
+  loop-driver shim, =wezterm-mux-server=, the llm-api-proxy test server -- and
+  no arm for a plain shell. That is the whole reason the two orphans survived
+  every suite that ran on that runner after them: the scan read their
+  arguments, found the namespace, and had nothing to match them with.
+
+  So draw 29 carries one arm in that script instead:
+
+  #+begin_src bash
+  if [[ "$args" == "/bin/sh -c "* && "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
+    emit_candidate_if_owned "$pid" "$proc_source_row" "$args"
+    continue
+  fi
+  #+end_src
+
+  through the same ownership gate as its neighbours, with the rows and
+  expectations added to the contract test beside it (a dry run over the
+  existing fixture selects a shell under this worktree's namespace and still
+  ignores one under another hash and one under no namespace), and the
+  duplicate script and its CI step deleted. The leak is now reclaimed by the
+  job that creates it rather than by the next job to run.
+
+  The two live orphans were killed by hand at 04:18Z -- 47 h and 24 h old, a
+  core each, both reparented to pid 1, both verified by argv against the
+  fixture first. m3's one-minute load average went from 46.31 to 30.91. They
+  were the last of their kind on the host: a scan for the fixture's command
+  line afterwards found none.
+
+** What this draw does not settle
+
+  Whether the darwin shard passes once it is allowed to run, which is still
+  the tenth required context and still waiting on the 3 h 30 min build beside
+  it. Whether the =RUN_BUDGET= fix holds on the linux shard, which started
+  only after this was written. And nothing about the two host guards, which
+  are items (15), (21) and (24) and need capacity, not a commit.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3627,9 +3772,9 @@ itself proof that the config parses and the filterset compiles.
   | (11) | the platform sha1 control, which cannot land in this promotion | next promotion | patch kept above |
   | (12) | the windows shard's verdict-less four-hour cancellations | operator | open |
   | (14) | m3's disk, largely answered by (18) | operator | recurring: five authorised cargo-target sweeps so far; on 21 Nov the host was at 99 % and the commit for draw 21 was refused by the clippy hook's own 42 GiB guard, which took a 99.6 GiB =cargo clean= of this worktree's target dir to clear |
-  | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open |
+  | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open, and in draw 28 it took three of the ten required contexts at once: =nixos-ci-bare-002= killed =Build devshell \vert{} x86_64-linux=, =Deploy WebUI= and =Deploy Website= (plus two TypeScript legs) as "the largest writer on the pool" at 6.5-14.2 GiB free against per-job floors of 9-21 GiB, all while fetching from =cache.nixos.org=. The pool was at 90 % capacity with 81 % fragmentation; the dataset was back to 34.9 GiB free once the draw had been killed. The guard is doing exactly what it says, so the ask is the pool, not the floor |
   | (20) | the fleet-wide Attic cache timeout that dominated draw 17 | operator | open |
-  | (21) | =/proc= and the memory cap differ between the two bare linux pools | operator | recorded, not blocking |
+  | (21) | =/proc= and the memory cap differ between the two bare linux pools | operator | recorded, and in draw 28 blocking: =nixos-ci-bare-001= OOM-killed =Deploy Docs site / deploy-site= -- a required context -- and =Sandbox isolation \vert{} x86_64-linux= at its 12 GiB cap, both inside =Setup Nix= at =Start Attic watch-store=, which is a fetch rather than a build and has no =--max-jobs= to lower |
   | (16) | the cold-store deploy shell (a flake-rate item) | operator | open |
   | (17) | m3's stuck =spindump=, and =sample(1)= never returning | operator | open, needs sudo |
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
@@ -3639,7 +3784,7 @@ itself proof that the config parses and the filterset compiles.
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput. *Draw 27 put a number on the darwin half*: m3 is a *16-CPU* machine carrying two =nix-darwin= runners and VM guests, and it was sampled at a *load average of 86.90*. The same 21194-cell suite that passed in 1139 s with 8 slow cells on 2026-11-20 took 2724 s with 77 slow and lost 42 cells; one cell went from 33.6 s to 361.5 s. Two of those sixteen cores were this repository's own leak, now swept in-job; the other fourteen are the host's other tenants |
   | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |
-  | (28) | m3's =fseventsd= is a runaway: *179% CPU and 31.6 GB resident* after ten days 18 h, sampled 2026-11-24 | operator | new, draw 27. The likely cause is now fixed in this repository -- two orphaned test fixtures rewriting a 64 KiB file in a tight loop inside =/Users/Shared/.aht-*= for 45 h and 22 h, which this draw's sweep removes -- but the 31.6 GB already accumulated does not shrink on its own. Needs a reboot or =launchctl kickstart -k system/com.apple.fseventsd=. Every file-watching test on that host pays for it, and so does every =git status= |
+  | (28) | m3's =fseventsd= is a runaway: *179% CPU and 31.6 GB resident* after ten days 18 h, sampled 2026-11-24 | operator | new, draw 27. The likely cause is gone -- two orphaned test fixtures rewriting a 64 KiB file in a tight loop inside =/Users/Shared/.aht-*= for 47 h and 24 h, killed by hand at 04:18Z on 2026-11-24, with the repository-side fix that keeps them from accumulating again landed in draw 29 (the sweep committed in draw 28 could not have found them: see that section) -- but the 31.6 GB already accumulated does not shrink on its own. Needs a reboot or =launchctl kickstart -k system/com.apple.fseventsd=. Every file-watching test on that host pays for it, and so does every =git status= |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
