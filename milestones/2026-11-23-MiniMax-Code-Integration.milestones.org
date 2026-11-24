@@ -258,14 +258,14 @@
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
    =output_matchers/minimax_code.rs= from captured ANSI output.
 
 *** Deliverables
-    - [ ] Matcher plus =message_detector= wiring
+    - [X] Matcher plus =message_detector= wiring (=MinimaxCodeOutputMatcher= from a 0.7.6 PTY capture, =tests/fixtures/minimax-code/0.7.6/tui_lines.txt=)
 
 *** Verification
     - Matcher unit tests over captured TUI output

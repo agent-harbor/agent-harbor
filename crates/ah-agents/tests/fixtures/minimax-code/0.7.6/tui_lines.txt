@@ -1,0 +1,63 @@
+# MiniMax Code 0.7.6 native TUI, 120x40 PTY, ANSI stripped, de-duplicated (M9 capture).
+# A turn that ran one bash call ("print a marker") and replied "done after tool".
+[>7u
+              ███╗   ███╗██╗███╗   ██╗██╗███╗   ███╗ █████╗ ██╗  ██╗     ██████╗ ██████╗ ██████╗ ███████╗
+              ████╗ ████║██║████╗  ██║██║████╗ ████║██╔══██╗╚██╗██╔╝    ██╔════╝██╔═══██╗██╔══██╗██╔════╝
+              ██╔████╔██║██║██╔██╗ ██║██║██╔████╔██║███████║ ╚███╔╝     ██║     ██║   ██║██║  ██║█████╗
+              ██║╚██╔╝██║██║██║╚██╗██║██║██║╚██╔╝██║██╔══██║ ██╔██╗     ██║     ██║   ██║██║  ██║██╔══╝
+              ██║ ╚═╝ ██║██║██║ ╚████║██║██║ ╚═╝ ██║██║  ██║██╔╝ ██╗    ╚██████╗╚██████╔╝██████╔╝███████╗
+              ╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝     ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝
+  ╭─ v0.7.6 ──────────────────────────────────────────────────────────────────────────────────── ◌ Checking account ─╮
+  │ Tips for getting started                                                                                         │
+  │ › Run /init to teach MCode this repo.                                                                            │
+  │ › Use @ for files; Ctrl+V for images.                                                                            │
+  │ › Use /context to check the current Session context budget.                                                      │
+  ├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ What's new · /changelog for history                                                                              │
+  │ › With several images attached, the agent can match each inline image to its file name and path, numbered in or… │
+  │ › Fixed a time limit such as mcode exec --timeout carrying over to later turns in the same session; the remaini… │
+  │ › Fixed turns on Windows being interrupted when antivirus, the search indexer, or a backup tool briefly held th… │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+    ⠋ Starting server...
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ›  Ask Mcode to do anything
+  …/home/user/work │ Permissions │ ✦ no model
+    ⠙ Starting server...
+    ⠹ Starting server...
+    ⠸ Starting server...
+    ⠼ Starting server...
+    ⠴ Starting server...
+    ⠦ Starting server...
+  ╭─ v0.7.6 ─────────────────────────────────────────────────────────────────────────────────────────────── ● Ready ─╮
+    ⠧ Starting server...
+  …/home/user/work │ Permissions │ ✦ poc-model
+    ⠇ Starting server...
+    ⠏ Starting server...
+  ╭─ v0.7.6 ─────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+   › run the marker command
+    ⠋ Loading · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  …/home/user/work │ Full access │ ✦ poc-model · Thinking Off
+    ⠙ Loading · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠹ Loading · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠸ Loading · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠼ Loading · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  └ • Running
+    ⠋ Running · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  …/home/user/work │ Full access │ ✦ poc-model · Thinking Off
+  └ • Running  print a marker
+    ⠙ Running · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠹ Running · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  └ • Ran  print a marker · 1 output line
+    ⠋ Loading · ⚡ 263 tok/s · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠙ Loading · ⚡ 263 tok/s · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+    ⠹ Loading · ⚡ 263 tok/s · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  ● done after tool
+    ⠋ Running · ⚡ 263 tok/s · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  …/home/user/work │ Full access │ ✦ poc-model · Thinking Off
+    ⠋ Loading · ⚡ 242 tok/s · Alt+Enter queue · Enter steer · Ctrl+O details · Esc stop
+  …/home/user/work │ Full access │ ✦ poc-model · Thinking Off │ Context 100% left
+    └ Completed in 0s · ⚡ 242 tok/s
+    Message · Enter send · Ctrl+J newline                      Tip: /feedback previews redacted feedback before upload
+  …/home/user/work │ Full access │ ✦ poc-model · Thinking Off │ Context 100% left
+  …/home/user/work │ ◇ run the marker command │ Full access │ ✦ poc-model · Thinking Off │ Context 100% left
+    Message · Enter send · Ctrl+J newline                    Tip: /goal keeps multi-step work focused on a finish line
