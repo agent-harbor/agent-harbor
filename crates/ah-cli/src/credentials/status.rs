@@ -4165,6 +4165,7 @@ mod tests {
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
+            latest_binding: None,
         }
     }
 
@@ -5332,6 +5333,8 @@ claude:work-a
   Plan               max (from the stored credential or registry telemetry)
   Signed in          signed in
   Available          now
+  Weekly reset       Mon 14:00 (in 3d4h)
+  Unspent            59% of the weekly quota
   Agent credential   setup token · 355d left
     kind             setup token (long-lived-issued-token)
     device           dev-laptop

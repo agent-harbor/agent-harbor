@@ -54,6 +54,23 @@
   in process), and it gave the agent none of the server's
   =agent_env_overrides=.
 
+  Found 2026-11-24, by hand (=llm-api-proxy raw-tls-mitm-launch
+  --inject-node-extra-ca --origin 160.79.104.10:443 --route
+  api.anthropic.com=https://api.anthropic.com -- claude -p ok=, with
+  =CLAUDE_CODE_CHILD_SESSION=, =CLAUDECODE= and the trust variables unset):
+  - The refusal is not specific to ACP. Plain Claude Code 2.1.322 and
+    2.1.280 refuse the same way under that launch. The child does see
+    =NODE_EXTRA_CA_CERTS= set to the absolute =ca.pem= (checked with =env= as
+    the child).
+  - Node 24 under the same launch, with the same variable, trusts the CA. Its
+    request completes the handshake (the proxy then answers 502).
+  - =CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1= does not change it. The
+    binary also reads =CLAUDE_CODE_CERT_STORE=, =NODE_USE_SYSTEM_CA= and
+    =--use-system-ca=, which are not tried yet.
+  So the open question is why the native e2e's Claude Code launches trust
+  the same kind of CA. Diff that launch's environment and arguments against
+  this one first.
+
 * Plan
 
   Launch =ah agent start --agent acp --acp-agent-cmd claude-code-acp

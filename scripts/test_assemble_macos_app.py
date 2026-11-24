@@ -469,13 +469,13 @@ class BundleDylibClosureTests(TestCase):
     def load(self, path: Path) -> dict:
         return json.loads(path.read_text())["fake_macho"]
 
-    def run_closure(self) -> subprocess.CompletedProcess:
+    def run_closure(self, *extra: str, cli: Path | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["NIX_STORE"] = str(self.store)
         env.pop("AH_MACOS_DYLIB_LISTER", None)
         result = subprocess.run(
-            ["bash", str(CLOSURE_SCRIPT), str(self.cli)],
+            ["bash", str(CLOSURE_SCRIPT), str(cli or self.cli), *extra],
             env=env,
             capture_output=True,
             text=True,
@@ -550,6 +550,49 @@ class BundleDylibClosureTests(TestCase):
         self.assertEqual(ort["deps"], ["@loader_path/libabsl_base.dylib", system])
         self.assertEqual(ort["rpaths"], ["@loader_path"])
         self.assertFalse((self.cli / "lib" / "README").exists())
+
+    def test_lib_subpath_puts_the_closure_beside_bin(self) -> None:
+        # The fleet's standalone `ah` (PKG-AREQ9 item 5): executables in bin/,
+        # the closure and the command-trace shim in lib/ beside it.
+        system = "/usr/lib/libSystem.B.dylib"
+        crypto = self.store_lib("bb-openssl", "libcrypto.3.dylib", deps=[system])
+        ssl = self.store_lib("bb-openssl", "libssl.3.dylib", deps=[crypto, system])
+        root = self.tmp / "ah-0123456789ab-arm64"
+        bin_dir = root / "bin"
+        self.macho(bin_dir / ".ah-wrapped", deps=[ssl, system])
+        (bin_dir / "ah").write_text("#!/bin/bash\nexec true\n")
+        self.macho(
+            root / "lib" / "libah_command_trace_shim.dylib",
+            id=str(self.store / "dd-shim" / "lib" / "libah_command_trace_shim.dylib"),
+            deps=[system],
+        )
+
+        result = self.run_closure("--lib-subpath", "../lib", cli=bin_dir)
+        self.assertEqual(result.returncode, 0, f"log: {self.log_path}")
+
+        self.assertFalse((bin_dir / "lib").exists())
+        self.assertEqual(
+            sorted(p.name for p in (root / "lib").iterdir()),
+            ["libah_command_trace_shim.dylib", "libcrypto.3.dylib", "libssl.3.dylib"],
+        )
+        self.assertEqual(
+            self.load(bin_dir / ".ah-wrapped")["deps"], ["@loader_path/../lib/libssl.3.dylib", system]
+        )
+        self.assertEqual(
+            self.load(root / "lib" / "libssl.3.dylib")["deps"][0], "@loader_path/libcrypto.3.dylib"
+        )
+        self.assertEqual(
+            self.load(root / "lib" / "libah_command_trace_shim.dylib")["id"],
+            "@loader_path/libah_command_trace_shim.dylib",
+        )
+
+    def test_lib_subpath_must_stay_below_or_beside_the_cli_dir(self) -> None:
+        self.macho(self.cli / "ah", deps=["/usr/lib/libSystem.B.dylib"])
+        for bad in ("/abs/lib", "../../lib", "lib/../..", "./lib", "", "..", "lib/"):
+            with self.subTest(subpath=bad):
+                result = self.run_closure("--lib-subpath", bad)
+                self.assertEqual(result.returncode, 2, f"log: {self.log_path}")
+                self.assertIn("--lib-subpath", result.stderr)
 
     def test_unresolvable_rpath_dependency_fails(self) -> None:
         self.macho(self.cli / "ah", deps=["@rpath/libmissing.dylib"], rpaths=["/nowhere"])

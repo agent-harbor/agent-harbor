@@ -34,6 +34,7 @@ pub mod cursor_proto;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
+pub mod log_events;
 /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`): a production
 /// part of the proxy, off unless a launch enables it.
 pub mod manager_feed;
@@ -64,6 +65,7 @@ pub mod proxy_admin;
 /// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;
 pub mod remote;
+pub mod request_log;
 pub mod request_recorder;
 pub mod request_shield;
 pub mod response_rehydrate;

@@ -13,13 +13,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
-import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
-import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
+import { CARD_GRID, SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
   createStandInWorkspaceSidebarServices,
   type StandInSidebarOptions,
-} from '../stand-in';
+} from '../../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
   CARD_MIN_WIDTH,
@@ -112,14 +112,24 @@ describe('the workspace tree reads', () => {
           state: 'running',
           completed: 1,
           total: 4,
+          deliverables: { done: 5, total: 20 },
+          currentMilestone: 'M2: Routing',
           sessions: [],
         },
       ],
     });
+    // A campaign's milestones are counted, not listed as its deliverables.
     expect(plan.milestones.map(m => [m.title, m.status, m.deliverables.length])).toEqual([
-      ['A', 'completed', 3],
-      ['B', 'in_progress', 4],
+      ['A', 'completed', 0],
+      ['B', 'in_progress', 0],
     ]);
+    expect(plan.milestones[0]!.progress).toEqual({ milestones: { done: 3, total: 3 } });
+    expect(plan.milestones[0]!.current).toBeUndefined();
+    expect(plan.milestones[1]!.progress).toEqual({
+      milestones: { done: 1, total: 4 },
+      deliverables: { done: 5, total: 20 },
+    });
+    expect(plan.milestones[1]!.current).toBe('M2: Routing');
     expect(plan.currentMilestone).toBe('b');
   });
 });
@@ -144,7 +154,9 @@ describe('the left sidebar', () => {
       const el = row(id)!;
       expect(el, id).toBeTruthy();
       expect(el.className, id).toMatch(/\bpx-3\b/);
-      expect(el.className, id).toMatch(/\bpy-2\b/);
+      // One 32 px row height for every kind (LSB-38).
+      expect(el.className, id).toMatch(/\bmin-h-8\b/);
+      expect(el.className, id).toMatch(/\bpy-1\.5\b/);
       expect(el.className, id).toMatch(/\brounded-lg\b/);
       expect(el.querySelector('[data-row-title]')!.className, id).toMatch(/\btext-xs\b/);
     }
@@ -166,7 +178,7 @@ describe('the left sidebar', () => {
     // The pill ends the row; the pie leads it.
     expect(pill.parentElement!.lastElementChild).toBe(pill);
     expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
-      '9 of 19 milestones',
+      '71 of 132 deliverables · 9 of 19 milestones',
     );
     // The whole tree, finished sessions included, indented by depth.
     for (const id of [
@@ -212,7 +224,7 @@ describe('the left sidebar', () => {
     const { sidebar, row, loaded } = setup();
     await loaded();
     const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
-    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(group.querySelector('h3')!.textContent).toBe('Active Branches');
     expect(sidebar.textContent).not.toContain('Other sessions');
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
@@ -287,7 +299,7 @@ describe('the left sidebar', () => {
         conversation.querySelector('[data-row-title]')!.textContent!.trim(),
       );
       expect(conversation.querySelector('[data-testid="progress-dot"]'), id).toBeTruthy();
-      expect(conversation.querySelector('.text-amber-300'), id).toBeNull();
+      expect(conversation.querySelector('.text-status-waiting-text'), id).toBeNull();
     }
     // What waits on the operator is the pie's tone, said in its tooltip.
     const waiting = row('conv-areq-ledger', 'conversation')!;
@@ -324,26 +336,54 @@ describe('the left sidebar', () => {
     fireEvent.click(row('sess-typeahead')!.querySelector('[data-row-title]')!);
     expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-typeahead');
     fireEvent.click(screen.getByTestId('sidebar-new-conversation'));
-    expect(navigate).toHaveBeenLastCalledWith('/home');
+    expect(navigate).toHaveBeenLastCalledWith('/');
   });
 
   it('opens the progress popup from a pie, with the plan of that row', async () => {
     const { row, loaded } = setup();
     await loaded();
     const initiativePie = row('initiative:Manager UX')!.querySelector('button[aria-label]')!;
-    expect(initiativePie.getAttribute('aria-label')).toBe('21 of 35 milestones');
+    // The pie counts deliverables and names both ratios (the operator, 2026-11-24).
+    expect(initiativePie.getAttribute('aria-label')).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
+    expect(
+      Number(
+        initiativePie
+          .querySelector('[data-testid="initiative-progress-dot"]')!
+          .getAttribute('data-fraction'),
+      ),
+    ).toBeCloseTo(129 / 202);
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
+    // Its overall progress is the pie's: the deliverables, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('64%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '129 of 202 deliverables · 21 of 35 milestones',
+    );
+    // Each campaign's card words its counts as the summary does.
+    expect(
+      within(viewer)
+        .getAllByTestId('milestone-progress')
+        .map(el => el.textContent),
+    ).toContain('71 of 132 deliverables · 9 of 19 milestones · now FM18: WebUI Home');
+    // An anchored popup, not a modal: a click inside keeps it, one outside closes it.
+    fireEvent.pointerDown(viewer);
     fireEvent.click(viewer);
+    expect(screen.getByTestId('task-progress-viewer')).toBe(viewer);
+    fireEvent.pointerDown(document.body);
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
+    // A session whose deliverables are not known: its milestones.
     expect(sessionPie.getAttribute('aria-label')).toBe('2 of 5 milestones');
     fireEvent.click(sessionPie);
     await waitFor(() =>
       expect(screen.getByTestId('task-progress-viewer').textContent).toContain('M11: priorities'),
     );
+    expect(screen.getByTestId('progress-percent').textContent).toBe('40%');
+    expect(screen.getByTestId('progress-ratios').textContent).toBe('2 of 5 milestones');
   });
 
   it('lists finished sessions and history entries in History, which the search filters', async () => {
@@ -366,6 +406,29 @@ describe('the left sidebar', () => {
       ]),
     );
     expect(row('chat-inbox-triage')).toBeNull();
+  });
+
+  it('ends each History row with its last activity as a short relative date', async () => {
+    const now = Date.parse('2026-11-21T12:00:00Z');
+    const { row, loaded } = setup({ kind: 'new' }, { now: () => now });
+    await loaded();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    await waitFor(() => expect(row('sess-archived-rename')).toBeTruthy());
+    const age = (id: string) =>
+      row(id)?.querySelector('[data-testid="sidebar-row-age"]')?.textContent ?? null;
+    // Finished sessions of the tree: the pie and the title, then the date.
+    expect(age('sess-done')).toBe('3d');
+    expect(age('sess-flaky-ci')).toBe('2w');
+    expect(age('sess-docs-tour')).toBe('1mo');
+    // History entries the search found: a chat and an indexed coding session.
+    expect(age('chat-keychain')).toBe('5d');
+    expect(age('sess-archived-rename')).toBe('2w');
+    // The full time is the tooltip.
+    expect(row('chat-keychain')?.querySelector('time')?.getAttribute('datetime')).toBe(
+      '2026-11-16T09:12:00Z',
+    );
+    // Rows outside History carry no date.
+    expect(row('sess-ux-home')?.querySelector('[data-testid="sidebar-row-age"]')).toBeNull();
   });
 
   it('mirrors the search in ?q=: opens with it, writes it once typing pauses, follows outside changes', async () => {
@@ -451,7 +514,10 @@ describe('the left sidebar', () => {
         },
       },
     );
-    expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
+    const error = await screen.findByTestId('sidebar-error');
+    // It names the list that failed and the status in words (LSB-26).
+    expect(error.textContent).toContain("Couldn't load conversations");
+    expect(screen.getByTestId('sidebar-error-summary').textContent).toBe('Server error 500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
   });
 });
@@ -488,16 +554,17 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
-    const { sidebar, loaded } = setup();
+  it('lays the cards out on the dashboard masonry grid (20 rem columns, 8 px apart) only as cards', async () => {
+    const { vm, sidebar, loaded } = setup();
     await loaded();
-    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
-    for (const cls of [
-      '@min-[600px]:grid-cols-2',
-      '@min-[900px]:grid-cols-3',
-      '@min-[1200px]:grid-cols-4',
-    ])
-      expect(grid.classList).toContain(cls);
+    const grid = () => sidebar.querySelector('[data-group="conversations"] > div')!;
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(CARD_GRID.split(' ')).toEqual(
+      expect.arrayContaining(['columns-[20rem]', 'gap-2', '*:mb-2', '*:break-inside-avoid']),
+    );
+    for (const cls of CARD_GRID.split(' ')) expect(grid().classList).toContain(cls);
+    vm.setWidth(320);
+    expect(grid().classList).not.toContain('columns-[20rem]');
   });
 
   it('shows cards at the full width whatever was measured', async () => {

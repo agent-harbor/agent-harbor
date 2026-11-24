@@ -33,7 +33,7 @@
 #   - e2e_yum_repo_install: Add repo, dnf makecache, install all package variants:
 #       * agent-harbor (complete CLI suite)
 #       * agent-harbor-fs (FUSE filesystem host)
-#       * agent-harbor-cli (CLI tools)
+#       * agent-harbor-ai-tools (AI coding agents)
 #       * agent-harbor-gui (Desktop GUI)
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
 #
@@ -217,9 +217,9 @@ EOF
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -290,10 +290,10 @@ EOF
             echo ""
             echo "=== All YUM repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 else
@@ -345,9 +345,9 @@ EOF
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -414,10 +414,10 @@ EOF
             echo ""
             echo "=== All YUM repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 fi

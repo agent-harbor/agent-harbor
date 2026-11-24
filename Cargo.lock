@@ -821,6 +821,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
@@ -1393,13 +1394,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-bundled-oq"
-version = "0.6.17"
-dependencies = [
- "org-query-cli",
-]
-
-[[package]]
 name = "ah-cache-algebra"
 version = "0.6.17"
 dependencies = [
@@ -1478,6 +1472,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-git-materializer",
+ "ah-git-remote-identity",
  "ah-hang-diag",
  "ah-history-adapters",
  "ah-identity-provider",
@@ -1490,9 +1485,11 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
+ "ah-macos-install-check",
  "ah-macos-keychain",
  "ah-macos-launcher",
  "ah-manager-agent",
+ "ah-memory-guard",
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
@@ -1518,6 +1515,7 @@ dependencies = [
  "ah-remote-session-daemon",
  "ah-repo",
  "ah-repo-providers",
+ "ah-repository-fetcher",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-mock-client",
@@ -3058,8 +3056,10 @@ dependencies = [
  "ah-domain-types",
  "ah-foreign-sqlite",
  "ah-llm-cost",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-recorder",
+ "ah-recovery-capability",
  "ah-rest-api-contract",
  "ah-vault",
  "ah-vault-crypto",
@@ -3205,6 +3205,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-macos-install-check"
+version = "0.6.17"
+dependencies = [
+ "ah-fs-snapshots-traits",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-macos-keychain"
 version = "0.6.17"
 dependencies = [
@@ -3288,6 +3299,15 @@ dependencies = [
  "ah-mcp-egress",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ah-memory-guard"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3466,6 +3486,7 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-hang-diag",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "anyhow",
  "async-trait",
@@ -3673,6 +3694,7 @@ dependencies = [
  "ah-process-output",
  "ci-skip-tracker",
  "libc",
+ "libtest-mimic",
  "nix 0.30.1",
  "serde",
  "serde_json",
@@ -3752,6 +3774,7 @@ name = "ah-proxy-ca-custody"
 version = "0.6.17"
 dependencies = [
  "ah-macos-keychain",
+ "ah-proc-contain",
  "ah-vault",
  "hex",
  "keyring-core",
@@ -3853,6 +3876,7 @@ name = "ah-remote-exec"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-proc-contain",
  "ah-process-output",
  "anyhow",
  "async-trait",
@@ -3998,6 +4022,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4017,6 +4042,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "url",
 ]
@@ -4658,6 +4684,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "config-core",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
@@ -5104,6 +5131,7 @@ dependencies = [
 name = "ah-vault"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault-crypto",
  "apple-native-keyring-store",
@@ -7148,6 +7176,7 @@ dependencies = [
  "ah-credentials",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
+ "ah-proc-contain",
  "ah-process-output",
  "cbc",
  "chrono",
@@ -15134,16 +15163,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "org-query-cli"
-version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
-dependencies = [
- "org-query",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "orgize"
 version = "0.10.0-alpha.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20859,7 +20878,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#bdca3e6f0502bed2cc3cf0e520e254c1ea84034e"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#9a86ff9e45be3cf68e7b20f18f6c59362525d688"
 dependencies = [
  "itoa",
  "unicode-segmentation",

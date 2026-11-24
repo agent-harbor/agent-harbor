@@ -78,7 +78,16 @@ export interface TaskDetailsSidebarToggleButtonProps {
    * for a second one.
    */
   onMaximizedChange?: (maximized: boolean) => void;
+  /**
+   * The page has no such sidebar: the toggle is still drawn, at its place, in
+   * the bar buttons' disabled style, with this tooltip (TOP-66: "When a
+   * particular page doesn't have a right sidebar, we can gray its button out").
+   */
+  disabledReason?: string;
 }
+
+/** The tooltip of a right toggle on a page with no side panel (TOP-66). */
+export const NO_SIDE_PANEL_REASON = 'This page has no side panel';
 
 /** How long a sidebar toggle's single click waits for a second click (a double click). */
 export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
@@ -127,6 +136,7 @@ export function TaskDetailsSidebarToggleButton(
           ? 'normal'
           : 'hidden';
   const label = () => {
+    if (props.disabledReason) return props.disabledReason;
     if (!props.onMaximizedChange) return baseLabel();
     return state() === 'maximized'
       ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
@@ -220,12 +230,13 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
+        ${barIconButtonClass({ on: props.active && !props.disabledReason })} ${props.disabledReason ? '' : 'cursor-pointer'} touch-manipulation select-none
         ${props.class ?? ''}
       `}
+      disabled={props.disabledReason !== undefined}
       title={label()}
       aria-label={label()}
-      aria-pressed={props.active && !props.otherMaximized}
+      aria-pressed={props.active && !props.otherMaximized && !props.disabledReason}
       aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
       data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
@@ -254,7 +265,8 @@ const MIN_CENTER = 360;
 /**
  * The widths the two sidebars get in a shell `width` px wide: what the viewer
  * dragged them to, narrowed (the right one first, then the left, never below
- * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px. A
+ * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px beside
+ * them and their resize handles (LSB-40, WUI-SH-5: at 900 the centre is 360). A
  * sidebar the viewer turned on therefore always shows, whatever the window's
  * breakpoint (the operator, 2026-11-18: "The button for toggling the right
  * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
@@ -269,7 +281,9 @@ export function fitSidebarWidths(input: {
 }): { left: number; right: number } {
   let left = input.leftVisible ? input.left : 0;
   let right = input.rightVisible ? input.right : 0;
-  let excess = left + right + MIN_CENTER - input.width;
+  // Each visible sidebar's resize handle takes its width too.
+  const handles = HANDLE_PX * (Number(input.leftVisible) + Number(input.rightVisible));
+  let excess = left + right + handles + MIN_CENTER - input.width;
   if (excess > 0 && input.rightVisible) {
     const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
     right -= give;
@@ -366,6 +380,8 @@ function ResizeHandle(props: {
       props.onToggleFull();
     }
   };
+  // At rest a 1 px subtle line in a 4 px transparent hit area; the brand
+  // tint fills it on hover and focus (LSB-55, WUI-SH-4).
   return (
     <div
       role="separator"
@@ -376,7 +392,7 @@ function ResizeHandle(props: {
       aria-valuemin={Math.round(props.min)}
       aria-valuemax={Math.round(Math.max(props.min, props.max))}
       title="Drag or use the arrow keys to resize; double-click or Enter for full width"
-      class={`group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
+      class={`group relative w-1 flex-none cursor-col-resize touch-none transition-colors before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-bdr-subtle hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
       data-testid={`task-details-${props.side}-resize-handle`}
       onPointerDown={start}
       onKeyDown={onKeyDown}
@@ -421,8 +437,12 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       leftVisible: props.layout.isTaskListVisible,
       rightVisible: props.layout.isFilesVisible,
     });
+  // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
+  const centreFloor = () =>
+    MIN_CENTER +
+    HANDLE_PX * (Number(props.layout.isTaskListVisible) + Number(props.layout.isFilesVisible));
   const clamp = (w: number, other: number) =>
-    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
+    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - centreFloor()));
   // The other sidebar's width as drawn (fitted to the shell), not as dragged:
   // below the widths that fit both, the drawn one is narrower, and measuring
   // against the dragged one would stop (and widen) a sidebar too early.
@@ -444,7 +464,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
-    if (raw > width() - otherWidth(side) - MIN_CENTER + FULL_WIDTH_OVERSHOOT) {
+    if (raw > width() - otherWidth(side) - centreFloor() + FULL_WIDTH_OVERSHOOT) {
       raw = undefined;
       setDragging(false);
       props.onExpandedChange?.(side);
@@ -494,7 +514,10 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-section`}
+          // No border of its own: the resize handle after it draws the one
+          // 1 px line between it and the centre (a border beside the handle's
+          // line read as a double rule), and maximized it has no neighbour.
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -505,7 +528,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="left"
             value={left()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('left') - MIN_CENTER}
+            max={width() - otherWidth('left') - centreFloor()}
             onDrag={dx => drag('left', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('left')}
@@ -528,7 +551,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             side="right"
             value={right()}
             min={MIN_SIDEBAR}
-            max={width() - otherWidth('right') - MIN_CENTER}
+            max={width() - otherWidth('right') - centreFloor()}
             onDrag={dx => drag('right', dx)}
             onDragEnd={dragEnd}
             onToggleFull={() => toggleFull('right')}

@@ -50,7 +50,10 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # 57 since the end-user Docker image was discontinued (19179fda70c3): release.yml
 # lost build-docker-amd64 and build-docker-arm64, one setup-nix call each.
 # Removing calls narrows the reviewed surface; nothing new needs review.
-EXPECTED_SETUP_CALLS = 57
+# 58 since BPP-M4 (a): fleet-pin-sign-macos.yml (PKG-AREQ9) sets up Nix once,
+# with the read-only attic inputs, nix-github-token and devshell, as
+# release.yml's build-macos does.
+EXPECTED_SETUP_CALLS = 58
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -72,10 +75,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "c4e8dda68da3a2a320ba8702f43f7842d04b2ca8"
+EXPECTED_PLATFORM_REV = "2052c5d9f9e0a1c020d88ce112266cbb6ece9750"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1795365665,
-    "narHash": "sha256-kAPYbnmJP041NUKj9ZBwZdbfnIfDqc9yHQoSPgbUpCQ=",
+    "lastModified": 1795421785,
+    "narHash": "sha256-JPZbh0ewsGDRg4/S69dQ2r0jKXsXhkHpkI9VheNM3Zw=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

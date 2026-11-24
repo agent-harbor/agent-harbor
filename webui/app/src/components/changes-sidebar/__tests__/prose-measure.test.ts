@@ -71,9 +71,15 @@ describe('the prose cards fill the sidebar in columns (the operator, 2026-11-19)
     },
   );
 
-  it('the requirement, spec and implementation cards use it; tests and code do not', () => {
+  it('the requirement, spec and implementation cards and the AREQ scope rows use it; tests and code do not', () => {
     const sidebar = read('../ChangesSidebar.tsx');
-    expect(sidebar.match(/class=\{PROSE_CARD_GRID\}/g)).toHaveLength(4);
+    // Spec changes, implementation details, the approval cards, the AREQ
+    // scope rows and the undelivered groups: five grids.
+    expect(sidebar.match(/class=\{PROSE_CARD_GRID\}/g)).toHaveLength(5);
+    // The scope rows share the approval cards' grid, so the two grids'
+    // columns and gutter line up (Design-System.md, "Borders", point 5).
+    const scope = sidebar.slice(0, sidebar.indexOf('data-testid={`areq-scope-'));
+    expect(scope.slice(scope.lastIndexOf('<ul '))).toContain('class={PROSE_CARD_GRID}');
     const tests = sidebar.slice(sidebar.indexOf('function TestsByMilestone'));
     expect(tests.slice(0, tests.indexOf('\nfunction ', 1))).not.toContain('PROSE_CARD_GRID');
     expect(sidebar + read('../AreqCard.tsx')).not.toContain('prose-measure');

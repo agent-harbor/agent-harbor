@@ -60,8 +60,11 @@ export interface CampaignNode {
   title: string;
   planPath: string;
   state: CampaignState;
+  /** Milestones completed and in all. */
   completed: number;
   total: number;
+  /** Deliverables checked and in all, when the record has them. */
+  deliverables?: { done: number; total: number };
   currentMilestone?: string;
   sessions: SessionNode[];
 }
@@ -158,7 +161,7 @@ function sumInbox(nodes: SessionNode[]): number {
 }
 
 /** The latest `lastActivityAt` of a forest ('' when none is known). */
-function latestActivity(nodes: SessionNode[]): string {
+export function latestActivity(nodes: SessionNode[]): string {
   return nodes.reduce((latest, s) => {
     const own = s.lastActivityAt ?? '';
     const below = latestActivity(s.children);
@@ -336,6 +339,14 @@ export function buildHomeTree(input: {
           state: c.state,
           completed: c.milestonesCompleted,
           total: c.milestonesTotal,
+          ...(c.deliverablesTotal !== undefined && c.deliverablesTotal > 0
+            ? {
+                deliverables: {
+                  done: c.deliverablesCompleted ?? 0,
+                  total: c.deliverablesTotal,
+                },
+              }
+            : {}),
           ...(c.currentMilestone ? { currentMilestone: c.currentMilestone } : {}),
           sessions,
         };

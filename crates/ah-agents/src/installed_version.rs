@@ -163,6 +163,10 @@ pub(crate) async fn detect_version_output_within(
         BoundedOutputError::Wait(source) => AgentError::VersionDetectionFailed(format!(
             "failed to wait for `{binary} --version`: {source}"
         )),
+        // A version probe sets no output limit; answered all the same.
+        BoundedOutputError::OutputTooLarge(limit) => AgentError::VersionDetectionFailed(format!(
+            "`{binary} --version` printed more than {limit} bytes; the probe was ended"
+        )),
     })
 }
 
@@ -186,6 +190,14 @@ pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, Vers
             return Err(VersionProbeError::TimedOut {
                 binary: binary.to_path_buf(),
                 timeout,
+            });
+        }
+        // A version probe sets no output limit; answered all the same.
+        Err(error @ BoundedOutputError::OutputTooLarge(_)) => {
+            return Err(VersionProbeError::Failed {
+                binary: binary.to_path_buf(),
+                status: error.to_string(),
+                output: String::new(),
             });
         }
     };

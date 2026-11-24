@@ -44,28 +44,25 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_launcher_entry(&agent_harbor, "/usr/bin/ah", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/ah-fs-snapshots-daemon", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/llm-api-proxy", &log);
-    assert_launcher_entry(&agent_harbor, "/usr/bin/agentharborfs-fuse", &log);
-    assert_launcher_entry(&agent_harbor, "/usr/bin/agentharborfs-daemon", &log);
     assert_entry_dst(
         &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah",
         &log,
     );
-    assert_entry_dst(
-        &agent_harbor,
+    // AgentHarborFS is agent-harbor-fs's alone: agent-harbor depends on it
+    // instead of carrying its files (BPP-M2p, specs/Packaging.md § Package
+    // Hierarchy).
+    for dst in [
+        "/usr/bin/agentharborfs-fuse",
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse",
-        &log,
-    );
-    assert_entry_dst(
-        &agent_harbor,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon",
-        &log,
-    );
-    assert_entry_dst(
-        &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so",
-        &log,
-    );
+    ] {
+        assert!(
+            !agent_harbor.iter().any(|entry| entry.dst == dst),
+            "agent-harbor must not carry agent-harbor-fs's {dst}; {}",
+            log.failure_hint()
+        );
+    }
     assert_entry_dst(
         &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/",
@@ -77,23 +74,6 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
         &log,
     );
     assert_no_direct_usr_bin_payloads(&agent_harbor, &log);
-
-    let cli = nfpm_entries("packaging/nfpm/agent-harbor-cli.yaml", &log);
-    for dst in [
-        "/usr/bin/ah",
-        "/usr/bin/ah-fs-snapshots-daemon",
-        "/usr/bin/llm-api-proxy",
-    ] {
-        assert_launcher_entry(&cli, dst, &log);
-    }
-    for dst in [
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah",
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-fs-snapshots-daemon",
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/llm-api-proxy",
-    ] {
-        assert_entry_dst(&cli, dst, &log);
-    }
-    assert_no_direct_usr_bin_payloads(&cli, &log);
 
     let fs_pkg = nfpm_entries("packaging/nfpm/agent-harbor-fs.yaml", &log);
     assert_launcher_entry(&fs_pkg, "/usr/bin/agentharborfs-fuse", &log);
@@ -140,8 +120,8 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
 
 /// APR-AREQ6 (`specs/Interactive-Login-Requests.md`): an installed Linux build
 /// confirms the person through the polkit action
-/// `org.agentharbor.approval.confirm-person`, so both packages that ship `ah`
-/// install its policy where polkit reads actions, and every script that
+/// `org.agentharbor.approval.confirm-person`, so the package that ships `ah`
+/// installs its policy where polkit reads actions, and every script that
 /// expands the nFPM configs expands the directory it comes from (nFPM itself
 /// does not expand `contents[].src`).
 #[test]
@@ -149,10 +129,8 @@ fn e2e_native_linux_nfpm_packages_install_the_approval_polkit_action() {
     let log = TestLog::new("e2e_native_linux_nfpm_packages_install_the_approval_polkit_action");
     const SRC: &str = "${POLKIT_DIR}/org.agentharbor.approval.policy";
     const DST: &str = "/usr/share/polkit-1/actions/org.agentharbor.approval.policy";
-    for path in [
-        "packaging/nfpm/agent-harbor.yaml",
-        "packaging/nfpm/agent-harbor-cli.yaml",
-    ] {
+    {
+        let path = "packaging/nfpm/agent-harbor.yaml";
         let entries = nfpm_entries(path, &log);
         assert!(
             entries.iter().any(|entry| entry.src == SRC && entry.dst == DST),
@@ -192,7 +170,7 @@ fn e2e_native_linux_nfpm_packages_install_the_approval_polkit_action() {
 }
 
 /// `specs/Packaging.md` § Package Components (operator decision 2026-11-17):
-/// both native Linux packages that ship `ah` put the bundled `oq` on `PATH`
+/// the native Linux package that ships `ah` puts the bundled `oq` on `PATH`
 /// through the same stable launcher as `ah`, at `/usr/bin/oq`, beside the
 /// versioned `pkg/<version>/bin/oq` payload that `ah` names in `AH_OQ_BIN`.
 ///
@@ -210,10 +188,8 @@ fn e2e_native_linux_nfpm_packages_put_oq_on_path() {
     let mut log = TestLog::new("e2e_native_linux_nfpm_packages_put_oq_on_path");
     const OQ_LAUNCHER: &str = "/usr/bin/oq";
     const OQ_PAYLOAD: &str = "/usr/lib/agent-harbor/pkg/${VERSION}/bin/oq";
-    for path in [
-        "packaging/nfpm/agent-harbor.yaml",
-        "packaging/nfpm/agent-harbor-cli.yaml",
-    ] {
+    {
+        let path = "packaging/nfpm/agent-harbor.yaml";
         let entries = nfpm_entries(path, &log);
         assert_launcher_entry(&entries, OQ_LAUNCHER, &log);
         assert!(
@@ -306,18 +282,21 @@ fn e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send() {
     let log = TestLog::new("e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send");
     let path = "packaging/nfpm/agent-harbor.yaml";
 
+    // dbus-send is a tool of managed desktop sessions: a soft dependency
+    // (Recommends) in the .deb and .rpm, hard on Arch, where nFPM writes no
+    // optdepends (BPP-M2p, specs/Packaging.md § System Dependencies).
     assert!(
-        nfpm_dependencies(path, None, &log)
+        nfpm_relation(path, None, "recommends", &log)
             .iter()
             .any(|dependency| dependency == "dbus"),
-        "Debian/Alpine package metadata must install the dbus package that provides dbus-send; {}",
+        "Debian package metadata must recommend the dbus package that provides dbus-send; {}",
         log.failure_hint()
     );
     assert!(
-        nfpm_dependencies(path, Some("rpm"), &log)
+        nfpm_relation(path, Some("rpm"), "recommends", &log)
             .iter()
             .any(|dependency| dependency == "dbus-tools"),
-        "RPM package metadata must install dbus-tools, which provides dbus-send; {}",
+        "RPM package metadata must recommend dbus-tools, which provides dbus-send; {}",
         log.failure_hint()
     );
     assert!(
@@ -1154,6 +1133,17 @@ fn nfpm_entries(path: &str, log: &TestLog) -> Vec<PackageEntry> {
 }
 
 fn nfpm_dependencies(path: &str, package_type: Option<&str>, log: &TestLog) -> Vec<String> {
+    nfpm_relation(path, package_type, "depends", log)
+}
+
+/// One relation list (`depends`, `recommends`, ...) of an nFPM config, from
+/// the top level or from one packager's `overrides:`.
+fn nfpm_relation(
+    path: &str,
+    package_type: Option<&str>,
+    field: &str,
+    log: &TestLog,
+) -> Vec<String> {
     let yaml = parse_yaml(path, log);
     let top = yaml
         .as_mapping()
@@ -1169,9 +1159,9 @@ fn nfpm_dependencies(path: &str, package_type: Option<&str>, log: &TestLog) -> V
                     log.failure_hint()
                 )
             });
-        get_key(package_override, "depends", path, log)
+        get_key(package_override, field, path, log)
     } else {
-        get_key(top, "depends", path, log)
+        get_key(top, field, path, log)
     };
 
     dependencies

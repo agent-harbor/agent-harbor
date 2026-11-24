@@ -5,7 +5,7 @@
  * The left sidebar on its own (specs/WebUI-PRD.md, WHOME-AREQ2), in the width
  * the pages give it: the production `WorkspaceSidebar` driven by the
  * production `createWorkspaceSidebarVM` over its stand-in services
- * (`stand-in.ts`, WTA-AREQ10), the same ones the home page's and the task
+ * (`stand-ins/sidebar.ts`, WTA-AREQ10), the same ones the home page's and the task
  * page's stories inject. A story is a selection, a width, or what the
  * services answer.
  *
@@ -21,6 +21,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
 
@@ -29,7 +30,7 @@ import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/P
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 
 import { StorybookProviders } from '../../stories/MockProviders';
-import { createStandInWorkspaceSidebarServices } from './stand-in';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 import { createWorkspaceSidebarVM, type SidebarSelection } from './workspace-sidebar-vm';
 import type { WorkspaceTreeApi } from './workspace-sidebar-services';
@@ -58,6 +59,10 @@ function sidebar(
     inboxPriorities?: Record<string, SessionPriority>;
     /** Rows whose sub-tree starts collapsed. */
     collapsed?: string[];
+    /** The History group starts open. */
+    historyOpen?: boolean;
+    /** The clock the rows read (the History rows' relative dates). */
+    now?: number;
   } = {},
 ) {
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
@@ -67,6 +72,7 @@ function sidebar(
     createStandInWorkspaceSidebarServices({
       ...(options.tree ? { tree: options.tree } : {}),
       ...(options.inboxPriorities ? { inboxPriorities: options.inboxPriorities } : {}),
+      ...(options.now !== undefined ? { now: () => options.now! } : {}),
     }),
     {
       selection: () => selection,
@@ -74,6 +80,7 @@ function sidebar(
       ...(options.collapsed ? { initialCollapsed: options.collapsed } : {}),
     },
   );
+  if (options.historyOpen) vm.toggleHistory();
   const [visible, setVisible] = createSignal(true);
   const width = options.width ?? 288;
   return (
@@ -167,6 +174,20 @@ export const CollapsedSubTree: Story = {
     ),
 };
 
+/**
+ * The History group open (the operator, 2026-11-21): each row is the usual
+ * pie, title and sub-session count, and ends with its last activity as a
+ * short relative date (`3d`, `2w`); the full time is its tooltip. The clock
+ * is pinned to 2026-11-21 12:00 UTC.
+ */
+export const History: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'new' },
+      { historyOpen: true, now: Date.parse('2026-11-21T12:00:00Z'), width: 320 },
+    ),
+};
+
 /** A new workspace: nothing yet. */
 export const Empty: Story = {
   render: () =>
@@ -214,4 +235,17 @@ export const InPage: Story = {
 export const FullScreen: Story = {
   render: () =>
     sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell', expanded: true }),
+};
+
+/** A row's progress pie pressed: the progress popup (milestones) opens beside it. */
+export const PiePopupOpen: Story = {
+  ...Default,
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const [pie] = await canvas.findAllByRole('button', { name: / milestones$/ });
+    await userEvent.click(pie!);
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('task-progress-viewer'),
+    ).toBeVisible();
+  },
 };

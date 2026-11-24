@@ -23,6 +23,7 @@
 //! - `amp` - Amp agent
 //! - `grok-build` - Grok Build CLI agent
 //! - `muse` - Meta Muse Code CLI agent
+//! - `zcode` - Z.ai ZCode CLI agent
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -306,6 +307,9 @@ pub mod grok;
 #[cfg(feature = "muse")]
 pub mod muse;
 
+#[cfg(feature = "zcode")]
+pub mod zcode;
+
 pub mod antigravity;
 pub mod antigravity_gui;
 pub mod cursor_deeplink;
@@ -449,6 +453,9 @@ pub use session_watchers::recorder_ingest::{
     prepare_recorder_session_watcher_resuming, prepare_recorder_session_watcher_resuming_id,
     spawn_recorder_session_watcher,
 };
+pub use session_watchers::session_attribution::{
+    AttributionLog, AttributionReason, AttributionRecord, NATIVE_ATTRIBUTION_EVENT,
+};
 
 // Convenience constructors for each agent
 #[cfg(feature = "claude")]
@@ -516,6 +523,11 @@ pub fn muse() -> muse::MuseAgent {
     muse::MuseAgent::new()
 }
 
+#[cfg(feature = "zcode")]
+pub fn zcode() -> zcode::ZcodeAgent {
+    zcode::ZcodeAgent::new()
+}
+
 pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
@@ -581,6 +593,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "muse")]
         "muse" => Some(Box::new(muse::MuseAgent::new())),
 
+        #[cfg(feature = "zcode")]
+        "zcode" => Some(Box::new(zcode::ZcodeAgent::new())),
+
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
             let home =
@@ -642,6 +657,9 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "muse")]
         agents.push("muse");
+
+        #[cfg(feature = "zcode")]
+        agents.push("zcode");
 
         agents.push("agy");
         agents.push("antigravity");
@@ -825,6 +843,8 @@ mod tests {
             "grok",
             #[cfg(feature = "muse")]
             "muse",
+            #[cfg(feature = "zcode")]
+            "zcode",
             #[cfg(feature = "opencode")]
             "opencode",
             #[cfg(feature = "amp")]
@@ -1176,6 +1196,7 @@ mod tests {
             AgentSoftware::Antigravity => Some("antigravity"),
             AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
             AgentSoftware::Muse => cfg!(feature = "muse").then_some("muse"),
+            AgentSoftware::Zcode => cfg!(feature = "zcode").then_some("zcode"),
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

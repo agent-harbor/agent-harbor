@@ -19,7 +19,7 @@ Linux-verifiable fault points:
   taken over and then fails before current metadata is published.
 
 The proof uses real version N and N+1 `.rpm` packages for
-`agent-harbor-fs` and `agent-harbor-cli` built from the production nFPM
+`agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` built from the production nFPM
 manifests. The Incus guest installs, fault-injects, and repairs those
 packages with real `dnf` and `rpm`, runs the real daemon and real
 `ah agent record` runner processes, and reuses the existing
@@ -53,8 +53,8 @@ base and bridge.
 ## Workload Runner
 
 `run-incus-rpm-rollback-upgrade-test.sh` builds portable Agent Harbor binaries
-and real nFPM N/N+1 `.rpm` packages for `agent-harbor-fs` and
-`agent-harbor-cli`. It copies the prepared base snapshot to a disposable Incus
+and real nFPM N/N+1 `.rpm` packages for `agent-harbor-fs`, `agent-harbor-ai-tools`
+and `agent-harbor`. It copies the prepared base snapshot to a disposable Incus
 clone, starts the clone, waits for exec readiness, validates that guest
 `dnf install -y jq procps-ng ca-certificates` still succeeds with only the
 local file repo enabled, pushes the package archive plus
@@ -164,3 +164,19 @@ package workloads, Windows package workloads, Linux package release-gate
 integration, AppImage auto-update, non-Docker portable/AppImage platform
 coverage, broader package-manager/container/VM rollback coverage, or full
 M6/M7 completion.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

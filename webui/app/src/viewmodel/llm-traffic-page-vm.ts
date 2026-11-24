@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The LLM traffic view model (specs/LLM-Traffic-Visualizer.md § "WebUI
- * redesign: the RAW LLM view"), shared by the `/traffic/{id}` page and the
- * task page's RAW LLM view (TDP-AREQ24). It owns the data: the full exchange
+ * redesign: the LLM view"), shared by the `/traffic/{id}` page and the
+ * task page's LLM view (TDP-AREQ24). It owns the data: the full exchange
  * list (non-inference traffic included, so the view filters locally), the
  * server's body search for the query's `body:` terms, the details (fetched on
  * selection, kept in an LRU and prefetched for the neighbours, LTV-AREQ5),

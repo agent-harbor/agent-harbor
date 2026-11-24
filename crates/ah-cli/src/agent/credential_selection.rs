@@ -71,6 +71,15 @@ pub enum SelectionReason {
     /// § Five-hour admission). `admission` carries the overshoot, the shared
     /// sessions and the eta its warning reports.
     FiveHourOverride { admission: SlotAdmission },
+    /// No account could take the launch within its concurrency bound (the
+    /// configured cap while its gate decides, the smaller of it and 2 while
+    /// the gate is unavailable), none was refused by the gate, and an
+    /// interactive launch is never refused: it goes above the bound of the
+    /// account [`ah_credentials::bound_exhausted_outcome`] chose
+    /// (`cap_override`, the reasoned override of the fail-safe cap).
+    /// `admission` carries the live sessions and the bound its warning
+    /// reports.
+    CapOverride { admission: SlotAdmission },
     /// The scored-policy strategy excluded every candidate (back-off,
     /// concurrency cap, etc.) and we fell back to most-recently-used to
     /// keep the launcher functional. Surfaced as its own reason so
@@ -133,13 +142,22 @@ impl std::fmt::Display for SelectionReason {
                         admission_gate_name(*window),
                         why.as_str()
                     )?,
-                    Some(SlotAdmission::Overridden { .. }) | None => {}
+                    Some(
+                        SlotAdmission::Overridden { .. } | SlotAdmission::CapOverridden { .. },
+                    )
+                    | None => {}
                 }
                 write!(f, ")")
             }
             SelectionReason::FiveHourOverride { admission } => write!(
                 f,
-                "five_hour_override: {}",
+                "{}: {}",
+                admission.as_str(),
+                admission.warning().unwrap_or_else(|| admission.as_str().to_string())
+            ),
+            SelectionReason::CapOverride { admission } => write!(
+                f,
+                "cap_override: {}",
                 admission.warning().unwrap_or_else(|| admission.as_str().to_string())
             ),
             SelectionReason::PolicyFallbackMostRecentlyUsed => {
@@ -163,8 +181,8 @@ impl std::fmt::Display for SelectionReason {
 /// queues the launch and retries it at `eta`; it is never dropped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "no {agent} account can take another session without hitting its five-hour limit; \
-     wait until {eta} ({cause})"
+    "no {agent} account can take another session now (its admission gate or its concurrency \
+     cap); wait until {eta} ({cause})"
 )]
 pub struct AdmissionDeferredError {
     /// The agent's CLI name.
@@ -173,7 +191,7 @@ pub struct AdmissionDeferredError {
     pub eta: chrono::DateTime<Utc>,
     /// The account that eta belongs to.
     pub eta_account: String,
-    /// Why (`five_hour_admission`).
+    /// Why (`five_hour_admission`, `weekly_admission` or `concurrency_cap`).
     pub cause: &'static str,
 }
 
@@ -270,6 +288,15 @@ pub async fn select_credential_with_load(
 /// interactive launch proceeds on the lowest-load account
 /// ([`SelectionReason::FiveHourOverride`]) and any other launch fails with
 /// [`AdmissionDeferredError`], the scheduler's `Wait`.
+///
+/// Every strategy is bounded by that stage and by the fail-safe cap: the
+/// `default`, `round-robin` and `highest-limit` strategies, their
+/// single-account shortcut and their every-account-at-its-limit choice bind
+/// a new session only to an account below its concurrency bound
+/// ([`ah_credentials::new_binding_bound`]) that the gate did not refuse; with
+/// none, the launch ends as the scored strategy's does (the gate's override
+/// or wait, else [`ah_credentials::bound_exhausted_outcome`]:
+/// [`SelectionReason::CapOverride`] or a `concurrency_cap` wait).
 pub async fn select_credential_with_admission(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
@@ -326,29 +353,52 @@ pub async fn select_credential_with_admission(
             "Accounts known to be at a usage limit are not selected while another is free"
         );
     }
-    if permitted.is_empty() {
-        let (account, until) = held
-            .into_iter()
-            .filter_map(|account| {
-                let until = limits.account_limits(&account).limited_until(now)?;
-                Some((account, until))
-            })
-            .min_by_key(|(_, until)| *until)
-            .ok_or_else(|| anyhow::anyhow!("No active accounts available for {:?}", agent))?;
-        warn!(
-            account = %account.name,
-            agent = %agent.cli_arg(),
-            until = %until,
-            "Every account is at a usage limit; selected the one whose limit lifts first"
-        );
-        return Ok(SelectedCredential {
-            account,
-            reason: SelectionReason::AllAtLimit { until },
-        });
+    // Every strategy runs the scored selection's admission stage, and no
+    // strategy, shortcut or fallback binds a new session past it: never to an
+    // account at its concurrency bound, never to one the gate refused (the
+    // fail-safe cap holds at every binding path; the manager's direction of
+    // 2026-11-17, `specs/Credentials-Management.md` § Five-hour admission,
+    // "Every binding path"). The scored strategy decides every case itself,
+    // the lone account and the every-account-at-its-limit choice included.
+    if config.selection_strategy == SelectionStrategy::Balanced {
+        return select_via_policy(
+            config,
+            agent,
+            &permitted,
+            &held,
+            repo_policy,
+            live_session_counts,
+            limits,
+            launch_class,
+        )
+        .await;
     }
+    let run = ScoredRun::new(
+        config,
+        agent,
+        &permitted,
+        &held,
+        repo_policy,
+        live_session_counts,
+        limits,
+        launch_class,
+    )
+    .await?;
 
+    // The other strategies order only the permitted accounts with room for a
+    // new session. With none (every one at its bound, refused by the gate,
+    // or held at a limit, FC10), the launch ends as the scored strategy's
+    // does: the held account below its bound whose limit lifts first
+    // (`AllAtLimit`), the gate's override or wait when it refused, and
+    // otherwise the outcome of `OD-25` (`cap_override` or a `concurrency_cap`
+    // wait).
+    let with_room: Vec<Account> =
+        permitted.iter().filter(|account| run.may_bind(account)).cloned().collect();
+    if with_room.is_empty() {
+        return decide_scored(&run, agent, &permitted, &held, repo_policy, limits);
+    }
     if permitted.len() == 1 {
-        let account = permitted[0].clone();
+        let account = with_room[0].clone();
         debug!(
             account = %account.name,
             agent = %agent.cli_arg(),
@@ -360,35 +410,48 @@ pub async fn select_credential_with_admission(
         });
     }
 
-    // Multiple accounts - apply strategy. The scored strategy sees every
-    // permitted account (it ranks preferred tiers itself); the others run over
-    // the best preferred tier present.
+    // Multiple accounts: the strategy runs over the best preferred tier
+    // among those with room, so a preferred account at its bound yields to
+    // the next tier.
+    let tier = best_preferred_tier(&with_room, repo_policy);
     match config.selection_strategy {
-        SelectionStrategy::Balanced => {
-            select_via_policy(
-                config,
-                agent,
-                &permitted,
-                repo_policy,
-                live_session_counts,
-                limits,
-                launch_class,
-            )
-            .await
-        }
-        strategy => {
-            let tier = best_preferred_tier(&permitted, repo_policy);
-            match strategy {
-                SelectionStrategy::RoundRobin => select_round_robin(config, agent, &tier).await,
-                SelectionStrategy::HighestLimit => {
-                    select_highest_limit(config, agent, &tier, limits).await
-                }
-                SelectionStrategy::Default | SelectionStrategy::Balanced => {
-                    select_most_recently_used(&tier)
-                }
-            }
+        SelectionStrategy::RoundRobin => select_round_robin(config, agent, &tier).await,
+        SelectionStrategy::HighestLimit => select_highest_limit(config, agent, &tier, limits).await,
+        SelectionStrategy::Default | SelectionStrategy::Balanced => {
+            select_most_recently_used(&tier)
         }
     }
+}
+
+/// Whether an implicit choice of the launcher ahead of every strategy (a
+/// task's account hint, the configured default account) may bind a new
+/// session of `launch_class` to `account`: it is below its concurrency bound
+/// ([`ah_credentials::new_binding_bound`]) and the admission stage does not
+/// refuse it, exactly as the scored selection would decide on it. Such a
+/// choice is a preference, not an operator's override (only `--account`
+/// overrides; `specs/Credentials-Management.md` § Accounts known to be at a
+/// limit, rule 2, and § Five-hour admission, "Every binding path"): when it
+/// may not, the launch spills to the selection.
+pub async fn implicit_choice_may_bind(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    account: &Account,
+    live_session_counts: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
+    launch_class: LaunchClass,
+) -> Result<bool> {
+    let run = ScoredRun::new(
+        config,
+        agent,
+        std::slice::from_ref(account),
+        &[],
+        None,
+        live_session_counts,
+        limits,
+        launch_class,
+    )
+    .await?;
+    Ok(run.may_bind(account))
 }
 
 /// The accounts of the best `preferred-accounts` tier present in `accounts`
@@ -443,18 +506,18 @@ pub fn launcher_credentials_config() -> Result<CredentialsConfig> {
     super::start::AgentStartArgs::credentials_config_from_env()
 }
 
-/// Select an account via the scored-policy strategy
-/// (`SelectionStrategy::Balanced`). Wraps
+/// The scored selection of one launch (`SelectionStrategy::Balanced`) and
+/// what every other binding path of the launcher reads from it: the accounts
+/// the admission stage refused and each account's concurrency bound. Wraps
 /// [`ah_credentials::select_assignments_admitted_with_repo_policy`] with
-/// `slots_needed=1` and converts the result back into the M9
-/// `SelectedCredential` shape. With a repository policy its
-/// `preferred-accounts` tiers outrank scores.
+/// `slots_needed=1`; with a repository policy its `preferred-accounts` tiers
+/// outrank scores.
 ///
 /// The five-hour admission stage (`MAS-INV1` stage 2) runs before the scores
 /// and the overdue boost: an account the gate denies is never chosen, except
 /// by the override of an interactive launch nothing admits. Its inputs are the
 /// accounts' usage windows (`limits`) and live counts; the clock is the one
-/// `now` of this call (`MAS-INV7`). A percent-only window is gated in
+/// `now` of this run (`MAS-INV7`). A percent-only window is gated in
 /// percentage points (capacity 100); an account whose gate is unavailable is
 /// held to the shipped cap of 2, except one with no binding window, which
 /// takes the configured cap (`[credentials.selection] max-concurrent-per-account`
@@ -464,60 +527,189 @@ pub fn launcher_credentials_config() -> Result<CredentialsConfig> {
 /// Each candidate's `concurrent_sessions` is its live session count from the
 /// daemon session registry (`live_session_counts`, empty when no registry is
 /// reachable — a lone launcher then knows its own session is the only one).
+///
+/// `active` are the permitted accounts not known to be at a limit and `held`
+/// those that are (FC10): only `active` are candidates of the scored
+/// selection, and `held` are measured against their bound for the fallbacks.
+struct ScoredRun {
+    weights: ah_credentials::PolicyWeights,
+    rotation: ah_credentials::RotationState,
+    /// The candidates of the scored selection (the `active` accounts).
+    candidates: Vec<AccountCandidate>,
+    /// `candidates` and the `held` accounts', for the bound of a fallback.
+    all_candidates: Vec<AccountCandidate>,
+    admission: AdmissionInputs,
+    now: chrono::DateTime<Utc>,
+    selection: ah_credentials::AdmittedSelection,
+}
+
+impl ScoredRun {
+    #[allow(clippy::too_many_arguments)]
+    async fn new(
+        config: &CredentialsConfig,
+        agent: &AgentSoftware,
+        active: &[Account],
+        held: &[Account],
+        repo_policy: Option<&EffectiveRepoLlmPolicy>,
+        live_session_counts: &LiveSessionCounts,
+        limits: &dyn LimitSnapshotSource,
+        launch_class: LaunchClass,
+    ) -> Result<Self> {
+        // The operator's overdue-boost settings (`MAS-AREQ7`): `N`, `τ` and
+        // `B` per agent and `N` per account, through the same library the
+        // proxy host uses (`MAS-INV7`). A table that cannot be used fails the
+        // launch naming the key rather than ranking on settings nobody chose.
+        let overdue = config
+            .overdue_boost_settings()
+            .context("Invalid [credentials.selection.overdue-boost] setting")?;
+        // The base weights carry the configured
+        // `[credentials.selection] max-concurrent-per-account`, through the
+        // function the proxy host uses (`MAS-INV7`).
+        let weights = overdue.weights_for(config.selection_weights(), agent);
+        let rotation = load_rotation_state(config)
+            .await
+            .context("Failed to load rotation state for scored-policy selection")?;
+        let mut candidates: Vec<AccountCandidate> =
+            candidates_with_live_counts(active, live_session_counts, limits);
+        overdue.apply_to_candidates(&mut candidates);
+        let mut all_candidates = candidates.clone();
+        let mut held_candidates = candidates_with_live_counts(held, live_session_counts, limits);
+        overdue.apply_to_candidates(&mut held_candidates);
+        all_candidates.extend(held_candidates);
+        let now = Utc::now();
+        let admission = AdmissionInputs::new(launch_class);
+        // With no account outside the held ones the scored selection has no
+        // candidate (and the policy filter would refuse an empty set).
+        let selection = if candidates.is_empty() {
+            ah_credentials::AdmittedSelection::default()
+        } else {
+            select_assignments_admitted_with_repo_policy(
+                &candidates,
+                1,
+                &weights,
+                &rotation,
+                agent,
+                now,
+                repo_policy,
+                &admission,
+            )?
+        };
+        Ok(Self {
+            weights,
+            rotation,
+            candidates,
+            all_candidates,
+            admission,
+            now,
+            selection,
+        })
+    }
+
+    /// Whether the admission stage refused `name` (`MAS-INV2`): no fallback,
+    /// hint or strategy may bind it.
+    fn refused(&self, name: &str) -> bool {
+        self.selection.denied.iter().any(|(denied, _)| denied == name)
+    }
+
+    /// Whether a new session may be bound to `account` without an override:
+    /// the gate did not refuse it and it is below its concurrency bound
+    /// ([`ah_credentials::within_new_binding_bound`], the bound the scored
+    /// selection applies).
+    fn may_bind(&self, account: &Account) -> bool {
+        !self.refused(&account.name)
+            && self.all_candidates.iter().find(|c| c.account.name == account.name).is_some_and(
+                |candidate| {
+                    ah_credentials::within_new_binding_bound(
+                        candidate,
+                        &self.weights,
+                        &self.admission,
+                        self.now,
+                    )
+                },
+            )
+    }
+}
+
+/// Select an account via the scored-policy strategy
+/// (`SelectionStrategy::Balanced`): the scored selection of a [`ScoredRun`]
+/// over `active_accounts` and `held`, decided by [`decide_scored`].
+#[allow(clippy::too_many_arguments)]
 async fn select_via_policy(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     active_accounts: &[Account],
+    held: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
     live_session_counts: &LiveSessionCounts,
     limits: &dyn LimitSnapshotSource,
     launch_class: LaunchClass,
 ) -> Result<SelectedCredential> {
-    // The operator's overdue-boost settings (`MAS-AREQ7`): `N`, `τ` and `B`
-    // per agent and `N` per account, through the same library the proxy host
-    // uses (`MAS-INV7`). A table that cannot be used fails the launch naming
-    // the key rather than ranking on settings nobody chose.
-    let overdue = config
-        .overdue_boost_settings()
-        .context("Invalid [credentials.selection.overdue-boost] setting")?;
-    // The base weights carry the configured
-    // `[credentials.selection] max-concurrent-per-account`, through the
-    // function the proxy host uses (`MAS-INV7`).
-    let weights = overdue.weights_for(config.selection_weights(), agent);
-    let rotation = load_rotation_state(config)
-        .await
-        .context("Failed to load rotation state for scored-policy selection")?;
-    let mut candidates: Vec<AccountCandidate> =
-        candidates_with_live_counts(active_accounts, live_session_counts, limits);
-    overdue.apply_to_candidates(&mut candidates);
-    let now = Utc::now();
-    let admission = AdmissionInputs::new(launch_class);
-    let selection = select_assignments_admitted_with_repo_policy(
-        &candidates,
-        1,
-        &weights,
-        &rotation,
+    let run = ScoredRun::new(
+        config,
         agent,
-        now,
+        active_accounts,
+        held,
         repo_policy,
-        &admission,
-    )?;
-    if let Some(wait) = &selection.deferred {
+        live_session_counts,
+        limits,
+        launch_class,
+    )
+    .await?;
+    decide_scored(&run, agent, active_accounts, held, repo_policy, limits)
+}
+
+/// The scored strategy's choice over `run`, converted into the M9
+/// `SelectedCredential` shape: the end of [`select_via_policy`], and of
+/// every other strategy that has no account with room.
+///
+/// `active_accounts` and `held` are those of `run`; `held` is reached only
+/// when no account of `active_accounts` can take the launch. No fallback
+/// binds an account at its concurrency bound
+/// ([`ah_credentials::new_binding_bound`], the bound the scored selection
+/// applies) or one the gate refused; when every account is at its bound the
+/// library's outcome of `OD-25` applies
+/// ([`ah_credentials::bound_exhausted_outcome`]): an interactive launch goes
+/// above it with [`SelectionReason::CapOverride`], any other waits
+/// ([`AdmissionDeferredError`], cause `concurrency_cap`).
+fn decide_scored(
+    run: &ScoredRun,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+    held: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
+    limits: &dyn LimitSnapshotSource,
+) -> Result<SelectedCredential> {
+    let ScoredRun {
+        weights,
+        rotation,
+        candidates,
+        all_candidates,
+        admission,
+        now,
+        selection,
+    } = run;
+    let now = *now;
+    let launch_class = admission.launch_class;
+    let wait_error = |wait: &ah_credentials::AdmissionWait| -> anyhow::Error {
         let eta = now + chrono::Duration::milliseconds(wait.retry_after_ms);
         info!(
             agent = %agent.cli_arg(),
             launch_class = launch_class.as_str(),
             eta = %eta,
             eta_account = %wait.account_name,
-            "No account passes the five-hour admission gate; the launch waits"
+            cause = wait.cause,
+            "No account can take the launch now; the launch waits"
         );
-        return Err(AdmissionDeferredError {
+        AdmissionDeferredError {
             agent: agent.cli_arg().to_string(),
             eta,
             eta_account: wait.account_name.clone(),
             cause: wait.cause,
         }
-        .into());
+        .into()
+    };
+    if let Some(wait) = &selection.deferred {
+        return Err(wait_error(wait));
     }
 
     // Re-compute the per-candidate score so we can surface it for
@@ -528,7 +720,7 @@ async fn select_via_policy(
         .iter()
         .enumerate()
         .filter_map(|(idx, c)| {
-            ah_credentials::score_account(c, &weights, now, preferred_index, idx)
+            ah_credentials::score_account(c, weights, now, preferred_index, idx)
                 .map(|s| (c.account.name.clone(), s))
         })
         .collect();
@@ -550,9 +742,10 @@ async fn select_via_policy(
             warn!(
                 account = %chosen.name,
                 agent = %agent.cli_arg(),
+                admission = overridden.as_str(),
                 warning = %overridden.warning().unwrap_or_default(),
-                "No account passes the five-hour admission gate; launching on the lowest-load \
-                 account (five_hour_override)"
+                "No account passes the admission gate; launching on the lowest-load account \
+                 (overriding)"
             );
             return Ok(SelectedCredential {
                 account: chosen,
@@ -571,19 +764,19 @@ async fn select_via_policy(
         // over the candidates and tiers the policy leaves.
         let (permitted, tiers) = match repo_policy {
             Some(policy) => {
-                let filtered = filter_candidates_by_repo_policy(&candidates, policy, agent)?;
+                let filtered = filter_candidates_by_repo_policy(candidates, policy, agent)?;
                 (filtered.candidates, filtered.tiers)
             }
             None => (candidates.clone(), Vec::new()),
         };
         let reset_ordering_decided = reset_ordering_decided_admitted(
             &permitted,
-            &weights,
-            &rotation,
+            weights,
+            rotation,
             agent,
             now,
             &tiers,
-            &admission,
+            admission,
             &chosen.name,
         );
         info!(
@@ -595,6 +788,14 @@ async fn select_via_policy(
             admission = admitted_as.map_or("none", |a| a.as_str()),
             "Selected account via scored policy"
         );
+        // The lone permitted account keeps the shortcut's reason, now that
+        // the scored selection (its bound and its gate) placed it.
+        if active_accounts.len() == 1 {
+            return Ok(SelectedCredential {
+                account: chosen,
+                reason: SelectionReason::OnlyAccount,
+            });
+        }
         return Ok(SelectedCredential {
             account: chosen,
             reason: SelectionReason::Policy {
@@ -606,22 +807,101 @@ async fn select_via_policy(
         });
     }
 
-    // Policy excluded every active account (everything is at the
-    // concurrency cap, in back-off, or expired). Fall back to
-    // most-recently-used rather than failing the launch — surface this
-    // distinctly so operators see *why* the chosen account looks unusual.
-    // `active_accounts` is already the repository-policy-permitted set, so
-    // the fallback never leaves it; it does honour `preferred-accounts`.
-    warn!(
-        agent = %agent.cli_arg(),
-        candidate_count = active_accounts.len(),
-        "Scored policy excluded every candidate; falling back to most-recently-used"
-    );
-    let fallback = select_most_recently_used(&best_preferred_tier(active_accounts, repo_policy))?;
-    Ok(SelectedCredential {
-        account: fallback.account,
-        reason: SelectionReason::PolicyFallbackMostRecentlyUsed,
-    })
+    // The scored selection placed nothing and nothing was refused (a refusal
+    // takes the gate's own outcome above): every account is at its
+    // concurrency bound, in back-off, expired, or held at a limit. The
+    // fallbacks keep the launcher functional, but never above an account's
+    // bound and never onto an account the gate refused (the fail-safe cap
+    // holds at every binding path). `active_accounts` and `held` are already
+    // the repository-policy-permitted set, so no fallback leaves it.
+    let may_bind = |account: &Account| run.may_bind(account);
+
+    // 1. The most recently used account below its bound (honouring
+    //    `preferred-accounts`).
+    let below: Vec<Account> = active_accounts.iter().filter(|a| may_bind(a)).cloned().collect();
+    if !below.is_empty() {
+        warn!(
+            agent = %agent.cli_arg(),
+            candidate_count = active_accounts.len(),
+            "Scored policy excluded every candidate; falling back to most-recently-used"
+        );
+        let fallback = select_most_recently_used(&best_preferred_tier(&below, repo_policy))?;
+        return Ok(SelectedCredential {
+            account: fallback.account,
+            reason: SelectionReason::PolicyFallbackMostRecentlyUsed,
+        });
+    }
+
+    // 2. Every other account is held at a limit (FC10): the one below its
+    //    bound whose limit lifts first, so that a launch which must start
+    //    anyway waits the least. Only while no account that is not held is
+    //    merely at its bound: an account that cannot serve the session is no
+    //    way around the cap (as at the proxy host's step 5).
+    let active_at_bound = active_accounts.iter().any(|account| !run.refused(&account.name));
+    if let Some((account, until)) = held
+        .iter()
+        .filter(|_| !active_at_bound)
+        .filter(|account| may_bind(account))
+        .filter_map(|account| {
+            Some((
+                account.clone(),
+                limits.account_limits(account).limited_until(now)?,
+            ))
+        })
+        .min_by_key(|(_, until)| *until)
+    {
+        warn!(
+            account = %account.name,
+            agent = %agent.cli_arg(),
+            until = %until,
+            "Every account is at a usage limit; selected the one whose limit lifts first"
+        );
+        return Ok(SelectedCredential {
+            account,
+            reason: SelectionReason::AllAtLimit { until },
+        });
+    }
+
+    // 3. Every account it could still be bound to is at its bound: the
+    //    outcome of `OD-25`, decided by the library the proxy host calls too.
+    let at_bound: Vec<AccountCandidate> = all_candidates
+        .iter()
+        .filter(|candidate| !run.refused(&candidate.account.name))
+        .cloned()
+        .collect();
+    let at_limit: Vec<bool> = at_bound
+        .iter()
+        .map(|candidate| held.iter().any(|account| account.name == candidate.account.name))
+        .collect();
+    let tiers: Vec<usize> = at_bound
+        .iter()
+        .map(|candidate| {
+            repo_policy.map_or(0, |policy| {
+                policy.preference_tier(&ConfiguredAccount::from_account(&candidate.account))
+            })
+        })
+        .collect();
+    match ah_credentials::bound_exhausted_outcome(
+        &at_bound, &at_limit, &tiers, weights, admission, now,
+    ) {
+        Some(ah_credentials::BoundExhausted::Override { index, admission }) => {
+            let account = at_bound[index].account.clone();
+            warn!(
+                account = %account.name,
+                agent = %agent.cli_arg(),
+                admission = admission.as_str(),
+                warning = %admission.warning().unwrap_or_default(),
+                "No account can take the launch within its concurrency cap; launching above it \
+                 (overriding)"
+            );
+            Ok(SelectedCredential {
+                account,
+                reason: SelectionReason::CapOverride { admission },
+            })
+        }
+        Some(ah_credentials::BoundExhausted::Wait(wait)) => Err(wait_error(&wait)),
+        None => anyhow::bail!("No active accounts available for {:?}", agent),
+    }
 }
 
 /// Select the most recently used account (default M5 behavior).
@@ -802,6 +1082,44 @@ pub async fn peek_round_robin_selection(
     let index = state.peek_next_index(agent, accounts.len());
 
     Ok(accounts.get(index).cloned())
+}
+
+/// Everything logged at WARN or above while `run` runs, as the launcher's
+/// formatter writes it (no colours). The `tokio::test` runtime polls the
+/// future on this thread, so `tracing`'s thread-local default subscriber
+/// sees the launcher's events. Shared by the tests of this module and of
+/// [`super::account_resolution`].
+#[cfg(test)]
+pub(crate) async fn warnings_while<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let value = run.await;
+    drop(guard);
+    let text = String::from_utf8_lossy(
+        &captured.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+    .into_owned();
+    (value, text)
 }
 
 #[cfg(test)]
@@ -1989,42 +2307,6 @@ mod tests {
         assert!(selected.reason.to_string().contains("five-hour admission passed"));
     }
 
-    /// Everything logged at WARN or above while `run` runs, as the launcher's
-    /// formatter writes it (no colours). The `tokio::test` runtime polls the
-    /// future on this thread, so `tracing`'s thread-local default subscriber
-    /// sees the launcher's events.
-    async fn warnings_while<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        let value = run.await;
-        drop(guard);
-        let text = String::from_utf8_lossy(
-            &captured.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-        .into_owned();
-        (value, text)
-    }
-
     /// SEL-T-133 at the local launcher (the manager's answer of 2026-11-17;
     /// MUT-113): the interactive override is the documented way past the cap
     /// and is logged at WARN; a scheduled launch never passes the cap. Both
@@ -2168,7 +2450,7 @@ mod tests {
             limits: &InMemoryLimitSnapshots,
             verified_live: u32,
             stale_live: u32,
-        ) -> SelectedCredential {
+        ) -> Result<SelectedCredential> {
             let live = LiveSessionCounts::from([
                 ("verified".to_string(), verified_live),
                 ("stale".to_string(), stale_live),
@@ -2183,10 +2465,25 @@ mod tests {
                 LaunchClass::Scheduled,
             )
             .await
-            .expect("selects")
         }
-        let select = |verified_live: u32, stale_live: u32| {
-            select_under(&config, &accounts, &limits, verified_live, stale_live)
+        let (config_ref, accounts_ref, limits_ref) = (&config, &accounts, &limits);
+        let select = |verified_live: u32, stale_live: u32| async move {
+            select_under(
+                config_ref,
+                accounts_ref,
+                limits_ref,
+                verified_live,
+                stale_live,
+            )
+            .await
+            .expect("selects")
+        };
+        // Both accounts at their bound: since EWS9 no fallback binds above it,
+        // so the scheduled launch waits on the cap.
+        let waits_on_the_cap = |result: Result<SelectedCredential>| {
+            let error = result.map(|selected| selected.reason.to_string()).expect_err("a Wait");
+            let wait = error.downcast_ref::<AdmissionDeferredError>().expect("a Wait");
+            assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
         };
         let admission = |selected: &SelectedCredential| match &selected.reason {
             SelectionReason::Policy { admission, .. } => *admission,
@@ -2219,20 +2516,12 @@ mod tests {
             "{:?}",
             stale.reason
         );
-        let both_at_cap = select(cap, cap).await;
-        assert!(
-            matches!(
-                both_at_cap.reason,
-                SelectionReason::PolicyFallbackMostRecentlyUsed
-            ),
-            "{:?}",
-            both_at_cap.reason
-        );
+        waits_on_the_cap(select_under(&config, &accounts, &limits, cap, cap).await);
 
         // A configured cap of 4 is what the launcher applies to `verified`
         // (EWS5): three live sessions still take a slot, which the shipped
         // cap would refuse, and four do not. `stale` stays on the shipped 2.
-        let three = select_under(&configured, &accounts, &limits, 3, cap).await;
+        let three = select_under(&configured, &accounts, &limits, 3, cap).await.expect("selects");
         assert_eq!(three.account.name, "verified", "{}", three.reason);
         assert!(
             matches!(
@@ -2245,17 +2534,11 @@ mod tests {
             "{}",
             three.reason
         );
-        let four = select_under(&configured, &accounts, &limits, 4, cap - 1).await;
+        let four = select_under(&configured, &accounts, &limits, 4, cap - 1)
+            .await
+            .expect("selects");
         assert_eq!(four.account.name, "stale", "{}", four.reason);
-        let both_full = select_under(&configured, &accounts, &limits, 4, cap).await;
-        assert!(
-            matches!(
-                both_full.reason,
-                SelectionReason::PolicyFallbackMostRecentlyUsed
-            ),
-            "{:?}",
-            both_full.reason
-        );
+        waits_on_the_cap(select_under(&configured, &accounts, &limits, 4, cap).await);
         // The same three live sessions at the default cap exclude `verified`.
         let default_cap = select(3, cap - 1).await;
         assert_eq!(default_cap.account.name, "stale", "{}", default_cap.reason);
@@ -2332,5 +2615,558 @@ mod tests {
         let wait = error.downcast_ref::<AdmissionDeferredError>().expect("a Wait");
         assert_eq!(wait.cause, "five_hour_admission");
         assert!(wait.eta > before && wait.eta <= before + chrono::Duration::hours(5));
+    }
+
+    // =========================================================================
+    // EWS9: the fail-safe cap at the local launcher's fallbacks (the manager's
+    // direction of 2026-11-17; SEL-T-136, MUT-120). The launcher's cap is the
+    // configured `max-concurrent-per-account`, 2 when unset as here.
+    // =========================================================================
+
+    /// Seed `name` with an unspent 5-hour window that resets in 30 minutes,
+    /// so the gate admits it and only its concurrency bound (2) can stop it.
+    fn seed_admitted_until_its_cap(limits: &mut InMemoryLimitSnapshots, name: &str) -> Account {
+        seed_admission_windows(
+            limits,
+            name,
+            0,
+            chrono::Duration::minutes(30),
+            chrono::Duration::days(5),
+        )
+    }
+
+    /// Seed `name` with a 5-hour window at its limit until `lifts_in`: held
+    /// by FC10, never tested by the gate.
+    fn seed_at_its_limit(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        lifts_in: chrono::Duration,
+    ) -> Account {
+        seed_admission_windows(limits, name, 1_000, lifts_in, chrono::Duration::days(5))
+    }
+
+    async fn launch(
+        config: &CredentialsConfig,
+        accounts: &[Account],
+        live: &LiveSessionCounts,
+        limits: &InMemoryLimitSnapshots,
+        class: LaunchClass,
+    ) -> Result<SelectedCredential> {
+        select_credential_with_admission(
+            config,
+            &AgentSoftware::Claude,
+            accounts,
+            None,
+            live,
+            limits,
+            class,
+        )
+        .await
+    }
+
+    fn concurrency_wait(result: Result<SelectedCredential>) -> AdmissionDeferredError {
+        let error = result.map(|selected| selected.reason.to_string()).expect_err("a Wait");
+        error.downcast_ref::<AdmissionDeferredError>().cloned().expect("a Wait")
+    }
+
+    /// The single-account shortcut is no way past the cap or the gate: a lone
+    /// account at its bound makes a scheduled launch wait (`concurrency_cap`)
+    /// and an interactive one go above it with `cap_override`; a lone account
+    /// the gate refuses makes a scheduled launch wait (`five_hour_admission`).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_single_account_shortcut_keeps_the_cap_and_the_gate() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let lone = seed_admitted_until_its_cap(&mut limits, "lone");
+        let at_cap = LiveSessionCounts::from([("lone".to_string(), 2)]);
+        let wait = concurrency_wait(
+            launch(
+                &config,
+                std::slice::from_ref(&lone),
+                &at_cap,
+                &limits,
+                LaunchClass::Scheduled,
+            )
+            .await,
+        );
+        assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
+        assert_eq!(wait.eta_account, "lone");
+        let selected = launch(
+            &config,
+            std::slice::from_ref(&lone),
+            &at_cap,
+            &limits,
+            LaunchClass::Interactive,
+        )
+        .await
+        .expect("an interactive launch is never refused");
+        let SelectionReason::CapOverride { admission } = selected.reason else {
+            panic!("not the cap override: {}", selected.reason);
+        };
+        assert!(matches!(
+            admission,
+            SlotAdmission::CapOverridden {
+                live_sessions: 2,
+                bound: 2,
+                ..
+            }
+        ));
+        // Below its bound the lone account is still the only account.
+        let below = LiveSessionCounts::from([("lone".to_string(), 1)]);
+        let selected = launch(
+            &config,
+            std::slice::from_ref(&lone),
+            &below,
+            &limits,
+            LaunchClass::Scheduled,
+        )
+        .await
+        .expect("selects");
+        assert!(
+            matches!(selected.reason, SelectionReason::OnlyAccount),
+            "{}",
+            selected.reason
+        );
+
+        let refused = seed_admission_windows(
+            &mut limits,
+            "refused",
+            950,
+            chrono::Duration::hours(4),
+            chrono::Duration::days(5),
+        );
+        let one_live = LiveSessionCounts::from([("refused".to_string(), 1)]);
+        let wait = concurrency_wait(
+            launch(
+                &config,
+                &[refused],
+                &one_live,
+                &limits,
+                LaunchClass::Scheduled,
+            )
+            .await,
+        );
+        assert_eq!(wait.cause, "five_hour_admission");
+    }
+
+    /// The most-recently-used fallback binds no account at its bound: with
+    /// the most recently used account at its bound and the other backed off
+    /// (no candidate of the scored selection) but below its bound, it takes
+    /// the backed-off one; with both at their bound a scheduled launch waits
+    /// and an interactive one takes `cap_override`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_most_recently_used_fallback_keeps_the_cap() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let recent = seed_admitted_until_its_cap(&mut limits, "recent");
+        let mut backed_off = seed_admitted_until_its_cap(&mut limits, "backed-off");
+        backed_off.telemetry.next_verify_after = Some(Utc::now() + chrono::Duration::hours(1));
+        let accounts = [recent.clone(), backed_off];
+        let live = LiveSessionCounts::from([("recent".to_string(), 2)]);
+        let selected = launch(&config, &accounts, &live, &limits, LaunchClass::Scheduled)
+            .await
+            .expect("selects");
+        assert_eq!(selected.account.name, "backed-off", "{}", selected.reason);
+        assert!(matches!(
+            selected.reason,
+            SelectionReason::PolicyFallbackMostRecentlyUsed
+        ));
+
+        let other = seed_admitted_until_its_cap(&mut limits, "other");
+        let both = [recent, other];
+        let full = LiveSessionCounts::from([("recent".to_string(), 2), ("other".to_string(), 2)]);
+        let wait =
+            concurrency_wait(launch(&config, &both, &full, &limits, LaunchClass::Scheduled).await);
+        assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
+        let selected = launch(&config, &both, &full, &limits, LaunchClass::Interactive)
+            .await
+            .expect("an interactive launch is never refused");
+        assert!(
+            matches!(selected.reason, SelectionReason::CapOverride { .. }),
+            "{}",
+            selected.reason
+        );
+    }
+
+    /// The every-account-at-its-limit fallback (FC10) binds no account at its
+    /// bound: it takes the account whose limit lifts first among those below
+    /// their bound, and with every one at its bound a scheduled launch waits.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_all_at_limit_fallback_keeps_the_cap() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let soon = seed_at_its_limit(&mut limits, "soon", chrono::Duration::minutes(10));
+        let later = seed_at_its_limit(&mut limits, "later", chrono::Duration::hours(2));
+        let accounts = [soon, later];
+        let live = LiveSessionCounts::from([("soon".to_string(), 2)]);
+        let selected = launch(&config, &accounts, &live, &limits, LaunchClass::Scheduled)
+            .await
+            .expect("selects");
+        assert_eq!(selected.account.name, "later", "{}", selected.reason);
+        assert!(matches!(
+            selected.reason,
+            SelectionReason::AllAtLimit { .. }
+        ));
+
+        let full = LiveSessionCounts::from([("soon".to_string(), 2), ("later".to_string(), 2)]);
+        let wait = concurrency_wait(
+            launch(&config, &accounts, &full, &limits, LaunchClass::Scheduled).await,
+        );
+        assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
+    }
+
+    // =========================================================================
+    // EWS9 S2b: the fail-safe cap at the launcher's other strategies (the
+    // manager's direction of 2026-11-17; SEL-T-136). `default`, `round-robin`
+    // and `highest-limit` order the accounts their own way, but none of them
+    // binds a new session to an account at its concurrency bound or to one
+    // the admission stage refused, and with no account left they end as the
+    // scored strategy does (`bound_exhausted_outcome`, OD-25). The cap is the
+    // configured `max-concurrent-per-account`, 2 when unset as here.
+    // =========================================================================
+
+    /// The strategies other than the scored one.
+    const ORDERING_STRATEGIES: [SelectionStrategy; 3] = [
+        SelectionStrategy::Default,
+        SelectionStrategy::RoundRobin,
+        SelectionStrategy::HighestLimit,
+    ];
+
+    async fn with_strategy(temp_dir: &TempDir, strategy: SelectionStrategy) -> CredentialsConfig {
+        setup_storage(temp_dir).await;
+        let mut config = make_test_config(temp_dir);
+        config.selection_strategy = strategy;
+        config
+    }
+
+    /// Seed `name` with a 5-hour window the gate refuses: 95 % of its
+    /// 1 000 requests spent with 4 hours left (the fixture of
+    /// [`the_launcher_never_picks_an_account_the_gate_denies`], with one live
+    /// session).
+    fn seed_refused(limits: &mut InMemoryLimitSnapshots, name: &str) -> Account {
+        seed_admission_windows(
+            limits,
+            name,
+            950,
+            chrono::Duration::hours(4),
+            chrono::Duration::days(5),
+        )
+    }
+
+    /// The fixtures' premise, checked through the scored strategy (whose
+    /// admission is tested above): a scheduled launch on `account` alone
+    /// under `live` waits with `cause`, or is placed when `cause` is `None`.
+    async fn premise(
+        temp_dir: &TempDir,
+        account: &Account,
+        live: &LiveSessionCounts,
+        limits: &InMemoryLimitSnapshots,
+        cause: Option<&str>,
+    ) {
+        let config = balanced(temp_dir).await;
+        let result = launch(
+            &config,
+            std::slice::from_ref(account),
+            live,
+            limits,
+            LaunchClass::Scheduled,
+        )
+        .await;
+        match cause {
+            Some(cause) => assert_eq!(concurrency_wait(result).cause, cause, "{}", account.name),
+            None => {
+                result
+                    .unwrap_or_else(|error| panic!("{} is not admitted: {error:#}", account.name));
+            }
+        }
+    }
+
+    /// `default` takes the most recently used account with room: not the
+    /// most recently used one at its bound, nor one the gate refuses; with
+    /// every account at its bound a scheduled launch waits on the cap and an
+    /// interactive one goes above it only by `cap_override`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_default_strategy_keeps_the_cap_and_the_gate() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = with_strategy(&temp_dir, SelectionStrategy::Default).await;
+        let mut limits = no_usage();
+        // Most recently used first, as `resolve_account` sorts them.
+        let recent = seed_admitted_until_its_cap(&mut limits, "recent");
+        let refused = seed_refused(&mut limits, "refused");
+        let older = seed_admitted_until_its_cap(&mut limits, "older");
+        let one_live = LiveSessionCounts::from([("refused".to_string(), 1)]);
+        premise(
+            &temp_dir,
+            &refused,
+            &one_live,
+            &limits,
+            Some("five_hour_admission"),
+        )
+        .await;
+
+        let at_cap = LiveSessionCounts::from([("recent".to_string(), 2)]);
+        let accounts = [recent.clone(), older.clone()];
+        let selected = launch(&config, &accounts, &at_cap, &limits, LaunchClass::Scheduled)
+            .await
+            .expect("selects");
+        assert_eq!(selected.account.name, "older", "{}", selected.reason);
+        assert!(
+            matches!(selected.reason, SelectionReason::MostRecentlyUsed),
+            "{}",
+            selected.reason
+        );
+
+        let accounts = [refused, older.clone()];
+        let selected = launch(
+            &config,
+            &accounts,
+            &one_live,
+            &limits,
+            LaunchClass::Scheduled,
+        )
+        .await
+        .expect("selects");
+        assert_eq!(selected.account.name, "older", "{}", selected.reason);
+
+        let accounts = [recent, older];
+        let full = LiveSessionCounts::from([("recent".to_string(), 2), ("older".to_string(), 2)]);
+        let wait = concurrency_wait(
+            launch(&config, &accounts, &full, &limits, LaunchClass::Scheduled).await,
+        );
+        assert_eq!(wait.cause, ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE);
+        let selected = launch(&config, &accounts, &full, &limits, LaunchClass::Interactive)
+            .await
+            .expect("an interactive launch is never refused");
+        assert!(
+            matches!(selected.reason, SelectionReason::CapOverride { .. }),
+            "{}",
+            selected.reason
+        );
+    }
+
+    /// `round-robin` rotates over the accounts with room only: with one
+    /// account at its bound and one the gate refuses, every launch of the
+    /// rotation takes the third.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_round_robin_strategy_keeps_the_cap_and_the_gate() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = with_strategy(&temp_dir, SelectionStrategy::RoundRobin).await;
+        let mut limits = no_usage();
+        let accounts = [
+            seed_admitted_until_its_cap(&mut limits, "room"),
+            seed_admitted_until_its_cap(&mut limits, "at-cap"),
+            seed_refused(&mut limits, "refused"),
+        ];
+        let live = LiveSessionCounts::from([("at-cap".to_string(), 2), ("refused".to_string(), 1)]);
+        premise(
+            &temp_dir,
+            &accounts[2],
+            &live,
+            &limits,
+            Some("five_hour_admission"),
+        )
+        .await;
+        for turn in 0..4 {
+            let selected = launch(&config, &accounts, &live, &limits, LaunchClass::Scheduled)
+                .await
+                .expect("selects");
+            assert_eq!(
+                selected.account.name, "room",
+                "turn {turn}: {}",
+                selected.reason
+            );
+            assert!(
+                matches!(selected.reason, SelectionReason::RoundRobin { .. }),
+                "turn {turn}: {}",
+                selected.reason
+            );
+        }
+    }
+
+    /// Seed `name` with only a 5-hour window of `limit` requests, `used` of
+    /// them spent, observed now and resetting in `reset_in`: the window the
+    /// `highest-limit` strategy reads (`AccountLimits::usage_window`) and the
+    /// gate decides on.
+    fn seed_five_hour_counts(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        limit: u64,
+        used: u64,
+        reset_in: chrono::Duration,
+    ) -> Account {
+        let now = Utc::now();
+        limits.insert(
+            AgentSoftware::Claude,
+            name,
+            WindowKind::Rolling5h,
+            "",
+            RateLimitInfo {
+                requests_limit: Some(limit),
+                requests_remaining: Some(limit - used),
+                reset_at: Some(now + reset_in),
+                window_seconds: Some(5 * 3_600),
+                observed_at: now,
+                ..RateLimitInfo::default()
+            },
+        );
+        make_account(name, AgentSoftware::Claude)
+    }
+
+    /// `highest-limit` takes the account with the most requests left among
+    /// those with room: not the one with the most left at its bound, nor the
+    /// runner-up the gate refuses (95 % of a larger window spent).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_highest_limit_strategy_keeps_the_cap_and_the_gate() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = with_strategy(&temp_dir, SelectionStrategy::HighestLimit).await;
+        let mut limits = no_usage();
+        let thirty_minutes = chrono::Duration::minutes(30);
+        let accounts = [
+            seed_five_hour_counts(&mut limits, "most", 1_000, 0, thirty_minutes),
+            seed_five_hour_counts(
+                &mut limits,
+                "refused",
+                10_000,
+                9_500,
+                chrono::Duration::hours(4),
+            ),
+            seed_five_hour_counts(&mut limits, "less", 1_000, 600, thirty_minutes),
+        ];
+        let live = LiveSessionCounts::from([("most".to_string(), 2), ("refused".to_string(), 1)]);
+        premise(
+            &temp_dir,
+            &accounts[1],
+            &live,
+            &limits,
+            Some("five_hour_admission"),
+        )
+        .await;
+        premise(&temp_dir, &accounts[2], &live, &limits, None).await;
+        let selected = launch(&config, &accounts, &live, &limits, LaunchClass::Scheduled)
+            .await
+            .expect("selects");
+        assert_eq!(selected.account.name, "less", "{}", selected.reason);
+        assert!(
+            matches!(
+                selected.reason,
+                SelectionReason::HighestLimit { remaining: 400 }
+            ),
+            "{}",
+            selected.reason
+        );
+    }
+
+    /// The single-account shortcut of every other strategy is no way past
+    /// the cap or the gate, as it is not for the scored one
+    /// ([`the_single_account_shortcut_keeps_the_cap_and_the_gate`]).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_single_account_shortcut_of_every_strategy_keeps_the_cap_and_the_gate() {
+        for strategy in ORDERING_STRATEGIES {
+            let temp_dir = TempDir::new().unwrap();
+            let config = with_strategy(&temp_dir, strategy).await;
+            let mut limits = no_usage();
+            let lone = seed_admitted_until_its_cap(&mut limits, "lone");
+            let lone = std::slice::from_ref(&lone);
+            let at_cap = LiveSessionCounts::from([("lone".to_string(), 2)]);
+            let wait = concurrency_wait(
+                launch(&config, lone, &at_cap, &limits, LaunchClass::Scheduled).await,
+            );
+            assert_eq!(
+                wait.cause,
+                ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE,
+                "{strategy:?}"
+            );
+            let selected = launch(&config, lone, &at_cap, &limits, LaunchClass::Interactive)
+                .await
+                .expect("an interactive launch is never refused");
+            assert!(
+                matches!(
+                    selected.reason,
+                    SelectionReason::CapOverride {
+                        admission: SlotAdmission::CapOverridden {
+                            live_sessions: 2,
+                            bound: 2,
+                            ..
+                        }
+                    }
+                ),
+                "{strategy:?}: {}",
+                selected.reason
+            );
+            let below = LiveSessionCounts::from([("lone".to_string(), 1)]);
+            let selected = launch(&config, lone, &below, &limits, LaunchClass::Scheduled)
+                .await
+                .expect("selects");
+            assert!(
+                matches!(selected.reason, SelectionReason::OnlyAccount),
+                "{strategy:?}: {}",
+                selected.reason
+            );
+
+            let refused = seed_refused(&mut limits, "refused");
+            let one_live = LiveSessionCounts::from([("refused".to_string(), 1)]);
+            let wait = concurrency_wait(
+                launch(
+                    &config,
+                    std::slice::from_ref(&refused),
+                    &one_live,
+                    &limits,
+                    LaunchClass::Scheduled,
+                )
+                .await,
+            );
+            assert_eq!(wait.cause, "five_hour_admission", "{strategy:?}");
+        }
+    }
+
+    /// The every-account-at-its-limit choice (FC10) of every other strategy
+    /// takes, among the accounts below their bound, the one whose limit lifts
+    /// first, and with every one at its bound a scheduled launch waits, as
+    /// the scored strategy's does ([`the_all_at_limit_fallback_keeps_the_cap`]).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_all_at_limit_choice_of_every_strategy_keeps_the_cap() {
+        for strategy in ORDERING_STRATEGIES {
+            let temp_dir = TempDir::new().unwrap();
+            let config = with_strategy(&temp_dir, strategy).await;
+            let mut limits = no_usage();
+            let soon = seed_at_its_limit(&mut limits, "soon", chrono::Duration::minutes(10));
+            let later = seed_at_its_limit(&mut limits, "later", chrono::Duration::hours(2));
+            let accounts = [soon, later];
+            let live = LiveSessionCounts::from([("soon".to_string(), 2)]);
+            let selected = launch(&config, &accounts, &live, &limits, LaunchClass::Scheduled)
+                .await
+                .expect("selects");
+            assert_eq!(
+                selected.account.name, "later",
+                "{strategy:?}: {}",
+                selected.reason
+            );
+            assert!(
+                matches!(selected.reason, SelectionReason::AllAtLimit { .. }),
+                "{strategy:?}: {}",
+                selected.reason
+            );
+
+            let full = LiveSessionCounts::from([("soon".to_string(), 2), ("later".to_string(), 2)]);
+            let wait = concurrency_wait(
+                launch(&config, &accounts, &full, &limits, LaunchClass::Scheduled).await,
+            );
+            assert_eq!(
+                wait.cause,
+                ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE,
+                "{strategy:?}"
+            );
+        }
     }
 }

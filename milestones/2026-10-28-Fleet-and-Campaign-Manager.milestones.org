@@ -99,6 +99,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
 - [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
 - [ ] FM19: TUI Home Parity
+- [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -404,13 +405,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraphs)
-      summary: The two Nix builds of the bundled oq (oq, and oq-musl behind oq-portable) are ordinary workspace Rust packages under the shared Cargo registry policy, with no exemption: each runs cargo build --package org-query-cli --bin oq on the workspace source (less the WebUI bundle) with the workspace Cargo.lock, and tests/cargo_registry_contract.py inventories both; the workspace member ah-bundled-oq keeps org-query-cli in Cargo.lock at the revision of org-query (before: oq vendored its own repository's Cargo.lock through cargoHash, outside the policy).
-      commits: 8f31695996d
-      approval: approved 2026-11-19 by operator (relayed by fm-mgr)
+      summary: The two Nix builds of the bundled oq (oq, and oq-musl behind oq-portable) build oq from its pinned upstream revision: each fetches github.com/agent-harbor/oq at the revision Cargo.lock pins for org-query and runs cargo build --package org-query-cli --bin oq on it with oq's own Cargo.lock (checked in as nix/oq-Cargo.lock, which the build refuses when it differs from the source's), so the build is reused until the pin moves instead of rebuilding for every workspace commit. They stay under the shared Cargo registry policy (the workspace builder, static-CDN crates.io archives, the same lock policy module) and tests/cargo_registry_contract.py inventories both. Operator decision OQ1 (a) of 2026-11-23 revisited the 2026-11-19 decision, which built them from the workspace source and lock through the crate ah-bundled-oq, now removed.
+      commits: 8f31695996d (2026-11-19 form); the OQ1 commit on lint-tests-decisions (2026-11-23)
+      approval: approved 2026-11-23 by Zahary Karadjov (OQ1 (a), ~/.local/state/voice-mgr/bpp-answers-2026-11-23.md Part 2)
     - spec: specs/Repository-Layout.md
       sections: Crate inventory (1. CLI & front-end)
-      summary: Lists the new workspace member ah-bundled-oq, which has no code and keeps org-query-cli in Cargo.lock.
-      commits: 8f31695996d
+      summary: No entry for ah-bundled-oq: the crate existed only to keep org-query-cli in the workspace Cargo.lock for the Nix oq builds, and was removed when OQ1 (2026-11-23) moved those builds to oq's own source and lock.
+      commits: the OQ1 commit on lint-tests-decisions (2026-11-23)
       approval: editorial
     - spec: specs/Packaging.md
       sections: Package Components (the oq paragraphs)
@@ -807,7 +808,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       10. Commit hooks: each commit made here (=94d27651104=, =d1b86201b71=, =582aa20cbaf= and the commit of this entry) ran the full pre-commit hooks inside =nix develop= under the host lock and passed; for =94d27651104= that includes clippy over the touched packages and their dependents. =582aa20cbaf= records the two Cargo registry contract findings of item 6 and the conformance failure of item 1 in =issues/=.
       Independent review. Deliverables: every ticked FM1 deliverable matches landed code and a passing test. Configuration: =crates/ah-config-types/src/manager.rs= (the defaults of deliverable 1), =test_manager_config_sections_deserialization_and_defaults=, =test_manager_configuration_layered_loading_and_cli=. oq consumption: =org-query= at =e6c2c57710ef913763614c1070a932de73ea91ab= in =Cargo.toml=, =Cargo.lock=, =crates/ah-cli/Cargo.toml= and =crates/ah-domain-types/Cargo.toml=; =js-libs/milestones-file/src/oq.ts=. Schemas: =ah-lib/specs/milestones-file.schema.toml= (including =verification.entry= and =spec-changes.record=) and =ah-lib/specs/manager-journal.schema.toml=, with =crates/ah-domain-types/src/manager_journal.rs= and =packages/workflow-sdk/src/manager-journal.ts=. =manager-journal-entry=: =LintKind::ManagerJournal= in =crates/ah-cli/src/lint.rs=. Per-entry gate: =crates/ah-cli/src/milestone.rs=. Bootstrap-index: =SpecCommand::BootstrapIndex= in =crates/ah-cli/src/spec.rs=, =ah-lib/workflows/spec.ts=, =ah-lib/loops/subcommands/spec-bootstrap-index.ts=, =crates/ah-cli/src/spec/bootstrap_index.rs=. Ticked Outstanding Tasks agree with the tree (the rename and launcher items with =670c7e96820=, the platform pin with =3623950=). Spec Changes: all 27 FM1 records name commits that exist, are on =agents= and change the named spec file; the 24 approved records use the =approved <date> by <who> (relayed by <relay>)= form with real dates, and 3 are =pending=. Three =sections:= values named a section that is not a heading, and now name the headings the commits change (=d1b86201b71=): the 2026-11-04 Milestones-Files.md record ("per-entry specification approval gate", now Review Record; What the gates enforce; Closing a Milestone: =ah milestone complete=), and the two Packaging.md records that said "Windows installer layout and activation store" and "Windows implementation files" (now Installer Payload and Key Source Files, both under Windows Packaging). Regressions from the merges: the =deliverables.addressed= change rewrote gate 2 and the Spec Changes record reader in =milestone.rs=; =test_spec_changes_schema_rule_agrees_with_the_approval_gate=, =test_spec_changes_schema_rule_agrees_with_the_gate_on_edge_layouts= and the real-CLI approval tests still pass, so the reader and the schema rule still agree. One FM1 defect was found and fixed (=94d27651104=): gate 1 of =ah milestone check=, =ah milestone complete= and =ah review milestone= linted with the default ah-lib, ignoring =--ah-lib-overlay=, =--ah-lib= and the configured ah-lib, although they run =ah lint= (Milestones-Files.md "Closing a Milestone"). They now lint through the invocation's ah-lib and configured journal directories, as =ah lint= does; =test_milestone_gates_lint_with_the_invocations_ah_lib_overlay= covers all three commands, and reverting the gate to =lint::run= fails it (observed). The issue that recorded the defect is deleted in that commit. The fix needs no spec amendment: both specs already say the gate runs =ah lint=.
       The gates Outstanding Task stays open: gate 4 of =ah milestone check= fails while FM0 entry 3 is pending, and =ah milestone complete FM1= would also refuse FM1 entries 20, 22 and 24. Other open FM1 Outstanding Tasks: the Windows dev environment's =oq= (=repro.nim=), the oq release (blocked on the operator's =release= environment and secrets), the packaged-runtime =oq= on macOS and Windows (entry 20 and builds this host cannot make), and the oq Cargo registry policy decision (item 6).
-    - Operator decisions of 2026-11-19 (FM1-h, relayed by fm-mgr). (1) FM0 Spec Changes entry 3 and FM1 entries 20, 22 and 24 are approved. (2) =/usr/bin/oq= stays; the =.apk= and Arch packages conflict with the unrelated =oq= (Blacksmoke16's jq wrapper), and the =.deb= and =.rpm= are unchanged. (3) oq's two Nix builds come under the workspace Cargo registry policy, with no exemption. fm-mgr also settled two open questions from earlier decisions: the release publishes =org-query-cli= to crates.io (2026-11-16), and the Nix-bundler packages put =oq= on =PATH= (2026-11-17). Every heavy step ran under the host lock, one =flock= per step.
+    - Operator decisions of 2026-11-19 (FM1-h, relayed by fm-mgr). (1) FM0 Spec Changes entry 3 and FM1 entries 20, 22 and 24 are approved. (2) =/usr/bin/oq= stays; the =.apk= and Arch packages conflict with the unrelated =oq= (Blacksmoke16's jq wrapper), and the =.deb= and =.rpm= are unchanged. (3) oq's two Nix builds come under the workspace Cargo registry policy, with no exemption; since OQ1 (Zahary Karadjov, 2026-11-23) they build from oq's pinned upstream revision with oq's own lock under that policy, not from the workspace source (specs/Packaging.md § Package Components). fm-mgr also settled two open questions from earlier decisions: the release publishes =org-query-cli= to crates.io (2026-11-16), and the Nix-bundler packages put =oq= on =PATH= (2026-11-17). Every heavy step ran under the host lock, one =flock= per step.
       Commits: =642c4502d26= catches =tests/cargo_registry_contract.py= up with three earlier =agents= changes it had not reviewed (=ah-mcp-connector-musl=, the 8th static builder; =inherit releaseCodegenUnits;= in both platform injections; the =org-query-0.1.0= git hash) and deletes the =ah-mcp-connector-musl= issue. =d456b672338= adds the conflict to the =agent-harbor= and =agent-harbor-cli= nFPM configs: Arch through =conflicts: [oq]=, and the =.apk= as the negated dependency =!oq=, because nFPM 2.46.3 writes no =conflicts:= into an =.apk= (checked: its =.PKGINFO= had no line for it). =96db9e80e5e= links =oq= in the Nix-bundler =.deb= and =.rpm=; the =.rpm= previously got no extra links at all, and is now repacked (rpm2cpio, cpio, fpm with its own name, version, release and architecture). =8f31695996d= rebuilds =oq= and =oq-musl= as ordinary workspace builders (=cargo build --package org-query-cli --bin oq=, =cargoLock = workspaceCargoLock;=) on the workspace source less the WebUI bundle; the new member =crates/ah-bundled-oq= keeps =org-query-cli= in =Cargo.lock=; the contract counts 18 native and 9 static builders and refuses =cargoHash=; the 2026-11-16 issue is deleted. In oq, =e76492a= (on oq =agents=) makes =scripts/publish.mjs= publish =org-query= and =org-query-cli=.
       Validation: =just test-nfpm-oq-conflict= (2 tests: the four formats from the real configs carry exactly the expected conflict, the apk's other dependencies equal the .deb's, the negative control has none); =just test-bundle-linux-package= (3 tests, failing against the previous script); the source part of =tests/cargo_registry_contract.py= with 11 hostile mutants (the pre-change =nix/packages.nix= fails it on the builder count); =nix build= of the =oq= and =oq-portable= derivations (no =webui-csr= in the closure) printing =oq 0.1.0=, =oq-portable= static-pie; =nix eval .#checks.x86_64-linux.macos-app-darwin-eval= with its =oqPinned= assertion; in oq, =cargo publish --dry-run --locked -p org-query -p org-query-cli= packaged and verified both. Each Agent Harbor commit ran the full pre-commit hooks; =8f31695996d= changes the root =Cargo.toml=, so its clippy hook linted the whole workspace and passed. The =96db9e80e5e= part (the Nix-bundler =oq= link and its test) is superseded by BPP-M2n (milestones/2026-11-02-Background-Process-Packaging.milestones.org, operator decision 2026-11-18), which stopped producing the Nix-bundler =agent-harbor= =.deb= and =.rpm= and adapted the test to the =agent-harbor-fs= bundles (=d1630d75334=). Not run: the Nix-fetching half of the registry contract (its minimal-project FOD and offline builds exercise =nix/workspace-rust-platform.nix=, which this change does not touch).
       Found: =specs/Repository-Layout.md= says the workspace has 199 crates under =crates/=, and =Cargo.toml= lists 245 (=issues/2026-11-19-repository-layout-crate-inventory-says-199-crates-cargo-toml-lists-245.org=); the new crate's entry was added and the count left alone.
@@ -839,7 +840,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] Approval of the pending =specs/CLI/ai-workflow.md= Spec Changes entry. Approved 2026-11-15 by the operator (relayed by fm-mgr).
     - [X] Operator approval of the FM1-d reviewer's =specs/Spec-Index-Agent.md= Spec Changes entry (line-break refusal in the coordinate, non-regular ignore files). Approved 2026-11-16 by the operator (relayed by fm-mgr), who also decided that for a =.git= symlink =$GIT_DIR/info/exclude= is still read through the symlink, as Git does, while the marker is never followed for discovery; the spec says so (=31c7de4fc47=).
     - [X] Retired: the reusable Windows Rust WASM standard-library prerequisite. Under the 2026-11-08 operator decision Agent Harbor consumes no oq WASM, and FM1-b2 confirmed no WASM consumer remains (no =@agent-harbor/oq=, =oq.wasm= or wasm32 toolchain reference in the tree; the TypeScript consumers run the native CLI).
-    - [X] Bring the =oq= Nix builds under the workspace Cargo registry policy, or have them reviewed into =tests/cargo_registry_contract.py= as a documented exemption (=issues/2026-11-16-the-oq-cli-package-builds-outside-the-workspace-cargo-lock-policy-so-the-cargo-registry-contract-fails.org=). Decided 2026-11-19 (operator, relayed by fm-mgr): under the policy, with no exemption. Done in =8f31695996d= (Implementation Details, FM1-h): =oq= and =oq-musl= build =org-query-cli= from the workspace lock with =cargoLock = workspaceCargoLock;=, the contract counts both and refuses =cargoHash=, and the issue is deleted. =642c4502d26= first caught the contract up with three earlier changes on =agents= (=ah-mcp-connector-musl=, =releaseCodegenUnits=, the =org-query-0.1.0= hash).
+    - [X] Bring the =oq= Nix builds under the workspace Cargo registry policy, or have them reviewed into =tests/cargo_registry_contract.py= as a documented exemption (=issues/2026-11-16-the-oq-cli-package-builds-outside-the-workspace-cargo-lock-policy-so-the-cargo-registry-contract-fails.org=). Decided 2026-11-23 (Zahary Karadjov, OQ1 (a), revisiting the 2026-11-19 decision): under the policy, with no exemption, built from oq's pinned upstream revision with oq's own lock. =oq= and =oq-musl= fetch the =org-query= pin (=src = oqSource;=) and take =cargoLock = oqCargoLock;= (the shared lock policy applied to =nix/oq-Cargo.lock=); the contract counts both, refuses =cargoHash=, requires =oqSource= for exactly these two and refuses a git dependency in oq's lock, and the issue is deleted. =642c4502d26= first caught the contract up with three earlier changes on =agents= (=ah-mcp-connector-musl=, =releaseCodegenUnits=, the =org-query-0.1.0= hash).
     - [X] Run the remaining FM1 package, CLI, parser, typecheck, lint and hook gates for the oq/journal/bootstrap work, then review independently before marking those deliverables complete. Re-run and reviewed 2026-11-18 (Implementation Details, "Final gates and independent review (2026-11-18 …)"): every FM1 test, clippy and typecheck passes and FM1 adds no lint error, but =ah milestone check= gate 4 still fails on FM0 Spec Changes entry 3 (pending), and FM1 entries 20, 22 and 24 are pending, so this task stays open until those approvals land and the check passes. On 2026-11-19, after the operator approved those four records (FM1-h), a fresh debug =ah= (=cargo build -p ah-cli --bin ah=) passes all four gates of =ah milestone check= on this file, and on a scratch copy with FM1 marked =completed=; =ah lint= on this file reports 0 errors (32 warnings, all =spec-changes.record= in FM2 to FM13).
 
 *** Modules to Study & Entry Points
@@ -1730,7 +1731,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Agent-Memory.md= (`§Expertise`), =ah-lib/roles/README.md= (`§Who maintains the spec files`)
 
 *** Deliverables
-    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19).
+    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker).
     - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`.
     - [ ] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias).
     - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
@@ -1886,3 +1887,115 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed AREQ approves it through the REST mock.
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
+
+** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: large
+   :executor: mgr-substrate@fm-mgr (nixos-ci-bare-003)
+   :END:
+
+   Operator, 2026-11-24: "the hub and the daemons form a communication
+   substrate that should abstract details like where sessions are running, how
+   notifications are delivered, etc." A Manager on any server (a user's daemon,
+   or the hub) sees every fleet session's waits and answers them through the
+   hub and the daemons. Bridge plan: dotfiles
+   =milestones/2026-11-24-Bridge-Manager.milestones.org= BRM8,
+   =docs/manager-bridge.md= § 2.3.
+
+   fm-mgr's verification at origin/agents 3239f5a8ea found: the evaluation
+   scheduler reads only its own server's inbox (=default_inbox_items=; the
+   fleet-merged inbox serves only HTTP), =still_waiting= treats a remote
+   session as gone, delivery needs a local row and controller, =FleetUpstream=
+   has no prompt or decision method, a daemon's =/sessions/:id/prompt= does not
+   route to fleet sessions, and no e2e runs a hub and two daemons for a
+   question and its answer. Every server's scheduler also claims as the same
+   =evaluation-scheduler= claimant, so two schedulers would both hold one claim.
+
+   Order (operator priority via agent-upgrades): the Manager on daemon A
+   answering a session on daemon B first, the Manager on the hub second. The
+   process e2e needs FM24 (the session's manager block carried to the hub in
+   =DirectSessionRegistration.manager=); the in-process steps do not wait for
+   it. Each step is one commit, written test-first (the test is recorded red
+   before the fix), landed through the queue.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
+      sessions run" and § The evaluation scheduler (which Manager evaluates a
+      fleet item, its claim on the owning server, the per-server claimant,
+      delivery to the owning server).
+    - =specs/Inbox-Prioritization.md= § A fleet's inbox through the local
+      daemon: the item's owning server, request id and manager block; local
+      sessions are not repeated from the hub.
+    - =specs/REST-Service/API.md=: the Manager-decision route, the fleet route
+      of Send Prompt, the daemon-channel request kind.
+
+*** Deliverables
+    - [ ] S1 Spec changes above, approval pending; fm-mgr told.
+    - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
+      owning server, request id and manager block; the server's own sessions
+      win over the hub's copy; a degraded server's items keep their claims;
+      history, consent, timing and =still_waiting= of a remote item come from
+      its owner; the claim is taken on the owning server; the claimant is a
+      per-server key (a struct, extendable to a tenant), and
+      =InboxClaims::hold_session= with the session as claimant keeps working.
+    - [ ] S3 Delivery through the substrate: =POST
+      /api/v1/sessions/{id}/manager-decision= on the owner checks the claim,
+      re-checks the wait and the session's own consent, and delivers; for a
+      direct session the hub relays it down the daemon channel to its origin;
+      =FleetUpstream= gains decision and prompt delivery, implemented by the
+      CLI daemon's connection pool (=UpstreamBroker=); the scheduler and a
+      daemon's prompt handler route fleet sessions through it. The delivery
+      does not assume the Manager session runs on the scheduler's host. The
+      evaluation runs where the Manager runs (a seeded Manager's forks stay on
+      its pinned executor); only the decision crosses the substrate, and the
+      owner never re-runs the Manager.
+    - [ ] S4 The process e2e, a real hub and two daemons: B runs a
+      deterministic agent that asks a question in its TUI with consent; the
+      Manager's scheduler on A answers; B's PTY receives the answer. A session
+      without consent is left to the operator. Needs FM24 on agents.
+    - [ ] S5 The hub variant: the Manager on the hub answers B's directly
+      started, streamed-up session; a claim on a direct session's item is
+      taken at its origin, so the hub's and B's schedulers never both decide.
+
+*** Verification
+    - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S2. A scheduler on server A, whose fleet upstream is server B, evaluates B's waiting item from A's merged inbox, takes the claim on B under A's claimant, and reads B's history and manager block.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's LLM; in-process RestHarness servers
+      negative_control: an item B holds claimed by another claimant is passed over; A's own session is not evaluated twice.
+    - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. A's scheduler answers B's native-TUI question; B's task controller receives the ManagerQuestionAnswer frame and the item leaves B's inbox.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
+      negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
+    - test_name: a_prompt_to_a_fleet_session_reaches_its_server
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
+      status: pending
+      allowed_mocks: in-process RestHarness servers
+    - test_name: a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3. The origin delivers a relayed Manager decision for a session it registered with the hub, and refuses one for a session it did not.
+      status: pending
+    - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
+      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
+      description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
+      status: pending
+      allowed_mocks: fake agent scripts for B's agent and A's Manager agent (deterministic answers)
+      negative_control: a_manager_on_one_daemon_leaves_a_session_without_consent_to_the_operator
+    - test_name: a_manager_on_the_hub_answers_a_native_question_on_a_daemon
+      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
+      description: S5. The hub's Manager answers B's directly started session's question; the claim is taken at B.
+      status: pending
+      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent
+
+*** Key Source Files
+    - crates/ah-rest-server/src/evaluation_scheduler.rs - the scheduler
+    - crates/ah-rest-server/src/inbox.rs - the local and merged fleet inbox, claims
+    - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
+    - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
+    - crates/ah-rest-server/src/session_delivery.rs - delivering a decision

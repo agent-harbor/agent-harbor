@@ -2557,7 +2557,7 @@ impl TaskCreateArgs {
         use crate::remote;
 
         let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
-        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let password_from_env = ah_proc_contain::server_secrets::var("AH_REMOTE_PASSWORD").ok();
         let resolved = remote::resolve_remote_session(
             self.remote.transport,
             &self.remote,
@@ -2595,7 +2595,7 @@ impl TaskCreateArgs {
         use ah_remote_session::ServerMode;
 
         let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
-        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let password_from_env = ah_proc_contain::server_secrets::var("AH_REMOTE_PASSWORD").ok();
         // Funnel both `ah ssh` and the `ah task --remote` alias through one
         // resolver so the resolved config (transport + host/auth + backend mode)
         // is identical for identical inputs (SSH-Remote-Sessions §1.3). The

@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view (`specs/LLM-Traffic-Visualizer.md` § "WebUI redesign: the
- * RAW LLM view", LTV-AREQ1..8): its view model over services that answer
+ * The LLM view (`specs/LLM-Traffic-Visualizer.md` § "WebUI redesign: the
+ * LLM view", LTV-AREQ1..8): its view model over services that answer
  * from the wire model, and its rendering, keyboard included.
  *
  * The fixture is the wire model the server serves (the shape of the Rust
@@ -307,7 +307,7 @@ describe('llm traffic wire functions', () => {
   });
 });
 
-describe('the RAW LLM view', () => {
+describe('the LLM view', () => {
   it('lists the inference exchanges with lanes, columns and the totals footer', async () => {
     mount(services());
     await waitFor(() => expect(rowIds()).toEqual(['x-m1', 'x-s1', 'x-m2']));
@@ -391,6 +391,122 @@ describe('the RAW LLM view', () => {
     await waitFor(() => expect(rowIds()).toHaveLength(3));
     fireEvent.click(screen.getByTestId('llm-traffic-chip-kindother'));
     await waitFor(() => expect(rowIds()).toEqual(['x-tel']));
+  });
+
+  it('selects a row from a click on any of its cells, the lane gutter included', async () => {
+    mount(services());
+    await waitFor(() => expect(rowIds()).toHaveLength(3));
+    const row = () =>
+      screen.getAllByTestId('llm-traffic-row').find(r => r.dataset['exchangeId'] === 'x-m1')!;
+    expect(row().className).toContain('cursor-pointer');
+    expect(row().className).toContain('hover:bg-surface-hover');
+    // Every element of the row, re-read each time (a re-render replaces some).
+    const parts = () => [
+      row().querySelector('svg')!,
+      ...row().querySelectorAll('[role="cell"] *, [role="cell"]'),
+    ];
+    const count = parts().length;
+    expect(count).toBeGreaterThan(8);
+    for (let i = 0; i < count; i++) {
+      // Away from x-m1, then a click on this part of it.
+      fireEvent.click(
+        screen.getAllByTestId('llm-traffic-row').find(r => r.dataset['exchangeId'] === 'x-m2')!,
+      );
+      expect(selectedRow()!.getAttribute('data-exchange-id')).toBe('x-m2');
+      const part = parts()[i];
+      if (!part) continue;
+      fireEvent.click(part);
+      expect(selectedRow()!.getAttribute('data-exchange-id')).toBe('x-m1');
+    }
+    await waitFor(() => expect(screen.getByTestId('detail-header').textContent).toContain('#2'));
+  });
+
+  it('has no GUI or TUI buttons in the detail header; the row menu and g / T reach those moments', async () => {
+    const { onGui, onTui } = mount(services(), { selected: 'x-s1' });
+    const header = await screen.findByTestId('detail-header');
+    expect(within(header).queryByText('GUI')).toBeNull();
+    expect(within(header).queryByText('TUI')).toBeNull();
+    expect(screen.queryByTestId('detail-gui')).toBeNull();
+    const row = screen
+      .getAllByTestId('llm-traffic-row')
+      .find(r => r.dataset['exchangeId'] === 'x-m1')!;
+    fireEvent.contextMenu(row, { clientX: 40, clientY: 50 });
+    // The right click selects the row and opens its menu.
+    expect(selectedRow()!.getAttribute('data-exchange-id')).toBe('x-m1');
+    const menu = screen.getByTestId('llm-traffic-row-menu');
+    expect(within(menu).getByTestId('llm-traffic-row-menu-gui').textContent).toContain(
+      'Show in GUI feed',
+    );
+    fireEvent.click(within(menu).getByTestId('llm-traffic-row-menu-gui'));
+    expect(onGui).toHaveBeenCalledWith(T0);
+    expect(screen.queryByTestId('llm-traffic-row-menu')).toBeNull();
+    // The menu key opens the selected row's menu.
+    press('ContextMenu');
+    fireEvent.click(screen.getByTestId('llm-traffic-row-menu-tui'));
+    expect(onTui).toHaveBeenCalledWith(T0);
+  });
+
+  it("steps through the thread with the header's arrows, a disabled one looking disabled", async () => {
+    mount(services(), { selected: 'x-m1' });
+    await screen.findByTestId('turn-tab');
+    const previous = screen.getByTestId('detail-previous') as HTMLButtonElement;
+    const next = screen.getByTestId('detail-next') as HTMLButtonElement;
+    // x-m1 opens the main thread: no previous.
+    expect(previous.disabled).toBe(true);
+    // The shared button's disabled look (`.btn:disabled`).
+    expect(previous.className).toContain('btn');
+    expect(previous.title).toBe('The first exchange of the thread');
+    expect(next.disabled).toBe(false);
+    // ▶ goes to the thread's next exchange (#4), past the sub-agent's #3.
+    expect(next.title).toContain('#4');
+    fireEvent.click(next);
+    expect(selectedRow()!.getAttribute('data-exchange-id')).toBe('x-m2');
+    await waitFor(() =>
+      expect((screen.getByTestId('detail-next') as HTMLButtonElement).disabled).toBe(true),
+    );
+    fireEvent.click(screen.getByTestId('detail-previous'));
+    expect(selectedRow()!.getAttribute('data-exchange-id')).toBe('x-m1');
+  });
+
+  it('draws the prompt cache: stacked bars, the savings, the Cost section, the cached prefix', async () => {
+    const list = fixture();
+    const priced = list.exchanges.find(e => e.id === 'x-m2')!;
+    priced.usage = { inputTokens: 12, cacheReadTokens: 900, cacheWriteTokens: 88, outputTokens: 4 };
+    priced.costBreakdown = {
+      uncachedInput: { tokens: 12, usdPerMtok: 3, usd: 0.000036 },
+      cacheRead: { tokens: 900, usdPerMtok: 0.3, usd: 0.00027 },
+      cacheWrite: { tokens: 88, usdPerMtok: 3.75, usd: 0.00033 },
+      output: { tokens: 4, usdPerMtok: 15, usd: 0.00006 },
+      withoutCacheUsd: 0.003,
+    };
+    priced.costUsd = 0.000696;
+    const harness = services(list);
+    harness.services.getLlmTrafficExchange = async (_session, id) => ({
+      ...detailOf(id),
+      summary: list.exchanges.find(e => e.id === id)!,
+    });
+    mount(harness, { selected: 'x-m2' });
+    await screen.findByTestId('turn-tab');
+    const row = screen
+      .getAllByTestId('llm-traffic-row')
+      .find(r => r.dataset['exchangeId'] === 'x-m2')!;
+    const bar = within(row).getByTestId('cache-bar');
+    expect(
+      [...bar.querySelectorAll('[data-cache]')].map(p => p.getAttribute('data-cache')),
+    ).toEqual(['read', 'write', 'uncached']);
+    expect(bar.getAttribute('title')).toContain('Cache read 900 (90%) · <$0.001');
+    expect(bar.getAttribute('title')).toContain('Cache write 88 (9%)');
+    expect(screen.getByTestId('llm-traffic-footer').textContent).toContain('saved $0.002');
+    fireEvent.click(screen.getByRole('tab', { name: 'Timing' }));
+    const cost = screen.getByTestId('cost-table');
+    const read = cost.querySelector('[data-cost="cacheRead"]')!;
+    expect(read.textContent).toContain('900');
+    expect(read.textContent).toContain('$0.30/M');
+    expect(cost.querySelector('[data-cost="cacheWrite"]')!.textContent).toContain('$3.75/M');
+    expect(screen.getByTestId('cost-saved').textContent).toContain('The cache saved $0.002');
+    fireEvent.click(screen.getByRole('tab', { name: 'Conversation' }));
+    const divider = screen.getByTestId('conversation-cached-divider');
+    expect(divider.textContent).toContain('cached above (≈ 900 tokens)');
   });
 
   it('sorts by a column header', async () => {

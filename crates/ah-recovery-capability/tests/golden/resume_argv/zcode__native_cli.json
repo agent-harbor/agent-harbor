@@ -1,0 +1,158 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no bypass switch for it",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "launch": {
+        "argv": [
+          "--mode",
+          "on-request",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "zcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    },
+    "model": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "zcode has no model flag; the model is provider_config.json's defaultModelSelection",
+        "setting": "model"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "zcode has no model flag; the model is provider_config.json's defaultModelSelection",
+        "setting": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "zcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "zcode has no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "zcode"
+      }
+    }
+  },
+  "key": "zcode/native_cli@undeclared",
+  "program": "zcode",
+  "revision_id": "zcode/native_cli@undeclared#r1+sha256:2e6003f6e7135e04b414c38793a213149e00b0744a4ba261933ed2627d5a9881",
+  "version_boundaries": {
+    "any": {
+      "refused": {
+        "key": "zcode/native_cli@undeclared",
+        "refusal": "no_tested_version_range"
+      },
+      "version": "1.0.0"
+    }
+  }
+}

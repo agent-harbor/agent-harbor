@@ -64,6 +64,7 @@ use utoipa::OpenApi;
         crate::handlers::health::health_check,
         crate::handlers::health::readiness_check,
         crate::handlers::health::version,
+        crate::handlers::health::server_status,
         crate::handlers::extras::list_extras,
         crate::handlers::extras::get_extra,
         crate::handlers::extras::add_extra,
@@ -187,6 +188,7 @@ use utoipa::OpenApi;
     components(
         schemas(
             crate::handlers::health::HealthResponse,
+            crate::handlers::health::ServerStatusResponse,
             crate::handlers::health::VersionResponse,
             crate::handlers::health::BuildInfo,
             crate::handlers::remote_view::RemoteViewStatusResponse,
@@ -390,6 +392,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::connector_catalog::ExtensionCategoryCatalogResponse,
             ah_rest_api_contract::connector_catalog::CredentialVaultState,
             ah_rest_api_contract::connector_catalog::DeclaredCredentialState,
+            ah_rest_api_contract::connector_catalog::DeclaredCredentialRole,
             ah_rest_api_contract::connector_catalog::CredentialOAuthStatus,
             ah_rest_api_contract::connector_catalog::DeclaredCredentialStatus,
             ah_rest_api_contract::connector_catalog::ExtensionCredentialStatusResponse,

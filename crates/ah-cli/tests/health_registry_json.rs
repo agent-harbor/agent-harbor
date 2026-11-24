@@ -43,8 +43,14 @@ impl Sandbox {
     }
 
     fn ah(&self, args: &[&str]) -> Output {
+        self.ah_with(args, |_| {})
+    }
+
+    /// [`Self::ah`] with the command adjusted by `adjust` before it runs.
+    fn ah_with(&self, args: &[&str], adjust: impl FnOnce(&mut Command)) -> Output {
         let home = self.root.path().join("home");
-        Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("ah"));
+        command
             .args(args)
             .env("HOME", &home)
             .env("AH_HOME", &home)
@@ -57,9 +63,9 @@ impl Sandbox {
             .env_remove("AH_DESKTOP_SUBSTRATE")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .reliable_output()
-            .expect("spawn ah")
+            .stdin(Stdio::null());
+        adjust(&mut command);
+        command.reliable_output().expect("spawn ah")
     }
 }
 
@@ -136,7 +142,13 @@ fn checks_all_runs_every_registry_entry() {
         .collect();
     assert_eq!(
         ids,
-        ["desktop", "daemon", "proxy-trust", "inbox"],
+        [
+            "desktop",
+            "daemon",
+            "proxy-trust",
+            "inbox",
+            "automation-host"
+        ],
         "{report}"
     );
 }
@@ -276,4 +288,113 @@ fn daemon_check_reads_the_pid_file_and_connects_to_nothing() {
         "the daemon check rewrote the PID file"
     );
     let _ = issue_ids(&report);
+}
+
+// ---------------------------------------------------------------------------
+// The automation-host check (BPP-M2p; specs/Packaging.md § Package Hierarchy:
+// "`ah health` lists the same"). The sandbox's activation store is empty or
+// holds a stand-in app, PATH holds only `ldd`, and no display variable is
+// set, so the developer's own desktop session and installs cannot decide
+// the outcome. The stand-in app is a copy of a real executable given one
+// NEEDED entry no host has (patchelf), so the real loader reports it.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn headless_sandbox_command(sandbox: &Sandbox, command: &mut Command) {
+    let bin = sandbox.root.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir bin");
+    let ldd = which::which("ldd").expect("ldd on PATH");
+    let link = bin.join("ldd");
+    if !link.exists() {
+        std::os::unix::fs::symlink(ldd, &link).expect("link ldd");
+    }
+    command
+        .env("PATH", &bin)
+        .env("AH_ACTIVATION_STORE", sandbox.root.path().join("store"))
+        .env_remove("AH_ELECTRON_PATH")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .current_dir(sandbox.root.path());
+}
+
+#[cfg(target_os = "linux")]
+fn issue<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .find(|issue| issue["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} issue: {report}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn automation_host_check_names_the_missing_app_and_sway() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.ah_with(
+        &["health", "--checks", "automation-host", "--json"],
+        |cmd| headless_sandbox_command(&sandbox, cmd),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    assert_eq!(report["checks"][0]["id"], "automation-host", "{report}");
+    assert_eq!(report["checks"][0]["status"], "warning", "{report}");
+    let app = issue(&report, "automation-host.app-missing");
+    assert!(
+        app["detail"].as_str().unwrap().contains("agent-harbor package"),
+        "{app}"
+    );
+    let sway = issue(&report, "automation-host.sway-missing");
+    assert!(
+        sway["summary"].as_str().unwrap().contains("`sway`"),
+        "{sway}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn automation_host_check_names_a_missing_library_and_sway() {
+    let patchelf = which::which("patchelf").expect("patchelf on PATH (the dev shell has it)");
+    let sandbox = Sandbox::new();
+    let app = sandbox
+        .root
+        .path()
+        .join("store/current/opt/agent-harbor/electron/agent-harbor-gui");
+    std::fs::create_dir_all(app.parent().unwrap()).expect("mkdir app");
+    let ls = std::fs::canonicalize(which::which("ls").expect("ls")).expect("ls path");
+    std::fs::copy(ls, &app).expect("copy ls");
+    // The store copy is read-only; patchelf rewrites the file in place.
+    std::fs::set_permissions(&app, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod app");
+    let status = Command::new(patchelf)
+        .args(["--add-needed", "libah-test-missing.so.7"])
+        .arg(&app)
+        .status()
+        .expect("patchelf");
+    assert!(status.success());
+
+    let output = sandbox.ah_with(
+        &["health", "--checks", "automation-host", "--json"],
+        |cmd| headless_sandbox_command(&sandbox, cmd),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(&output);
+    let library = issue(&report, "automation-host.library-missing");
+    assert!(
+        library["summary"].as_str().unwrap().contains("libah-test-missing.so.7"),
+        "{library}"
+    );
+    issue(&report, "automation-host.sway-missing");
+    assert!(
+        !issue_ids(&report).contains(&"automation-host.app-missing".to_string()),
+        "{report}"
+    );
 }

@@ -160,7 +160,7 @@ const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)",
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
-    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
+    "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
@@ -244,8 +244,18 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         cargo_target_args: &["--test", "executor_gateway_org_lease"],
         nextest_target: "ah-cli::executor_gateway_org_lease",
     },
+    // The hosted gateway harness (`include!`d, so it has no target of its
+    // own) migrates its fixture database with `run_migration`. Each binary
+    // that includes it installs the layer: one entry per binary, all naming
+    // the harness as their source.
     PgcryptoMutationTarget {
-        source: "crates/ah-cli/tests/hosted_executor_identity.rs",
+        source: "crates/ah-cli/tests/common/hosted_gateway_harness.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "guest_session_kvm_e2e"],
+        nextest_target: "ah-cli::guest_session_kvm_e2e",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/common/hosted_gateway_harness.rs",
         package: "ah-cli",
         cargo_target_args: &["--test", "hosted_executor_identity"],
         nextest_target: "ah-cli::hosted_executor_identity",
@@ -653,6 +663,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-recorder) & binary(passthrough_resize_reaches_pty)"],
     },
     CoveredPtySource {
+        // The unit tests of the PTY recorder (`pty::tests`) spawn programs
+        // under `PtyRecorder::spawn`, each on its own `native_pty_system`
+        // pair.
+        path: "crates/ah-recorder/src/pty.rs",
+        filter_fragments: &["package(ah-recorder) & test(/^pty::tests::/)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",
         filter_fragments: &[
             "package(ah-mux)",
@@ -762,6 +779,24 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // a real `TestedTerminalProgram` PTY.
         path: "crates/ah-tui/tests/tui_dashboard_pty_plugin_panel.rs",
         filter_fragments: &["package(ah-tui)", "binary(tui_dashboard_pty_plugin_panel)"],
+    },
+    CoveredPtySource {
+        // PF-AREQ3: the same dashboard loop and live plugin host as the panel
+        // test, on a `TestedTerminalProgram` PTY, measuring the plugin box.
+        path: "crates/ah-tui/tests/tui_dashboard_pty_plugin_box_size.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "binary(tui_dashboard_pty_plugin_box_size)",
+        ],
+    },
+    CoveredPtySource {
+        // The dashboard's promotion monitor, driven on a
+        // `TestedTerminalProgram` PTY like the plugin panel test.
+        path: "crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "binary(tui_dashboard_pty_promotion_monitor)",
+        ],
     },
     CoveredPtySource {
         path: "crates/ah-tui/src/view_model/session_viewer_model.rs",
@@ -879,6 +914,17 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
             "binary(dual_ui_fixture_gen)",
+        ],
+    },
+    CoveredPtySource {
+        // The WebUI's interactive-session recorder (WTA-AREQ13): the real
+        // `codex` or `claude` TUI in a PTY under `ah agent record`, through
+        // `NativeTuiHarnessBuilder`, like the dual-UI fixture generator.
+        // `scripts/record-webui-fixtures.sh` runs it (it is `#[ignore]`d).
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(webui_recording)",
         ],
     },
     CoveredPtySource {
@@ -1190,9 +1236,10 @@ struct UnconstrainedPtySource {
 /// ("unit test") is exactly the thing this category exists to refuse.
 const MIN_PTY_JUSTIFICATION_LEN: usize = 120;
 
-const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[UnconstrainedPtySource {
-    path: "crates/ah-cli/src/run_sessions.rs",
-    justification: "`a_complaint_to_a_hung_up_terminal_does_not_panic` opens one `nix::pty::openpty` \
+const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[
+    UnconstrainedPtySource {
+        path: "crates/ah-cli/src/run_sessions.rs",
+        justification: "`a_complaint_to_a_hung_up_terminal_does_not_panic` opens one `nix::pty::openpty` \
          pair, drops the master to produce the hang-up a closed tmux pane leaves behind, \
          and asserts a write to the slave fails with EIO. It then re-execs the test \
          binary for that one test (`--exact --test-threads=1`) with the hung-up slave as \
@@ -1204,8 +1251,23 @@ const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[UnconstrainedPtyS
          about its resource needs in a file whose value is that its claims are exact. \
          See agent-harbor-pm/issues/2026-11-08-run-sessions-pty-code-is-unaccounted-by-\
          the-resource-group-gate.md for the full measurement.",
-    markers: &[("openpty(", 1)],
-}];
+        markers: &[("openpty(", 1)],
+    },
+    UnconstrainedPtySource {
+        path: "crates/ah-repository-fetcher/tests/credentials.rs",
+        justification: "`fetcher_never_prompts_and_reports_auth_required` opens one \
+         `nix::pty::openpty` pair, types a user name and password into the master, and \
+         re-execs the test binary for one test (`--exact pty_child_runs_one_round \
+         --test-threads=1`) in a session of its own whose controlling terminal and stdin \
+         are the slave, to prove a fetch never reads the terminal for a credential. The \
+         child fetches from a loopback Git HTTP server on an ephemeral port in the test's \
+         temporary directory; it starts no daemon, binds no fixed port, writes to no fixed \
+         path and attaches no program to a terminal that another test could reach, so \
+         there is nothing for a resource group to serialize. The same shape as the \
+         run_sessions.rs entry above.",
+        markers: &[("openpty(", 1)],
+    },
+];
 
 /// A PTY-backed test source whose resource control is a SERIALIZED group
 /// other than [`PTY_GROUP`], chosen for it on purpose and sized there.
@@ -1232,6 +1294,18 @@ const PTY_SOURCES_IN_SERIALIZED_GROUPS: &[SerializedPtySource] = &[
         path: "crates/ah-cli/tests/direct_session_activity.rs",
         group: "daemon-spawn-heavy",
         filter_fragments: &["direct_session_activity"],
+    },
+    SerializedPtySource {
+        // `run_tui_turn_in_pty` runs a resumed agent's TUI on its own
+        // `NativePtySystem` pair, next to the real agents the matrix drives;
+        // the whole binary is in `acp-spawn-heavy` with the other resume
+        // matrices.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs",
+        group: "acp-spawn-heavy",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "resume_from_ahr_matrix",
+        ],
     },
     SerializedPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs",

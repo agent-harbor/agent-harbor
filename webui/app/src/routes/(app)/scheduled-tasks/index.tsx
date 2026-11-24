@@ -25,7 +25,7 @@ export default function ScheduledTasksListPage() {
       <Title>Scheduled Tasks - Agent Harbor</Title>
       <div class="space-y-6 p-6">
         <div>
-          <h1 class="text-2xl font-bold text-heading">Scheduled Tasks</h1>
+          <h1 class="text-xl font-semibold text-heading">Scheduled Tasks</h1>
           <p class="mt-1 text-sm text-secondary">
             Operator view of every scheduled task in your tenant. Pause, resume, trigger, or delete
             each row inline; click a name to see the full configuration + run history.

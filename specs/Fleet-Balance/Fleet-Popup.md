@@ -1,7 +1,9 @@
 ---
 status: Approved
-last_updated: 2026-11-09
+last_updated: 2026-11-24
 ---
+
+<!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
 
 # Fleet Popup
 
@@ -9,6 +11,15 @@ last_updated: 2026-11-09
 > [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
+>
+> ☐ **Amended (proposed 2026-11-24, awaiting the operator).** This popup
+> becomes one presentation of the [fleet summary](Fleet-Summary.md), which
+> now owns the content (vital signs, balance, fleet rows, remedies, the
+> per-factor drill-downs) and its data feed; the WebUI's fleet pulse strip
+> and dialog are the other. The operator, 2026-11-24: "BTW, what I'm
+> describing here shuold be specified once in the spec and it should govern
+> both the tray icon popup and this popup." The approved text below is kept;
+> the amended passages are marked _Amended 2026-11-24_.
 
 ## Summary
 
@@ -21,6 +32,11 @@ waste, and what to do about it. It shows the [balance](Balance-Model.md), the
 fleet's vital statistics, and at most two [remedies](Remedies.md). It is a
 glance surface, not a dashboard. Every row links to the page of the app that
 owns the detail.
+
+_Amended 2026-11-24:_ what the popup shows is defined by
+[Fleet-Summary.md → Content](Fleet-Summary.md#content); this document keeps
+the popup's window, layout, platform behaviour and footprint. Where the two
+differ, Fleet-Summary.md's content and this document's presentation hold.
 
 ## Opening and closing
 
@@ -66,17 +82,19 @@ From top to bottom:
 
 ```text
 ┌────────────────────────────────────────────┐
-│ 12 active on 5 machines · 3.4k tok/s · 88% │  header
+│ 12 active · 3 waiting · answer 4m          │  header
+│ 3.4k tok/s · 88% on 5 machines             │
+│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ │  burn, target line
 ├────────────────────────────────────────────┤
 │ Limited by backlog: 6 of 14 sessions       │  balance
-│ Inference ████████████████████████░░░ 22   │
-│ Compute   ██████████████░░░░░░░░░░░░░ 14   │
-│ Backlog   ██████│                       6  │
-│           ↑ throughput 6                   │
+│ ┌────────┐  Inference      22            › │
+│ │ square │  Compute        14            › │
+│ │  96 px │  Backlog         6 limiting   › │
+│ └────────┘  Operator       16            › │
 │ macOS: limited by compute (2 of 5)       › │
 │ ⚠ 31 session-hours of quota reset in 21 h │
 ├────────────────────────────────────────────┤
-│ Machines  ● 3 room  ● 1 full  ○ 1 offline  │  fleet
+│ Machines  4/5 executors ▲1  █▇▆▆▅▃▂ ▒▒  │  fleet
 │ Accounts  7 in rotation · 1 exhausted 4h › │
 │ Work      6 running · 0 ready · 6 on you › │
 ├────────────────────────────────────────────┤
@@ -91,8 +109,18 @@ From top to bottom:
 
 The same numbers as the tooltip, with the same scope rules and the same
 `degraded` suffix
-([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)). The
-popup and the icon never disagree.
+([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)), and
+the sessions waiting for input with the operator response latency
+([Fleet-Summary.md → Vital signs](Fleet-Summary.md#vital-signs)): "12 active
+· 3 waiting · answer 4m", then "3.4k tok/s · 88% on 5 machines" ("longest
+wait 12m" until the server records answers). The popup and the icon never
+disagree. Under it, a 24 px sparkline of the last hour's burn rate with the
+target as a thin solid line at two thirds of its height, from the frames the
+Background Process receives while the popup is open.
+
+_Amended 2026-11-24 (proposed, presenting
+[Fleet-Summary.md](Fleet-Summary.md), the operator's requests of that day):_
+the waiting count, the operator response latency and the burn sparkline.
 
 ### Balance
 
@@ -107,6 +135,21 @@ popup and the icon never disagree.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
+  _Amended 2026-11-24 (proposed, awaiting the operator,
+  [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
+  the bars are replaced by the **balance square** of the four capacities
+  (inference, compute, backlog and operator) at 96 px, with four factor rows
+  beside it: name, sustainable sessions, "limiting" on the binding ones.
+  Its geometry, and why it keeps the bars' common-scale property, are
+  [Fleet-Summary.md → The balance square](Fleet-Summary.md#the-balance-square).
+  While the operator is away and binds, the headline says so ("Limited by
+  you, away until 09:00").
+- _Amended 2026-11-24:_ **Factors drill down.** Each bar (now each factor
+  row and each corner of the square) is a control
+  (Tab, Enter): it opens the app on the fleet dialog's drill-down for that
+  factor (`agent-harbor://fleet/<factor>`,
+  [Fleet-Summary.md → Drill-downs](Fleet-Summary.md#drill-downs)), whose
+  plots need more room than this window. The popup closes after it opens.
 - **Other pools.** One line per other pool in deficit, worst first, up to two,
   each linking to the WebUI capacity panel filtered to that pool.
 - **Perishable surplus.** The largest
@@ -118,9 +161,14 @@ popup and the icon never disagree.
 
 Three rows, each linking to its page:
 
-- **Machines.** Executor counts by host-room verdict
-  ([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)),
-  offline ones hollow. With up to six executors the row lists them by name.
+- **Machines.** "N/M executors" (available of all, the executor summary),
+  "▲n" overloaded machines, and the
+  [fleet CPU profile](Fleet-Summary.md#fleet-cpu-profile) at 120 × 16 px:
+  one bar per executor sorted by CPU demand against the dashed ideal, overload
+  rising above it, offline machines as hatched empty slots at the right in
+  proportion to their number. Without CPU samples the profile shows the ideal
+  and the offline share alone. (_Amended 2026-11-24_; it replaces the counts
+  by host-room verdict, which the fleet dialog's Machines row keeps.)
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.
@@ -141,6 +189,11 @@ Open Agent Harbor, Account limits, and Health
 ([Agent-Harbor-GUI.md → Health Page](../Agent-Harbor-GUI.md#health-page-proposed)).
 
 ## Data feed
+
+_Amended 2026-11-24:_ the reads, their sources and the backend gaps are
+listed once in [Fleet-Summary.md → Data sources and gaps](Fleet-Summary.md#data-sources-and-gaps);
+the rules below (local daemon only, subscribe while open, never wake the
+daemon) still govern the popup.
 
 - The daemon serves the balance on its local loopback API, as it does for the
   tray: `GET /api/v1/fleet/balance` and its `balance` SSE event. It aggregates
@@ -174,13 +227,20 @@ Process's resident memory stays within its budget when the popup is not used
 ## Accessibility
 
 - Every bar exposes its value as text in the accessibility tree ("Inference:
-  22 sessions; Compute: 14; Backlog: 6, limiting").
+  22 sessions; Compute: 14; Backlog: 6, limiting"). _Amended 2026-11-24:_ the
+  four factor rows do, operator included, and the square carries the name
+  [Fleet-Summary.md → Accessibility](Fleet-Summary.md#accessibility) gives
+  it.
 - Tab moves through the rows and actions in visual order. Enter activates.
   Esc closes.
 - State is never conveyed by colour alone. The binding bar is also named in
   the headline, and perishable surplus carries a warning glyph.
 
 ## Other surfaces
+
+_Amended 2026-11-24:_ the WebUI's fleet pulse strip (the left sidebar's top
+row) and its fleet dialog present the same summary
+([Fleet-Summary.md → WebUI presentation](Fleet-Summary.md#webui-presentation)).
 
 The WebUI capacity panel
 ([Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces)) shows the same
@@ -204,3 +264,6 @@ never disagree.
   daemon stopped, no process start is observed.
 - **Accessibility.** The accessibility tree carries the bar values and the
   headline for every fixture state.
+- _Amended 2026-11-24:_ **Balance square.** Fixture snapshots with the
+  operator binding (present and away), balanced, and three binding factors
+  render the square's documented corners in both themes.

@@ -146,10 +146,10 @@
    Serves FOBS-AREQ1, FOBS-AREQ4, FOBS-AREQ12, FOBS-AREQ14.
 
 *** Deliverables
-    - [ ] Log every event of Fleet-Observability.md § 3 not marked ✓: daemon_started, local_session_status_changed, the reverse stream's open and close, the hub's daemon_channel_replaced, daemon_channel_request_failed, recording_append_refused, executor_accepted, executor_heartbeat_rejected, executor_svid_issued, the relay and tunnel events, and the LLM proxy events at the levels § 3 gives.
+    - [ ] Log every event of Fleet-Observability.md § 3 not marked ✓: daemon_started, local_session_status_changed, the reverse stream's open and close, the hub's daemon_channel_replaced, daemon_channel_request_failed, recording_append_refused, executor_accepted, executor_heartbeat_rejected, executor_svid_issued, the relay and tunnel events, and the LLM proxy events at the levels § 3 gives. Landed except serve-remote's llm_proxy_request_completed and llm_proxy_upstream_failed (the forwarding proxy logs both), the refusals of an authenticated device in serve-remote, and enrollment_identity_expired on install (§ 3 marks each ⚠ or leaves it unmarked).
     - [x] Pass every error text another process sent through redact_secrets in all four processes before it is stored or reported, and scrub every log record of shaped secrets at its writer.
     - [x] Repeat upstream_server_reconnect_failed at WARN every 10 minutes while a server stays unreachable. (f3f73830ce)
-    - [ ] Bound the QUIC handshake (15 s unless configured, network.quic-handshake-timeout, overridable per [hubs.<name>] entry, documented in Configuration.md), log executor_handshake_timed_out, and retry with the existing back-off. The 15 s bound, the event and the retry landed in 6f0181673e; the setting is still to do.
+    - [ ] Bound the QUIC handshake (15 s unless configured, network.quic-handshake-timeout, overridable per [hubs.<name>] entry, documented in Configuration.md), log executor_handshake_timed_out, and retry with the existing back-off. The 15 s bound, the event and the retry landed in 6f0181673e; the machine-wide network.quic-handshake-timeout setting and its Configuration.md entry followed. The per-hub override is still to do: the dialing daemon reads its hubs from enrollments.toml, which no [servers.<name>] entry names, so where the override lives needs a decision.
 
 *** Spec Changes
     - spec: specs/Fleet-Observability.md
@@ -160,6 +160,10 @@
       sections: 3.2 Daemon (upstream_server_offline)
       summary: upstream_server_offline is folded into upstream_server_reconnect_failed, whose first WARN of a streak already logs that transition with the same fields; a second WARN for one transition would repeat it.
       approval: pending operator review (amendment found during implementation, reported 2026-11-07)
+    - spec: specs/Fleet-Observability.md
+      sections: 3.4 Relay and tunnel (session_tunnel_opened / _closed)
+      summary: The tunnel's events name executor_id instead of session_id. The only cross-machine tunnel is the hub's HTTP CONNECT relay to an executor (OpenTunnel), which carries no session, so a session_id field could only ever say "not reported". _closed also carries outcome (ended, failed), error and duration_ms.
+      approval: pending operator review (amendment found during implementation, reported 2026-11-22)
 
 *** Verification
     - test_name: test_fobs_m2_every_planned_event_is_logged_once_at_its_level
@@ -196,7 +200,7 @@
 *** Deliverables
     - [ ] Move every command that acts on this machine to ah daemon per CLI/server.md § Planned Changes (its daemon, install, enrollment-agent and the hidden in-VM helpers), move the hub's commands to ah hub, remove the ah server group, and move every service unit and package hook to the new spelling.
     - [ ] A service-managed or hand-started daemon logs to stderr; the on-demand daemon keeps its file.
-    - [ ] Add ah daemon logs [--follow] [--since]; ah daemon status prints version, commit and log_file.
+    - [ ] Add ah daemon logs [--follow] [--since]; ah daemon status prints version, commit and log_file. The ah daemon status half landed in 41f6deac54 (from the PID file); ah daemon logs is still to do.
     - [ ] Update CLI/server.md, Auto-Daemonization.md and every spec, skill and doc that names a moved command.
 
 *** Verification

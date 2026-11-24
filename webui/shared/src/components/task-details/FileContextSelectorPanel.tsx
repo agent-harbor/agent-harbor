@@ -213,7 +213,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
   return (
     <Show when={props.isOpen ?? true}>
       {/* Modal Backdrop */}
-      <div class="fixed inset-0 bg-black/50 z-40" onClick={handleClose} />
+      <div class="modal-backdrop fixed inset-0 z-40" onClick={handleClose} />
 
       {/* Modal Content */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -253,7 +253,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                 class="w-full px-4 py-2 pl-10 border border-bdr rounded-lg
                        bg-surface-hover text-heading
                        placeholder-muted
-                       focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+                       focus:outline-none focus:ring-2 focus:ring-brand-primary focus:border-transparent"
               />
               <svg
                 class="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted"
@@ -281,7 +281,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setLineRangeModeEnabled(enabled);
                     viewModel.setLineRangeSelectionEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
+                  class="h-4 w-4 accent-brand-primary rounded border-bdr bg-surface-hover focus:ring-brand-primary"
                 />
                 Line Range Selection
               </label>
@@ -294,7 +294,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setMarkdownSectionModeEnabled(enabled);
                     viewModel.setMarkdownSectionModeEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
+                  class="h-4 w-4 accent-brand-primary rounded border-bdr bg-surface-hover focus:ring-brand-primary"
                 />
                 Markdown Sections
               </label>
@@ -353,7 +353,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                       <div
                         class={`border rounded-lg overflow-hidden transition-colors ${
                           isSelected
-                            ? 'border-cyan-500 bg-cyan-500/5'
+                            ? 'border-brand-primary bg-brand-primary/5'
                             : 'border-bdr hover:border-bdr'
                         }`}
                         onMouseEnter={() => handleMouseEnter(file.path)}
@@ -365,7 +365,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => handleFileToggle(file.path)}
-                            class="mr-3 h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
+                            class="mr-3 h-4 w-4 accent-brand-primary rounded border-bdr bg-surface-hover focus:ring-brand-primary"
                           />
                           <div class="flex-1 min-w-0">
                             <div class="flex items-center justify-between">
@@ -425,7 +425,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   }
                                 >
                                   <div class="flex items-center gap-2 text-xs text-muted">
-                                    <div class="animate-spin rounded-full h-4 w-4 border-b-2 border-cyan-500" />
+                                    <div class="animate-spin rounded-full h-4 w-4 border-b-2 border-brand-primary" />
                                     Loading preview...
                                   </div>
                                 </Show>
@@ -459,7 +459,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                 onClick={() => handleInclusionModeChange(file.path, 'full')}
                                 class={`px-3 py-1 text-xs rounded transition-colors ${
                                   viewModel.getInclusionMode(file.path) === 'full'
-                                    ? 'bg-cyan-500 text-heading'
+                                    ? 'bg-brand-primary text-inverse'
                                     : 'bg-surface-hover text-secondary hover:text-heading'
                                 }`}
                               >
@@ -470,7 +470,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   onClick={() => handleInclusionModeChange(file.path, 'range')}
                                   class={`px-3 py-1 text-xs rounded transition-colors ${
                                     viewModel.getInclusionMode(file.path) === 'range'
-                                      ? 'bg-cyan-500 text-heading'
+                                      ? 'bg-brand-primary text-inverse'
                                       : 'bg-surface-hover text-secondary hover:text-heading'
                                   }`}
                                 >
@@ -482,7 +482,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   onClick={() => handleInclusionModeChange(file.path, 'sections')}
                                   class={`px-3 py-1 text-xs rounded transition-colors ${
                                     viewModel.getInclusionMode(file.path) === 'sections'
-                                      ? 'bg-cyan-500 text-heading'
+                                      ? 'bg-brand-primary text-inverse'
                                       : 'bg-surface-hover text-secondary hover:text-heading'
                                   }`}
                                 >
@@ -509,7 +509,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                       setLineRangeEnd(range.end);
                                       setShowLineRangePicker(true);
                                     }}
-                                    class="ml-2 text-cyan-400 hover:text-cyan-300"
+                                    class="ml-2 text-brand hover:text-brand-hover"
                                   >
                                     Edit
                                   </button>
@@ -538,7 +538,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                         onChange={() =>
                                           handleToggleSection(file.path, section.heading)
                                         }
-                                        class="h-3 w-3 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
+                                        class="h-3 w-3 accent-brand-primary rounded border-bdr bg-surface-hover focus:ring-brand-primary"
                                       />
                                       <span
                                         style={{ 'margin-left': `${(section.level - 1) * 12}px` }}
@@ -574,8 +574,8 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
             </button>
             <button
               onClick={handleClose}
-              class="px-4 py-2 text-sm bg-cyan-500 text-heading
-                     hover:bg-cyan-600 rounded-lg transition-colors"
+              class="px-4 py-2 text-sm bg-brand-primary text-inverse
+                     hover:bg-brand-hover rounded-lg transition-colors"
             >
               Apply Selection
             </button>
@@ -585,7 +585,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
       {/* Line Range Picker Modal */}
       <Show when={showLineRangePicker()}>
-        <div class="fixed inset-0 bg-black/50 z-60 flex items-center justify-center">
+        <div class="modal-backdrop fixed inset-0 z-60 flex items-center justify-center">
           <div
             class="bg-surface-overlay rounded-lg shadow-xl p-6 max-w-sm w-full"
             onClick={e => e.stopPropagation()}
@@ -601,7 +601,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                   onInput={e =>
                     setLineRangeStart(parseInt((e.target as HTMLInputElement).value) || 1)
                   }
-                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-brand-primary"
                 />
               </div>
               <div>
@@ -615,7 +615,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                       parseInt((e.target as HTMLInputElement).value) || lineRangeStart(),
                     )
                   }
-                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-brand-primary"
                 />
               </div>
             </div>
@@ -628,7 +628,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
               </button>
               <button
                 onClick={handleApplyLineRange}
-                class="px-4 py-2 text-sm bg-cyan-500 text-heading hover:bg-cyan-600 rounded-lg transition-colors"
+                class="px-4 py-2 text-sm bg-brand-primary text-inverse hover:bg-brand-hover rounded-lg transition-colors"
               >
                 Apply
               </button>

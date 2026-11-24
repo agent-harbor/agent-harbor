@@ -5,8 +5,11 @@
 
 import { Present } from '../common/Present';
 import { getStatusBadge, type ModifiedFile } from './file-types.js';
+import { LineCounts } from './ModifiedFiles.js';
+import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 import { DiffViewer } from './DiffViewer.js';
-import { For, Show, onCleanup, onMount } from 'solid-js';
+import { formatBytes } from '../../lib/pipe-bytes.js';
+import { Show, onCleanup, onMount } from 'solid-js';
 
 export type FilePreviewState = {
   loading: boolean;
@@ -48,6 +51,18 @@ export const FileDiff = (props: FileDiffProps) => {
     return currentFile.path.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase();
   };
   const badge = () => getStatusBadge(file().status);
+  /** The path's directory and file name (its stem and extension): the directory truncates first. */
+  const pathParts = () => {
+    const path = file().path;
+    const slash = path.lastIndexOf('/');
+    const name = path.slice(slash + 1);
+    const dot = name.lastIndexOf('.');
+    return {
+      dir: slash < 0 ? '' : path.slice(0, slash),
+      stem: dot > 0 ? name.slice(0, dot) : name,
+      ext: dot > 0 ? name.slice(dot) : '',
+    };
+  };
   const handleLoadFullFile = () => props.onLoadFullFile?.(file());
   const requestDiff = (force = false) => {
     const currentFile = file();
@@ -79,103 +94,151 @@ export const FileDiff = (props: FileDiffProps) => {
     <div
       ref={root}
       id={anchorId()}
-      class={`
-        border-b border-bdr
-        last:border-b-0
-      `}
+      // Full width, never under 14rem: a shrink-to-fit parent (a centered
+      // story) does not collapse it to its chip, its path being truncatable.
+      class="w-full min-w-56 border-b border-bdr last:border-b-0"
     >
-      <div class="sticky top-0 z-10 border-b border-white/[0.04] bg-surface-card px-4 py-2 backdrop-blur-sm">
+      {/* RSB-31/57: one row at every width (<= 48 px): the status chip, the
+          path, the line counts and the actions. The path never wraps, and the
+          file name (with its extension) stays whole: only the directory
+          truncates, at its start ("…/changes-sidebar/"), down to "…/"; the
+          name truncates only when it alone outgrows the row. To make room
+          first, below 22rem the chip shows its letter and below 18rem the
+          line counts go (the file list has them). The full path is the
+          tooltip. Below 26rem "Load Full File" is an icon button. The actions
+          are bordered small buttons (RSB-31). */}
+      <div class="@container sticky top-0 z-10 border-b border-bdr-subtle bg-surface-section px-3 py-1.5">
         <div
-          class="flex flex-wrap items-start justify-between gap-2"
+          class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-2 @max-[22rem]:gap-x-1.5"
           data-testid="file-diff-header"
         >
-          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <span
+            class={`chip ${badge().chip}`}
+            data-testid="file-diff-status"
+            title={badge().label}
+            aria-label={badge().label}
+          >
+            <span class="@max-[22rem]:hidden">{badge().label}</span>
+            <span class="hidden @max-[22rem]:inline" aria-hidden="true">
+              {badge().letter}
+            </span>
+          </span>
+          <h3
+            class="flex min-w-0 whitespace-nowrap font-mono text-[13px] font-semibold leading-6 text-heading"
+            data-testid="file-diff-path"
+            title={file().path}
+          >
+            <Show when={pathParts().dir}>
+              {/* rtl: the ellipsis at the start, the end of the directory kept;
+                  the path itself an ltr isolate, so its "/" stay in place. */}
+              <span
+                class="min-w-[2ch] truncate font-normal text-secondary [direction:rtl]"
+                data-testid="file-diff-dir"
+              >
+                <bdi dir="ltr">{pathParts().dir}/</bdi>
+              </span>
+            </Show>
+            {/* Never shrunk by the flex row (a sub-pixel shrink would cut its
+                extension): capped at the row, less the directory's "…/";
+                capped, its stem truncates and the extension stays. */}
             <span
-              class={`
-                inline-flex flex-none items-center rounded-full border px-2 py-1 text-xs
-                font-medium
-              `}
+              class="flex shrink-0"
               classList={{
-                [badge().bg]: true,
-                [badge().text]: true,
-                [badge().border]: true,
+                'max-w-full': !pathParts().dir,
+                'max-w-[calc(100%-2ch)]': !!pathParts().dir,
               }}
+              data-testid="file-diff-name"
             >
-              {badge().icon} {badge().label}
+              <span class="min-w-0 truncate">{pathParts().stem}</span>
+              <span class="flex-none">{pathParts().ext}</span>
             </span>
-            <h3
-              class="min-w-[12rem] flex-1 basis-[18rem] break-words font-mono text-sm font-semibold leading-snug text-heading"
-              data-testid="file-diff-path"
-              title={file().path}
-            >
-              <For each={file().path.split('/')}>
-                {(segment, index) => (
-                  <>
-                    <Show when={index() > 0}>
-                      /<wbr />
-                    </Show>
-                    {segment}
-                  </>
-                )}
-              </For>
-            </h3>
-            <span class="flex-none whitespace-nowrap text-sm text-secondary">
-              {file().binary ? (
-                <span class="text-yellow-300">binary</span>
-              ) : (
-                <>
-                  <span class="text-green-400">+{file().linesAdded}</span>{' '}
-                  <span class="text-red-400">-{file().linesRemoved}</span> <span>lines</span>
-                </>
-              )}
-            </span>
-          </div>
-          <div class="flex flex-none flex-wrap justify-end gap-2">
+          </h3>
+          <LineCounts file={file()} class="@max-[18rem]:hidden" />
+          <div class="flex items-center gap-1" data-testid="file-diff-actions">
             <Show when={props.onLoadFullFile}>
               <button
-                class={`
-                  whitespace-nowrap rounded px-2 py-1 text-xs text-muted
-                  transition-colors duration-150
-                  hover:text-brand
-                  disabled:cursor-not-allowed disabled:opacity-30
-                `}
+                type="button"
+                class="btn btn-secondary btn-sm whitespace-nowrap @max-[26rem]:w-6 @max-[26rem]:px-0"
                 disabled={preview()?.loading}
                 onClick={handleLoadFullFile}
+                aria-label={preview()?.loading ? 'Loading the full file' : 'Load Full File'}
+                title="Load the full file"
                 data-testid={`load-full-file-${anchorId()}`}
               >
-                {preview()?.loading ? 'Loading...' : 'Load Full File'}
+                <span class="@max-[26rem]:hidden">
+                  {preview()?.loading ? 'Loading…' : 'Load Full File'}
+                </span>
+                <svg
+                  class="hidden h-3.5 w-3.5 @max-[26rem]:block"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M8 4H4v4M16 4h4v4M8 20H4v-4M16 20h4v-4"
+                  />
+                </svg>
               </button>
             </Show>
             <button
-              class={`
-                whitespace-nowrap rounded px-2 py-1 text-xs text-muted
-                transition-colors duration-150
-                hover:text-primary
-                disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted
-              `}
+              type="button"
+              class="btn btn-secondary btn-sm w-6 px-0"
+              aria-label="Previous file"
               disabled={props.index === 0}
               onClick={() => props.onNavigate('prev', props.index)}
+              title="Previous file"
             >
-              Previous
+              <svg
+                class="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M5 15l7-7 7 7"
+                />
+              </svg>
             </button>
             <button
-              class={`
-                whitespace-nowrap rounded px-2 py-1 text-xs text-muted
-                transition-colors duration-150
-                hover:text-primary
-                disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted
-              `}
+              type="button"
+              class="btn btn-secondary btn-sm w-6 px-0"
+              aria-label="Next file"
               disabled={props.index === props.totalFiles - 1}
               onClick={() => props.onNavigate('next', props.index)}
+              title="Next file"
             >
-              Next
+              <svg
+                class="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
             </button>
           </div>
         </div>
       </div>
 
-      <div class="p-4">
-        <div class="overflow-x-auto rounded-lg bg-surface-card">
+      {/* px-3: the changed-files summary's inset above it, so the summary's
+          and the diff box's edges coincide (Design-System.md, "Insets and
+          gutters"). */}
+      <div class="px-3 py-2">
+        <div class={`overflow-hidden rounded-md border ${SESSION_CARD_SURFACE}`}>
           <Show
             when={props.diffContent || !props.onLoadDiff}
             fallback={
@@ -187,7 +250,7 @@ export const FileDiff = (props: FileDiffProps) => {
                   when={props.diffState?.error}
                   fallback={
                     <span data-testid={`file-diff-loading-state-${anchorId()}`}>
-                      {props.diffState?.loading ? 'Loading diff...' : 'Diff not loaded'}
+                      {props.diffState?.loading ? 'Loading diff…' : 'Diff not loaded'}
                     </span>
                   }
                 >
@@ -199,12 +262,12 @@ export const FileDiff = (props: FileDiffProps) => {
                 </Present>
                 <button
                   type="button"
-                  class="rounded border border-bdr-subtle px-2 py-1 text-xs font-medium text-muted transition-colors hover:border-brand/50 hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+                  class="btn btn-secondary btn-sm"
                   disabled={props.diffState?.loading}
                   onClick={() => requestDiff(true)}
                   data-testid={`load-diff-${anchorId()}`}
                 >
-                  {props.diffState?.loading ? 'Loading...' : 'Load diff'}
+                  {props.diffState?.loading ? 'Loading…' : 'Load diff'}
                 </button>
               </div>
             }
@@ -215,7 +278,7 @@ export const FileDiff = (props: FileDiffProps) => {
         <Present when={preview()}>
           {state => (
             <div
-              class="mt-3 rounded border border-bdr bg-surface-hover/40 p-3 text-xs text-secondary"
+              class="mt-2 rounded-md border border-bdr-subtle bg-surface-inset p-3 text-xs text-secondary"
               data-testid={`file-preview-${anchorId()}`}
             >
               <Show when={state().error}>
@@ -226,21 +289,33 @@ export const FileDiff = (props: FileDiffProps) => {
               <Present when={!state().error && state().metadata}>
                 {metadata => (
                   <>
-                    <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
-                      <span data-testid="file-preview-content-type">
+                    {/* "Full file · text/typescript · 416 B · text": labelled, one muted line. */}
+                    <div class="mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted">
+                      <span class="font-semibold uppercase tracking-wide text-secondary">
+                        Full file
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span class="font-mono" data-testid="file-preview-content-type">
                         {metadata().contentType ?? 'application/octet-stream'}
                       </span>
-                      <span data-testid="file-preview-size">{metadata().sizeBytes ?? 0} bytes</span>
+                      <span aria-hidden="true">·</span>
+                      <span data-testid="file-preview-size">
+                        {formatBytes(metadata().sizeBytes ?? 0)}
+                      </span>
+                      <span aria-hidden="true">·</span>
                       <span data-testid="file-preview-kind">
                         {metadata().binary ? 'binary' : 'text'}
                       </span>
                       <Show when={state().contentRange}>
-                        <span data-testid="file-preview-range">{state().contentRange}</span>
+                        <span aria-hidden="true">·</span>
+                        <span class="font-mono" data-testid="file-preview-range">
+                          {state().contentRange}
+                        </span>
                       </Show>
                     </div>
                     <Show when={state().text !== undefined}>
                       <pre
-                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded bg-surface-page p-2 font-mono text-xs text-heading"
+                        class="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-bdr-subtle bg-surface-elevated p-2 font-mono text-xs text-heading"
                         data-testid="file-preview-text"
                       >
                         {state().text}

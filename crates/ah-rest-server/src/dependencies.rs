@@ -224,11 +224,14 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps. The feed log itself has hosted
+/// keeps, and the recorded workspace circuit-breaker states
+/// (`20261123000100_workspace_breaker_states`), which the dispatch gate
+/// writes beside the spend ledger and no hosted path reads or writes yet. The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "agents",
     "runtimes",
     "operations",
@@ -250,6 +253,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
     "cache_gap_samples",
     "direct_sessions",
@@ -268,6 +272,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "workspace_breaker_states",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -671,6 +676,21 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked (a native TUI session), as `DeliverManagerQuestionAnswer`. The
+    /// recorder's question pipe drives it into the agent's question.
+    ///
+    /// Like [`Self::inject_message`], it is fire-and-forget: success means
+    /// the recorder was handed the answer. The default errors: a controller
+    /// with no recorder must not report a delivery it did not make.
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        _answer: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -940,6 +960,14 @@ impl TaskController for TaskExecutor {
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         self.inject_message(session_id, message).await
+    }
+
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -4770,7 +4798,10 @@ impl DefaultServerDependencies {
     ///
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
-    /// queued persisted sessions and execute them as fresh work.
+    /// queued persisted sessions and execute them as fresh work. Nor does it
+    /// start background workers: it catches the recordings index up inline
+    /// before returning, and runs no wait-state backfill and no delivery
+    /// projection recovery.
     pub fn new_read_only(config: ServerConfig) -> BuildFuture {
         Self::build_boxed(config, BuildOptions::read_only())
     }
@@ -6179,9 +6210,13 @@ impl DefaultServerDependencies {
         crate::recording_summaries::start(&state);
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
-        // per session", "Backfill").
-        if let Some(backfill) = crate::wait_state::start_backfill(&state) {
-            background_abort_handles.push(backfill.abort_handle());
+        // per session", "Backfill"). A read-only server runs no backfill,
+        // like the executor and the other background workers it does not
+        // start: it starts no background task and reads the rows it finds.
+        if start_executor {
+            if let Some(backfill) = crate::wait_state::start_backfill(&state) {
+                background_abort_handles.push(backfill.abort_handle());
+            }
         }
 
         if state.config.platform.byo_executor_enabled {

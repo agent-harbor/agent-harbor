@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The LLM traffic view's wire-level functions (`specs/LLM-Traffic-Visualizer.md`
- * § "WebUI page" and § "WebUI redesign: the RAW LLM view").
+ * § "WebUI page" and § "WebUI redesign: the LLM view").
  *
  * Pure functions over the wire model: the time order and live upsert, the
  * lane gutter, the URL state and the availability wording. The lane layout

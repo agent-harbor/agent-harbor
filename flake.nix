@@ -123,15 +123,20 @@
     # 84b459ad (0.2.24 + 67 commits), which has none of them, and no
     # `devops-modules` revision carries a Reprobuild that has `sharing` yet.
     # So the Reprobuild input of that pin is moved to an `agents` revision.
-    # It is `d1937f1181` (0.2.31 + 57 commits) because that revision also
-    # carries `ad5041e85e`: a workspace bundle's captured shell no longer
-    # gives every activation a fresh temporary directory, which NSP7's
-    # delivered builds need to hit the cache after a restore (before it,
-    # `ah-activate.sh` had to pin TMPDIR). The override goes once
+    # It is `4a182514ce` (0.2.33 + 92 commits). It carries `ad5041e85e`: a
+    # workspace bundle's captured shell no longer gives every activation a
+    # fresh temporary directory, which NSP7's delivered builds need to hit
+    # the cache after a restore (before it, `ah-activate.sh` had to pin
+    # TMPDIR). It also carries `c7daf6781`: `repro hooks ensure` from this
+    # dev shell bakes the Nix wrapper (`bin/reprobuild`) into the managed
+    # git hooks instead of the hidden `.reprobuild-wrapped` image. A hook
+    # that ran the hidden image had no `REPROBUILD_SOURCE_ROOT`, so on an
+    # interface-extraction cache miss the pre-push gate refused pushes with
+    # `cannot open file: repro_interface_artifacts`. The override goes once
     # `devops-modules` takes a Reprobuild at or past this revision (the
     # backend's tests refuse a `repro` older than 0.2.29; the NSP7 delivery
     # tests fail on one without the bundle fix, as a compile misses).
-    repro-pin.inputs.reprobuild.url = "github:metacraft-labs/reprobuild/d1937f118118c1e60d90328086af3f0c27acf028";
+    repro-pin.inputs.reprobuild.url = "github:metacraft-labs/reprobuild/4a182514ce18c8a24942e2af2c07a2bf1febf64f";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 

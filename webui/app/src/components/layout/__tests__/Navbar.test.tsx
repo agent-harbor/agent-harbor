@@ -16,7 +16,7 @@ vi.mock('@solidjs/router', () => ({
       {props.children}
     </a>
   ),
-  useLocation: () => ({ pathname: '/' }),
+  useLocation: () => ({ pathname: '/dashboard' }),
 }));
 
 vi.mock('../ExecutorSummary', () => ({
@@ -48,29 +48,34 @@ describe('Navbar', () => {
     cleanup();
   });
 
-  it('has no brand label and no inert default workspace switcher (TDP-AREQ8)', () => {
+  it('is the shell bar: the menu, the workspace item and the page title (TDP-AREQ2, TDP-AREQ8)', () => {
     renderNavbar();
 
-    expect(screen.queryByRole('heading', { name: 'Agent Harbor' })).toBeNull();
-    expect(screen.queryAllByText('Agent Harbor')).toHaveLength(0);
     expect(screen.getByRole('button', { name: 'Menu' })).toBeTruthy();
+    // The workspace crumb on every page, the default workspace without data.
+    expect(screen.getByRole('button', { name: 'Workspace: Agent Harbor' })).toBeTruthy();
+    // The route's menu entry is the page's title.
+    expect(screen.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeTruthy();
   });
 
-  it('shows the workspace switcher when there is a real workspace choice', () => {
+  it('shows the current workspace of its services', () => {
+    const team = workspace({
+      id: 'team',
+      name: 'Team Workspace',
+      slug: 'team-workspace',
+      repoCount: 3,
+      isDefault: false,
+    });
     renderNavbar({
-      workspaces: [
-        workspace(),
-        workspace({
-          id: 'team',
-          name: 'Team Workspace',
-          slug: 'team-workspace',
-          repoCount: 3,
-          isDefault: false,
-        }),
-      ],
-      currentWorkspace: workspace(),
+      workspaceSwitcher: { workspaces: () => [workspace(), team], current: () => team },
     });
 
-    expect(screen.getAllByText('Agent Harbor')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Workspace: Team Workspace' })).toBeTruthy();
+  });
+
+  it('carries the shell bar search when the route supplies one (TDP-AREQ20)', () => {
+    renderNavbar({ search: { complete: async () => [], onSelect: () => {} } });
+
+    expect(screen.getByTestId('navbar-search')).toBeTruthy();
   });
 });

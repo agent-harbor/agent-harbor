@@ -23,6 +23,16 @@ Agent Memory is the persistence layer for experiential knowledge accumulated by 
 - Exposing memory management CLI commands (agents edit files directly).
 - Automatic decay/consolidation algorithms (agents tidy their own memory as part of regular task execution).
 
+## Relationship to the workspace knowledge base
+
+Proposed 2026-11-24. The
+[workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base)
+(`.ah/knowledge/`) holds workspace knowledge the operator has confirmed, in
+pages the manager maintains and links from its behavior files. Memory holds
+what agents noted for themselves. A memory note becomes knowledge only when
+an operator interview confirms it; dreaming sessions may read memory as
+evidence.
+
 ## Memory Directory Structure
 
 ```
@@ -92,7 +102,10 @@ knowledge of the user"). One line per domain the agents have evidence about:
 ```
 
 - **Levels**: `expert`, `familiar`, `novice`. A domain with no line has no
-  evidence.
+  evidence. When an agent needs the user's level in such a domain (the
+  `judgement` approval policy does), it asks the user once, and writes the
+  answer as the domain's line, citing the question (operator decision,
+  2026-11-24).
 - **Built over time** from the user's answers and corrections: a correction of
   an agent's technical choice is evidence of expertise; a question about a
   domain's basics, or an answer delegating the choice ("you decide"), is

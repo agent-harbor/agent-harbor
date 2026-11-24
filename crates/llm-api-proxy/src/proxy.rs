@@ -3068,8 +3068,31 @@ impl LlmApiProxy {
         Ok(Self::extract_api_key_from_headers(&request.headers))
     }
 
-    /// Process an API request through the proxy
-    pub async fn proxy_request(&self, mut request: ProxyRequest) -> Result<ProxyResponse> {
+    /// Process an API request through the proxy, and report its outcome for
+    /// the `llm_proxy_request_completed` and `llm_proxy_upstream_failed` log
+    /// events (`crate::request_log`).
+    pub async fn proxy_request(&self, request: ProxyRequest) -> Result<ProxyResponse> {
+        let request_id = request.request_id.clone();
+        let model = request
+            .payload
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        // Reports the request even when its future is dropped mid-way (the
+        // client went away), so every request is logged.
+        let mut pending = crate::request_log::PendingRequest::new(request_id, model);
+        let result = self.serve_request(request, pending.record()).await;
+        pending.finish(&result);
+        result
+    }
+
+    /// Serve `request`, recording in `record` who served it and what they
+    /// answered.
+    async fn serve_request(
+        &self,
+        mut request: ProxyRequest,
+        record: &mut crate::request_log::RequestRecord,
+    ) -> Result<ProxyResponse> {
         // Agent Notification Channel M9. A synthesized bootstrap turn never
         // reached a provider, so it is answered before the request metrics:
         // it is not a provider request and must not be counted as one.
@@ -3120,9 +3143,14 @@ impl LlmApiProxy {
         // them on its span.
         let mut wait_timing = RequestWaitTiming::default();
         let result = match request.mode {
-            ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing).await,
-            ProxyMode::Scenario => self.handle_scenario_request(&request).await,
+            ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing, record).await,
+            ProxyMode::Scenario => {
+                record.provider = Some("scenario".to_string());
+                self.handle_scenario_request(&request).await
+            }
         };
+        record.wait_ms =
+            wait_timing.credential_wait_ms.saturating_add(wait_timing.rate_limit_wait_ms);
 
         // Record response metrics
         let duration = start_time.elapsed();
@@ -3224,8 +3252,12 @@ impl LlmApiProxy {
         &self,
         request: &ProxyRequest,
         wait_timing: &mut RequestWaitTiming,
+        record: &mut crate::request_log::RequestRecord,
     ) -> Result<ProxyResponse> {
-        // Try local backends first (if configured).
+        // Try local backends first (if configured). `fell_through_model` is set
+        // when a local backend serves the model but none could take the
+        // request, so it goes to a cloud provider.
+        let mut fell_through_model: Option<&str> = None;
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
                 debug!(
@@ -3245,13 +3277,17 @@ impl LlmApiProxy {
                         backend_url = %route.backend.url,
                         "Routing request to local backend"
                     );
-                    return self.send_backend_request(&route.backend, request).await;
+                    record.provider = Some(route.backend.name.clone());
+                    return self.send_backend_request(&route.backend, request, record).await;
                 }
-                warn!(
+                debug!(
                     request_id = %request.request_id,
                     model = %model,
                     "No local backend route selected; falling through to provider routing"
                 );
+                if backend_router.advertises_model(model).await {
+                    fell_through_model = Some(model);
+                }
             } else {
                 warn!(
                     request_id = %request.request_id,
@@ -3287,6 +3323,10 @@ impl LlmApiProxy {
             base_url = %provider.base_url,
             "Routing request to provider"
         );
+        record.provider = Some(provider.name.clone());
+        if let Some(model) = fell_through_model {
+            crate::log_events::log_fell_through(&request.request_id, model, &provider.name);
+        }
 
         // ACS-M2, decision Q3: a subscription login goes out under a forged
         // client identity, so only a session with the cloaking permission
@@ -3310,6 +3350,9 @@ impl LlmApiProxy {
 
         // Convert request format if needed
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
+        // From here on an error is the upstream's: it could not be reached,
+        // refused the request, or answered with something unreadable.
+        record.sent = true;
 
         // Send request to provider, switching stored credentials on account
         // or quota faults when this session provided alternates. The
@@ -3366,6 +3409,8 @@ impl LlmApiProxy {
                 )
             };
 
+        record.upstream_status = Some(response.status);
+
         // Surface the structured proxy-wait so it is captured (not discarded to
         // logs, the prior behavior). The metrics collector is the proxy-side
         // sink; the emitted `LlmApiCallData` carries the same fields.
@@ -3387,6 +3432,7 @@ impl LlmApiProxy {
         &self,
         backend: &crate::backends::backend::Backend,
         request: &ProxyRequest,
+        record: &mut crate::request_log::RequestRecord,
     ) -> Result<ProxyResponse> {
         backend.increment_load();
 
@@ -3421,6 +3467,7 @@ impl LlmApiProxy {
             req_builder = req_builder.header(key.as_str(), value.as_str());
         }
 
+        record.sent = true;
         let result = req_builder.send().await;
 
         backend.decrement_load();
@@ -3428,6 +3475,9 @@ impl LlmApiProxy {
         match result {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                // Known before the body is read, so an answer that cannot be
+                // read still names the status it came with.
+                record.upstream_status = Some(status);
                 let success = resp.status().is_success();
                 backend.circuit_breaker().record_outcome(success);
                 info!(

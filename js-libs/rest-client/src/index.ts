@@ -57,6 +57,8 @@ export {
   readAccountSwitchFailure,
   readContextBreakdownRefusal,
   readSpendApprovalRefusal,
+  AnswerNotAcceptedError,
+  assertDeliveryAccepted,
 } from './errors.js';
 export type { SpendApprovalRefusal } from './errors.js';
 export type { ApiError } from './errors.js';
@@ -206,6 +208,15 @@ export type {
   RepositoriesListResponse,
   BranchInfo,
   RepositoryBranchesResponse,
+  RepositoryAutocompleteQuery,
+  RepositoryAutocompleteResponse,
+  ComposerAutocompleteTrigger,
+  ComposerAutocompleteQuery,
+  ComposerAutocompleteItemKind,
+  ComposerAutocompleteItem,
+  ComposerAutocompleteResponse,
+  PromptHistoryQuery,
+  PromptHistoryResponse,
   // Draft types
   DraftCreate,
   DraftTask,
@@ -305,6 +316,16 @@ export type {
   CircuitBreakerStatus,
   OrgChartLiveSources,
   WorkspaceOrgChartResponse,
+  WorkspaceIssueStatus,
+  WorkspaceAreqStatus,
+  WorkspaceIndexSummary,
+  WorkspaceIssue,
+  WorkspaceIssueList,
+  WorkspaceIssueDetail,
+  WorkspaceAreqMilestone,
+  WorkspaceAreq,
+  WorkspaceAreqList,
+  WorkspaceAreqDetail,
   TemplateOptionNode,
   TemplateDirectoryNode,
   TemplateRoleNode,
@@ -323,6 +344,7 @@ export type {
   DeclaredCredentialState,
   CredentialOAuthStatus,
   DeclaredCredentialStatus,
+  DeclaredCredentialRole,
   ExtensionCredentialStatusResponse,
   ConnectorProposalStatus,
   ConnectorProposalRoutedLevel,
@@ -895,6 +917,7 @@ export type {
   AccountFiveHourLimit,
   AccountFiveHourEvidence,
   AccountPlan,
+  AccountLatestBinding,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
@@ -915,6 +938,7 @@ export type {
   AccountLimitObservationsBatch,
   AccountLimitObservationsAck,
   AccountCredentialFactsUpload,
+  AccountBindingUpload,
   AccountLimitsRoster,
   AccountLimitsRosterAccount,
   AccountLimitsDeviceStatus,
@@ -951,6 +975,7 @@ export type {
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 export { SESSION_PRIORITIES } from './types.js';
+export { LIVE_ISSUE_STATUSES, OUTSTANDING_AREQ_STATUSES } from './types.js';
 export { SESSION_WATCH_SNAPSHOT_EVENT, SESSION_WATCH_CHANGE_EVENT } from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
@@ -1001,6 +1026,8 @@ export type {
   LlmTrafficBodies,
   LlmTrafficCapNotice,
   LlmTrafficConversation,
+  LlmTrafficCostLine,
+  LlmTrafficExchangeCost,
   LlmTrafficExchangeDetail,
   LlmTrafficExchangeSummary,
   LlmTrafficExportFormat,

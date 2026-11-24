@@ -1,0 +1,350 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the cap, the probe's parsing and the escalation decisions.
+//! The guard's thread and the real stop are exercised end to end in
+//! `tests/guard_stops_a_growing_process.rs`. The probe is scripted here
+//! ([`Scripted`]) because these tests check the decisions for footprints a
+//! test process cannot be made to have on demand.
+
+use super::*;
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+#[test]
+fn caps_parse_in_every_documented_form() {
+    assert_eq!(parse_cap("off"), Ok(CapSetting::Off));
+    assert_eq!(parse_cap(" OFF "), Ok(CapSetting::Off));
+    assert_eq!(parse_cap("1048576"), Ok(CapSetting::Bytes(MIB)));
+    assert_eq!(parse_cap("512KiB"), Ok(CapSetting::Bytes(512 * KIB)));
+    assert_eq!(parse_cap("300 MiB"), Ok(CapSetting::Bytes(300 * MIB)));
+    assert_eq!(parse_cap("6gib"), Ok(CapSetting::Bytes(6 * GIB)));
+    assert_eq!(parse_cap("6G"), Ok(CapSetting::Bytes(6 * GIB)));
+    assert_eq!(parse_cap("6GB"), Ok(CapSetting::Bytes(6 * GIB)));
+    assert_eq!(parse_cap("25%"), Ok(CapSetting::PercentOfHost(25.0)));
+    assert_eq!(parse_cap("12.5 %"), Ok(CapSetting::PercentOfHost(12.5)));
+}
+
+#[test]
+fn caps_that_make_no_sense_are_refused() {
+    for bad in [
+        "",
+        "lots",
+        "0",
+        "0MiB",
+        "-5",
+        "5TiB",
+        "0%",
+        "101%",
+        "abc%",
+        "NaN%",
+        "99999999999999999999G",
+    ] {
+        assert!(parse_cap(bad).is_err(), "{bad:?} must not parse");
+    }
+}
+
+#[test]
+fn each_component_has_its_own_cap_variable() {
+    assert_eq!(
+        component_cap_env("agent-recorder"),
+        "AH_MEMORY_CAP_AGENT_RECORDER"
+    );
+    assert_eq!(component_cap_env("daemon"), "AH_MEMORY_CAP_DAEMON");
+}
+
+#[test]
+fn the_default_cap_is_a_quarter_of_the_memory_up_to_a_ceiling() {
+    // A 31 GB host (nixos-ci-bare-004): a quarter of it.
+    let small = 31 * GIB;
+    assert_eq!(default_cap(small), small / 100 * 25);
+    // A 256 GiB host: the ceiling.
+    assert_eq!(default_cap(256 * GIB), DEFAULT_CAP_CEILING);
+}
+
+#[test]
+fn resolving_the_cap_reports_a_bad_setting_and_uses_the_default() {
+    let memory = Some(16 * GIB);
+    assert_eq!(
+        resolve_cap(None, memory),
+        (Some(default_cap(16 * GIB)), None)
+    );
+    assert_eq!(resolve_cap(Some("off"), memory), (None, None));
+    assert_eq!(resolve_cap(Some("2GiB"), memory), (Some(2 * GIB), None));
+    assert_eq!(resolve_cap(Some("50%"), memory), (Some(8 * GIB), None));
+    let (cap, problem) = resolve_cap(Some("plenty"), memory);
+    assert_eq!(cap, Some(default_cap(16 * GIB)));
+    assert!(problem.is_some_and(|p| p.contains("plenty")));
+    // Without the available memory only an absolute cap can be enforced.
+    assert_eq!(resolve_cap(None, None), (None, None));
+    assert_eq!(resolve_cap(Some("25%"), None), (None, None));
+    assert_eq!(resolve_cap(Some("1GiB"), None), (Some(GIB), None));
+}
+
+#[test]
+fn the_footprint_is_anonymous_shared_and_swapped_memory() {
+    let status = "Name:\tah\nVmRSS:\t    8701040 kB\nRssAnon:\t 8688844 kB\nRssFile:\t   12196 kB\n\
+                  RssShmem:\t       4 kB\nVmSwap:\t36031468 kB\nThreads:\t58\n";
+    assert_eq!(
+        parse_status_footprint(status),
+        Some((8_688_844 + 4 + 36_031_468) * KIB)
+    );
+    // A kernel without the breakdown: VmRSS stands in.
+    assert_eq!(
+        parse_status_footprint("VmRSS:\t100 kB\nVmSwap:\t5 kB\n"),
+        Some(105 * KIB)
+    );
+    assert_eq!(parse_status_footprint("Name:\tah\n"), None);
+    assert_eq!(
+        parse_meminfo_total("MemTotal:       32765432 kB\nMemFree: 1 kB\n"),
+        Some(32_765_432 * KIB)
+    );
+}
+
+#[test]
+fn the_probe_measures_this_process() {
+    let footprint = ProcSelfStatus.footprint().expect("this test runs on Linux");
+    assert!(
+        footprint > MIB,
+        "a test process holds more than a megabyte: {footprint}"
+    );
+}
+
+#[test]
+fn a_cgroup_limit_lowers_the_available_memory() {
+    assert_eq!(
+        cgroup_v2_path("0::/user.slice/app.slice/x.scope\n"),
+        Some("/user.slice/app.slice/x.scope".into())
+    );
+    assert_eq!(cgroup_v2_path("12:memory:/legacy\n"), None);
+    let root = std::env::temp_dir().join(format!("ah-memory-guard-cgroup-{}", std::process::id()));
+    let leaf = root.join("user.slice").join("app.slice").join("x.scope");
+    std::fs::create_dir_all(&leaf).expect("create the fake cgroup tree");
+    std::fs::write(root.join("user.slice").join("memory.max"), "max\n").unwrap();
+    std::fs::write(
+        root.join("user.slice").join("app.slice").join("memory.max"),
+        "4294967296\n",
+    )
+    .unwrap();
+    std::fs::write(leaf.join("memory.max"), "8589934592\n").unwrap();
+    // The lowest limit on the path wins, wherever it is set.
+    assert_eq!(
+        cgroup_memory_limit(&root, "/user.slice/app.slice/x.scope"),
+        Some(4 * GIB)
+    );
+    assert_eq!(cgroup_memory_limit(&root, "/user.slice"), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn escalation() -> Escalation {
+    Escalation::new(Thresholds::for_cap(1000), Duration::from_secs(60))
+}
+
+#[test]
+fn the_soft_limit_is_reported_once_per_crossing() {
+    let mut e = escalation();
+    assert_eq!(e.thresholds().soft, 800);
+    assert_eq!(e.assess(100), Assessment::Below);
+    assert_eq!(e.assess(800), Assessment::Soft { crossed: true });
+    assert_eq!(e.assess(900), Assessment::Soft { crossed: false });
+    assert_eq!(e.assess(850), Assessment::Soft { crossed: false });
+    // Back below, then up again: a new crossing.
+    assert_eq!(e.assess(799), Assessment::Below);
+    assert_eq!(e.assess(810), Assessment::Soft { crossed: true });
+    assert_eq!(e.assess(1000), Assessment::OverCap);
+}
+
+#[test]
+fn shedding_that_brings_the_process_under_the_cap_stops_nothing() {
+    let mut e = escalation();
+    let now = Instant::now();
+    assert_eq!(e.after_shed(999, now), AfterShed::Recovered);
+    assert_eq!(
+        e.after_shed(999, now + Duration::from_secs(3600)),
+        AfterShed::Recovered
+    );
+    assert!(!e.stopping());
+}
+
+#[test]
+fn a_process_over_the_cap_is_told_to_stop_then_exited_after_the_grace() {
+    let mut e = escalation();
+    let at = Instant::now();
+    assert_eq!(e.after_shed(1000, at), AfterShed::RequestStop);
+    e.stop_delivered(at);
+    assert!(e.stopping());
+    assert!(!e.stop_overdue(at + Duration::from_secs(59)));
+    // Overdue whatever the footprint: it was told to stop and did not.
+    assert!(e.stop_overdue(at + Duration::from_secs(60)));
+}
+
+#[test]
+fn a_stop_that_cannot_be_delivered_is_asked_again_then_forced() {
+    let mut e = escalation();
+    let at = Instant::now();
+    assert_eq!(e.after_shed(5000, at), AfterShed::RequestStop);
+    // Not delivered (no SIGTERM handler yet): asked again at the next check.
+    assert_eq!(
+        e.after_shed(5000, at + Duration::from_secs(10)),
+        AfterShed::RequestStop
+    );
+    assert!(!e.stopping());
+    // Over the cap for the whole grace period without a delivered stop.
+    assert_eq!(
+        e.after_shed(5000, at + Duration::from_secs(60)),
+        AfterShed::ForceExit
+    );
+}
+
+#[test]
+fn recovering_before_a_stop_was_delivered_restarts_the_grace() {
+    let mut e = escalation();
+    let at = Instant::now();
+    assert_eq!(e.after_shed(5000, at), AfterShed::RequestStop);
+    assert_eq!(
+        e.after_shed(10, at + Duration::from_secs(30)),
+        AfterShed::Recovered
+    );
+    assert_eq!(
+        e.after_shed(5000, at + Duration::from_secs(61)),
+        AfterShed::RequestStop
+    );
+}
+
+/// A probe that reports what the test sets.
+struct Scripted(Arc<AtomicU64>);
+
+impl FootprintProbe for Scripted {
+    fn footprint(&self) -> io::Result<u64> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+
+fn guard_with(footprint: &Arc<AtomicU64>, shed: &Arc<AtomicUsize>, grace: Duration) -> MemoryGuard {
+    let counter = Arc::clone(shed);
+    MemoryGuard::new(
+        "test",
+        1000,
+        Duration::from_millis(1),
+        grace,
+        Box::new(Scripted(Arc::clone(footprint))),
+    )
+    .with_shedder(
+        "count",
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+}
+
+#[test]
+fn a_check_sheds_on_crossing_the_soft_limit_and_stops_at_the_cap() {
+    let footprint = Arc::new(AtomicU64::new(0));
+    let shed = Arc::new(AtomicUsize::new(0));
+    let grace = Duration::from_millis(50);
+    let mut guard = guard_with(&footprint, &shed, grace);
+    let stops = Cell::new(0);
+    let exits = Cell::new(0);
+    let stop = || {
+        stops.set(stops.get() + 1);
+        true
+    };
+    let exit = || exits.set(exits.get() + 1);
+
+    footprint.store(10, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(
+        (shed.load(Ordering::SeqCst), stops.get()),
+        (0, 0),
+        "below: nothing"
+    );
+
+    footprint.store(850, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(
+        (shed.load(Ordering::SeqCst), stops.get()),
+        (1, 0),
+        "soft: shed once per crossing"
+    );
+
+    footprint.store(1200, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(stops.get(), 1, "over the cap after shedding: stop");
+    assert_eq!(exits.get(), 0);
+
+    // Within the grace: wait, without asking again, whatever the footprint.
+    footprint.store(10, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!((stops.get(), exits.get()), (1, 0));
+    // Past the grace and still running: exit.
+    std::thread::sleep(grace + Duration::from_millis(10));
+    assert!(guard.check(&stop, &exit));
+    assert_eq!((stops.get(), exits.get()), (1, 1));
+}
+
+#[test]
+fn a_stop_that_was_not_delivered_is_retried() {
+    let footprint = Arc::new(AtomicU64::new(1200));
+    let shed = Arc::new(AtomicUsize::new(0));
+    let mut guard = guard_with(&footprint, &shed, Duration::from_secs(3600));
+    let attempts = Cell::new(0);
+    let handler_installed = Cell::new(false);
+    let stop = || {
+        attempts.set(attempts.get() + 1);
+        handler_installed.get()
+    };
+    let exit = || panic!("must not exit within the grace");
+    assert!(!guard.check(&stop, &exit));
+    assert!(!guard.check(&stop, &exit));
+    handler_installed.set(true);
+    assert!(!guard.check(&stop, &exit));
+    // Delivered: no further attempts while the process shuts down.
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(attempts.get(), 3);
+}
+
+#[test]
+fn a_shedder_that_frees_enough_keeps_the_process_running() {
+    let footprint = Arc::new(AtomicU64::new(1500));
+    let freed = Arc::clone(&footprint);
+    let mut guard = MemoryGuard::new(
+        "test",
+        1000,
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Box::new(Scripted(Arc::clone(&footprint))),
+    )
+    .with_shedder(
+        "cache",
+        Box::new(move || freed.store(400, Ordering::SeqCst)),
+    );
+    let stopped = Cell::new(false);
+    assert!(!guard.check(
+        &|| {
+            stopped.set(true);
+            true
+        },
+        &|| panic!("must not exit")
+    ));
+    assert!(
+        !stopped.get(),
+        "the shedder brought the process under the cap"
+    );
+}
+
+#[test]
+fn the_stop_is_not_sent_to_a_process_without_a_sigterm_handler() {
+    // A test process has the default SIGTERM action: sending it would kill
+    // the test runner, so the guard must refuse.
+    // SAFETY: queries the current action only.
+    let default = unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_DFL
+    };
+    if default {
+        assert!(!request_stop_with_sigterm());
+    }
+}

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-22
   :recorded: 2026-11-15
   :observed_in: agent-harbor @ 23f955f1b83 (origin/agents), merged under the LSM2 change
   :area: crates/ah-cli/src/credentials/status.rs
@@ -31,3 +32,12 @@
 * Notes
 
   Found while merging; not LSM2's to fix. No fix was made here.
+
+* Resolution (2026-11-22, Account-Standing-Commands follow-up)
+
+  The view is right and the test was stale: =specs/Loss-Metrics.md=
+  LOSS-AREQ1 says =ah credentials status= shows the last window's unspent
+  share, which eb07659368 implemented. The test's expected text now
+  includes the =Weekly reset= and =Unspent= lines between =Available= and
+  =Agent credential=, so =credentials::status::tests::the_single_account_view_breaks_the_credentials_down=
+  passes again.

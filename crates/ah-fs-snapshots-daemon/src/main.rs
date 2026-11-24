@@ -27,12 +27,15 @@ use tracing::{debug, error, info};
 
 #[cfg(unix)]
 mod fuse_manager;
-#[cfg(target_os = "macos")]
+// Compiled on every Unix so its tests run on Linux; only macOS calls it.
+#[cfg(unix)]
 mod install;
 #[cfg(unix)]
 mod interpose_manager;
 #[cfg(unix)]
 mod operations;
+#[cfg(unix)]
+mod replacement;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
@@ -100,6 +103,20 @@ struct Args {
     /// Replacement").
     #[arg(long, value_parser = parse_idle_period)]
     idle_exit_after: Option<std::time::Duration>,
+
+    /// Replace this daemon's image with PATH, in the same process and on the
+    /// same listening socket, at its first moment with no live work after a
+    /// SIGHUP (idle re-exec). PATH is the service's stable launcher, which
+    /// resolves the activated version when it runs.
+    ///
+    /// This is how the OpenRC service hot-upgrades the daemon, where there is
+    /// no socket activation for --idle-exit-after
+    /// (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec"). PATH
+    /// must be absolute, a regular file owned by root or by the daemon's
+    /// user, and writable by neither group nor others; otherwise the feature
+    /// is disabled. Ignored under socket activation, and on non-Linux hosts.
+    #[arg(long, value_name = "PATH")]
+    replace_via: Option<PathBuf>,
 
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
@@ -375,10 +392,19 @@ async fn main() -> Result<()> {
             operation = "start_daemon",
             socket_path = %socket_path.display(),
             version = env!("CARGO_PKG_VERSION"),
+            runtime_version = std::env::var("AH_RUNTIME_VERSION").unwrap_or_default(),
             idle_exit_after_secs = args.idle_exit_after.map(|period| period.as_secs()),
+            replace_via = args.replace_via.as_ref().map(|path| path.display().to_string()),
             "Running in socket mode"
         );
-        run_socket_mode(socket_path, daemon_state, signals, args.idle_exit_after).await?;
+        run_socket_mode(
+            socket_path,
+            daemon_state,
+            signals,
+            args.idle_exit_after,
+            args.replace_via,
+        )
+        .await?;
     }
 
     Ok(())
@@ -527,7 +553,8 @@ fn log_shutdown_signal(signal_name: &str) {
 #[cfg(unix)]
 async fn run_until_shutdown<F>(
     operation: F,
-    mut signals: ShutdownSignals,
+    signals: &mut ShutdownSignals,
+    replacement: Option<&replacement::ReplacementRequest>,
 ) -> (Result<()>, Option<&'static str>)
 where
     F: Future<Output = Result<()>>,
@@ -545,34 +572,223 @@ where
                 return (Ok(()), Some("SIGTERM"));
             }
             Some(()) = signals.sighup.recv() => {
-                info!(
-                    operation = "signal_ignored",
-                    signal = "SIGHUP",
-                    pid = std::process::id(),
-                    "Received SIGHUP, ignoring (daemon is a background service)"
-                );
+                if let Some(request) = replacement {
+                    // Idle re-exec: the server loop replaces the image at its
+                    // first moment without live work.
+                    info!(
+                        operation = "replacement_requested",
+                        signal = "SIGHUP",
+                        version = env!("CARGO_PKG_VERSION"),
+                        pid = std::process::id(),
+                        "Received SIGHUP: replacing the daemon's image once it has no live work"
+                    );
+                    request.request();
+                } else {
+                    info!(
+                        operation = "signal_ignored",
+                        signal = "SIGHUP",
+                        pid = std::process::id(),
+                        "Received SIGHUP, ignoring (daemon is a background service)"
+                    );
+                }
             }
         }
     }
+}
+
+/// The listener this daemon starts on: one a service manager passed
+/// (systemd socket activation), one its previous image left open across an
+/// idle re-exec, or none, in which case the server binds the socket itself.
+#[cfg(unix)]
+fn inherited_listener(
+    socket_path: &Path,
+    state: &Arc<DaemonState>,
+) -> Option<(DaemonServer, Option<String>)> {
+    if let Some(listener) = try_systemd_listener() {
+        info!(operation = "systemd_activation", socket_path = %socket_path.display(), "Using systemd socket activation");
+        return Some((
+            DaemonServer::from_listener(listener, socket_path.to_path_buf(), state.clone()),
+            None,
+        ));
+    }
+    let fd_var = std::env::var_os(replacement::LISTEN_FD_ENV);
+    let pid_var = std::env::var_os(replacement::LISTEN_PID_ENV);
+    match replacement::adopt_inherited_listener(
+        fd_var.as_deref(),
+        pid_var.as_deref(),
+        std::process::id(),
+        socket_path,
+    ) {
+        Ok(None) => None,
+        Ok(Some(fd)) => {
+            let std_listener = std::os::unix::net::UnixListener::from(fd);
+            let listener = std_listener
+                .set_nonblocking(true)
+                .and_then(|()| tokio::net::UnixListener::from_std(std_listener));
+            match listener {
+                Ok(listener) => {
+                    let replaced = std::env::var(replacement::REPLACED_VERSION_ENV).ok();
+                    Some((
+                        DaemonServer::from_reexec_listener(
+                            listener,
+                            socket_path.to_path_buf(),
+                            state.clone(),
+                        ),
+                        replaced,
+                    ))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        operation = "reexec_intake_refused",
+                        reason = %error,
+                        "Cannot serve on the listener of the previous image; binding the socket"
+                    );
+                    None
+                }
+            }
+        }
+        Err(reason) => {
+            tracing::warn!(
+                operation = "reexec_intake_refused",
+                reason = %reason,
+                "Not adopting an inherited listener; binding the socket"
+            );
+            None
+        }
+    }
+}
+
+/// Check `--replace-via` and return the launcher idle re-exec executes, or
+/// `None` (with the reason logged) when the feature stays off.
+#[cfg(unix)]
+fn trusted_replace_via(replace_via: Option<PathBuf>) -> Option<PathBuf> {
+    let path = replace_via?;
+    if !cfg!(target_os = "linux") {
+        tracing::warn!(
+            operation = "replace_via_disabled",
+            reason = "idle re-exec is only supported on Linux",
+            "Ignoring --replace-via"
+        );
+        return None;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let daemon_uid = unsafe { libc::geteuid() };
+    match replacement::validate_replace_via(&path, daemon_uid) {
+        Ok(path) => Some(path),
+        Err(reason) => {
+            tracing::warn!(
+                operation = "replace_via_disabled",
+                reason = %reason,
+                "Ignoring --replace-via: the launcher is not trusted"
+            );
+            None
+        }
+    }
+}
+
+/// Replace this process's image with `launcher` (idle re-exec), keeping
+/// `listener` open for the next image. Returns only when the replacement
+/// failed, handing the listener back with the reason, so the old image can
+/// keep serving on it (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle
+/// re-exec", "Validation and failure").
+#[cfg(unix)]
+fn replace_image(
+    launcher: &Path,
+    listener: std::os::unix::net::UnixListener,
+    waited: std::time::Duration,
+) -> (std::os::unix::net::UnixListener, String) {
+    if let Err(reason) = replacement::probe_launcher(launcher, replacement::PROBE_TIMEOUT) {
+        return (listener, reason);
+    }
+    let fd = listener.as_raw_fd();
+    if let Err(error) = replacement::prepare_descriptors(fd) {
+        let _ = replacement::restore_listener(fd);
+        return (
+            listener,
+            format!("cannot prepare descriptors for the exec: {error}"),
+        );
+    }
+    let previous_sighup = match replacement::ignore_sighup() {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ = replacement::restore_listener(fd);
+            return (
+                listener,
+                format!("cannot ignore SIGHUP for the exec: {error}"),
+            );
+        }
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let runtime_version = std::env::var("AH_RUNTIME_VERSION").unwrap_or_default();
+    let replaced_version = if runtime_version.is_empty() {
+        version.to_string()
+    } else {
+        format!("{version}/{runtime_version}")
+    };
+    let environment = replacement::reexec_environment(
+        std::env::vars_os(),
+        fd,
+        std::process::id(),
+        &replaced_version,
+    );
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    info!(
+        operation = "idle_reexec",
+        version,
+        runtime_version = %runtime_version,
+        payload_root = %std::env::var("AH_RUNTIME_ROOT").unwrap_or_default(),
+        waited_secs = waited.as_secs(),
+        launcher = %launcher.display(),
+        "Replacing the daemon's image with the activated version"
+    );
+    ah_logging::flush_before_exit();
+    let reason = replacement::exec_launcher(launcher, &arguments, &environment);
+
+    // Still here: the exec failed, and this image keeps serving.
+    if let Err(error) = replacement::restore_sighup(&previous_sighup) {
+        tracing::error!(operation = "idle_reexec_failed", error = %error, "Cannot restore the SIGHUP handler");
+    }
+    if let Err(error) = replacement::restore_listener(fd) {
+        tracing::error!(operation = "idle_reexec_failed", error = %error, "Cannot restore the listener's flags");
+    }
+    (listener, reason)
 }
 
 #[cfg(unix)]
 async fn run_socket_mode(
     socket_path: PathBuf,
     state: Arc<DaemonState>,
-    signals: ShutdownSignals,
+    mut signals: ShutdownSignals,
     idle_exit_after: Option<std::time::Duration>,
+    replace_via: Option<PathBuf>,
 ) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
 
-    let mut server = if let Some(listener) = try_systemd_listener() {
-        info!(operation = "systemd_activation", socket_path = %socket_path.display(), "Using systemd socket activation");
-        DaemonServer::from_listener(listener, socket_path.clone(), state)
-    } else {
-        DaemonServer::new(socket_path.clone(), state)?
+    let (server, replaced_version) = match inherited_listener(&socket_path, &state) {
+        Some((server, replaced_version)) => (server, replaced_version),
+        None => (DaemonServer::new(socket_path.clone(), state)?, None),
+    };
+    if let Some(replaced_version) = &replaced_version {
+        info!(
+            operation = "start_daemon",
+            version = env!("CARGO_PKG_VERSION"),
+            runtime_version = %std::env::var("AH_RUNTIME_VERSION").unwrap_or_default(),
+            replaced_version = %replaced_version,
+            "Replaced the previous image on its listening socket (idle re-exec)"
+        );
     }
-    .with_idle_exit_after(idle_exit_after);
-    debug!(operation = "server_created", socket_path = %socket_path.display(), "Daemon server created successfully");
+    let launcher = trusted_replace_via(replace_via);
+    let mut server = server
+        .with_idle_exit_after(idle_exit_after)
+        .with_replacement(launcher.as_ref().map(|_| replacement::ReplacementRequest::new()));
+    let request = server.replacement_request().cloned();
+    debug!(
+        operation = "server_created",
+        socket_path = %socket_path.display(),
+        listener_origin = ?server.listener_origin(),
+        idle_reexec = request.is_some(),
+        "Daemon server created successfully"
+    );
 
     notify_ready();
 
@@ -581,10 +797,43 @@ async fn run_socket_mode(
         "Entering server run loop with signal handling"
     );
 
-    // `DaemonServer::run` takes ownership of the listener the first time it is
-    // polled. Keep that one future alive across ignored SIGHUPs; recreating it
-    // would drop the listener and make the next call fail as uninitialized.
-    let (serve_result, shutdown_signal) = run_until_shutdown(server.run(), signals).await;
+    let (serve_result, shutdown_signal) = loop {
+        // `DaemonServer::run` takes ownership of the listener the first time
+        // it is polled. Keep that one future alive across ignored SIGHUPs;
+        // recreating it would drop the listener and make the next call fail
+        // as uninitialized.
+        let (serve_result, shutdown_signal) =
+            run_until_shutdown(server.run(), &mut signals, request.as_ref()).await;
+        let (Some(launcher), Some(listener)) = (&launcher, server.take_replacement_listener())
+        else {
+            break (serve_result, shutdown_signal);
+        };
+        let waited = request.as_ref().map(|request| request.waited()).unwrap_or_default();
+        let (listener, reason) = replace_image(launcher, listener, waited);
+        error!(
+            operation = "idle_reexec_failed",
+            reason = %reason,
+            launcher = %launcher.display(),
+            "The daemon's image was not replaced; the running version keeps serving"
+        );
+        if let Some(request) = &request {
+            request.clear();
+        }
+        let listener = listener
+            .set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixListener::from_std(listener));
+        match listener {
+            Ok(listener) => server.resume_with_listener(listener),
+            Err(error) => {
+                break (
+                    Err(anyhow!(
+                        "cannot resume on the listener after a failed replacement: {error}"
+                    )),
+                    None,
+                );
+            }
+        }
+    };
     if server.exited_idle() {
         notify_stopping();
     }
@@ -686,7 +935,9 @@ async fn run_stdin_mode(state: Arc<DaemonState>, signals: ShutdownSignals) -> Re
     // Leave the reader blocked on the next frame while still responding to
     // SIGINT/SIGTERM. SIGHUP is ignored without recreating or dropping the
     // in-flight processing future.
-    let (processing_result, shutdown_signal) = run_until_shutdown(processing, signals).await;
+    let mut signals = signals;
+    let (processing_result, shutdown_signal) =
+        run_until_shutdown(processing, &mut signals, None).await;
 
     state.begin_shutdown();
     // Both cleanup branches are unconditional. A failed session kill must not

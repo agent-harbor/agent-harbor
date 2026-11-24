@@ -1375,3 +1375,64 @@ fn codex_description_rows_and_trailing_composer_preserve_menu() {
         ]
     );
 }
+
+/// Claude Code's tool-permission dialog ("Do you want to proceed?" over
+/// `❯ 1. Yes` / `2. Yes, and don't ask again …` / `3. No, …`) is a permission
+/// gate, not an `AskUserQuestion`: the recognizer marks it `gate`, with its
+/// three options and the bare `Yes` focused
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+#[test]
+fn claude_permission_dialog_is_recognized_as_a_gate() {
+    let parser = golden_parser("claude_safety_negative_permission_prompt");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the permission dialog is recognized");
+    assert!(recognized.gate, "the dialog is a gate: {recognized:?}");
+    assert_eq!(recognized.prompt, "Do you want to proceed?");
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Yes",
+            "Yes, and don't ask again for cat commands in this project",
+            "No, and tell Claude what to do differently (esc)",
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+}
+
+/// Claude's genuine `AskUserQuestion` picker stays a question, not a gate.
+#[test]
+fn claude_ask_user_question_is_not_a_gate() {
+    for name in ["claude_single_choice", "claude_multi_choice"] {
+        let parser = golden_parser(name);
+        let recognized =
+            recognize(QuestionAgent::Claude, parser.screen()).expect("claude question detected");
+        assert!(!recognized.gate, "{name} is a question: {recognized:?}");
+    }
+}
+
+/// The same dialog as Claude Code 2.1.322 renders it for a Bash call an `ask`
+/// rule gates, captured from the real binary: a permission-rule line above
+/// the question, and only `Yes` and `No`. It is a gate, with `Yes` focused.
+#[test]
+fn claude_2_1_322_permission_prompt() {
+    let parser = golden_parser("claude_2_1_322_permission_prompt");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the 2.1.322 permission dialog is recognized");
+    assert!(recognized.gate, "the dialog is a gate: {recognized:?}");
+    assert_eq!(recognized.prompt, "Do you want to proceed?");
+    let RecognizedKind::Choice { options, .. } = &recognized.kind else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(labels, ["Yes", "No"]);
+    assert_eq!(recognized.focused_index(), Some(0));
+}

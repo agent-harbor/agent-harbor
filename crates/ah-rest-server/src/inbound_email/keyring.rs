@@ -130,7 +130,7 @@ impl InboundEmailKeyring {
     /// the process environment.
     pub fn from_process_env() -> Result<Self, String> {
         // The raw variable holds every secret; wipe this copy once parsed.
-        let keys = std::env::var(KEYS_ENV).ok().map(Zeroizing::new);
+        let keys = ah_proc_contain::server_secrets::var(KEYS_ENV).ok().map(Zeroizing::new);
         let revoked = std::env::var(REVOKED_KEY_IDS_ENV).ok();
         Self::from_env_values(keys.as_deref().map(String::as_str), revoked.as_deref())
     }

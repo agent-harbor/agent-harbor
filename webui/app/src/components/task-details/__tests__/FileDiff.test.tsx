@@ -29,7 +29,7 @@ function writeTestLog(name: string, body: string): string {
 describe('FileDiff', () => {
   afterEach(() => cleanup());
 
-  it('wraps long file paths at readable boundaries in narrow task details panels', () => {
+  it('keeps a long path on one header row, truncating its directory first, in narrow panels', () => {
     const longPath = '.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md';
 
     render(() => (
@@ -61,17 +61,37 @@ describe('FileDiff', () => {
         `header_class=${header.className}`,
         `path_class=${path.className}`,
         `button_class=${loadFullFile.className}`,
-        `wbr_count=${path.querySelectorAll('wbr').length}`,
       ].join('\n'),
     );
 
-    expect(header.className, `log: ${logPath}`).toContain('flex-wrap');
-    expect(path.className, `log: ${logPath}`).toContain('break-words');
+    // One row (RSB-57): a grid, never a wrapping flex row; the path never breaks.
+    expect(header.className, `log: ${logPath}`).toContain('grid');
+    expect(header.className, `log: ${logPath}`).not.toContain('flex-wrap');
+    expect(path.className, `log: ${logPath}`).toContain('whitespace-nowrap');
     expect(path.className, `log: ${logPath}`).not.toContain('break-all');
-    expect(path.querySelectorAll('wbr').length, `log: ${logPath}`).toBeGreaterThan(0);
+    const [dir, name] = Array.from(path.children) as HTMLElement[];
+    expect(dir?.className, `log: ${logPath}`).toContain('truncate');
+    expect(dir?.textContent, `log: ${logPath}`).toBe('.ah/ah-lib-overlay/review-agents/fragments/');
+    expect(name?.textContent, `log: ${logPath}`).toBe('Project-Instructions.md');
     expect(path.textContent, `log: ${logPath}`).toBe(longPath);
     expect(path.getAttribute('title'), `log: ${logPath}`).toBe(longPath);
-    expect(loadFullFile.className, `log: ${logPath}`).toContain('whitespace-nowrap');
+    expect(loadFullFile.className, `log: ${logPath}`).toContain('btn-secondary');
+    expect(loadFullFile.getAttribute('aria-label'), `log: ${logPath}`).toBe('Load Full File');
+  });
+
+  it('leaves a zero side out of the line counts', () => {
+    render(() => (
+      <FileDiff
+        file={{ path: 'src/new.ts', status: 'added', linesAdded: 45, linesRemoved: 0 }}
+        index={0}
+        totalFiles={1}
+        onNavigate={() => undefined}
+        diffContent=""
+      />
+    ));
+    const header = screen.getByTestId('file-diff-header');
+    expect(header.textContent).toContain('+45');
+    expect(header.textContent).not.toContain('−0');
   });
 
   it('renders raw diff lines without suspending while syntax highlighting is pending', () => {

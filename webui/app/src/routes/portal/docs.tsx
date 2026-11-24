@@ -11,13 +11,14 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { PortalDocs } from '~/components/portal';
+
+import { PortalDocsPageView } from '../../pages/portal/PortalDocsPageView';
 
 export default function PortalDocsPage() {
   return (
     <>
       <Title>Documentation - Agent Harbor Portal</Title>
-      <PortalDocs />
+      <PortalDocsPageView />
     </>
   );
 }

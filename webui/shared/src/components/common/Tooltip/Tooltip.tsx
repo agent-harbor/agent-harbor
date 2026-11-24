@@ -14,7 +14,7 @@
  * **M14 Implementation**: Advanced tooltip system for output size details.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Accent: brand-primary
  * - Background: bg-surface-hover for tooltip background
  * - Border: border-bdr
  * - Text: text-primary
@@ -48,13 +48,13 @@ export interface TooltipProps {
   content: string | JSX.Element;
   /** Preferred position (default: 'auto') */
   position?: TooltipPosition;
-  /** Delay before showing tooltip in ms (default: 200) */
+  /** Delay before showing tooltip in ms (default: 450, POP-25) */
   delay?: number;
   /** Whether the tooltip is disabled */
   disabled?: boolean;
   /** Additional class for the tooltip popup */
   tooltipClass?: string;
-  /** Maximum width for the tooltip (default: '250px') */
+  /** Maximum width for the tooltip (default: '320px', POP-25) */
   maxWidth?: string;
 }
 
@@ -63,10 +63,10 @@ export interface TooltipProps {
 // =============================================================================
 
 /** Default delay before showing tooltip */
-const DEFAULT_DELAY = 200;
+const DEFAULT_DELAY = 450;
 
 /** Default max width for tooltip */
-const DEFAULT_MAX_WIDTH = '250px';
+const DEFAULT_MAX_WIDTH = '320px';
 
 /** Gap between trigger and tooltip */
 const TOOLTIP_GAP = 8;
@@ -173,27 +173,6 @@ function calculateTooltipCoordinates(
   );
 
   return { top, left };
-}
-
-/**
- * Gets the arrow class based on position.
- *
- * @param position - The tooltip position
- * @returns CSS classes for the arrow
- */
-function getArrowClass(position: TooltipPosition): string {
-  switch (position) {
-    case 'top':
-      return 'bottom-0 left-1/2 -translate-x-1/2 translate-y-full border-t-gray-800 border-x-transparent border-b-transparent';
-    case 'bottom':
-      return 'top-0 left-1/2 -translate-x-1/2 -translate-y-full border-b-gray-800 border-x-transparent border-t-transparent';
-    case 'left':
-      return 'right-0 top-1/2 translate-x-full -translate-y-1/2 border-l-gray-800 border-y-transparent border-r-transparent';
-    case 'right':
-      return 'left-0 top-1/2 -translate-x-full -translate-y-1/2 border-r-gray-800 border-y-transparent border-l-transparent';
-    default:
-      return 'bottom-0 left-1/2 -translate-x-1/2 translate-y-full border-t-gray-800 border-x-transparent border-b-transparent';
-  }
 }
 
 // =============================================================================
@@ -311,12 +290,9 @@ export const Tooltip: ParentComponent<TooltipProps> = props => {
           id={tooltipId}
           role="tooltip"
           class={`
-            fixed z-50
-            px-3 py-2 rounded-lg
-            bg-surface-hover border border-bdr
-            text-sm text-primary
-            shadow-lg shadow-black/30
-            animate-in fade-in duration-200
+            popup-surface fixed z-[80]
+            px-2 py-1.5
+            text-xs leading-[1.4] text-primary
             pointer-events-none
             ${props.tooltipClass ?? ''}
           `}
@@ -328,16 +304,6 @@ export const Tooltip: ParentComponent<TooltipProps> = props => {
           data-testid="tooltip-popup"
           data-position={position()}
         >
-          {/* Arrow */}
-          <div
-            class={`
-              absolute w-0 h-0
-              border-4
-              ${getArrowClass(position())}
-            `}
-            aria-hidden="true"
-          />
-
           {/* Content */}
           <div class="relative z-10" data-testid="tooltip-content">
             {props.content}

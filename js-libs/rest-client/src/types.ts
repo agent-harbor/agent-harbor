@@ -2659,6 +2659,118 @@ export interface RepositoryBranchesResponse {
 }
 
 // =============================================================================
+// Autocomplete (specs/REST-Service/API.md "Repository Autocomplete" and
+// "Composer Autocomplete")
+// =============================================================================
+
+/** `GET /api/v1/repositories/{id}/autocomplete` query (the contract's `AutocompleteQuery`). */
+export interface RepositoryAutocompleteQuery {
+  q?: string;
+  /** Any of `files`, `workflows`, `workspace-terms`, `paths`, `commands`. */
+  types?: Array<'files' | 'workflows' | 'workspace-terms' | 'paths' | 'commands'>;
+  limit?: number;
+  includeHidden?: boolean;
+  currentPath?: string;
+}
+
+/** The contract's `AutocompleteResponse`: each list present when its type was asked for. */
+export interface RepositoryAutocompleteResponse {
+  repositoryId: string;
+  query: string;
+  files?: Array<{
+    path: string;
+    type?: 'file' | 'directory' | string;
+    basename?: string;
+    relevanceScore: number;
+  }>;
+  workflows?: Array<{
+    name: string;
+    path: string;
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+  'workspace-terms'?: Array<{ term: string; context?: string | null; relevanceScore: number }>;
+  paths?: Array<{ path: string; type: string; basename: string; relevanceScore: number }>;
+  commands?: Array<{
+    command: string;
+    subcommands?: string[];
+    description?: string | null;
+    relevanceScore: number;
+  }>;
+}
+
+/** The composer's trigger (API.md "Composer Autocomplete"). */
+export type ComposerAutocompleteTrigger = 'at' | 'slash' | 'backtick' | 'term';
+
+/**
+ * `GET /api/v1/autocomplete` query: the token (`trigger` + `needle`, or
+ * `line` + `cursor` for the server to tokenize) and what it completes
+ * against (exactly one of `repositoryId`, `sessionId`, `workspaceId`).
+ */
+export interface ComposerAutocompleteQuery {
+  trigger?: ComposerAutocompleteTrigger;
+  needle?: string;
+  line?: string;
+  cursor?: number;
+  /** `new-task` (default without `sessionId`) or `session`. */
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  /** With `repositoryId`: the branch the new task starts from (default: the default branch). */
+  branch?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export type ComposerAutocompleteItemKind =
+  | 'workspace-file'
+  | 'file'
+  | 'directory'
+  | 'workflow'
+  | 'agent-command'
+  | 'command'
+  | 'term';
+
+export interface ComposerAutocompleteItem {
+  label: string;
+  /** Replaces the token, the trigger included. */
+  replacement: string;
+  kind: ComposerAutocompleteItemKind;
+  detail?: string | null;
+  score: number;
+  /** Accepting it keeps the menu open (a directory, a command with subcommands). */
+  keepOpen?: boolean;
+}
+
+export interface ComposerAutocompleteResponse {
+  trigger: ComposerAutocompleteTrigger | null;
+  needle: string;
+  /** Offsets into `line` (UTF-16 code units); null in the `trigger`/`needle` form. */
+  tokenStart: number | null;
+  tokenEnd: number | null;
+  mode: 'new-task' | 'session';
+  items: ComposerAutocompleteItem[];
+  /** The two-part ghost text after the typed token; null when none. */
+  ghost: { shared: string; shortest: string } | null;
+  /** The file or term index is still being built: the list may grow; ask again. */
+  indexing: boolean;
+}
+
+/** `GET /api/v1/prompt-history` (API.md "Prompt History"). */
+export interface PromptHistoryQuery {
+  mode?: 'new-task' | 'session';
+  repositoryId?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  limit?: number;
+}
+
+export interface PromptHistoryResponse {
+  /** Newest first, without consecutive duplicates. */
+  items: Array<{ text: string; at: string; sessionId?: string | null }>;
+}
+
+// =============================================================================
 // Extras Management Types (EX5 — `/api/v1/extras`)
 // =============================================================================
 // These mirror the Rust contract types in
@@ -6719,6 +6831,13 @@ export interface RespondToFeedbackResponse {
   response: unknown;
   /** Optional user response comment */
   comment?: string;
+  /**
+   * `false` when the server took the request but could not deliver the answer;
+   * the client throws `AnswerNotAcceptedError` for it, so a caller never sees it.
+   */
+  accepted?: boolean;
+  /** Why the answer was not accepted (a machine-readable code), with `accepted: false`. */
+  reason?: string;
 }
 
 // =============================================================================
@@ -9205,6 +9324,13 @@ export interface AccountLimits {
    * predates it, which reads as `unknown`.
    */
   five_hour_limit?: AccountFiveHourLimit;
+  /**
+   * The latest decision by which a new session was bound to the account, as
+   * a proxy host reported it (EWS10; spec § REST API, "`latest_binding`").
+   * Absent for an account never bound through a proxy and from a hub that
+   * predates it: show nothing then.
+   */
+  latest_binding?: AccountLatestBinding;
   /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
   plan?: AccountPlan;
   /**
@@ -9733,6 +9859,29 @@ export interface AccountLimitObservationsBatch {
   roster?: AccountLimitsRoster;
   /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
   device_status?: AccountLimitsDeviceStatus;
+  /**
+   * A proxy host's latest binding per account since the hub last acknowledged
+   * them (EWS10): accepted only from a proxy credential, at most one element
+   * per account.
+   */
+  bindings?: AccountBindingUpload[];
+}
+
+/**
+ * An account's latest binding (EWS10): the decision reason and whether the
+ * weekly reset ordering decided it (`ah_rest_api_contract::AccountLatestBinding`).
+ */
+export interface AccountLatestBinding {
+  /** `policy`, `load_fallback`, `only_account`, … */
+  reason: string;
+  reset_ordering_decided: boolean;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  at_ms: number;
+}
+
+/** One element of a batch's `bindings` (EWS10): the account and its latest binding. */
+export interface AccountBindingUpload extends AccountLatestBinding {
+  account_id: string;
 }
 
 /**
@@ -9993,6 +10142,156 @@ export interface WorkspaceOrgChartResponse {
 }
 
 // =============================================================================
+// Workspace index: the daemon's in-memory index of a hosted checkout's issues
+// and AREQ cards (specs/Agentic-Issue-Tracking.md § The Daemon's In-Memory
+// Index; `ah_rest_api_contract::workspace_index`)
+// =============================================================================
+
+/**
+ * An issue file's status: the first token of its `:status:` property when it
+ * is in the Issue-Files vocabulary, else `nonconforming`.
+ */
+export type WorkspaceIssueStatus =
+  | 'filed'
+  | 'provisional'
+  | 'open'
+  | 'in_progress'
+  | 'nonconforming';
+
+/** The statuses the selector counts as live issues, in lifecycle order. */
+export const LIVE_ISSUE_STATUSES: readonly WorkspaceIssueStatus[] = [
+  'filed',
+  'provisional',
+  'open',
+  'in_progress',
+];
+
+/**
+ * An AREQ card's status as one checkout computes it: the AREQ ledger's stage
+ * names (FM-AREQ42) up to `implemented`, from the card's status tag and the
+ * milestones that cite it, and the terminal ones.
+ */
+export type WorkspaceAreqStatus =
+  | 'proposed'
+  | 'approved'
+  | 'planned'
+  | 'implemented'
+  | 'rejected'
+  | 'superseded'
+  | 'withdrawn';
+
+/** The statuses the selector counts as outstanding AREQs. */
+export const OUTSTANDING_AREQ_STATUSES: readonly WorkspaceAreqStatus[] = [
+  'proposed',
+  'approved',
+  'planned',
+];
+
+/** `GET /api/v1/workspaces/{id}/index`. */
+export interface WorkspaceIndexSummary {
+  workspaceId: string;
+  /** Changes whenever any indexed file changed. */
+  revision: string;
+  computedAt: string;
+  issues: {
+    /** filed + provisional + open + in_progress. */
+    live: number;
+    /** Every `issues/*.org` file. */
+    total: number;
+    byStatus: Record<WorkspaceIssueStatus, number>;
+    /** `issues/*.md` files from before the org migration; not listed. */
+    legacyMarkdown: number;
+  };
+  areqs: {
+    /** proposed + approved + planned. */
+    outstanding: number;
+    total: number;
+    byStatus: Record<WorkspaceAreqStatus, number>;
+    /** Headings naming an AREQ at a level other than `###` (not cards). */
+    uncarded: number;
+  };
+}
+
+/** One `issues/*.org` file: its title and the drawer's required properties (Issue-Files.md). */
+export interface WorkspaceIssue {
+  /** The file stem, used in URLs. */
+  name: string;
+  /** `issues/<name>.org`. */
+  path: string;
+  /** `#+TITLE:`, or the name. */
+  title: string;
+  status: WorkspaceIssueStatus;
+  /** `:status:` as written; `null` when absent. */
+  statusText: string | null;
+  /** `:recorded:`, `YYYY-MM-DD`. */
+  recorded: string | null;
+  /** `:observed_in:`, `<repo> @ <short sha>`. */
+  observedIn: string | null;
+  /** `:area:`. */
+  area: string | null;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues`. */
+export interface WorkspaceIssueList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceIssue[];
+  truncated: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues/{name}`. */
+export interface WorkspaceIssueDetail extends WorkspaceIssue {
+  /** The file's org source; the client renders it. */
+  text: string;
+  truncated: boolean;
+}
+
+/** A milestone that cites an AREQ. */
+export interface WorkspaceAreqMilestone {
+  file: string;
+  id: string;
+  title: string;
+  /** The milestone's `:status:` as written. */
+  status: string;
+}
+
+/** One AREQ card: what its heading and body carry, and the milestones citing it. */
+export interface WorkspaceAreq {
+  id: string;
+  /** The heading text after the id, without the status tag. */
+  title: string;
+  specPath: string;
+  /** 1-based line of the card's heading. */
+  line: number;
+  status: WorkspaceAreqStatus;
+  /** The heading's `[status:…]` tag as written, or `null`. */
+  statusTag: string | null;
+  outstanding: boolean;
+  /** The card body, Markdown, without its heading; cards are short. */
+  text: string;
+  milestones: WorkspaceAreqMilestone[];
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs`. */
+export interface WorkspaceAreqList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceAreq[];
+  truncated: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs/{areqId}`. */
+export interface WorkspaceAreqDetail extends WorkspaceAreq {
+  /** The spec section the card sits in. */
+  section: {
+    heading: string;
+    startLine: number;
+    text: string;
+    truncated: boolean;
+  };
+}
+
+// =============================================================================
 // Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
 // =============================================================================
 
@@ -10177,9 +10476,22 @@ export interface CredentialOAuthStatus {
   refreshTokenStored: boolean;
 }
 
-/** One `[[credentials]]` entry of the manifest and its vault state. */
+/**
+ * Who uses a declared credential: `session` for a `[[credentials]]` entry,
+ * `executor` for an `[[executor_credentials]]` entry, which only the server's
+ * executor of an approved call binds.
+ */
+export type DeclaredCredentialRole = 'session' | 'executor';
+
+/** One `[[credentials]]` or `[[executor_credentials]]` entry and its vault state. */
 export interface DeclaredCredentialStatus {
   name: string;
+  /**
+   * Always sent by a current server. A server from before it omits it and
+   * lists session credentials only, so a reader takes a missing `role` as
+   * `session` (`specs/REST-Service/API.md` §"Extensions", "Versioning").
+   */
+  role?: DeclaredCredentialRole;
   /** `api_key`, `oauth_subscription` or `bearer_token` */
   kind: string;
   state: DeclaredCredentialState;
@@ -10197,7 +10509,7 @@ export interface ExtensionCredentialStatusResponse {
   vault: CredentialVaultState;
   /** Why the vault is `locked` or `unreadable` */
   vaultProblem?: string;
-  /** Each declared credential, in manifest order */
+  /** The session credentials, then the executor credentials, each in manifest order */
   credentials: DeclaredCredentialStatus[];
 }
 

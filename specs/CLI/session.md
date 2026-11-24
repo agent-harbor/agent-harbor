@@ -2027,10 +2027,12 @@ launching process:
 - **Logging.** The launch logs that it stopped waiting. The capture's summary
   counts the repositories captured after launch.
 - **The session's end.** The launch's own end waits for the capture first, then
-  captures the end against the complete baseline. While it waits it logs that,
-  and tells the operator on stderr why the command has not returned. This
-  includes an end the operator asked for (`ah session stop`): the stop keeps
-  its status, and the launch still finishes the capture and records the end.
+  captures the end against the complete baseline. Both waits are bounded
+  (SESSEND-AREQ1, "Bounded exit" below). While it waits it logs that, and
+  tells the operator on stderr why the command has not returned and for how
+  long it will wait at most. This includes an end the operator asked for
+  (`ah session stop`): the stop keeps its status, and the launch still
+  finishes the capture and records the end within the same bound.
 - **An end from another process.** Ending the session from any other process
   while the capture still runs, or after it was interrupted, records no end.
   The attempt fails with that reason instead of finalizing an empty baseline.
@@ -2038,6 +2040,86 @@ launching process:
   pid (`kill(pid, 0)` on Unix, `GetExitCodeProcess` on Windows). A pid the
   system has reused for another process reads as alive, so in that rare case
   the session keeps answering `503` until that process ends too.
+
+#### SESSEND-AREQ1: A session's end never waits without a bound `[status:implemented]`
+
+Operator requirement (2026-11-23, AH-EXIT-HANG), authoritative: the wrapper's
+exit path must never wait unboundedly. Every wait on the baseline finish, and
+on every other step of exit and finalization, has a bound. When the bound
+runs out, the wrapper logs what it was waiting for, skips or abandons that
+step, still records what it can, and exits.
+
+_Why:_ an `ah claude` wrapper on a workspace of many repositories printed
+"finishing this session's Git baseline" and then did not return for over an
+hour after its agent exited. That blocked the pane's relaunch. Its end capture
+went through the repositories one after another, with no limit on the whole.
+_Observed by:_ `session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end_bound`,
+`session_git_end_tells_a_running_launch_baseline_to_stop_at_the_end_bound`,
+`session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured`,
+`session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized`,
+`session_git_end_is_woken_when_the_launch_baseline_producer_dies`,
+`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`.
+
+**Bounded exit** (serves SESSEND-AREQ1). The Git finalization at a session's
+end has a single bound, the **end bound**. That finalization is: finishing the
+launch baseline, capturing the end, pinning its objects, and attributing its
+commits. The end bound is 120 s by default, set by
+`AH_SESSION_END_GIT_TIMEOUT_MS` in milliseconds. A value that is not a number
+is reported and the default is used. `0` abandons at once whatever the
+finalization would still have waited for.
+
+- **Deadline.** The bound starts when the finalization does. Every step that
+  remains when the deadline passes is told to stop. The finalization then
+  waits for that step at most a **grace**, the end bound or 10 s, whichever
+  is smaller. After that it stops waiting.
+- **Stopping.** Capture work stops between files and between Git commands. A
+  single Git command of the capture or of pinning is already limited by its
+  own deadline (30 s). So a step that was told to stop ends within one Git
+  command, even if the finalization has stopped waiting for it. Badge
+  attribution stops between repositories, but its own Git commands do not
+  have a deadline yet (see
+  [the tracking issue](../../issues/2026-11-24-badge-attribution-git-commands-have-no-deadline-and-can-hold-the-wrappers-exit.org)).
+- **Leaving the process.** `ah` waits at most 60 s at exit for blocking work
+  that is still running once its command has returned. It then exits without
+  that work and logs that it did. Work that stops when told stops well within
+  that time. The 60 s covers what no step can be told: a Git command without
+  a deadline.
+- **An abandoned baseline.** A launch baseline still being captured at the
+  deadline is recorded as failed. Its reason says that the session's end
+  abandoned it, and after how long. The launch records this itself, whether
+  or not the capture stopped within the grace. The end is then not recorded,
+  as for any baseline that is not complete.
+- **An abandoned end capture.** Each repository whose end was captured before
+  the deadline is recorded. Each remaining repository carries a capture error
+  saying that it was abandoned at the end bound. The inspection is finalized
+  with both. The session's diff then reports the abandoned repositories as
+  not captured, as it does for any capture failure. If the deadline passes
+  before any repository was captured, no end is recorded, and a later end
+  (the daemon's) can still record all of it. Pinning and badge attribution of
+  the captured end run within the grace after the deadline. They stop when
+  the grace runs out, and say so in the log. A repository whose objects were
+  not pinned reads later as unavailable, never as an empty diff.
+- **Only the launching process.** The end bound applies to the end that the
+  launching process records on its way out. The daemon's own recording of a
+  session's end is on no process's exit path, so it still captures the whole
+  end.
+- **Operator messages.** Before it waits for the launch baseline, the launch
+  says on stderr that it is finishing the baseline and the longest it will
+  wait. An end capture that has not finished within 2 s says that it is
+  recording the session's Git changes and how much longer it will wait at
+  most. A quick end says nothing. When a step is abandoned, the launch says
+  which step and after how long. For the end capture it also says how many
+  repositories were not captured. The same facts go to the log.
+- **A producer that dies.** If the producer of a wait dies, the wait ends at
+  once with the producer's failure. It does not wait for the deadline. A
+  panicking capture is one case, a failed publication another.
+- **Everything else is still recorded.** The session's terminal status and the
+  rest of the exit run whether or not the Git finalization was abandoned.
+- **The exit status for the task manager.** On its exit path the recorder
+  queues the child's exit status for the task manager over its control link.
+  It waits at most 5 s for room in that queue. The queue stays full only when
+  the task manager has stopped reading. In that case the frame is dropped
+  with a warning, and the session's terminal status is still recorded.
 
 At launch the agent has not run, so the user's index is not
 agent-written: a file whose current stat data (mtime, ctime, inode, owner and
@@ -2123,6 +2205,10 @@ ah session recording <SESSION_ID> [--start-time <SECONDS>] [--end-time <SECONDS>
 ```
 
 These commands reflect the current timeline and time-travel REST surface. They fork sessions from stable moments/snapshots rather than reviving older local-session shapes.
+
+☐ Planned: `ah session branch` and `ah session branch-from-session` accept
+`--sandbox-type devcontainer`, with `--sandbox-profile` and `--image`, to fork into a
+new devcontainer ([Devcontainer-Forking.md](../Devcontainer-Forking.md)).
 
 #### The session DAG and the branch DAG are two different graphs
 

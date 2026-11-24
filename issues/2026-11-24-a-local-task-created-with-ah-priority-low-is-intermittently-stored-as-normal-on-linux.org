@@ -1,0 +1,37 @@
+#+TITLE: A local task created with AH_PRIORITY=low is intermittently stored as normal, on Linux
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :owner: handed over 2026-11-24 to agent-upgrades (Inbox-Prioritization, nixos-ci-bare-003:inbox7) by the Native-Session-Migration campaign
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =fd4eb1ff02f= (=agents=) with the partial short-read fix of 2026-11-23 applied; nixos-ci-bare-001 (NixOS, x86_64), =cargo nextest run -p launcher-commands-e2e --test launcher_session_priority=, 1 of 3 runs
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (=e2e_cli_local_task_priority_is_stored_and_changeable=, =local_task=); the priority resolver of =ah task create= (CLI flag > =AH_PRIORITY= > config)
+  :related: [[file:2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org]] (found in the same runs; this failure had none of its database errors)
+  :END:
+
+* Observed
+
+  In one of three runs of the whole =launcher_session_priority= file on the
+  Linux host, =e2e_cli_local_task_priority_is_stored_and_changeable= failed
+  for the task the test creates with =AH_PRIORITY=low= and no =--priority=
+  flag: the session it read back was =("normal", "completed")=. The fixture
+  daemon's log had no database error around it, so the short-read defect
+  does not explain it. The other two runs passed that case, and so did both
+  runs on m3 in the same review.
+
+* Expected
+
+  =specs/Configuration.md= (session priority): precedence is CLI flag >
+  =AH_PRIORITY= > the configuration files, so a task created with
+  =AH_PRIORITY=low= and no flag is stored at =low=
+  (=specs/configuration-keys-inventory.md=, the =priority= key).
+
+* Suggested direction
+
+  Find which process resolves the priority for a local =ah task create= in
+  this test (the CLI itself, or the task window's recorder or =ah agent
+  start=, whose environment the test does not set), and whether a session
+  row written later (a registration by the recorder, say) can overwrite the
+  stored level with the default. A rerun loop of the test alone on Linux
+  should show the rate.

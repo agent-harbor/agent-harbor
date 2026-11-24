@@ -6932,6 +6932,10 @@ fn observe_injected_input<'a>(
     observe_operator_input(tui_injection, attended, origin.source(), bytes)
 }
 
+/// An answer for the parked native-TUI question, and who gave it: a human
+/// (`DeliverQuestionAnswer`) or the Manager (`DeliverManagerQuestionAnswer`).
+pub(crate) type QuestionAnswer = (ah_rest_api_contract::SessionDeliverer, Vec<u8>);
+
 /// A human answered a question this session parked (Agent Question
 /// Automation M14): the session is attended, whatever the question pipe
 /// then does with the answer.
@@ -8263,7 +8267,7 @@ async fn setup_session_socket(
     inject_tx: mpsc::UnboundedSender<InjectedInput>,
     signal_tx: mpsc::UnboundedSender<u32>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
-    answer_tx: mpsc::UnboundedSender<Vec<u8>>,
+    answer_tx: mpsc::UnboundedSender<QuestionAnswer>,
     (cols, rows): (u16, u16),
 ) -> Result<(SessionSocket, SessionSocketServer)> {
     // Never take over a socket another live recorder serves (see
@@ -8436,7 +8440,8 @@ async fn setup_session_socket(
                                     TaskManagerMessage::InjectInput(_)
                                     | TaskManagerMessage::Signal(_)
                                     | TaskManagerMessage::PtyResize(_)
-                                    | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                    | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                    | TaskManagerMessage::DeliverManagerQuestionAnswer(_),
                                 ),
                                 Err(refusal),
                             ) = (&message, &steering)
@@ -8477,7 +8482,12 @@ async fn setup_session_socket(
                                     // M14 human path: route the human answer to the
                                     // record loop, which owns the native-TUI question
                                     // pipe and calls deliver_answer.
-                                    let _ = answer_tx.send(bytes);
+                                    let _ = answer_tx.send((ah_rest_api_contract::SessionDeliverer::Human, bytes));
+                                }
+                                Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(bytes)) => {
+                                    // The Manager's answer takes the same route, as
+                                    // the Manager's.
+                                    let _ = answer_tx.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
                                 }
                                 Ok(_) => {
                                     // Ignore other message types from follower
@@ -9580,6 +9590,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
+    let mut hook_attribution = NativeAttributionRecorder::new(
+        watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
@@ -9636,11 +9650,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             tokio::select! {
                 _ = tick.tick() => {
                     if hook_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let events = hook_attribution.take_events();
+                        forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         break;
                     }
-                    let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
+                    let mut events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
                         feed.tick(now_ms).into_iter().collect()
                     });
+                    events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                 },
                 command = hook_rx.recv() => match command {
@@ -9776,6 +9793,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
             );
             let structured_agent_type = agent_type.clone();
+            let watcher_attribution = NativeAttributionRecorder::new(Some(&watcher_plan), false);
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
                 watcher_plan.with_agent_pid(recorder.child_pid()),
@@ -9788,6 +9806,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_usage_tx = transcript_usage_tx.clone();
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
+                let mut watcher_attribution = watcher_attribution;
                 let launch_reported_native_id = launch_reported_native_id.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     // The native session ids the agent's session-file headers
@@ -9988,6 +10007,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // Rule 3's decisions taken in the watcher's last passes,
+                    // after the agent exited and the hook task stopped
+                    // draining them; they go with the transcript's last events.
+                    forward_state_feed_events(
+                        &feed_tx,
+                        structured_event_tx.as_ref(),
+                        watcher_attribution.take_events(),
+                    )
+                    .await;
                 }));
             }
         }
@@ -11470,8 +11498,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
-    // M14 human path: inbound human answers for a parked native-TUI question.
-    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Inbound answers for a parked native-TUI question: a human's (M14) or the
+    // Manager's, each tagged with who gave it.
+    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11606,6 +11635,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         signal: tm_signal_tx.clone(),
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
+                        answer: tm_answer_tx.clone(),
                     },
                 ))
             }
@@ -12822,6 +12852,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .as_ref()
         .map(ah_agents::AgentBackgroundLaunches::for_agent)
         .unwrap_or_default();
+    let mut native_attribution = NativeAttributionRecorder::new(
+        session_watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -13047,7 +13081,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let (relay, terminal_output) =
-            crate::live_relay::LiveRelay::start(pty_input_status.clone());
+            crate::live_relay::LiveRelay::start(pty_input_status.clone(), args.session_id.clone());
         live_relay = Some(relay);
         let backend = ratatui::backend::CrosstermBackend::new(terminal_output);
         debug!("Creating terminal");
@@ -13339,6 +13373,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
+    // Rule 3's attribution decisions, to the recording only; a recording
+    // without native ingestion writes its one decision now.
+    let initial_attribution = native_attribution.take_events();
+    emit_state_feed_events(
+        &session,
+        &mut agent_event_idx,
+        &mut daemon_client,
+        initial_attribution,
+    );
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
@@ -14130,20 +14173,30 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // native-TUI question. Routes through the question pipe's
                     // deliver_answer (recognize → drive → confirm), not a raw PTY write.
                     answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
-                        if let Some(bytes) = answer {
-                            // HD-AREQ2: the least ambiguous human signal the
-                            // recorder has. A person answered a question this
-                            // session parked, so the session is attended — even
-                            // though the answer reaches the PTY through the
-                            // question pipe's recognize/drive/confirm rather than
-                            // through `write_operator_input`.
-                            let answer = observe_question_answer(&attended_at_ns, &bytes);
-                            debug!(answer = %answer, "Received human question answer from task manager");
-                            if let Some(pipe) = question_pipe.as_mut() {
-                                if pipe.deliver_answer(&answer) {
-                                    debug!("delivered human answer to parked native-TUI question");
-                                } else {
-                                    debug!("no parked native-TUI question for the human answer");
+                        if let Some((deliverer, bytes)) = answer {
+                            // HD-AREQ2: a human's answer is the least ambiguous
+                            // human signal the recorder has. A person answered a
+                            // question this session parked, so the session is
+                            // attended — even though the answer reaches the PTY
+                            // through the question pipe's recognize/drive/confirm
+                            // rather than through `write_operator_input`. The
+                            // Manager's answer is no sign of a person.
+                            let answer = match deliverer {
+                                ah_rest_api_contract::SessionDeliverer::Human => {
+                                    observe_question_answer(&attended_at_ns, &bytes)
+                                }
+                                _ => String::from_utf8_lossy(&bytes).into_owned(),
+                            };
+                            debug!(answer = %answer, ?deliverer, "Received a question answer from task manager");
+                            match question_pipe.as_mut().map(|pipe| pipe.deliver_answer_as(&answer, deliverer)) {
+                                Some(true) => {
+                                    debug!(?deliverer, "delivered the answer to the parked native-TUI question");
+                                }
+                                Some(false) => {
+                                    warn!(?deliverer, "no parked native-TUI question takes the answer");
+                                }
+                                None => {
+                                    warn!(?deliverer, "this recording has no native-TUI question pipe for the answer");
                                 }
                             }
                         }
@@ -14702,6 +14755,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                        let attribution = native_attribution.take_events();
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, attribution);
                         if let Some(feed) = state_feed.as_mut() {
                             let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
                             let emitted = feed.step(&mut activity, |feed, now_ms| {
@@ -14821,7 +14876,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // a terminal state (Stop → Clear) even when the agent doesn't emit an
                                 // explicit completion status.
                                 if let Some(link) = control_link.as_ref() {
-                                    link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                    link.send_exit_status(exit_code).await;
                                 }
 
                                 // Followers (passthrough mode) should exit immediately rather than waiting
@@ -15363,7 +15418,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     let exit_code = u32::MAX;
 
                                     if let Some(link) = control_link.as_ref() {
-                                        link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                        link.send_exit_status(exit_code).await;
                                     }
 
                                     if let Some(sock) = session_socket_broadcast.as_ref() {
@@ -15955,6 +16010,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 warn!("Timed out draining native session watcher before AHR finalization");
             }
         }
+        // Rule 3's decisions taken in the watcher's last passes.
+        let attribution = native_attribution.take_events();
+        emit_state_feed_events(
+            &session,
+            &mut agent_event_idx,
+            &mut daemon_client,
+            attribution,
+        );
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
@@ -18752,7 +18815,13 @@ mod session_socket_tests {
             "only the unsandboxed input arrives, tagged as coming from outside this process"
         );
         let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
-        assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+        assert_eq!(
+            answer,
+            Some((
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"host".to_vec()
+            ))
+        );
         assert_eq!(
             timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
             Some(15)
@@ -18836,7 +18905,10 @@ mod session_socket_tests {
             .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
         assert_eq!(
             answer,
-            b"JWT",
+            (
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"JWT".to_vec()
+            ),
             "wrong answer payload; {}",
             socket_log_hint(&log_path)
         );
@@ -18936,7 +19008,10 @@ mod session_socket_tests {
             .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
         assert_eq!(
             answer,
-            b"JWT",
+            (
+                ah_rest_api_contract::SessionDeliverer::Human,
+                b"JWT".to_vec()
+            ),
             "wrong answer payload; {}",
             socket_log_hint(&log_path)
         );
@@ -21532,7 +21607,58 @@ impl IncompleteRebuild {
 fn is_recording_only(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::SessionActivityObservation(observed)
         if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
-            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
+            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes()
+            || observed.name == ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes())
+}
+
+/// The attribution decisions a recording writes to its AHR
+/// (`specs/AHR-Event-Fusion.md` § Native Session Ownership Invariant, rule
+/// 3, "Each attribution decision is recorded in the AHR"; operator decision,
+/// 2026-11-13): those its watcher's discovery takes, or the one decision of a
+/// recording that runs without native ingestion because its agent declares
+/// no session map and another recording holds its tuple. Every agent's
+/// recording writes them, not only Claude Code's.
+struct NativeAttributionRecorder {
+    /// The watcher plan's log, for a recording that watches.
+    log: Option<ah_agents::AttributionLog>,
+    /// Decisions taken before the watcher runs, written first.
+    pending: Vec<ah_agents::AttributionRecord>,
+}
+
+impl NativeAttributionRecorder {
+    /// For a recording whose watcher runs `plan`; `contended` when its watcher
+    /// was to run and it has no plan, because another recording holds the
+    /// tuple of an agent without a session map
+    /// ([`prepare_native_session_lease`]).
+    fn new(plan: Option<&ah_agents::NativeSessionWatchPlan>, contended: bool) -> Self {
+        Self {
+            log: plan.map(ah_agents::NativeSessionWatchPlan::attribution_log),
+            pending: if contended && plan.is_none() {
+                vec![ah_agents::AttributionRecord::without_native_ingestion()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The `session.native.attribution` observations of the decisions taken
+    /// since the last call, oldest first. They go to the recording only
+    /// ([`is_recording_only`]).
+    fn take_events(&mut self) -> Vec<SessionEvent> {
+        let mut records = std::mem::take(&mut self.pending);
+        records.extend(self.log.as_ref().map(ah_agents::AttributionLog::drain).unwrap_or_default());
+        let now_ms = session_state_clock_ms();
+        records
+            .iter()
+            .map(|record| {
+                SessionEvent::session_activity_observation(
+                    ah_agents::NATIVE_ATTRIBUTION_EVENT,
+                    record.payload(),
+                    now_ms,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -22142,6 +22268,61 @@ mod activity_wiring_tests {
             observes(&mut feed),
             "rebuilt and followed: the classes become known"
         );
+    }
+
+    /// Decision 3 (`specs/AHR-Event-Fusion.md` rule 3, "Each attribution
+    /// decision is recorded in the AHR"): a recording that runs without
+    /// native ingestion because another holds its tuple (Gemini, no session
+    /// map) writes one decision, with no session, not followed, `unknown`,
+    /// to the recording only, and once; one that watches writes none until
+    /// its watcher decides.
+    #[test]
+    fn test_ni_m8_a_recording_without_native_ingestion_records_unknown() {
+        let temp = tempfile::TempDir::new().expect("create lease fixture");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let env = vec![("HOME".to_owned(), temp.path().display().to_string())];
+        let first = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the first recording takes the lease");
+        let second = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the second degrades");
+        assert!(first.is_some() && second.is_none());
+
+        let mut watching = NativeAttributionRecorder::new(first.as_ref(), true);
+        assert!(watching.take_events().is_empty(), "nothing decided yet");
+        let mut without = NativeAttributionRecorder::new(second.as_ref(), true);
+        let events = without.take_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(is_recording_only(&events[0]), "to the recording only");
+        let SessionEvent::SessionActivityObservation(observed) = &events[0] else {
+            panic!("an observation: {events:?}");
+        };
+        assert_eq!(
+            observed.name,
+            ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes()
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&observed.payload).expect("JSON payload");
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "native_session_id": null, "transcript": null,
+                "followed": false, "reason": "unknown"
+            })
+        );
+        assert!(without.take_events().is_empty(), "written once");
     }
 
     /// A runner whose rebuild could not be read (Session-Activity-States.md

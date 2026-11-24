@@ -174,6 +174,23 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.
 - **Notes**: Typically the latest Shell Execution or Thought.
 
+**Question (feedback request)**
+
+- **Definition**: What the UI calls an open feedback request
+  ([Agent-Feedback.md](Agent-Feedback.md)): the user's view of an agent asking
+  for input. The WebUI labels each one "Question" ("Notice" for an
+  `information` request) in rows at the top of the session's central column.
+- **Notes**: "Feedback request" stays the name in specs, the API and code
+  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+
+**GUI, TUI and LLM views**
+
+- **Definition**: The three center views of a WebUI session page: GUI is the
+  activity feed (formerly "Activity"), TUI the agent's terminal (formerly
+  "Terminal"), LLM the session's LLM traffic.
+- **Notes**: Chosen by the switch at the left of the Instructions Card's bottom
+  row ([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
+
 ## Identifiers
 
 **Execution ID**
@@ -313,6 +330,36 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: A periodic, proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions. Triggered automatically by the server on a configurable interval, not by user request.
 - **Code**: `HeartbeatPolicy` trait.
 - **Notes**: Configurable interval (default 30 minutes). Can also be triggered by task completion, error thresholds, or idle detection. `ah manager heartbeat` provides on-demand triggering for scripting and debugging.
+
+**Dreaming Session**
+
+- **Definition**: A session that examines past sessions to learn from them
+  (the operator, 2026-11-24: "By dreaming and training, I refer to the
+  practice of examining past sessions to learn from them"). It reads the
+  questions the operator answered, their corrections and their repeated
+  feedback, finds the decisions the operator keeps making by hand, and writes
+  them as candidate policies into an operator interview agenda. It changes no
+  policy itself.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Operator-Remedies.md → Dream](Fleet-Balance/Operator-Remedies.md#3-dream).
+  Also called a **training session**. Unlike **Spawn-to-Distill**, which
+  evaluates each operator message as it arrives, it looks across many
+  sessions; unlike **Memory Consolidation**, its findings reach a policy only
+  through the operator.
+
+**Workspace Knowledge Base**
+
+- **Definition**: A set of wiki-like documents the manager maintains in the
+  workspace (`knowledge-base-dir`, default `.ah/knowledge/` in the workspace
+  root repository): one page per topic, holding confirmed workspace knowledge
+  that is neither a product spec nor the manager's own behavior. Pages are
+  discovered through annotated links in a behavior file (each link says when
+  to read the page, as a skill file's description says when to load it), not
+  loaded into the seed.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Operator-Remedies.md → The workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base).
+  Distinct from **Agent Memory**, which holds the agents' own unconfirmed
+  notes.
 
 **Memory Consolidation**
 
@@ -897,8 +944,9 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 **Binding Resource**
 
-- **Definition**: The one of inference, compute and backlog whose sustainable
-  sessions are fewest in a pool, and which therefore sets the pool's throughput.
+- **Definition**: The one of inference, compute, backlog and operator capacity
+  whose sustainable sessions are fewest in a pool, and which therefore sets the
+  pool's throughput. (Operator capacity proposed 2026-11-24.)
 - **Code**: Planned. No code yet.
 - **Notes**: See [Balance-Model.md → Binding resource and state](Fleet-Balance/Balance-Model.md#binding-resource-and-state).
   Distinct from the **bottleneck** named by Fleet-Capacity's backlog-pressure
@@ -926,7 +974,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   releases perishable surplus, with its options, autonomy level and lifecycle.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Remedies.md](Fleet-Balance/Remedies.md). Kinds: inference,
-  compute, backlog and release.
+  compute, backlog, operator (proposed 2026-11-24) and release.
 
 **Purchase Request**
 
@@ -1010,6 +1058,50 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Notes**: See [`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md)
   and [`Issue-Files.md` → The provisional state](../ah-lib/specs/Issue-Files.md#the-provisional-state).
   Distinct from a `filed` issue, which nobody has investigated at all.
+
+**Operator Capacity**
+
+- **Definition**: The fourth capacity of the balance: the sessions the
+  operator can keep supplied with answers, approvals, reviews and decisions
+  over the balance horizon, in sustainable sessions. Measured primarily by
+  the operator's response latency and the time sessions wait on them.
+- **Code**: Planned. No code yet.
+- **Notes**: Proposed 2026-11-24. See [Operator-Capacity.md](Fleet-Balance/Operator-Capacity.md)
+  and [Balance-Model.md → Operator supply](Fleet-Balance/Balance-Model.md#operator-supply-o).
+  It describes a workload against a person's time, not the person.
+
+**Attention Signals**
+
+- **Definition**: The operator-capacity signals that describe the operator's
+  own activity: handling time, time in surfaces, input volume and estimated
+  reading (viewport or gaze). Collected on the operator's own machine and
+  shared beyond it only by their own choice.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Operator-Capacity.md → Privacy and consent](Fleet-Balance/Operator-Capacity.md#privacy-and-consent).
+  Response latency and waiting are not attention signals: they are derived
+  from session states the server already keeps.
+
+**Balance Square**
+
+- **Definition**: The glance graphic of the four capacities: each on a
+  diagonal of a square box, its corner at its supply over the throughput, the
+  throughput drawn as a dashed square. A balanced fleet draws an even square;
+  the binding corner touches the dashed square and the others reach out by
+  their slack.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Fleet-Summary.md → The balance square](Fleet-Balance/Fleet-Summary.md#the-balance-square).
+  Read the corners, not the area.
+
+**Operator Interview**
+
+- **Definition**: A short, bounded conversation in which the manager asks the
+  operator the questions whose answers let it decide alone in the future,
+  drawn from dreaming findings or from first-principles analysis of the
+  software being built, and codifies the answers in the manager's behavior
+  files, repository specs or the workspace knowledge base.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Operator-Remedies.md → Interview](Fleet-Balance/Operator-Remedies.md#4-interview).
+  Its goal is the manager's autonomy: fewer future operator questions.
 
 **Adversarial Test**
 
