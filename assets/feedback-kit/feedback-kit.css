@@ -40,6 +40,12 @@
   --ah-brand: #8ff5ff;
   --ah-brand-hover: #00deec;
   --ah-brand-light: rgba(143, 245, 255, 0.1);
+  /* The main action's fill, hover and label (the submit): the brand unless
+     the host's theme gives its main action a colour of its own (Daylight's
+     green, --action-primary). Declared once: var() follows each theme's brand. */
+  --ah-action: var(--ah-brand);
+  --ah-action-hover: var(--ah-brand-hover);
+  --ah-action-text: var(--ah-inverse);
   --ah-success: #4ade80;
   --ah-warning: #facc15;
   --ah-error: #ff716c;
@@ -324,14 +330,17 @@ th.num {
 
 /* Forms ----------------------------------------------------------------- */
 
+/* A fieldset groups by its legend and spacing, without a box: the form sits
+   in the host's popover, whose edge already frames it (one boundary per
+   separation). */
 fieldset {
   margin: 0 0 var(--ah-gap);
-  padding: 10px 12px;
-  border: 1px solid var(--ah-border-subtle);
-  border-radius: var(--ah-radius);
+  padding: 0;
+  border: 0;
 }
 legend {
-  padding: 0 4px;
+  margin-bottom: 6px;
+  padding: 0;
   color: var(--ah-text-secondary);
   font-weight: 600;
   font-size: 13px;
@@ -485,15 +494,15 @@ button:not(:disabled):hover {
 /* The primary action (.btn-primary): the submit button, or one marked primary. */
 button[data-ah-submit]:not([data-ah-secondary]),
 button.ah-primary {
-  border-color: var(--ah-brand);
-  background: var(--ah-brand);
-  color: var(--ah-inverse);
+  border-color: var(--ah-action);
+  background: var(--ah-action);
+  color: var(--ah-action-text);
   font-weight: 600;
 }
 button[data-ah-submit]:not([data-ah-secondary]):not(:disabled):hover,
 button.ah-primary:not(:disabled):hover {
-  border-color: var(--ah-brand-hover);
-  background: var(--ah-brand-hover);
+  border-color: var(--ah-action-hover);
+  background: var(--ah-action-hover);
 }
 button.ah-danger {
   border-color: color-mix(in srgb, var(--ah-error) 55%, transparent);

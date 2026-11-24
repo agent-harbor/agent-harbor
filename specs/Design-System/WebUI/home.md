@@ -55,7 +55,8 @@ toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
 10 px uppercase), a `live: fork-b7` link (10 px mono), and a **Settle** /
 **Reopen** text button (28 px, 11 px).
 
-- **HOME-1** The title reads "New conversation" on `/home`, the
+- **HOME-1** The title reads "New conversation" on `/` (the page the app
+  opens on, WHOME-AREQ1; `/home` redirects there), the
   conversation's title on `/c/<id>`; while loading a title placeholder
   (skeleton ≥ 120 px wide), never a bare "…" (current
   `conversation-not-found` shows "…" — fails: it must read "Conversation not
@@ -138,14 +139,19 @@ fork in mono, the Markdown text; every other row has a faint tint.
   with the reason as an inline alert above it (current: the draft returns;
   the reason uses `text-amber-300` 12 px — must meet 4.5:1 in both themes).
 - **HOME-21** Questions raised in the conversation appear as rows at the top
-  of the centre column ([feedback.md](feedback.md) FB-8); current
-  `conversation-started-by-an-event` shows none — fails.
+  of the centre column ([feedback.md](feedback.md) FB-8). Built on `ux-gaps`
+  (2026-11-24): see FB-8.
 
 ### 2.4 Conversation started by an event (`…--conversation-started-by-an-event`)
 
 - **HOME-22** The first row is a system row naming the event ("Release gate
   failed on macOS · 0.6.17", a link to its source), then the Manager's turn;
   the top bar shows HOME-4's chip; the waiting question shows (HOME-21).
+  Built on `ux-gaps` (2026-11-24): the row reads the proposed
+  `ConversationSummary.originEvent` (`{kind, title, url?, at?}`,
+  [API.md](../../REST-Service/API.md) § Manager Conversations) and falls back
+  to `originReason` without a link; a schedule origin gets a clock glyph.
+  ☐ The server does not send `originEvent` yet.
 
 ### 2.5 Page states
 

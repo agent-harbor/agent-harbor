@@ -55,8 +55,8 @@ export const DraftTaskCardView = (
       aria-selected={props.isSelected}
       aria-label="New task"
       // The session cards' frame and surface (one card family, DASH-20/54):
-      // a >= 3:1 edge in both themes, a brand edge and ring when selected or
-      // being typed in, no glow.
+      // the structural hairline, a brand edge when selected or being typed in,
+      // no glow; its selects and buttons carry the strong edges.
       class={`
         group relative rounded-lg border text-xs leading-relaxed
         transition-colors duration-200
@@ -163,7 +163,7 @@ export const DraftTaskCardView = (
         {/* Repository badge-style selector */}
         <div class="flex items-center">
           <div class={DRAFT_SELECT}>
-            <span class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1 text-secondary">
+            <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-secondary">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -188,7 +188,7 @@ export const DraftTaskCardView = (
         <Show when={props.selectedRepository?.mode !== 'none'}>
           <div class="flex items-center">
             <div class={DRAFT_SELECT}>
-              <span class="flex items-center gap-1 border-r border-bdr-interactive px-1.5 py-1 text-brand">
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-brand">
                 <Icon variant="book" size="xs" />
               </span>
               <TomSelectComponent
@@ -230,7 +230,7 @@ export const DraftTaskCardView = (
           <span class="self-center text-xs font-bold text-secondary">VS</span>
           <div class="flex items-center">
             <div class="flex h-7 items-center rounded-md border border-status-error/50 bg-surface-input">
-              <span class="flex items-center gap-1 border-r border-status-error/50 px-1.5 py-1 text-xs font-bold text-status-error-text">
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-xs font-bold text-status-error-text">
                 🆚
               </span>
               <span class="px-2 py-1 text-xs text-secondary">Select opponent...</span>
@@ -283,6 +283,12 @@ export const DraftTaskCardView = (
         extras={props.launchExtras}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
+        {...(props.launchScheduling !== undefined
+          ? {
+              schedulingVM: props.launchScheduling.vm,
+              onSchedule: props.launchScheduling.onSchedule,
+            }
+          : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

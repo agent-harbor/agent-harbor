@@ -8,12 +8,18 @@
  * right. One button that opens the fleet dialog; inside it, cells of a value
  * over a word-sized time series of the last hour:
  *
- * - **active**: the active sessions (the tray badge's number), a step line;
- * - **tok/s**: the burn rate, a line with the target dashed, and a glyph
- *   that says below, on or above the target without colour;
- * - **balance**: the binding resource over three tiny bars (the popup's
- *   balance bars), from a row width of 250 px;
- * - **waiting**: work waiting on you (the inbox), from a row width of 420 px.
+ * - **sessions**: the working sessions (the tray badge's number) and, dashed
+ *   in the waiting colour, the sessions waiting for your input, on one scale;
+ *   the waiting count marked `?`, and how quickly you answer (a reply arrow
+ *   and the median answer time; an hourglass and the longest wait now, until
+ *   the server records answers);
+ * - **tok/s**: the burn rate against its target, drawn as a thin solid line
+ *   at two thirds of the height, and a glyph that says below, on or above
+ *   the target without colour;
+ * - **cpu**: "N/M executors" (the executor summary) over the fleet CPU
+ *   profile (one bar per executor, sorted; the ideal a dashed rectangle;
+ *   overload rising above it; offline machines empty hatched slots at the
+ *   right, in proportion to their number), from a row width of 250 px.
  *
  * The row is the CSS container (`@container/pulse`), so the cells follow the
  * sidebar's width; it keeps LSB-45's 34 px height, so LSB-52's header
@@ -22,13 +28,9 @@
 
 import { Match, Show, Switch, type JSX } from 'solid-js';
 
+import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/status-tone';
-import {
-  FACTORS,
-  fmtSessions,
-  type BalancePool,
-} from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { BurnView, FleetPulseVM } from './fleet-pulse-vm';
 
@@ -54,33 +56,29 @@ export function burnGlyph(position: BurnView['position']): string {
   }
 }
 
-/** The three supplies as tiny bars on one scale; the binding one in the brand colour. */
-export function MiniBars(props: { pool: BalancePool | undefined }): JSX.Element {
-  const max = () => {
-    const p = props.pool;
-    return p ? Math.max(p.compute, p.inference, p.backlog, 1) : 1;
-  };
+/**
+ * The response stat's mark: a reply arrow for the median answer time, an
+ * hourglass for the longest wait now (font glyphs render unevenly at 10 px).
+ */
+export function ResponseIcon(props: { kind: 'median' | 'oldest' }): JSX.Element {
   return (
-    <span class="flex h-[11px] w-full flex-col justify-between" aria-hidden="true">
-      {FACTORS.map(f => (
-        <span class="relative block h-[3px] w-full rounded-full bg-surface-hover">
-          <Show
-            when={props.pool}
-            fallback={<span class="absolute inset-0 border-t border-dashed border-bdr-subtle" />}
-          >
-            {p => (
-              <span
-                class={`absolute inset-y-0 left-0 rounded-full ${
-                  p().state.split('+').includes(f) ? 'bg-brand-primary' : 'bg-status-neutral'
-                }`}
-                style={{ width: `${Math.max(4, (p()[f] / max()) * 100)}%` }}
-                data-factor={f}
-              />
-            )}
-          </Show>
-        </span>
-      ))}
-    </span>
+    <svg
+      class="mr-0.5 inline-block h-2.5 w-2.5 align-[-1px]"
+      viewBox="0 0 10 10"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.3"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      data-icon={props.kind === 'median' ? 'reply' : 'hourglass'}
+    >
+      {props.kind === 'median' ? (
+        <path d="M4 2 1.5 4.5 4 7M1.8 4.5H6a2.5 2.5 0 0 1 2.5 2.5v1" />
+      ) : (
+        <path d="M2.5 1.5h5M2.5 8.5h5M3 1.5c0 2 4 2 4 3.5S3 6.5 3 8.5M7 1.5c0 2-4 2-4 3.5s4 1.5 4 3.5" />
+      )}
+    </svg>
   );
 }
 
@@ -106,7 +104,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
       aria-label={vm.stripLabel()}
       aria-haspopup="dialog"
       aria-expanded={vm.isOpen()}
-      title={`${vm.header()}${vm.headline() ? ` · ${vm.headline()}` : ''}`}
+      title={vm.header()}
       onClick={() => vm.open()}
       data-testid="fleet-pulse-strip"
       data-state={state()}
@@ -146,26 +144,63 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
           </span>
         </Match>
         <Match when={state() === 'live'}>
-          <span class={CELL} data-cell="sessions">
-            <span class="flex items-baseline gap-1 leading-[13px]">
-              <span class="text-xs font-semibold tabular-nums text-heading">
+          <span class={`${CELL} flex-[1.4]`} data-cell="sessions">
+            <span class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]">
+              <span
+                class="text-xs font-semibold tabular-nums text-heading"
+                title="Working sessions"
+              >
                 {vm.latest()!.activeAgents}
               </span>
-              <span class="truncate text-[10px] text-secondary">active</span>
+              <Show
+                when={vm.waitingOnYou() !== null}
+                fallback={<span class="truncate text-[10px] text-secondary">working</span>}
+              >
+                <span
+                  class="flex-none text-[11px] font-semibold tabular-nums text-status-waiting-text"
+                  data-testid="fleet-pulse-waiting"
+                >
+                  ?{vm.waitingOnYou()}
+                </span>
+              </Show>
+              <Show when={vm.responseStat()}>
+                {stat => (
+                  <span
+                    class="ml-auto hidden truncate whitespace-nowrap text-[10px] tabular-nums text-secondary @min-[250px]/pulse:inline"
+                    data-testid="fleet-pulse-response"
+                    data-kind={stat().kind}
+                  >
+                    <ResponseIcon kind={stat().kind} />
+                    {stat().text}
+                  </span>
+                )}
+              </Show>
             </span>
             <Sparkline
               class={`${SPARK} text-brand-primary`}
               points={vm.sessionsSeries()}
+              extra={[
+                {
+                  points: vm.waitingSeries(),
+                  class: 'text-status-waiting',
+                  dashed: true,
+                  testId: 'fleet-pulse-waiting-line',
+                },
+              ]}
               span={vm.span()}
               step
               fit
-              label={`Active sessions over the last hour, now ${vm.latest()!.activeAgents}`}
+              label={`Working sessions over the last hour, now ${vm.latest()!.activeAgents}${
+                vm.waitingOnYou() !== null
+                  ? `; waiting for your input, dashed, now ${vm.waitingOnYou()}`
+                  : ''
+              }`}
               testId="fleet-pulse-sessions-spark"
             />
           </span>
           <span class={SEP} />
-          <span class={CELL} data-cell="burn" data-position={vm.burn()?.position}>
-            <span class="flex items-baseline gap-1 leading-[13px]">
+          <span class={`${CELL} flex-[1.1]`} data-cell="burn" data-position={vm.burn()?.position}>
+            <span class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]">
               <Show when={vm.burn() && burnGlyph(vm.burn()!.position)}>
                 <span
                   class={`text-[9px] ${STATUS_TEXT_CLASS[vm.burn()!.tone]}`}
@@ -179,8 +214,8 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
                 {vm.burn()?.rateText}
               </span>
               {/* The unit in full where the row has room, else "/s". */}
-              <span class="text-[10px] text-secondary @min-[320px]/pulse:hidden">/s</span>
-              <span class="hidden truncate text-[10px] text-secondary @min-[320px]/pulse:inline">
+              <span class="text-[10px] text-secondary @min-[420px]/pulse:hidden">/s</span>
+              <span class="hidden truncate text-[10px] text-secondary @min-[420px]/pulse:inline">
                 tok/s
               </span>
             </span>
@@ -189,31 +224,70 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
               points={vm.burnSeries()}
               span={vm.span()}
               reference={vm.burn()?.target ?? null}
-              label={`Token burn over the last hour, now ${vm.burn()?.rateText ?? '0'} tokens per second, ${vm.burn()?.detail ?? ''}`}
+              label={`Token burn over the last hour, now ${vm.burn()?.rateText ?? '0'} tokens per second, ${vm.burn()?.detail ?? ''}; the target is the thin line`}
               testId="fleet-pulse-burn-spark"
             />
           </span>
           <span class={`${SEP} hidden @min-[250px]/pulse:block`} />
-          <span class={`${CELL} hidden @min-[250px]/pulse:flex`} data-cell="balance">
+          <span
+            class={`${CELL} hidden flex-1 @min-[250px]/pulse:flex @min-[320px]/pulse:flex-[1.25]`}
+            data-cell="cpu"
+          >
+            {/* "N/M executors" above the box (the operator, 2026-11-24: it was the top bar's label). */}
             <span
-              class={`truncate text-[11px] leading-[13px] font-medium ${vm.pool() ? 'text-heading' : 'text-secondary'}`}
+              class="flex items-baseline gap-1 whitespace-nowrap leading-[13px]"
+              data-testid="fleet-pulse-executors"
             >
-              {vm.balanceWord() ?? 'Balance'}
-              <Show when={!vm.pool()}>
-                <span class="text-muted"> –</span>
+              <Show
+                when={vm.executorLabel()}
+                fallback={
+                  <span class="text-[11px] text-secondary">
+                    CPU <span class="text-muted">–</span>
+                  </span>
+                }
+              >
+                {/* "5/6" in a narrow row, "5/6 executors" from 320 px (the full words are in the name). */}
+                <span class="min-w-0 truncate text-[10px] tabular-nums text-secondary">
+                  {vm.executorCounts()
+                    ? `${vm.executorCounts()!.online}/${vm.executorCounts()!.total}`
+                    : ''}
+                  <span class="hidden @min-[320px]/pulse:inline">
+                    {vm.executorLabel()?.replace(/^\d+\/\d+/, '')}
+                  </span>
+                </span>
+              </Show>
+              <Show when={vm.cpu()}>
+                {c => (
+                  <>
+                    <span class="ml-auto hidden flex-none text-[10px] font-semibold tabular-nums text-heading @min-[420px]/pulse:inline">
+                      {Math.round(c().meanUtil * 100)}%
+                    </span>
+                    <Show when={c().overloaded > 0}>
+                      <span
+                        class="ml-auto flex-none text-[10px] font-semibold tabular-nums text-status-error-text @min-[420px]/pulse:ml-0"
+                        data-testid="fleet-pulse-overloaded"
+                      >
+                        ▲{c().overloaded}
+                      </span>
+                    </Show>
+                  </>
+                )}
               </Show>
             </span>
-            <MiniBars pool={vm.pool()} />
-          </span>
-          <span class={`${SEP} hidden @min-[420px]/pulse:block`} />
-          <span class={`${CELL} hidden @min-[420px]/pulse:flex`} data-cell="waiting">
-            <span class="flex items-baseline gap-1 leading-[13px]">
-              <span class="text-xs font-semibold tabular-nums text-heading">
-                {vm.waitingOnYou() === null ? '–' : fmtSessions(vm.waitingOnYou()!)}
-              </span>
-              <span class="truncate text-[10px] text-secondary">on you</span>
-            </span>
-            <span class="block h-[11px]" aria-hidden="true" />
+            <CpuProfile
+              class="h-[11px] w-full"
+              executors={(() => {
+                const f = vm.executorCpu();
+                return f.state === 'ready' ? f.value : null;
+              })()}
+              counts={vm.executorCounts()}
+              label={
+                vm.cpu()
+                  ? `Fleet CPU profile: ${vm.cpu()!.online} machines sorted by load, ${vm.cpu()!.overloaded} overloaded, ${vm.cpu()!.underused} under-used, ${vm.cpu()!.offline} offline`
+                  : 'Fleet CPU not reported'
+              }
+              testId="fleet-pulse-cpu-profile"
+            />
           </span>
         </Match>
       </Switch>

@@ -16,9 +16,12 @@
  *   the dots and rings (`--status-<state>`) >= 3:1, and the coloured states
  *   distinct hues;
  * - UI boundaries (the control edge, the popup edge, the focus/brand ring)
- *   >= 3:1 on the surfaces they separate;
+ *   >= 3:1 on the surfaces they separate; the structural hairline of cards
+ *   and panels (--border-default) 1.2-1.7:1, well under them;
  * - the accents that carry text (questions, the manager, the command line,
- *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1.
+ *   the terminal, text on the brand fill) >= 4.5:1, the lanes >= 3:1;
+ * - the command line's roles distinct colours, its string apart from the
+ *   command name's status colours; the muted text a grey, not a link hue.
  *
  * It also holds each added theme to the whole token set: its block sets
  * every token the dark block sets, so no token leaks from the base theme.
@@ -37,7 +40,11 @@ const CSS = readFileSync(resolve(__dirname, '../app.css'), 'utf8').replace(/\/\*
 
 type Tokens = Record<string, string>;
 
-/** The custom properties of every top-level rule whose selector is exactly `selector`. */
+/**
+ * The custom properties of every top-level rule whose selector list has
+ * `selector` (a block is also keyed for a scoped preview: `:root,
+ * :where([data-theme])`).
+ */
 function tokensOf(selector: string): Tokens | null {
   const tokens: Tokens = {};
   let found = false;
@@ -48,7 +55,11 @@ function tokensOf(selector: string): Tokens | null {
     if (ch === '{') {
       if (depth === 0) {
         const head = CSS.slice(start, i).trim();
-        if (head.replace(/"/g, "'") === selector) {
+        const selectors = head
+          .replace(/"/g, "'")
+          .split(',')
+          .map(part => part.trim());
+        if (selectors.includes(selector)) {
           found = true;
           const end = CSS.indexOf('}', i);
           for (const decl of CSS.slice(i + 1, end).split(';')) {
@@ -246,6 +257,12 @@ const MIN_HUE_DISTANCE = 0.08;
  */
 const MIN_SUCCESS_WAITING_DISTANCE = 0.1;
 /**
+ * The brand (a selected row's marker, Go, Approve, links) and a status dot
+ * beside it: Solar Light's and Onyx's old running (0.090, 0.093) passed 0.08
+ * and still read as one blue family with the brand.
+ */
+const MIN_BRAND_STATUS_DISTANCE = 0.1;
+/**
  * The status colours compared pairwise: the six hues and the two greys
  * (neutral is skipped's). The two greys are not held apart from each other:
  * their words and glyphs tell paused from skipped.
@@ -261,11 +278,48 @@ const GREYS = ['paused', 'skipped'];
 const MIN_DIVIDER_ON_HOVER = 1.1;
 
 /**
- * How far a diff row's tint moves the section's colour (OKLab a/b, the hue
- * plane): Fjord's old added row (13 % of its pale green, 0.014) read as plain
- * grey.
+ * The structural hairline (--border-default, `border-bdr`): the edge of a card,
+ * a panel, a table and a section rule, on the fills they sit on (the section)
+ * and carry (the elevated card). Visible (>= 1.2:1; Light's old #e2e8f0 was
+ * 1.18:1 on a card) and well under the control edge's 3:1, so a container
+ * never reads as a control and nested frames do not draw strong double lines
+ * (the operator, 2026-11-24: "too heavy on high-contrast borders").
  */
-const MIN_DIFF_TINT = 0.015;
+const STRUCTURE_BAND: [min: number, max: number] = [1.2, 1.7];
+const STRUCTURE_SURFACES = ['--surface-section', '--surface-elevated'];
+
+/**
+ * How far a diff row's tint moves the section's colour (OKLab a/b, the hue
+ * plane): Fjord's old added rows (13 % of its pale green, 0.014; then 22 %,
+ * 0.023) read as plain grey and as a neutral highlight.
+ */
+const MIN_DIFF_TINT = 0.025;
+
+/**
+ * The command line's argument roles (Shiki's keyword, string, constant,
+ * function and parameter colours too): each its own colour.
+ */
+const CMD_ARGS = [
+  '--cmd-flag',
+  '--cmd-string',
+  '--cmd-path',
+  '--cmd-op',
+  '--cmd-var',
+  '--cmd-redir',
+];
+const MIN_CMD_ROLE_DISTANCE = 0.06;
+/**
+ * The command name takes its stage's status colour (CommandLine.tsx); its
+ * string argument sits right after it, so the two differ by a status's
+ * distance: Onyx's string and succeeded name were both #98c379.
+ */
+const CMD_NAMES = ['--cmd-ok', '--cmd-fail', '--cmd-running'];
+
+/**
+ * The muted text (timestamps, metadata) is a grey: OKLab chroma at most this.
+ * Nocturne's old periwinkle (0.065) read as link text.
+ */
+const MAX_MUTED_CHROMA = 0.06;
 
 type Pair = [fg: string, bg: string, min: number];
 
@@ -321,12 +375,27 @@ describe('themes', () => {
       if (theme.id === 'dark' || theme.id === 'light') continue;
       expect(tokensOf(blockSelector(theme)), theme.id).not.toBeNull();
     }
-    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*\{/g)].map(m => m[1]);
+    const keyed = [...CSS.matchAll(/:root\[data-theme=['"]([\w-]+)['"]\]\s*[,{]/g)].map(m => m[1]);
     for (const id of keyed)
       expect(
         THEMES.map(t => t.id),
         id,
       ).toContain(id);
+  });
+
+  it('every block also applies to a scoped element (the theme picker previews)', () => {
+    // The dark base and its syntax colours (not the layout-only `:root` blocks).
+    const scopedDark = tokensOf(':where([data-theme])')!;
+    expect(DARK).toMatchObject(scopedDark);
+    expect(scopedDark).toHaveProperty('--surface-page');
+    expect(scopedDark).toHaveProperty('--syntax-token-keyword');
+    expect(tokensOf(':where([data-theme].light)')).toEqual(LIGHT);
+    for (const theme of THEMES) {
+      if (theme.id === 'dark' || theme.id === 'light') continue;
+      expect(tokensOf(`[data-theme='${theme.id}']`), theme.id).toEqual(
+        tokensOf(blockSelector(theme)),
+      );
+    }
   });
 
   it('an added theme sets every token the dark theme sets', () => {
@@ -377,10 +446,27 @@ describe('themes', () => {
             if (GREYS.includes(a) && GREYS.includes(b)) continue;
             check(`--status-${a}`, `--status-${b}`);
           }
-          check('--brand-primary', `--status-${a}`);
+          check('--brand-primary', `--status-${a}`, MIN_BRAND_STATUS_DISTANCE);
         }
         check('--status-success', '--status-waiting', MIN_SUCCESS_WAITING_DISTANCE);
         expect(close).toEqual([]);
+      });
+
+      it("gives the command line's roles colours of their own", () => {
+        const close: string[] = [];
+        const check = (x: string, y: string, min: number) => {
+          const d = distance(x, y);
+          if (d < min) close.push(`${x}/${y}: ${d.toFixed(3)} < ${min}`);
+        };
+        for (const [i, a] of CMD_ARGS.entries())
+          for (const b of CMD_ARGS.slice(i + 1)) check(a, b, MIN_CMD_ROLE_DISTANCE);
+        for (const name of CMD_NAMES) check('--cmd-string', name, MIN_HUE_DISTANCE);
+        expect(close).toEqual([]);
+      });
+
+      it('keeps the muted text a grey', () => {
+        const [, a, b] = oklab(colour('--text-muted'));
+        expect(Math.hypot(a, b), '--text-muted chroma').toBeLessThanOrEqual(MAX_MUTED_CHROMA);
       });
 
       /** A diff row's tint (`color-mix(in …, <colour> N%, transparent)`) over the section. */
@@ -409,6 +495,17 @@ describe('themes', () => {
             failures.push(`${row} tint ${tint.toFixed(3)} < ${MIN_DIFF_TINT}`);
         }
         expect(failures).toEqual([]);
+      });
+
+      it('draws cards and panels with a hairline, not the control edge', () => {
+        const [min, max] = STRUCTURE_BAND;
+        const outside = STRUCTURE_SURFACES.map(bg => ({
+          bg,
+          ratio: contrast(colour('--border-default'), colour(bg)),
+        }))
+          .filter(p => p.ratio < min || p.ratio > max)
+          .map(p => `--border-default on ${p.bg}: ${p.ratio.toFixed(2)} not in ${min}-${max}`);
+        expect(outside).toEqual([]);
       });
 
       it('keeps a row divider visible on a hovered row', () => {

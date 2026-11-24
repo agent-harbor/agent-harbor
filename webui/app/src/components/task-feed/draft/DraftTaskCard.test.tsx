@@ -701,9 +701,10 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected: the card surface inside a >= 3:1 edge, no ring
+      // When not selected: the card surface inside the structural hairline, no ring
       expect(card.classList.contains('bg-surface-elevated')).toBe(true);
-      expect(card.classList.contains('border-bdr-interactive')).toBe(true);
+      expect(card.classList.contains('border-bdr')).toBe(true);
+      expect(card.classList.contains('border-bdr-interactive')).toBe(false);
       expect(card.classList.contains('ring-1')).toBe(false);
     });
   });

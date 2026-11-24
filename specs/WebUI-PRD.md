@@ -120,7 +120,8 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 ### WHOME-AREQ1: The app opens on the new-conversation page; the dashboard is a page of its own
 
-Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**:
+Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
+at `/` (the GUI's window loads the WebUI's root):
 the left tree sidebar, an empty chat column with the input box focused, and the
 changes sidebar on the right. Sending the first message turns the page into
 that conversation's page (`/c/<id>`, its task-details page in the GUI view;
@@ -134,9 +135,10 @@ own at `/dashboard`, reached from the hamburger menu, and evolves separately
 from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
 likely it's going to diverge from being a simple session list viewer"). Its old
 links and bookmarks keep working, and a user's setting can make `/dashboard` the
-start page (decided 2026-11-19). The new-conversation page is served at
-`/home` until the operator switches `/` to it; until then `/` is the old route
-(☐ Open: when to switch).
+start page (decided 2026-11-19; ☐ not built yet). The new-conversation page
+was served at `/home` while it was built; it is `/` since 2026-11-24 (the
+operator: "Is the task details page now the default screen of the WebUI and
+the Electron app?"), and `/home` redirects to `/`, its query kept.
 
 Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
 bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
@@ -297,6 +299,14 @@ for each, the
 settings that apply (the Manager's model, the web chat services, or the agents,
 repository and branch of a coding task). A choice made there applies to the
 next message and is shown as a chip above the input box until cleared.
+
+Built for **Coding task** (branch `ux-gaps`, 2026-11-24; the operator: "You should build
+the gaps that were identified."): the dialog offers the task's Agent (the agent catalog),
+Repository ("No repository" and `GET /repos`) and Branch, then the Account row of that agent
+(WPAR-AREQ4), Fleet and Scheduling (POP-29); the next message is sent as
+`POST /api/v1/tasks` and opens the task, or, with Scheduling on, as `POST
+/api/v1/scheduled-tasks` and opens the scheduled task. Web chat from this page is still not
+wired (the input says so and keeps the text).
 
 ### WHOME-AREQ5: Messages go through the router unless a mode is forced
 
@@ -484,11 +494,17 @@ conversations/tasks".
 - **Ctrl+Enter** (**⌘+Enter** on macOS) sends the message, keeps the page, and
   clears the input at once with the focus left in it, ready for the next
   message. Several messages may be in flight at once: the input is not locked
-  while one is being sent. The Send to choice (WHOME-AREQ4) applies to each.
+  while one is being sent. The Send to choice (WHOME-AREQ4) applies to each
+  and stays for the next: with **Coding task** each message creates a task
+  with the dialog's agent, repository, branch, account, server and schedule
+  (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
+  starts a Manager conversation.
 - Each message sent this way gets a row in a **Sent from this page** list
   under the input, newest first: a spinner and "Starting…" while it is sent,
-  then a check, the conversation's title as a link to it and "Started", or an
-  alert glyph, "Not sent", the server's reason and **Retry** when it failed.
+  then a check, a link to what it started (the conversation's title, or the
+  task's page) and "Conversation started", "Task started" or "Task
+  scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
+  the server's reason when it failed.
   Each row has a dismiss button; **Clear started** removes the rows of the
   messages that started. The list is a polite live region. It lives as long
   as the page (leaving the page drops it); a failed message is never lost
@@ -505,8 +521,9 @@ conversations/tasks".
   act only in their own fields.
 - _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
   ("rapid fire"): Ctrl+Enter starts conversations without navigating, clears
-  the input, lists each with a link, shows a failure with Retry; the story
-  `pages-home--rapid-fire`.
+  the input, lists each with a link, shows a failure with Retry;
+  `home-gaps.test.tsx` ("fired with Ctrl+Enter"): coding tasks the same way;
+  the stories `pages-home--rapid-fire` and `pages-home--rapid-fire-coding-tasks`.
 
 ### Dashboard Layout
 
@@ -1072,11 +1089,19 @@ Accessed via an Options button, the Advanced Options Modal provides:
 /api/v1/scheduled-tasks/validate-schedule`) ships in S.3 with
 coverage in
 `crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs`.
-The WebUI component + debounced wiring + Playwright spec
-(`webui_options_dialog_previews_next_fires`) are deferred to a
-follow-up milestone; the implementing sub-agent did not have a
-browser session. See `milestones/Scheduled-Tasks.milestones.org`
-§S.8 \*\*\* Deferred work for the integration plan.
+The WebUI section, its debounced preview and the Schedule path are
+built (branch `ux-gaps`, 2026-11-24; the operator: "You should build the
+gaps that were identified."): the dashboard's draft card and the home
+page's Send to: Coding task mount it, and Schedule posts
+`/api/v1/scheduled-tasks` with the task as `target: {kind: "task",
+task_payload_json}` and opens `/scheduled-tasks/{id}`
+(`webui/shared/src/viewmodel/scheduled-launch.ts`; tests
+`scheduled-launch.test.ts`, `home-gaps.test.tsx`). Not built of the list
+below: the RRULE/ISO-duration/natural-language inputs (the field is a
+cron expression), the searchable timezone picker (a text field with the
+browser's zone), the retention fields, the Name field (the name is the
+prompt's slug) and the Playwright spec
+(`webui_options_dialog_previews_next_fires`).
 
 When the operator expands the Scheduling sub-section of the Advanced
 Options Modal, the task entry card becomes a **Scheduled Task** editor:
@@ -1405,7 +1430,7 @@ in this section differs from them, they win.
       | `created_at`         | string   | ISO timestamp                                                                      |
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
-    - **New Conversation Button** (renamed from "New Task", operator 2026-11-18): At top of sidebar, clicking opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2)
+    - **Top row: fleet pulse strip and + New** (operator, 2026-11-24, [FBAL-AREQ11](Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)): at the top of the sidebar, the **fleet pulse strip** shows the working sessions and the sessions waiting for input as two lines with the operator response latency, the token burn rate against a target line, and "N/M executors" over the fleet CPU profile (one bar per executor, sorted, offline machines as empty slots); clicking it opens the fleet dialog (vital signs, balance, remedies, per-factor drill-downs). At its right, **+ New** (the New Conversation button, renamed from "New Task" on 2026-11-18) opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2). Contract: [Fleet-Balance/Fleet-Summary.md](Fleet-Balance/Fleet-Summary.md)
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), the shortcuts of the shared filter language (the sigils, `-` negation, `?` opening the menu of keys; [WHOME-AREQ9](#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)), a placeholder ending "Type ? for help", with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent

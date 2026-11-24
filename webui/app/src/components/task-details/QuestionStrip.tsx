@@ -100,6 +100,11 @@ export interface QuestionStripProps {
   form: (item: () => FeedbackResponseItem) => JSX.Element;
   /** Rows per page (the default three). */
   perPage?: number;
+  /**
+   * The element below the strip the open form stops above (the centre's dock:
+   * the composer and the request cards); none: the column's bottom edge.
+   */
+  bottomEdge?: () => Element | undefined;
 }
 
 export function QuestionStrip(props: QuestionStripProps): JSX.Element {
@@ -136,14 +141,14 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   );
 
   // The open form gets the rest of the column: from under the strip to the
-  // column's bottom edge.
+  // top of the column's bottom dock (the composer and the request cards, which
+  // it must not cover), else to the column's bottom edge.
   const measure = () => {
     const column = root?.parentElement;
     if (!root || !column) return;
-    const rest =
-      column.getBoundingClientRect().bottom -
-      root.getBoundingClientRect().bottom -
-      FORM_BOTTOM_GAP_PX;
+    const edge = props.bottomEdge?.();
+    const limit = edge ? edge.getBoundingClientRect().top : column.getBoundingClientRect().bottom;
+    const rest = limit - root.getBoundingClientRect().bottom - FORM_BOTTOM_GAP_PX;
     setFormHeight(rest >= MIN_FORM_HEIGHT_PX ? Math.floor(rest) : null);
   };
   createEffect(
@@ -170,6 +175,11 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
     if (typeof ResizeObserver !== 'undefined' && root?.parentElement) {
       observer = new ResizeObserver(() => measure());
       observer.observe(root.parentElement);
+      // The dock grows with a multi-line instruction or a request card.
+      createEffect(() => {
+        const edge = props.bottomEdge?.();
+        if (edge) observer?.observe(edge);
+      });
     }
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
@@ -294,10 +304,13 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
               <div class="flex min-w-0 items-stretch gap-1">
                 <button
                   type="button"
-                  class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded border border-l-[3px] border-l-question-edge px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+                  // A tinted row with the amber accent bar as its one edge: a
+                  // full frame on every row stacked seven parallel lines in a
+                  // hundred px (Design-System.md, "Borders").
+                  class="flex min-h-7 w-full min-w-0 items-center gap-2 rounded border-l-[3px] border-l-question-edge px-2 py-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
                   classList={{
-                    'border-question-border bg-question-bg hover:bg-question-bg-open': !open(),
-                    'border-question-edge bg-question-bg-open': open(),
+                    'bg-question-bg hover:bg-question-bg-open': !open(),
+                    'bg-question-bg-open': open(),
                   }}
                   aria-expanded={open()}
                   data-testid={`feedback-request-${item.id}`}

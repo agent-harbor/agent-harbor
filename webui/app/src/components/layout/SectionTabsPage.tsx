@@ -46,12 +46,14 @@ export function activeSectionItem(sections: NavSection[], pathname: string): Nav
 export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
   return (
     <div class="flex h-full flex-col">
-      <div class="border-b border-bdr px-6">
+      <div class="border-b border-bdr px-gutter-page">
         <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
           {props.label}
         </h2>
         <nav
-          class="-ml-2 flex gap-1 overflow-x-auto"
+          // The first tab's underline starts at the page gutter, the content's
+          // left edge (Design-System.md, "Insets and gutters").
+          class="flex gap-1 overflow-x-auto"
           aria-label={`${props.label} sections`}
           data-testid="section-tabs"
         >
@@ -62,15 +64,16 @@ export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
                 role="group"
                 aria-label={section.title ?? props.label}
               >
-                {/* A titled section follows a divider and its title, so the
-                    groups (Organization, Billing, Compute) stay apparent. The
+                {/* A titled section follows a gap and its title, so the groups
+                    (Organization, Billing, Compute) stay apparent (no divider
+                    bar: the title separates them). The
                     title is the area label's small uppercase eyebrow, not a
                     tab: muted, 11 px, never underlined or clickable. */}
                 <Show when={section.title}>
                   {title => (
                     <>
                       <Show when={index() > 0}>
-                        <span class="mx-3 h-4 border-l border-bdr-interactive" aria-hidden="true" />
+                        <span class="w-4 flex-none" aria-hidden="true" />
                       </Show>
                       <span
                         class="cursor-default pr-1 text-[11px] font-semibold tracking-wide text-muted uppercase select-none"
@@ -98,7 +101,7 @@ export function SectionTabsPage(props: SectionTabsPageProps): JSX.Element {
           </For>
         </nav>
       </div>
-      <div class="min-h-0 flex-1 overflow-y-auto p-6" id={props.contentId}>
+      <div class="min-h-0 flex-1 overflow-y-auto p-gutter-page" id={props.contentId}>
         {props.children}
       </div>
     </div>

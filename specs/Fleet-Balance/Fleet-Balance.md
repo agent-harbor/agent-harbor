@@ -3,6 +3,8 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
+<!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
+
 # Fleet Balance
 
 > **Status:** ☐ Proposed, 2026-11-09. Nothing here is implemented. The capacity
@@ -212,18 +214,18 @@ dialog read the same sources ([Fleet-Summary.md](Fleet-Summary.md)).
 
 ## Documents
 
-| Document                                                 | Owns                                                                                                           |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| [Balance-Model.md](Balance-Model.md)                     | Capacity pools, the common unit, the three supplies, the binding resource, deficits, waste, balance history    |
+| Document                                                 | Owns                                                                                                                                     |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [Balance-Model.md](Balance-Model.md)                     | Capacity pools, the common unit, the three supplies, the binding resource, deficits, waste, balance history                              |
 | [Fleet-Summary.md](Fleet-Summary.md)                     | The fleet summary's content once: vital signs, balance, remedies, drill-downs, losses, data sources and gaps; the WebUI strip and dialog |
-| [Fleet-Popup.md](Fleet-Popup.md)                         | The popup window opened from the tray icon: layout, balance visualization, data feed, platform behaviour       |
-| [Remedies.md](Remedies.md)                               | The remedy record and lifecycle, autonomy levels, spend authority, prices, delivery, REST                      |
-| [Inference-Remedies.md](Inference-Remedies.md)           | Adding LLM capacity: reclaiming accounts, plan upgrades, new subscriptions, the purchase request               |
-| [Compute-Remedies.md](Compute-Remedies.md)               | Adding compute: reclaiming executors, enrolling owned machines, managed TEE executors, cloud credits           |
-| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                             |
-| [Fleet-Economics.md](Fleet-Economics.md)                 | Cost inputs and measurements, and acquisition reviews that follow the workspace's compute acquisition document |
-| [Issue-Hunting-Campaigns.md](Issue-Hunting-Campaigns.md) | Campaigns that find issues: spec review, conformance audits, code review sweeps, QA sessions                   |
-| [CLI/fleet.md](../CLI/fleet.md)                          | `ah fleet balance`, `ah fleet remedy`, `ah fleet hunt` and `ah fleet economics`                                |
+| [Fleet-Popup.md](Fleet-Popup.md)                         | The popup window opened from the tray icon: layout, balance visualization, data feed, platform behaviour                                 |
+| [Remedies.md](Remedies.md)                               | The remedy record and lifecycle, autonomy levels, spend authority, prices, delivery, REST                                                |
+| [Inference-Remedies.md](Inference-Remedies.md)           | Adding LLM capacity: reclaiming accounts, plan upgrades, new subscriptions, the purchase request                                         |
+| [Compute-Remedies.md](Compute-Remedies.md)               | Adding compute: reclaiming executors, enrolling owned machines, managed TEE executors, cloud credits                                     |
+| [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                                                       |
+| [Fleet-Economics.md](Fleet-Economics.md)                 | Cost inputs and measurements, and acquisition reviews that follow the workspace's compute acquisition document                           |
+| [Issue-Hunting-Campaigns.md](Issue-Hunting-Campaigns.md) | Campaigns that find issues: spec review, conformance audits, code review sweeps, QA sessions                                             |
+| [CLI/fleet.md](../CLI/fleet.md)                          | `ah fleet balance`, `ah fleet remedy`, `ah fleet hunt` and `ah fleet economics`                                                          |
 
 Terms are defined in the [Glossary](../Glossary.md#fleet-balance): **Capacity
 Pool**, **Sustainable Sessions**, **Binding Resource**, **Deficit**,

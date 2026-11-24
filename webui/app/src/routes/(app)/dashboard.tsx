@@ -1,19 +1,29 @@
 /**
- * Copyright 2026 Schelling Point Labs Inc
+ * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The dashboard at `/dashboard`, a page of its own that the menu leads to (the
- * operator, 2026-11-18: the sidebar's full-screen gesture widens the sidebar in
- * place and never comes here). It is the very route at `/`, re-exported,
- * so it follows that route's variant: `scripts/build-csr.sh` promotes
- * `index.csr.tsx` to `index.tsx` for the Electron bundle, and `/dashboard` then
- * shows the same team-scoped dashboard as `/`.
+ * The dashboard, `/dashboard`: a page of its own that the hamburger menu leads
+ * to (WHOME-AREQ1; `/` is the new-conversation page). Client reads, with the experimental plugin inbox. The page itself is `DashboardPageView` driven by
+ * `createDashboardPageVM` (specs/WebUI-Testing-Architecture.md, WTA-AREQ3,
+ * WTA-AREQ4 and WTA-AREQ9); this module only obtains the services of its variant
+ * (the live ones, unless a provider supplies others) and renders the View, so
+ * Storybook renders the very same page over fake services.
  */
 
-import Dashboard, { route as dashboardRoute } from './index';
+import { type RouteDefinition } from '@solidjs/router';
 
-// Declared here, not re-exported: SolidStart's file router reads each route
-// module's own `route` export.
-export const route = dashboardRoute;
+import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
+import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
+import { dashboardLogger as logger } from '../../pages/dashboard/logger';
+import { useDashboardServices } from '../../pages/dashboard/services-context';
 
-export default Dashboard;
+// CSR version: No route preloading needed - data is fetched client-side
+export const route = {
+  load: async () => {
+    logger.log('[Route CSR] No preload needed - client-side data fetching');
+  },
+} satisfies RouteDefinition;
+
+export default function Dashboard() {
+  return <DashboardPageView vm={createDashboardPageVM(useDashboardServices('default'))} />;
+}

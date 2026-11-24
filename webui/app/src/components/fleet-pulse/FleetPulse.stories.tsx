@@ -26,7 +26,7 @@ import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
 import type { DialogView } from './fleet-pulse-vm';
 import { FleetPulseStrip } from './FleetPulseStrip';
-import type { StandInScenario } from '../../stand-ins/fleet-pulse';
+import type { StandInCpu, StandInScenario } from '../../stand-ins/fleet-pulse';
 
 const meta = {
   title: 'Components/FleetPulse',
@@ -40,11 +40,22 @@ type Story = StoryObj<typeof meta>;
 /** The sidebar at `width` px over the fleet stand-in's `scenario`, its dialog open on `open`. */
 function sidebar(
   scenario: StandInScenario,
-  options: { width?: number; open?: DialogView; live?: boolean } = {},
+  options: {
+    width?: number;
+    open?: DialogView;
+    live?: boolean;
+    cpu?: StandInCpu;
+    noResponseTimes?: boolean;
+  } = {},
 ) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
-      fleet: { scenario, ...(options.live ? { live: true, now: () => Date.now() } : {}) },
+      fleet: {
+        scenario,
+        ...(options.live ? { live: true, now: () => Date.now() } : {}),
+        ...(options.cpu ? { cpu: options.cpu } : {}),
+        ...(options.noResponseTimes ? { noResponseTimes: true } : {}),
+      },
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
@@ -94,6 +105,48 @@ export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 6
 /** The stand-in streaming a frame every 2 s against the real clock. */
 export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
 
+// ---- The fleet CPU profile (the strip's third cell) ------------------------
+
+/** A healthy fleet: every bar near the ideal, a full rectangle; one machine offline (a hatched slot). */
+export const CpuHealthy: Story = {
+  render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
+};
+
+/** Under-used: half the machines idle, an incomplete rectangle. */
+export const CpuUnderUsed: Story = {
+  render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
+};
+
+/** Overloaded: CPU pressure past the ideal rises above it, shaded toward red. */
+export const CpuOverloaded: Story = {
+  render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
+};
+
+/** 500 machines: each pixel column averages several, an overload tick where one is hot; a tenth offline, their share hatched. */
+export const CpuManyMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
+};
+
+/** 3 machines, none offline: wide bars. */
+export const CpuFewMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'few', width: 360 }),
+};
+
+/** Every machine offline: the whole box is hatched empty slots, "0/6 executors". */
+export const CpuAllOffline: Story = {
+  render: () => sidebar('onTarget', { cpu: 'allOffline', width: 360 }),
+};
+
+/** The server reports no CPU: the dashed ideal alone, "CPU –". */
+export const CpuUnavailable: Story = {
+  render: () => sidebar('onTarget', { cpu: 'unavailable', width: 360 }),
+};
+
+/** No answer times recorded yet: the strip shows the longest wait now (⧗). */
+export const SidebarOldestWait: Story = {
+  render: () => sidebar('onTarget', { noResponseTimes: true, width: 360 }),
+};
+
 // ---- The dialog -----------------------------------------------------------
 
 /** The overview: vital signs, balance, remedies, fleet rows. */
@@ -122,7 +175,17 @@ export const DialogLoading: Story = { render: () => sidebar('loading', { open: '
 
 // ---- The drill-downs ------------------------------------------------------
 
-/** Compute: supply and throughput, executor CPU, CPU-induced inference loss, sessions per machine. */
+/** Compute on a 500-machine fleet: the profile averages several machines a pixel. */
+export const DrillComputeMany: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'many' }),
+};
+
+/** Compute on a healthy 6-machine fleet. */
+export const DrillComputeHealthy: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'healthy' }),
+};
+
+/** Compute: the CPU profile, supply and throughput, executor CPU, CPU-induced inference loss, sessions per machine. */
 export const DrillCompute: Story = { render: () => sidebar('above', { open: 'compute' }) };
 
 /** Inference: supply, compute idle for want of accounts, the account windows. */

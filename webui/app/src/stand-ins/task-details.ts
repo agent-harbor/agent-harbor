@@ -1265,6 +1265,37 @@ export function createStandInClipboard(refuses = false): {
   };
 }
 
+/**
+ * A task with `count` live agents (the live-agents pill): the implementation
+ * agent, then a Manager, then reviewers, a researcher and a planner.
+ */
+export function agentsTaskDetailsFixture(count: number): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  const session = (id: string, role: string, status: string) => ({
+    id,
+    role,
+    status,
+    started_at: '2026-01-26T10:22:00Z',
+    prompt: base.session.prompt,
+  });
+  const all = [
+    session(base.session.id, 'implementation', 'running'),
+    session('mgr-1', 'manager', 'running'),
+    session('rev-sec', 'reviewer', 'running'),
+    session('rev-perf', 'reviewer', 'paused'),
+    session('research-1', 'research', 'running'),
+    session('plan-1', 'planning', 'running'),
+  ].slice(0, count);
+  return {
+    ...base,
+    sessions: {
+      task_id: base.taskId,
+      total: all.length,
+      sessions: all,
+    } as TaskDetailsFixture['sessions'],
+  };
+}
+
 /** Fake services for `createTaskDetailsPageVM`. `navigated` records the page's navigations. */
 export function createMockTaskDetailsServices(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),

@@ -125,7 +125,7 @@ async function seed(contexts: TestContext[]) {
   }
 }
 
-async function open(page: Page, context: TestContext, path = '/') {
+async function open(page: Page, context: TestContext, path = '/dashboard') {
   await page.goto(`${path}?${new URLSearchParams(context.getQueryParams())}`, {
     waitUntil: 'domcontentloaded',
   });

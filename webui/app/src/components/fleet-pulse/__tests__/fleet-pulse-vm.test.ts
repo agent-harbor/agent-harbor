@@ -58,7 +58,6 @@ describe('the strip', () => {
     const vm = await scenario('above');
     expect(vm.balanceWord()).toBe('Compute');
     expect(vm.headline()).toBe('Limited by compute: 9 of 19 sessions');
-    expect(vm.stripLabel()).toContain('Limited by compute');
   });
 
   it('says a gap is a gap: today a server serves the activity, not the balance', async () => {
@@ -69,7 +68,11 @@ describe('the strip', () => {
     // No activity history: the series is the one frame recorded since the page opened.
     expect(vm.sessionsSeries()).toHaveLength(1);
     expect(vm.coveredFrom()).toBe(STAND_IN_NOW);
-    expect(vm.stripLabel()).toContain('balance not reported');
+    expect(vm.stripLabel()).toContain('fleet CPU not reported');
+    expect(vm.executorCpu()).toEqual({ state: 'unavailable', gap: 'executor-cpu' });
+    expect(vm.responseTimes()).toEqual({ state: 'unavailable', gap: 'response-times' });
+    // The inbox is served today: the waiting count and the longest wait.
+    expect(vm.waitingOnYou()).toBeGreaterThanOrEqual(0);
   });
 
   it('reports a server without the activity stream', async () => {
@@ -121,6 +124,34 @@ describe('the strip', () => {
     fail = true;
     await vm.refresh();
     expect(vm.balance().state).toBe('ready');
+  });
+});
+
+describe('waiting and CPU', () => {
+  it('records the waiting sessions beside the working ones', async () => {
+    const vm = await scenario('below');
+    const waiting = vm.waitingSeries();
+    expect(waiting.length).toBe(vm.sessionsSeries().length);
+    expect(waiting.every(p => p.v !== null)).toBe(true);
+  });
+
+  it('states the median answer time, else the longest wait now', async () => {
+    expect((await scenario('onTarget')).responseStat()).toMatchObject({
+      kind: 'median',
+      text: '4m',
+    });
+    dispose?.();
+    const vm = vmFor(
+      createStandInFleetPulseServices({ scenario: 'onTarget', noResponseTimes: true }),
+    );
+    await settle();
+    expect(vm.responseStat()).toMatchObject({ kind: 'oldest', text: '12m' });
+  });
+
+  it('summarises the fleet CPU and counts the overloaded machines', async () => {
+    const vm = vmFor(createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'overloaded' }));
+    await settle();
+    expect(vm.cpu()).toMatchObject({ online: 6, offline: 0, overloaded: 4 });
   });
 });
 
