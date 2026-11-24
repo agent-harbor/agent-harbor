@@ -199,7 +199,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const composerControls = children(() => props.composerControls);
   const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
-  const [isFocused, setIsFocused] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
   const isDisabled = () =>
@@ -257,7 +256,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       class={`
         @container relative
         ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
-        font-mono text-[10px] leading-relaxed
+        text-xs leading-relaxed
         transition-all duration-200
         ${
           props.isForkMode
@@ -266,9 +265,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : props.flush
               ? ''
-              : isFocused()
-                ? 'border-cyan-500/30'
-                : 'border-white/[0.08] hover:border-white/[0.12]'
+              : 'border-bdr'
         }
       `}
       data-testid="instructions-card"
@@ -306,30 +303,35 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       <Show when={!props.collapsed}>
-        {/* Text input area */}
-        <div class="relative px-3 pt-2 pb-3">
-          <textarea
-            ref={props.registerPromptTextarea}
-            value={text()}
-            onInput={e => handleInput(e.currentTarget.value)}
-            onFocus={() => {
-              setIsFocused(true);
-              props.onPromptFocus?.();
-            }}
-            onBlur={() => setIsFocused(false)}
-            onKeyDown={handleKeyDown}
-            placeholder={props.placeholder ?? 'Enter your instructions...'}
-            disabled={isDisabled()}
-            rows={3}
-            class={`
-            w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
-            placeholder-muted resize-none outline-none
-            ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
+        {/* The text area is visibly an input in both themes (CARD-2, HOME-37):
+            the input fill, a >= 3:1 boundary and a focus ring; it grows with
+            its content up to 40 % of the viewport, then scrolls (CARD-3). */}
+        <div class="relative px-3 pt-2 pb-2">
+          <div
+            class={`rounded-md border border-bdr-interactive bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+              isDisabled() ? 'cursor-not-allowed opacity-60' : ''
+            }`}
+            data-testid="instructions-field"
+          >
+            <textarea
+              ref={props.registerPromptTextarea}
+              value={text()}
+              onInput={e => handleInput(e.currentTarget.value)}
+              onFocus={() => props.onPromptFocus?.()}
+              onKeyDown={handleKeyDown}
+              placeholder={props.placeholder ?? 'Enter your instructions...'}
+              disabled={isDisabled()}
+              rows={2}
+              class={`
+            block w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
+            placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
+            ${isDisabled() ? 'cursor-not-allowed' : ''}
             ${props.onRemove ? 'pr-8' : ''}
           `}
-            data-testid="instructions-input"
-            aria-label="Instructions input"
-          />
+              data-testid="instructions-input"
+              aria-label="Instructions input"
+            />
+          </div>
         </div>
 
         {/* Spec suggestions panel */}
@@ -364,7 +366,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           switch, the composer's buttons and Go keep their room at every width
           and the group is never clipped (the operator, 2026-11-19). */}
       <div
-        class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
+        class={`flex flex-nowrap items-center gap-1.5 px-3 overflow-visible ${props.collapsed ? 'py-1.5' : 'pb-1.5'}`}
         data-testid="instructions-bottom-row"
       >
         <Show when={leading()}>
