@@ -215,6 +215,58 @@ export function checkPageStory(source: string): Violation[] {
   return found;
 }
 
+/** The app's frame and bars: a story gets them from a page View or the story frame, never assembles them. */
+const SHELL_COMPONENTS = new Set(['AppFrame', 'AppShell', 'Navbar', 'PageTopBar', 'PageStatusBar']);
+
+/** Landmark elements: a page's layout, not a component's. */
+const LANDMARK_TAGS = new Set(['header', 'nav', 'aside', 'main', 'footer']);
+
+/**
+ * Rule 5: no story, of any title, builds a layout of its own (the wider
+ * guard of the 2026-11-24 unification): it declares no component that draws
+ * a landmark (`header`, `nav`, `aside`, `main`, `footer`) or is named a
+ * `*Layout`, `*Shell` or `*Page`, and it does not assemble the app's frame or
+ * bars (`AppFrame`, `AppShell`, `Navbar`, `PageTopBar`, `PageStatusBar`)
+ * itself: a story frames a page with the story frame (`AppPageFrame`) or the
+ * page View, which draw those.
+ */
+export function checkStoryLayout(source: string): Violation[] {
+  const file = parse(source);
+  const found: Violation[] = [];
+  const layouts: string[] = [];
+  const consider = (name: string, node: ts.Node) => {
+    if (!/^[A-Z]/.test(name) || !containsJsx(node)) return;
+    let landmark = false;
+    walk(node, inner => {
+      if (
+        (ts.isJsxOpeningElement(inner) || ts.isJsxSelfClosingElement(inner)) &&
+        LANDMARK_TAGS.has(inner.tagName.getText(file))
+      )
+        landmark = true;
+    });
+    if (landmark || /(Layout|Shell|Page)$/.test(name)) layouts.push(name);
+  };
+  for (const statement of file.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name)
+      consider(statement.name.text, statement);
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const init = declaration.initializer;
+        if (
+          ts.isIdentifier(declaration.name) &&
+          init &&
+          (ts.isArrowFunction(init) || ts.isFunctionExpression(init))
+        )
+          consider(declaration.name.text, init);
+      }
+    }
+  }
+  if (layouts.length > 0) found.push(`declares layout components: ${layouts.sort().join(', ')}`);
+  const shell = [...jsxTagNames(file)].filter(tag => SHELL_COMPONENTS.has(tag)).sort();
+  if (shell.length > 0) found.push(`assembles the app frame or bars itself: ${shell.join(', ')}`);
+  return found;
+}
+
 /**
  * Rule 4: a page ViewModel reaches the world only through its services. It
  * imports no service module, performs no I/O and calls no router hook (the
