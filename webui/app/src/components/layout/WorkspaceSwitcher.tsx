@@ -290,6 +290,20 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
           aria-label="Select workspace"
           data-testid="workspace-switcher-popup"
         >
+          {/* With the counters, a caption names their columns (WSI-50); its
+              slots match the counters' (52 px, left-aligned) and the row's end
+              inset (the list's and the row's 4 px). */}
+          <Show when={props.loadIndexSummary}>
+            <div
+              class="popup-section-label flex items-end gap-1 pb-0 pr-2"
+              aria-hidden="true"
+              data-testid="workspace-switcher-columns"
+            >
+              <span class="min-w-0 flex-1 truncate">Workspaces</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">Issues</span>
+              <span class="w-[3.25rem] flex-none px-1 tracking-normal">AREQs</span>
+            </div>
+          </Show>
           {/* Workspace list */}
           <ul class="popup-list popup-scroll max-h-80" aria-label="Workspaces">
             <For each={sorted()}>
