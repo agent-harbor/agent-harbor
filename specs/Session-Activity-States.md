@@ -462,7 +462,10 @@ that publishes no state at all.
    stopped (decision 1) ends its execution `interrupted`, not `failed`, in
    the recorder (both backends), in a launch that runs its agent without a
    recorder, and for a remote agent (decision 4). An exit with code `0` stays
-   `completed`. An exit whose code the recorder never saw (its terminal
+   `completed`, except for a supervised session, whose exit 0 without a
+   completion proof is a wait for the manager published `interrupted`
+   ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) SS-15,
+   operator decision 2026-11-23). An exit whose code the recorder never saw (its terminal
    closed first: `agent ended without reporting an exit status`) has no
    code to read, and stays `failed`. Because `interrupted` is dormant, an open question and a
    turn end both stay waits and inbox items, as for any lost execution. The
