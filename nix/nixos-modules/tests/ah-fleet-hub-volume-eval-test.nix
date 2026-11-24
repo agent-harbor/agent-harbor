@@ -39,7 +39,7 @@
 #      nginx, the token unit and the hub follow the selection but are not
 #      gated on a TLS marker, the internal CA's directory and `acme/` are not
 #      created by the boot-time rules (the operator's certificate creates
-#      neither), and no ACME unit exists. Stage 4a makes PostgreSQL a runtime
+#      neither), and no ACME unit exists (stage 5 adds them, gated on `tls-acme`). Stage 4a makes PostgreSQL a runtime
 #      choice: with selection on, the PostgreSQL units (data directory unit,
 #      the service and its setup unit) exist whatever the build-time
 #      `database.backend` says and are gated on `db-postgresql`, the SQLite
@@ -662,22 +662,33 @@ let
     ++ check "directories: identity/ itself was dropped" (
       hasAny selectionConfig "d /var/lib/ah/identity 0700"
     )
-    # The ACME units are never wanted in this stage: NixOS's `security.acme`
-    # is not used on the image (the appliance's ACME client is a later stage).
+    # NixOS's `security.acme` is not used on the image: its certificates are
+    # fixed at evaluation time. The appliance's ACME client is the hub
+    # module's own pair of units (stage 5), gated on the `tls-acme` marker, and
+    # only a runtime-selection configuration has them.
     ++ check "acme: a certificate is requested from NixOS's ACME module" (
       selectionConfig.security.acme.certs == { }
     )
-    ++ check "acme: an ACME unit exists or is wanted" (
-      lib.all (name: !(lib.hasPrefix "acme-" name || lib.hasPrefix "ah-hub-acme" name)) (
-        lib.attrNames (services selectionConfig)
-      )
-      && lib.all (name: !(lib.hasPrefix "acme-" name || lib.hasPrefix "ah-hub-acme" name)) (
-        lib.attrNames selectionConfig.systemd.timers
-      )
+    ++ check "acme: a NixOS security.acme unit exists" (
+      lib.all (name: !(lib.hasPrefix "acme-" name)) (lib.attrNames (services selectionConfig))
+      && lib.all (name: !(lib.hasPrefix "acme-" name)) (lib.attrNames selectionConfig.systemd.timers)
+    )
+    ++ check "acme: the ACME service and timer are missing under runtime selection" (
+      (services selectionConfig) ? ah-hub-acme && selectionConfig.systemd.timers ? ah-hub-acme
+    )
+    ++ check "acme: the ACME units are not gated on the tls-acme marker" (
+      (services selectionConfig).ah-hub-acme.unitConfig.ConditionPathExists
+      == "/run/ah-hub/selection/tls-acme"
+      &&
+        selectionConfig.systemd.timers.ah-hub-acme.unitConfig.ConditionPathExists
+        == "/run/ah-hub/selection/tls-acme"
+    )
+    ++ check "acme (off): a build-time configuration grew the runtime ACME units" (
+      !((services tlsBuildConfig) ? ah-hub-acme) && !(tlsBuildConfig.systemd.timers ? ah-hub-acme)
     )
     # The image realises the internal CA, the operator's certificate and SQLite;
     # a build-time choice next to runtime selection, or another database, is
-    # refused at evaluation (stage 4a lifted the database one; stage 5 lifts ACME).
+    # refused at evaluation (stage 4a lifted the database one, stage 5 the ACME one).
     ++ expectFailure "runtime selection without the data volume" (set {
       runtimeSelection.enable = true;
     }) "runtimeSelection"

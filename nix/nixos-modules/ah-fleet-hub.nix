@@ -70,7 +70,8 @@
 # every unit that depends on the choice requires it and is gated on a tmpfs
 # marker. nginx then runs in the load balancer's `runtime` mode, reading its
 # certificate from the TLS slot (`ah-hub-tls-slot.service`): the internal CA's
-# chain or the operator's own files, whichever was selected. The operator's
+# chain, the operator's own files or the ACME certificate, whichever was
+# selected (`ah-hub-acme.service` runs lego, HTTP-01, and repoints the slot). The operator's
 # certificate (`custom`) creates no CA and no ACME state, and the first-boot
 # token then carries no `_fp_` pin. The database is chosen the same way:
 # PostgreSQL's units (`ah-hub-postgres-dir.service`, `postgresql.service` and
@@ -171,8 +172,7 @@ let
   # section 2: "`internal-ca` creates and renews `identity/tls-internal/`;
   # `acme` populates `acme/`; `custom` creates neither"). So the boot-time rules
   # and the per-start enforcement leave them out, and the unit that realises
-  # the mode creates its own (`tlsInternalDirectory`; stage 5 does the same for
-  # `acme/`). A build-time configuration keeps the full table.
+  # the mode creates its own (`tlsInternalDirectory`, `acmeDirectory`). A build-time configuration keeps the full table.
   runtimeOwnedDirectories = [
     "identity/tls-internal"
     "acme"
@@ -180,6 +180,10 @@ let
   layout = lib.filter (entry: !(rt && lib.elem entry.dir runtimeOwnedDirectories)) allLayout;
   tlsInternalDirectory = {
     dir = "identity/tls-internal";
+    mode = "0700";
+  };
+  acmeDirectory = {
+    dir = "acme";
     mode = "0700";
   };
 
@@ -381,20 +385,20 @@ let
     install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg "${cfg.stateDir}/config"}
   '';
 
-  # The selector knows every choice of the spec, the units realise some of
-  # them (so far the internal CA, the operator's certificate, SQLite and
-  # PostgreSQL). A
-  # selection that succeeds for a choice that is not realised yet must not
-  # start a hub that would serve it wrongly, so the unit fails closed here,
-  # after the selector and with the same message shape. Each later stage
-  # removes its branch as it realises the mode.
+  # The selector knows every choice of the spec and the units realise all of
+  # them (the internal CA, the operator's certificate, ACME, SQLite and
+  # PostgreSQL). A selection that succeeds for a choice that is not realised
+  # must not start a hub that would serve it wrongly, so the unit still fails
+  # closed here, after the selector and with the same message shape, when the
+  # selector left no marker of a mode this image knows (a mode a newer
+  # selector added).
   selectionSupportScript = pkgs.writeShellScript "ah-hub-selection-support" ''
     set -u
     dir=${lib.escapeShellArg selectionDir}
     status=0
-    if [ ! -e "$dir/tls-internal-ca" ] && [ ! -e "$dir/tls-custom" ]; then
+    if [ ! -e "$dir/tls-internal-ca" ] && [ ! -e "$dir/tls-custom" ] && [ ! -e "$dir/tls-acme" ]; then
       chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^tls-' || true)
-      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca, custom) (use AH_TLS_MODE=internal-ca or custom, or leave it to auto with no domain)" >&2
+      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} (supported: internal-ca, acme, custom) (use AH_TLS_MODE=internal-ca, acme or custom, or leave it to auto)" >&2
       status=1
     fi
     # Both databases are realised (stage 4a); the selector always leaves
@@ -414,7 +418,20 @@ let
   # the operator replaces is read at the next nginx start (systemd loads
   # nginx's credentials, as root, when the unit starts), and `redirect.conf`
   # is the port-80 statement, which depends on the domain.
+  #
+  # In `acme` mode the link target is lego's certificate once one exists
+  # (`acme/certificates/<domain>.crt`, which holds the leaf and its issuer, so
+  # it is a full chain) and, until then, a placeholder certificate made for the
+  # purpose: self-signed, new key on every boot, named so that nobody mistakes
+  # it for an issued one. nginx can start on it, no client trusts it, and it is
+  # never the internal CA's (spec section 3, `acme` mode). The ACME unit
+  # runs this script again after an issuance or a renewal to repoint the link.
   tlsSlotDir = "/run/${selectionRunDirName}/tls";
+  acmeDir = "${cfg.stateDir}/acme";
+  # The HTTP-01 webroot on tmpfs: the data volume's root is 0700 for the hub's
+  # account, which nginx cannot read, and a challenge file has no use after a
+  # reboot.
+  acmeWebroot = "/run/${selectionRunDirName}/acme-challenge";
   tlsSlotUnit = "ah-hub-tls-slot.service";
   tlsSlotScript = pkgs.writeShellScript "ah-hub-tls-slot" ''
     set -euo pipefail
@@ -427,6 +444,15 @@ let
       exit 1
     }
 
+    # The domain lands in an nginx statement and in a file name (lego names its
+    # files after it); the selector restricted it to ASCII letters, digits, '.'
+    # and '-', checked again here.
+    domain="''${AH_SELECTED_DOMAIN:-}"
+    case "$domain" in
+      *[!A-Za-z0-9.-]*) fail "the domain '$domain' has characters outside letters, digits, '.' and '-'" ;;
+    esac
+    install -d -m 0755 "$slot"
+
     case "$mode" in
       internal-ca)
         cert=${lib.escapeShellArg "${tlsDir}/server-chain.crt"}
@@ -435,6 +461,30 @@ let
       custom)
         cert="''${AH_SELECTED_CUSTOM_CERT_FILE:-}"
         key="''${AH_SELECTED_CUSTOM_KEY_FILE:-}"
+        ;;
+      acme)
+        [ -n "$domain" ] || fail "acme mode without a domain (AH_PUBLIC_DOMAIN)"
+        install -d -m 0755 ${lib.escapeShellArg acmeWebroot}
+        cert=${lib.escapeShellArg acmeDir}/certificates/"$domain".crt
+        key=${lib.escapeShellArg acmeDir}/certificates/"$domain".key
+        if ! { [ -s "$cert" ] && [ -s "$key" ]; }; then
+          # Nothing issued yet: a placeholder, not any other mode's certificate.
+          # The key is the unit's own (root, 0600) and never leaves /run.
+          cert="$slot/acme-placeholder.crt"
+          key="$slot/acme-placeholder.key"
+          if ! { [ -s "$cert" ] && [ -s "$key" ]; }; then
+            (
+              umask 0077
+              ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+                -nodes -days 30 -subj "/CN=Agent Harbor ACME placeholder (not issued by any CA)" \
+                -addext "subjectAltName=DNS:$domain" \
+                -keyout "$key.new" -out "$cert.new"
+            ) || fail "cannot make the placeholder certificate"
+            mv -T -- "$key.new" "$key"
+            mv -T -- "$cert.new" "$cert"
+            chmod 0644 "$cert"
+          fi
+        fi
         ;;
       *)
         fail "no certificate source for the selected TLS mode '$mode' in this image"
@@ -452,7 +502,6 @@ let
       [ -s "$file" ] || fail "$file is missing or empty (the $mode certificate and key must exist before nginx starts)"
     done
 
-    install -d -m 0755 "$slot"
     ln -sfn -- "$cert" "$slot/fullchain.pem.new"
     mv -T -- "$slot/fullchain.pem.new" "$slot/fullchain.pem"
     ln -sfn -- "$key" "$slot/key.pem.new"
@@ -462,14 +511,72 @@ let
     # With a domain the target is that name (the selector restricted it to
     # ASCII letters, digits, '.' and '-', checked again because it lands in an
     # nginx statement), otherwise the name the request used.
-    domain="''${AH_SELECTED_DOMAIN:-}"
     case "$domain" in
-      *[!A-Za-z0-9.-]*) fail "the domain '$domain' has characters outside letters, digits, '.' and '-'" ;;
       "") target='https://$host$request_uri' ;;
       *) target="https://$domain"'$request_uri' ;;
     esac
     printf 'return 308 %s;\n' "$target" > "$slot/redirect.conf.new"
     mv -T -- "$slot/redirect.conf.new" "$slot/redirect.conf"
+  '';
+
+  # ---- ACME (stage 5) -----------------------------------------------------------
+  #
+  # `lego` (https://go-acme.github.io/lego/), HTTP-01 only, run from our own
+  # unit because NixOS's `security.acme` is generated at evaluation time and the
+  # domain is known only at boot. The webroot is the one nginx's port-80 host
+  # serves (load balancer `runtime.acmeChallengeRoot`); lego keeps its account
+  # and certificates under `acme/` on the data volume (`certificates/<domain>.crt`
+  # and `.key`, the layout of spec section 2), so a retained volume keeps them.
+  # A failure fails the unit (the journal and `systemctl status` say why) and
+  # leaves the slot as it was: the placeholder before the first issuance, the
+  # current certificate during a renewal. There is no fallback to another mode.
+  acmeScript = pkgs.writeShellScript "ah-hub-acme" ''
+    set -euo pipefail
+    umask 0022
+    slot=${lib.escapeShellArg tlsSlotDir}
+    domain="''${AH_SELECTED_DOMAIN:-}"
+    email="''${AH_SELECTED_ACME_EMAIL:-}"
+    directory="''${AH_ACME_DIRECTORY_URL:?}"
+
+    fail() {
+      echo "Error: ah-hub-acme: $1" >&2
+      exit 1
+    }
+    [ -n "$domain" ] || fail "no domain selected (AH_PUBLIC_DOMAIN)"
+    [ -n "$email" ] || fail "no contact address selected (AH_ACME_EMAIL)"
+
+    crt=${lib.escapeShellArg acmeDir}/certificates/"$domain".crt
+    sum_of() { if [ -s "$1" ]; then ${pkgs.coreutils}/bin/sha256sum < "$1"; fi; }
+    before_link=$(${pkgs.coreutils}/bin/readlink "$slot/fullchain.pem" || true)
+    before_sum=$(sum_of "$crt")
+
+    # `--no-random-sleep`: the timer already spreads the runs. `--days`: renew
+    # only when the certificate is that close to its end.
+    args=(
+      --accept-tos --email "$email" --domains "$domain" --server "$directory"
+      --path ${lib.escapeShellArg acmeDir} --key-type ec256
+      --http --http.webroot ${lib.escapeShellArg acmeWebroot}
+    )
+    if [ -s "$crt" ]; then
+      echo "ah-hub-acme: checking the certificate for $domain at $directory (renew within ''${AH_ACME_RENEW_DAYS} days)"
+      ${cfg.acme.package}/bin/lego "''${args[@]}" renew --days "''${AH_ACME_RENEW_DAYS}" --no-random-sleep ||
+        fail "renewing the certificate for $domain at $directory failed; the current certificate stays in use and the timer retries"
+    else
+      echo "ah-hub-acme: ordering a certificate for $domain from $directory"
+      ${cfg.acme.package}/bin/lego "''${args[@]}" run ||
+        fail "issuing the certificate for $domain at $directory failed; port 443 serves the placeholder certificate and the timer retries"
+    fi
+
+    # Point the slot at the (new) certificate, and restart nginx onto it: its
+    # credentials are read when the unit starts, a reload would not see them
+    # (systemd.exec(5), Credentials). Restarted only when something changed.
+    ${tlsSlotScript}
+    after_link=$(${pkgs.coreutils}/bin/readlink "$slot/fullchain.pem" || true)
+    after_sum=$(sum_of "$crt")
+    if [ "$before_link" != "$after_link" ] || [ "$before_sum" != "$after_sum" ]; then
+      echo "ah-hub-acme: the certificate for $domain changed; restarting nginx onto it"
+      ${config.systemd.package}/bin/systemctl try-restart nginx.service
+    fi
   '';
 
   # The first-boot token is pinned to the internal CA's root when that is the
@@ -671,7 +778,7 @@ in
     };
 
     runtimeSelection.enable = lib.mkEnableOption ''
-      the runtime selection of the TLS mode and the database (stages 2 to 4a
+      the runtime selection of the TLS mode and the database (stages 2 to 5
       of the selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
       Selection of TLS Mode and Database): `ah-hub-selection.service` reads
       `/etc/ah/hub-launcher.env` once per boot (or the record of an earlier
@@ -680,8 +787,9 @@ in
       is the build-time configuration its other options describe. This is
       the OSS Hub appliance's switch (nix/ah-oss-hub-appliance.nix); a hub
       configured directly by an operator leaves it off. The units realise the
-      internal CA, the operator's certificate (`custom`), SQLite and
-      PostgreSQL so far (stages 2 to 4a), so it requires `tls.enable`,
+      internal CA, the operator's certificate (`custom`), ACME (lego, HTTP-01:
+      `ah-hub-acme.service` and its timer, directory in `acme.directoryUrl`),
+      SQLite and PostgreSQL, so it requires `tls.enable`,
       `dataVolume.enable` and `bootstrap.enable`, and none of `tls.mode`,
       `tls.publicDomain`, `tls.acmeEmail` and `tls.custom` (the launcher
       document chooses at boot; the load balancer then runs in its `runtime`
@@ -692,9 +800,54 @@ in
       setup unit and `ah-hub-postgres-dir.service` on `db-postgresql`, the
       SQLite snapshot on `db-sqlite`), and the hub takes
       `AH_HUB_POSTGRES_URL` from the selector's `hub.env`. A launcher
-      document that selects a mode this image does not realise yet (ACME)
-      makes the selection unit fail, and nothing listens
+      document that selects a mode this image does not know makes the
+      selection unit fail, and nothing listens
     '';
+
+    acme = {
+      directoryUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://acme-v02.api.letsencrypt.org/directory";
+        example = "https://acme.test/dir";
+        description = ''
+          The ACME directory `ah-hub-acme.service` orders from when
+          `runtimeSelection` selects `acme`. It is deliberately a NixOS option
+          and not a launcher key (spec § Runtime Selection, section 1: the
+          document's keys are fixed): a production image keeps the default,
+          and a test points it at pebble.
+        '';
+      };
+
+      extraEnvironment = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          LEGO_CA_CERTIFICATES = "/etc/ssl/certs/test-ca.pem";
+        };
+        description = ''
+          Environment of `ah-hub-acme.service` besides the module's own, for
+          lego's variables (https://go-acme.github.io/lego/usage/cli/options/).
+        '';
+      };
+
+      renewDays = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = ''
+          `lego renew --days`: the certificate is renewed when it has fewer
+          days left. The timer runs hourly, which is also how often a failed
+          order is retried (Let's Encrypt allows five failed validations per
+          hour for one name).
+        '';
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.lego;
+        defaultText = lib.literalExpression "pkgs.lego";
+        description = "The ACME client (lego).";
+      };
+    };
 
     bootstrap.enable = lib.mkOption {
       type = lib.types.bool;
@@ -753,7 +906,8 @@ in
         example = "ops@example.com";
         description = ''
           ACME contact address (`AH_ACME_EMAIL`). NixOS's ACME module refuses
-          to register without one, so `acme` mode requires it.
+          to register without one, and the appliance's lego unit keeps that
+          rule, so `acme` mode requires it.
         '';
       };
 
@@ -1037,7 +1191,7 @@ in
             && tlsCfg.custom.keyFile == null
             && cfg.bootstrap.enable
           );
-        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate, SQLite and PostgreSQL so far, so it needs dataVolume.enable, tls.enable, bootstrap.enable and none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot; database.backend is ignored for the same reason)";
+        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate, ACME, SQLite and PostgreSQL, so it needs dataVolume.enable, tls.enable, bootstrap.enable and none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot; database.backend is ignored for the same reason)";
       }
       {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
@@ -1278,6 +1432,7 @@ in
         runtime = lib.mkIf rt {
           slotDirectory = tlsSlotDir;
           provisionUnit = tlsSlotUnit;
+          acmeChallengeRoot = acmeWebroot;
           requiresMountsFor = [ cfg.stateDir ];
         };
         custom = {
@@ -1512,6 +1667,74 @@ in
         # or /home, as the selection unit reads it there.
         ProtectHome = "read-only";
         ReadWritePaths = [ "/run/${selectionRunDirName}" ];
+      };
+    };
+
+    # The ACME client (`acme` mode only). The units are part of the one image;
+    # the timer and the service carry the `tls-acme` marker as a condition, so
+    # in every other mode they are skipped, never active and never started
+    # (spec section 3, section 8). No `wantedBy` on the service: a oneshot
+    # that talks to a CA would hold `multi-user.target` back; the timer runs
+    # it 30 s after boot and then an hour after each run, which also retries
+    # a failed order.
+    systemd.services.ah-hub-acme = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub ACME certificate issuance and renewal";
+      after = [
+        "network-online.target"
+        "nginx.service"
+        tlsSlotUnit
+      ]
+      ++ gateUnits;
+      # `wants`, not `requires`, nginx: the unit restarts nginx onto a new
+      # certificate, and a restart of a required unit would propagate to this
+      # unit and kill the script that asked for it.
+      wants = [
+        "network-online.target"
+        "nginx.service"
+      ];
+      requires = gateUnits ++ [ tlsSlotUnit ];
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "tls-acme" ];
+      environment = {
+        AH_ACME_DIRECTORY_URL = cfg.acme.directoryUrl;
+        AH_ACME_RENEW_DAYS = toString cfg.acme.renewDays;
+      }
+      // cfg.acme.extraEnvironment;
+      serviceConfig = {
+        Type = "oneshot";
+        # Root: lego binds nothing (the challenge is served by nginx) but the
+        # slot's credentials and the unit's `try-restart` need it, as the
+        # slot unit does. `acme/` is made first, with the hub account as owner.
+        ExecStartPre = "+${layoutScriptWith [ acmeDirectory ]}";
+        EnvironmentFile = "${selectionDir}/selection.env";
+        ExecStart = acmeScript;
+        TimeoutStartSec = "15min";
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+        SyslogIdentifier = "ah-hub-acme";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [
+          "-${acmeDir}"
+          "/run/${selectionRunDirName}"
+        ];
+      };
+    };
+    systemd.timers.ah-hub-acme = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub ACME certificate issuance and renewal";
+      wantedBy = [ "timers.target" ];
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "tls-acme" ];
+      timerConfig = {
+        OnBootSec = "30s";
+        OnUnitInactiveSec = "1h";
+        RandomizedDelaySec = "5min";
+        Unit = "ah-hub-acme.service";
       };
     };
 

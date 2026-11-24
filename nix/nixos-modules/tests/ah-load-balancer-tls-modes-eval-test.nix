@@ -39,7 +39,11 @@
 #      fills, and nginx requires and follows that unit; port 80 is a second
 #      virtual host whose root location includes a generated fragment (the
 #      308 target depends on the domain, known at boot), and the mode is
-#      refused without the provisioning unit.
+#      refused without the provisioning unit;
+#   9. with `tls.runtime.acmeChallengeRoot` (stage 5, the appliance's ACME
+#      client) port 80 serves `/.well-known/acme-challenge/` from that webroot
+#      and keeps the 308 redirect for every other path; without it no
+#      challenge location exists.
 #
 # What this cannot show, and what covers it:
 #   * that nginx accepts the rendered configuration and serves a certificate
@@ -133,6 +137,14 @@ let
     tls.mode = "runtime";
     tls.runtime.provisionUnit = "ah-hub-tls-slot.service";
     tls.runtime.requiresMountsFor = [ "/var/lib/ah" ];
+  };
+
+  # The runtime mode with an ACME client on the host (the OSS Hub appliance in
+  # its `acme` choice): port 80 also answers the HTTP-01 challenge.
+  runtimeAcme = lb {
+    tls.mode = "runtime";
+    tls.runtime.provisionUnit = "ah-hub-tls-slot.service";
+    tls.runtime.acmeChallengeRoot = "/run/ah-hub/acme-challenge";
   };
 
   vhost = config: name: config.services.nginx.virtualHosts.${name};
@@ -254,6 +266,29 @@ let
     ++ check "runtime: ports 80 and 443 are not open" (
       lib.elem 80 runtime.networking.firewall.allowedTCPPorts
       && lib.elem 443 runtime.networking.firewall.allowedTCPPorts
+    )
+    # Without an ACME client on the host port 80 serves no challenge path.
+    ++ check "runtime: a challenge location exists without acmeChallengeRoot" (
+      !((vhost runtime "ah-load-balancer-http").locations ? "^~ /.well-known/acme-challenge/")
+    )
+    # With one, the challenge path is answered from the webroot (404 for an
+    # unknown token, not a redirect) and every other path is still a 308.
+    ++ check "runtime: the HTTP-01 challenge is not served from the webroot" (
+      let
+        http = vhost runtimeAcme "ah-load-balancer-http";
+        challenge = http.locations."^~ /.well-known/acme-challenge/".extraConfig or "";
+      in
+      lib.hasInfix "root /run/ah-hub/acme-challenge;" challenge
+      && lib.hasInfix "try_files $uri =404;" challenge
+      && !(lib.hasInfix "return" challenge)
+    )
+    ++ check "runtime: the 308 redirect is lost when the challenge is served" (
+      lib.hasInfix "include /run/ah-hub/tls/redirect.conf;" (
+        (vhost runtimeAcme "ah-load-balancer-http").locations."/".extraConfig
+      )
+    )
+    ++ check "runtime: the ACME challenge changed the HTTPS host" (
+      (vhost runtimeAcme "_").onlySSL && !(vhost runtimeAcme "_").enableACME
     )
     # The other modes still have no second host.
     ++ check "runtime: another mode grew the HTTP host" (

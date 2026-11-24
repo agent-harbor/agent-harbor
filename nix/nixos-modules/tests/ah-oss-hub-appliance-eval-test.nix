@@ -60,7 +60,14 @@
 #      (`ah-hub-tls-slot.service`, ordered after the selection and the internal
 #      CA's unit and before nginx) and redirects port 80 through a generated
 #      fragment; the boot-time rules create neither `identity/tls-internal/`
-#      nor `acme/`, and no ACME unit exists.
+#      nor `acme/`, and no NixOS `security.acme` unit exists.
+#  14. runtime ACME (stage 5 of the selector): `ah-hub-acme.service` (lego,
+#      HTTP-01) and `ah-hub-acme.timer` are part of the one image, gated by a
+#      condition on the `tls-acme` marker (never `enable`), ordered after the
+#      selection and the TLS slot, started by the timer alone (no wantedBy on
+#      the service), not `Requires=` nginx; the directory is the module's
+#      option with Let's Encrypt as the default; port 80 serves the challenge
+#      from `/run/ah-hub/acme-challenge` and keeps the 308 redirect.
 #  13. runtime database (stage 4a of the selector): PostgreSQL is a runtime
 #      choice of the one image. Its units (the data-directory unit, the
 #      service, its setup unit) exist in the appliance configuration, require
@@ -435,10 +442,65 @@ let
                 rule: lib.hasInfix "identity/tls-internal" rule || lib.hasInfix "/acme " rule
               ) config.systemd.tmpfiles.rules)
             )
-        ++ check (p "an ACME unit exists (the appliance's ACME client is a later stage)") (
-          lib.all (n: !(lib.hasPrefix "acme-" n || lib.hasPrefix "ah-hub-acme" n)) (lib.attrNames services)
-          && lib.all (n: !(lib.hasPrefix "acme-" n || lib.hasPrefix "ah-hub-acme" n)) (
-            lib.attrNames config.systemd.timers
+        # Stage 5: the ACME client is part of the one image and runs only with
+        # the `tls-acme` marker (a condition, never `enable`), from the timer.
+        ++ (
+          let
+            acmeSvc = services.ah-hub-acme or { };
+            acmeTimer = config.systemd.timers.ah-hub-acme or { };
+            marker = "/run/ah-hub/selection/tls-acme";
+            gated = unit: lib.toList (unit.unitConfig.ConditionPathExists or [ ]) == [ marker ];
+          in
+          check (p "the ACME service and its timer do not exist in the one image") (
+            services ? ah-hub-acme && config.systemd.timers ? ah-hub-acme
+          )
+          ++
+            check
+              (p "the ACME service is not gated on the tls-acme marker alone, or does not require and follow the selection")
+              (gated acmeSvc && follows acmeSvc)
+          ++
+            check
+              (p "the ACME timer is not gated on the tls-acme marker, or does not require and follow the selection")
+              (gated acmeTimer && follows acmeTimer)
+          ++
+            check (p "the ACME service starts at boot by itself (it must start from the timer: no wantedBy)")
+              ((acmeSvc.wantedBy or [ ]) == [ ])
+          ++ check (p "the ACME timer is not wanted by timers.target, or does not retry hourly") (
+            lib.elem "timers.target" (acmeTimer.wantedBy or [ ])
+            && (acmeTimer.timerConfig.OnUnitInactiveSec or "") == "1h"
+          )
+          # `Requires=` nginx would propagate the restart the unit itself asks
+          # for back to the unit.
+          ++ check (p "the ACME service requires nginx (a restart would kill it) or does not follow it") (
+            !(lib.elem "nginx.service" (acmeSvc.requires or [ ]))
+            && lib.elem "nginx.service" (acmeSvc.after or [ ])
+          )
+          ++
+            check (p "the ACME directory is not Let's Encrypt's by default, or is not the unit's environment")
+              (
+                hubCfg.acme.directoryUrl == "https://acme-v02.api.letsencrypt.org/directory"
+                && acmeSvc.environment.AH_ACME_DIRECTORY_URL == hubCfg.acme.directoryUrl
+              )
+          ++ check (p "the ACME unit is not ordered after the slot unit, or does not require it") (
+            lib.elem "ah-hub-tls-slot.service" (acmeSvc.after or [ ])
+            && lib.elem "ah-hub-tls-slot.service" (acmeSvc.requires or [ ])
+          )
+          ++
+            check
+              (p "the load balancer does not serve the HTTP-01 challenge from the tmpfs webroot, or loses the 308 redirect")
+              (
+                let
+                  http = config.services.nginx.virtualHosts."ah-load-balancer-http";
+                  challenge = http.locations."^~ /.well-known/acme-challenge/".extraConfig or "";
+                in
+                lib.hasInfix "root /run/ah-hub/acme-challenge;" challenge
+                && lib.hasInfix "include /run/ah-hub/tls/redirect.conf;" http.locations."/".extraConfig
+              )
+          # The ACME units are the only ones named after ACME: NixOS's own
+          # `security.acme` units (acme-*) are not in the image.
+          ++ check (p "a NixOS security.acme unit exists in the appliance") (
+            lib.all (n: !(lib.hasPrefix "acme-" n)) (lib.attrNames services)
+            && lib.all (n: !(lib.hasPrefix "acme-" n)) (lib.attrNames config.systemd.timers)
           )
         )
       )

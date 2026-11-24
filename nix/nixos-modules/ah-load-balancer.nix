@@ -656,6 +656,22 @@ in
         '';
       };
 
+      runtime.acmeChallengeRoot = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/ah-hub/acme-challenge";
+        description = ''
+          Webroot of the ACME HTTP-01 challenge in `runtime` mode. When set,
+          the port-80 host answers `/.well-known/acme-challenge/<token>` from
+          `<root>/.well-known/acme-challenge/<token>` (the layout lego's and
+          certbot's webroot solvers write) and keeps the `308` redirect for
+          every other path. The ACME client is the host's own unit (the
+          `runtime` mode has no `security.acme` certificate); the directory
+          must be readable by the `nginx` user. `null` serves no challenge,
+          which is what a mode without ACME wants.
+        '';
+      };
+
       runtime.requiresMountsFor = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -1121,15 +1137,28 @@ in
     # is `https://<AH_PUBLIC_DOMAIN>` when a domain was given and the request's
     # own host otherwise; both are decided at boot, so the statement is the
     # `redirect.conf` the provisioning unit generates, included here. A 308
-    # (unlike a 301) keeps a POST's method and body across the redirect. The
-    # ACME challenge location of the `acme` mode is added to this host by the
-    # stage that realises that mode.
+    # (unlike a 301) keeps a POST's method and body across the redirect. When
+    # the host runs an ACME client (`runtime.acmeChallengeRoot`), the HTTP-01
+    # challenge path is the one thing port 80 answers itself: `^~` makes this
+    # prefix win over every regex location and `/`, and `try_files` answers
+    # 404 for a token that is not there instead of redirecting a CA's
+    # validation request to HTTPS (RFC 8555 section 8.3: the CA fetches
+    # `http://<domain>/.well-known/acme-challenge/<token>`).
     services.nginx.virtualHosts."ah-load-balancer-http" = lib.mkIf runtimeMode {
       serverName = hostName;
       default = cfg.domain == "";
-      locations."/".extraConfig = ''
-        include ${runtimeSlot}/redirect.conf;
-      '';
+      locations = {
+        "/".extraConfig = ''
+          include ${runtimeSlot}/redirect.conf;
+        '';
+      }
+      // lib.optionalAttrs (cfg.tls.runtime.acmeChallengeRoot != null) {
+        "^~ /.well-known/acme-challenge/".extraConfig = ''
+          root ${cfg.tls.runtime.acmeChallengeRoot};
+          default_type text/plain;
+          try_files $uri =404;
+        '';
+      };
     };
 
     # The non-ACME modes' certificate and key, read by systemd as root (see
