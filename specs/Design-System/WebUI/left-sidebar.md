@@ -419,15 +419,22 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 ### The `sidebars` group requirements
 
-- **LSB-52** **Header heights:** the left header block (the top row +
-  filter) and the right sidebar's tab bar + filter row end on the same y;
+- **LSB-52** **Header heights:** both sidebars open with a header band
+  exactly `--spacing-sidebar-header` tall (42 px, app.css, one token): the
+  left one is the top row (the fleet pulse strip and + New, the band less its
+  8 px top inset: 34 px), the right one its tab bar (RSB-1); each filter box
+  then starts 8 px (`inset-panel`) below its band. So the left header block
+  (the top row + filter) and the right sidebar's tab bar + filter row end on
+  the same y;
   neither header block has a rule under it: each ends at its filter box's
   bottom edge (one boundary per separation, Design-System.md "Borders"), and
   the two filter boxes' bottom edges are on one y. Both sidebars inset their
   top row, filter box, tab bar and lists by the one `inset-panel` token
   (8 px).
 - **LSB-53** **Filter boxes aligned:** the two filter boxes' top edges are
-  equal (±0 px at 1280 and 1920, ±1 px at 900 and 1600) and their heights,
+  equal (within 0.5 px at every width where both sidebars sit beside the
+  centre; the play function of the `Pages/TaskDetails` story `ReviewAreqs`
+  checks 1600, 1280, 1000 and 900 px) and their heights,
   radii, fills, borders, placeholder colours and advanced toggles are
   identical (RS-AREQ19, WHOME-AREQ9).
 - **LSB-54** **Row rhythm:** left rows are 32 px; the right sidebar's list

@@ -531,7 +531,54 @@ export const CodeWideDiffOnly: Story = {
  */
 export const ReviewAreqs: Story = {
   render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+  // `yarn test:storybook --includeTags header-alignment` runs this check alone.
+  tags: ['header-alignment'],
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await expectFilterBoxesAligned(canvasElement);
+  },
 };
+
+/** The widths the header alignment is checked at: both sidebars beside the centre at each. */
+const HEADER_ALIGNMENT_WIDTHS = [1600, 1280, 1000, 900];
+
+/**
+ * The header invariant (RSB-1, LSB-52, LSB-53): the left sidebar's filter box
+ * and the right sidebar's start at the same y, within 0.5 px, at every width
+ * where both sidebars sit beside the centre. The page is narrowed by its
+ * root's width (the shell follows it), so one run checks every width; the
+ * Storybook test runner runs it (`yarn test:storybook`; alone with
+ * `--includeTags header-alignment`).
+ */
+async function expectFilterBoxesAligned(canvasElement: HTMLElement): Promise<void> {
+  const leftFilter = () =>
+    canvasElement.querySelector<HTMLElement>(
+      '[data-testid="left-sidebar"] [data-testid="history-search"]',
+    );
+  const rightFilter = () =>
+    canvasElement.querySelector<HTMLElement>('[data-testid="changes-filter"]');
+  await waitFor(() => {
+    expect(leftFilter()).not.toBeNull();
+    expect(rightFilter()).not.toBeNull();
+  });
+  const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+  const width = canvasElement.style.width;
+  try {
+    for (const w of HEADER_ALIGNMENT_WIDTHS) {
+      canvasElement.style.width = `${w}px`;
+      // The shell's resize observer re-fits the columns before the next paint.
+      await frame();
+      await frame();
+      const left = leftFilter()!.getBoundingClientRect().top;
+      const right = rightFilter()!.getBoundingClientRect().top;
+      expect(
+        Math.abs(left - right),
+        `filter boxes at ${w} px: left ${left}, right ${right}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  } finally {
+    canvasElement.style.width = width;
+  }
+}
 
 /** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
 export const ReviewSpecChanges: Story = {

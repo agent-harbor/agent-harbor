@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket -->
+<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel -->
 
 # Right sidebar (the changes sidebar) — design brief
 
@@ -68,17 +68,39 @@ Top workflows, each of which must be fast and obvious from a screenshot:
 
 - **RSB-1** The sidebar has exactly two fixed rows above its scroll area: the
   tab bar, then the filter box. Nothing else sits above the tabs (no
-  "Files"/"Changes" level, no grouping dropdown, no title row; RS-AREQ9,
-  RS-AREQ19).
+  "Files"/"Changes" level, no grouping dropdown, no title row, and no notice:
+  "Changes unavailable" sits under the filter box; RS-AREQ9, RS-AREQ19). The
+  tab bar is exactly `--spacing-sidebar-header` tall (42 px, app.css), the
+  one token the left sidebar's header band uses too, so the two filter boxes
+  sit at the same y on every page and at every width (LSB-52, LSB-53).
+  Decided (operator, 2026-11-24, verbatim, typo kept): "Previously, I've
+  requested the tab bar of the right sidebar to have a height that precisel
+  matches the height of the indicator and the + New button area, so the
+  positions of the filter boxes in both sidebars can be vertically aligned.
+  This has been broken."
 - **RSB-2** The five tabs read, in order, **Requirements**, **Specs**,
   **Implementation Details**, **Tests**, **Code** (RS-AREQ9). Labels are
   exactly these words in both themes and at every width where they fit.
-- **RSB-3** The tab bar is one row at every captured size, never wrapped to a
-  second line. Where the sidebar is narrower than the five full labels need
-  (in practice below ~420 px, e.g. at the 900 size), the tabs switch to short
-  labels (`Reqs`, `Specs`, `Impl.`, `Tests`, `Code`) with the full name as
-  the tooltip and accessible name, or the bar scrolls horizontally with an
-  edge fade. A wrapped tab bar fails (today `flex-wrap` allows it).
+- **RSB-3** The tab bar is one row at every width, never wrapped and never
+  scrolled sideways, in three forms by the room it has: from a 560 px bar
+  the tabs with their full labels; narrower, the same tabs with short labels
+  (`Reqs`, `Specs`, `Impl.`, `Tests`, `Code`) with the full name as the
+  tooltip and accessible name; and where even the short labels do not fit
+  (a sidebar near its 220 px minimum, e.g. both sidebars open at 900), a
+  compact select: the current category's full name, its count badge and a
+  chevron, a 28 px control with the interactive boundary, which opens a
+  listbox of every category with its count (the shared `.popup-surface` and
+  `.popup-item` rows, placed by the anchored-popup helper, POP-11) with a ✓
+  and `aria-selected` on the current one. Decided (operator, 2026-11-24,
+  verbatim): "I like how the current tab bar switches to shorter names as I
+  make the sidebar smaller, but I don't like how it becomes horizontally
+  scrollable in the end. It can switch to a combo-box perhaps." Keyboard and
+  screen readers: the tabs are a `tablist` (`aria-selected`, roving
+  `tabindex`; ←/→ wrap, Home, End select and focus a tab) over a `tabpanel`
+  (the scroll area, labelled by its tab); the compact form is a button with
+  `aria-haspopup="listbox"` and `aria-expanded` (↓/↑ or a click open it),
+  its listbox takes ↑/↓, Home, End, Enter/Space (choose), Escape (close,
+  focus back on the button) and Tab (close).
 - **RSB-4** The selected tab is identified by at least two cues: a 2 px
   underline in `--brand-primary` spanning the label, and heading-coloured
   medium-weight text; unselected tabs are `--text-secondary` regular. The
