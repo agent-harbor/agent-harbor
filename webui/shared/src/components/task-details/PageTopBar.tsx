@@ -85,7 +85,12 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
     // its row starts after the OS window controls (TOP-57..TOP-59,
     // src/lib/window-controls.ts in the app). The lights are centred on the row.
     <header
-      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
+      // With the strip under the row there is no top edge: the macOS inset keeps
+      // its 10 px above the row, so the row stays on the lights' axis (y = 32,
+      // TOP-57) as with the strip on top.
+      class={`window-titlebar relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${
+        edgeAt() === 'bottom' ? 'window-inset:pt-2.5' : ''
+      } ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>
