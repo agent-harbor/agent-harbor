@@ -898,8 +898,9 @@ impl RecorderHandle {
     /// ([`ah_core::session_control::send_acknowledged`]). A client that closed
     /// right after its write could be refused on macOS, where the recorder
     /// attests a peer by a pid the kernel stops reporting once the peer has
-    /// closed, and its frame was then dropped without a trace
-    /// (`issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`).
+    /// closed, and its frame was then dropped without a trace (`specs/Auto-Daemonization.md`, the session socket's steering rule;
+    /// `test_recorder_obeys_a_socket_stop_sent_while_it_cannot_accept` in
+    /// `tests/recorder_integration.rs`).
     ///
     /// A refused or unapplied frame is an error; an unconfirmed one (a recorder
     /// binary that predates acknowledgements, or no answer in time) is logged

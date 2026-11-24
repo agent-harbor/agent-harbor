@@ -486,7 +486,7 @@ async fn test_recorder_kill_terminates_and_reaps_recorded_process_tree() -> anyh
 
 /// A stop sent over the recorder's session socket is obeyed even when the
 /// recorder cannot accept the connection until after the client has written
-/// it (`issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`).
+/// it.
 ///
 /// On macOS the recorder attests a session-socket peer by its pid, which the
 /// kernel no longer reports once the peer has closed (`LOCAL_PEEREPID` fails

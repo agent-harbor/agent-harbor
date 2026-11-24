@@ -460,8 +460,8 @@ async fn command_client_answer_survives_an_immediate_disconnect() {
 
 /// A command-only client that asks for an acknowledgement gets it once its
 /// stop has been handed to the session, ahead of a 4 MiB backlog it never
-/// reads in full, and only then closes
-/// (`issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`).
+/// reads in full, and only then closes (`specs/Auto-Daemonization.md`, the session socket's steering rule;
+/// `ah_core::session_control`).
 /// No mock: the real session socket and the production client.
 #[tokio::test]
 async fn command_client_stop_is_acknowledged_after_it_is_handed_over() {

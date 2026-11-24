@@ -8745,8 +8745,7 @@ impl NativeTuiHarnessBuilder {
 ///
 /// Closing right after the write lost frames two ways: on macOS the recorder
 /// refuses a peer that has already closed when it is accepted (it attests
-/// peers by a pid the kernel stops reporting then;
-/// `issues/2026-11-24-on-macos-the-recorder-drops-a-stop-from-a-client-that-closes-before-it-is-accepted.org`),
+/// peers by a pid the kernel stops reporting then; `specs/Auto-Daemonization.md`, the session socket's steering rule),
 /// and a Windows named pipe can discard bytes its reader had not consumed when
 /// the writing end is closed. Waiting for the answer avoids both, and replaces
 /// the backlog drain and the half-close these clients used before.
