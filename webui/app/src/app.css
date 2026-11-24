@@ -132,7 +132,7 @@
      stage statuses on command names, the pipe's inlay byte counter and the
      stop button. Each text colour is >= 4.5:1 on the feed's surfaces. */
   --cmd-flag: #facc15;
-  --cmd-string: #4ade80;
+  --cmd-string: #5eead4;
   --cmd-path: #60a5fa;
   --cmd-op: #c084fc;
   --cmd-var: #fb923c;
@@ -307,7 +307,7 @@
 
   /* Status: the same hues, dark enough for white (the 600 tones as dots,
      darker tones as words); waiting stays a yellow amber, not olive. */
-  --status-active: #0284c7;
+  --status-active: #0891b2;
   --status-active-text: #075985;
   --status-queued: #7c3aed;
   --status-queued-text: #6d28d9;
@@ -337,11 +337,14 @@
   /* The command line: the dark theme's hues at AA on white and on the grey
      card (>= 4.5:1). */
   --cmd-flag: #965900;
-  --cmd-string: #007634;
+  --cmd-string: #116f75;
   --cmd-path: #1d4ed8;
   --cmd-op: #7e22ce;
   --cmd-var: #bb3a00;
   --cmd-redir: #be185d;
+  /* The added row, a brighter green than the status's on white: 13 % of it read
+     as grey (theme-contrast.test.ts, MIN_DIFF_TINT). */
+  --diff-add-bg: color-mix(in oklch, #16a34a 14%, transparent);
   --cmd-running: var(--status-active-text);
   --cmd-ok: #15803d;
   --cmd-fail: #b91c1c;
@@ -427,7 +430,7 @@
   --surface-section: #282a36;
   --text-primary: #f8f8f2;
   --text-secondary: #c8cad8;
-  --text-muted: #9aa3cf;
+  --text-muted: #a4a8c0;
   --text-heading: #ffffff;
   --text-inverse: #1b1c24;
   --border-default: #44475a;
@@ -461,12 +464,12 @@
   --question-chip-bg: rgb(255 184 108 / 0.2);
   --question-border: rgb(255 184 108 / 0.35);
   --question-edge: #e09a50;
-  --cmd-flag: #f1fa8c;
-  --cmd-string: #50fa7b;
+  --cmd-flag: #ffb86c;
+  --cmd-string: #f1fa8c;
   --cmd-path: #8be9fd;
-  --cmd-op: #c59bff;
-  --cmd-var: #ffb86c;
-  --cmd-redir: #ff83d0;
+  --cmd-op: #ff79c6;
+  --cmd-var: #bd93f9;
+  --cmd-redir: #ff9580;
   --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
   --cmd-fail: var(--status-error);
@@ -510,7 +513,7 @@
   --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
   --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
   --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
-  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 10%, transparent);
   --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
@@ -556,7 +559,7 @@
   --brand-hover: #8fbcbb;
   --brand-light: rgb(136 192 208 / 0.1);
   --brand-glow: rgb(136 192 208 / 0.4);
-  --status-active: #5ea9e0;
+  --status-active: #58a3e6;
   --status-active-text: #9ccbef;
   --status-queued: #c895bf;
   --status-queued-text: #dcb5d5;
@@ -566,7 +569,7 @@
   --status-warning-text: #e0a593;
   --status-error: #de6873;
   --status-error-text: #e6a0a6;
-  --status-success: #a3be8c;
+  --status-success: #a5bf84;
   --status-success-text: #bcd3a8;
   --status-paused: #8a8f99;
   --status-paused-text: #c6c9cf;
@@ -581,11 +584,11 @@
   --question-border: rgb(235 203 139 / 0.35);
   --question-edge: #c9a865;
   --cmd-flag: #ebcb8b;
-  --cmd-string: #b1cc9a;
+  --cmd-string: #7cd3bd;
   --cmd-path: #95cddd;
   --cmd-op: #deb9d7;
   --cmd-var: #f8b49f;
-  --cmd-redir: #ffaccb;
+  --cmd-redir: #feb2f2;
   --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
   --cmd-fail: var(--status-error);
@@ -630,7 +633,7 @@
   --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
   --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
   --diff-add-bg: color-mix(in oklch, var(--status-success) 22%, transparent);
-  --diff-del-bg: color-mix(in oklch, var(--status-error) 20%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 17%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 40%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 38%, transparent);
   --overlay-scrim: rgb(0 0 0 / 0.9);
@@ -675,7 +678,7 @@
   --brand-hover: #82c0f3;
   --brand-light: rgb(97 175 239 / 0.1);
   --brand-glow: rgb(97 175 239 / 0.4);
-  --status-active: #4cc2c6;
+  --status-active: #47c6bf;
   --status-active-text: #7fd3d6;
   --status-queued: #c678dd;
   --status-queued-text: #d7a0e8;
@@ -700,7 +703,7 @@
   --question-border: rgb(229 192 123 / 0.35);
   --question-edge: #c49a4e;
   --cmd-flag: #e5c07b;
-  --cmd-string: #98c379;
+  --cmd-string: #56b6c2;
   --cmd-path: #61afef;
   --cmd-op: #db8cf3;
   --cmd-var: #d69f6b;
@@ -748,8 +751,8 @@
   --output-error-gutter: color-mix(in oklch, var(--status-error) 15%, transparent);
   --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
   --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
-  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
-  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-bg: color-mix(in oklch, #4fbf3a 11%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 15%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
   --overlay-scrim: rgb(0 0 0 / 0.9);
@@ -796,7 +799,7 @@
   --brand-glow: rgb(108 180 234 / 0.4);
   --status-active: #268bd2;
   --status-active-text: #6db5ec;
-  --status-queued: #8a8fdb;
+  --status-queued: #8d8adc;
   --status-queued-text: #a9adea;
   --status-waiting: #b58900;
   --status-waiting-text: #d9a92a;
@@ -819,9 +822,9 @@
   --question-border: rgb(181 137 0 / 0.35);
   --question-edge: #b58900;
   --cmd-flag: #c99c14;
-  --cmd-string: #8ccf6a;
+  --cmd-string: #35ada2;
   --cmd-path: #4aa3e3;
-  --cmd-op: #9a9ee0;
+  --cmd-op: #94a717;
   --cmd-var: #f27e49;
   --cmd-redir: #f672ac;
   --cmd-running: var(--status-active-text);
@@ -868,7 +871,7 @@
   --output-warning-bg: color-mix(in oklch, var(--status-warning) 8%, transparent);
   --output-warning-gutter: color-mix(in oklch, var(--status-warning) 15%, transparent);
   --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
-  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 16%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
   --overlay-scrim: rgb(0 0 0 / 0.9);
@@ -913,7 +916,7 @@
   --brand-hover: #155a8d;
   --brand-light: rgb(27 106 166 / 0.08);
   --brand-glow: transparent;
-  --status-active: #2a86c8;
+  --status-active: #2888dd;
   --status-active-text: #175d91;
   --status-queued: #7a52b3;
   --status-queued-text: #643f9c;
@@ -927,9 +930,9 @@
   --status-success-text: #2f6620;
   --status-paused: #6b7f86;
   --status-paused-text: #4f6369;
-  --status-skipped: #6f8186;
+  --status-skipped: #7c878b;
   --status-skipped-text: #57696f;
-  --status-neutral: #6f8186;
+  --status-neutral: #7c878b;
   --status-neutral-text: var(--text-secondary);
   --question-fg: #6e5200;
   --question-bg: #fbf0cf;
@@ -938,9 +941,9 @@
   --question-border: #e3cb7c;
   --question-edge: #9a7400;
   --cmd-flag: #7b5d00;
-  --cmd-string: #2f6620;
+  --cmd-string: #006e68;
   --cmd-path: #1666a2;
-  --cmd-op: #5459af;
+  --cmd-op: #576800;
   --cmd-var: #a63d0d;
   --cmd-redir: #ad2a69;
   --cmd-running: var(--status-active-text);
@@ -986,8 +989,8 @@
   --output-error-gutter: color-mix(in srgb, var(--status-error) 14%, white);
   --output-warning-bg: color-mix(in srgb, var(--status-warning) 8%, white);
   --output-warning-gutter: color-mix(in srgb, var(--status-warning) 16%, white);
-  --diff-add-bg: color-mix(in oklch, #2aa198 12%, transparent);
-  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-bg: color-mix(in oklch, #2aa198 19%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 14%, transparent);
   --diff-add-hl: color-mix(in oklch, #2aa198 26%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
   --overlay-scrim: rgb(0 0 0 / 0.9);
@@ -1004,7 +1007,7 @@
   --overlay-accent-text: #05070d;
   --text-on-waiting: #002b36;
   --status-waiting-fill: #e0b22e;
-  --surface-chrome: var(--surface-section);
+  --surface-chrome: #f6efdb;
   --action-primary: var(--brand-primary);
   --action-primary-hover: var(--brand-hover);
   --action-primary-text: var(--text-inverse);
@@ -1032,13 +1035,13 @@
   --brand-hover: #0550ae;
   --brand-light: rgb(9 105 218 / 0.08);
   --brand-glow: transparent;
-  --status-active: #0550ae;
-  --status-active-text: #033d8b;
+  --status-active: #054a9c;
+  --status-active-text: #054a9c;
   --status-queued: #8250df;
   --status-queued-text: #6639ba;
   --status-waiting: #9a6700;
   --status-waiting-text: #7d4e00;
-  --status-warning: #bc4c00;
+  --status-warning: #c55a00;
   --status-warning-text: #953800;
   --status-error: #d0213a;
   --status-error-text: #a40e26;
@@ -1057,10 +1060,10 @@
   --question-border: #eac54f;
   --question-edge: #9a6700;
   --cmd-flag: #7d4e00;
-  --cmd-string: #116329;
-  --cmd-path: #0550ae;
-  --cmd-op: #7a47d5;
-  --cmd-var: #953800;
+  --cmd-string: #0a3069;
+  --cmd-path: #8041d6;
+  --cmd-op: #c9182b;
+  --cmd-var: #0550ae;
   --cmd-redir: #b52f81;
   --cmd-running: var(--status-active-text);
   --cmd-ok: var(--status-success);
@@ -1105,7 +1108,7 @@
   --output-error-gutter: color-mix(in srgb, var(--status-error) 14%, white);
   --output-warning-bg: color-mix(in srgb, var(--status-warning) 8%, white);
   --output-warning-gutter: color-mix(in srgb, var(--status-warning) 16%, white);
-  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 18%, transparent);
   --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
   --diff-add-hl: color-mix(in oklch, var(--status-success) 22%, transparent);
   --diff-del-hl: color-mix(in oklch, var(--status-error) 22%, transparent);
