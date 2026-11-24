@@ -69,9 +69,12 @@ own. The two original themes keep their own files,
 ## THM-4 Mechanism
 
 - The root element names the theme: `<html data-theme="<id>">`. A
-  light-based theme also carries the `light` class, so everything that keys
-  on `.light` (the `color-scheme`, the activity feed's light hues) follows
-  it.
+  light-based theme also carries the `light` class, which sets the
+  `color-scheme` and tells a separate document (a feedback form) the base.
+  No component colour keys on `.light`: components derive their colours
+  from the semantic tokens, so one definition serves every theme (the
+  activity feed's author colours take their lightness from the theme's
+  text, [activity-feed-gui.md FST-2](WebUI/activity-feed-gui.md)).
 - `dark` is the `:root` block of `webui/app/src/app.css`, `light` the
   `:root.light` block; every other theme is ONE block
   `:root[data-theme='<id>']` after them that sets every token the dark block

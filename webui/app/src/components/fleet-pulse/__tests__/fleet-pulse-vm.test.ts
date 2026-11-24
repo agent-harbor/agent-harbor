@@ -14,7 +14,11 @@ import type { Feed, BalanceSnapshot } from '@agent-harbor/webui-shared/lib/fleet
 
 import type { ActivitySink, FleetPulseServices } from '../fleet-pulse-services';
 import { createFleetPulseVM, type FleetPulseVM } from '../fleet-pulse-vm';
-import { STAND_IN_NOW, createStandInFleetPulseServices, type StandInScenario } from '../stand-in';
+import {
+  STAND_IN_NOW,
+  createStandInFleetPulseServices,
+  type StandInScenario,
+} from '../../../stand-ins/fleet-pulse';
 
 let dispose: (() => void) | undefined;
 afterEach(() => dispose?.());

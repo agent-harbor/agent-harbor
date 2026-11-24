@@ -7,12 +7,11 @@
  * page. Also used by the feed-style prototypes' In Page stories (FST-33).
  */
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../../stand-ins/inbox';
 import {
   createMockTaskDetailsServices,
   type TaskDetailsFixture,
@@ -24,16 +23,14 @@ export function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOption
   return (
     <StorybookProviders>
       {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
-      <FakeInboxProvider>
-        <AppFrame>
-          <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(
-              standInServices(createMockTaskDetailsServices(fixture)),
-              options,
-            )}
-          />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false}>
+        <TaskDetailsPageView
+          vm={createTaskDetailsPageVM(
+            standInServices(createMockTaskDetailsServices(fixture)),
+            options,
+          )}
+        />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

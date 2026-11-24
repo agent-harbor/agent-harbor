@@ -616,30 +616,21 @@ side with the left-sidebar captures of [left-sidebar.md](left-sidebar.md)
 
 ### Review-adjacent panels (`components` group, family check)
 
-These panels are not mounted in the sidebar today (`CodeReviewPanel`,
-`MemoryBrowser`, `SemanticSearchPanel` are story-only; `SnapshotBrowser`
-is the Recorded-changes modal; `SpecSuggestionsPanel` lives in the
+These panels are not in the sidebar (`SnapshotBrowser` is the
+Recorded-changes modal; `SpecSuggestionsPanel` lives in the
 Instructions Card), but they show review content and must look like the
 sidebar's card family (RSB-12, RSB-14, RSB-61, RSB-65): one capture each at
 1600, dark and light:
-`task-details-codereviewpanel--with-findings`,
-`task-details-codereviewpanel--mixed-results`,
-`task-details-codereviewpanel--pending-review`,
-`components-taskdetails-memorybrowser--with-files`,
-`components-taskdetails-memorybrowser--single-file-open`,
-`components-taskdetails-memorybrowser--empty`,
-`components-taskdetails-semanticsearchpanel--with-results`,
-`components-taskdetails-semanticsearchpanel--searching`,
-`components-taskdetails-semanticsearchpanel--error`,
-`components-taskdetails-semanticsearchpanel--no-index`,
 `task-details-snapshotbrowser--default`,
 `task-details-snapshotbrowser--empty`,
 `task-details-snapshotbrowser--large-history`,
 `components-specsuggestionspanel--mixed-results`,
 `components-specsuggestionspanel--collapsed`,
 `components-specsuggestionspanel--error-state`. They fail if they use
-`gray-*`/`white/x` utilities (all but CodeReviewPanel and MemoryBrowser
-do today), sub-10 px text, or a card style unlike RSB-14.
+`gray-*`/`white/x` utilities, sub-10 px text, or a card style unlike
+RSB-14. (The story-only `CodeReviewPanel`, `MemoryBrowser` and
+`SemanticSearchPanel` were removed, 2026-11-24: review findings are the
+changes sidebar's, and no spec places the other two.)
 
 ### Missing stories (needed for this brief)
 

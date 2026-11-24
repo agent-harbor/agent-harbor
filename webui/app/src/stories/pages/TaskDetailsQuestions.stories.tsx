@@ -13,12 +13,11 @@ import { expect, userEvent, within } from 'storybook/test';
 import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
 
 import { manyFeedbackRequests, richQuestionExamples } from '../fixtures/feedback';
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../../stand-ins/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -59,16 +58,14 @@ function inboxItemsFor(questions: readonly FeedbackResponseItem[]): InboxItem[] 
 function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
   return (
     <StorybookProviders>
-      <FakeInboxProvider items={inboxItemsFor(fixture.feedback ?? [])}>
-        <AppFrame>
-          <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(
-              standInServices(createMockTaskDetailsServices(fixture)),
-              options,
-            )}
-          />
-        </AppFrame>
-      </FakeInboxProvider>
+      <AppPageFrame navbar={false} inboxItems={inboxItemsFor(fixture.feedback ?? [])}>
+        <TaskDetailsPageView
+          vm={createTaskDetailsPageVM(
+            standInServices(createMockTaskDetailsServices(fixture)),
+            options,
+          )}
+        />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }

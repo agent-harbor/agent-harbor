@@ -36,7 +36,10 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
-import type { ActivitySink, FleetPulseServices } from './fleet-pulse-services';
+import type {
+  ActivitySink,
+  FleetPulseServices,
+} from '../components/fleet-pulse/fleet-pulse-services';
 
 export type StandInScenario = 'onTarget' | 'above' | 'below' | 'today' | 'unavailable' | 'loading';
 

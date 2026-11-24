@@ -16,7 +16,7 @@ import {
   acceptRemedies,
   subscribeActivityStream,
 } from '../live-services';
-import { standInBalance } from '../stand-in';
+import { standInBalance } from '../../../stand-ins/fleet-pulse';
 
 function sseResponse(chunks: string[]): Response {
   const encoder = new TextEncoder();

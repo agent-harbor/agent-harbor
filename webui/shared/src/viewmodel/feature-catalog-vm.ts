@@ -763,14 +763,47 @@ export function withStagedPriorities(
 }
 
 /**
- * The operator turn that carries staged priority edits to the Manager: the
- * catalog is the session's file, so the UI never writes it behind the agent
- * working on it (specs/Specialized-Spec-Renderers.md § Editing).
+ * One operator comment on a feature, staged with the priority edits
+ * (specs/Specialized-Spec-Renderers.md SSR-AREQ16): on the whole feature, on
+ * one acceptance criterion, or on text selected in the feature.
  */
-export function priorityEditsMessage(input: {
+export interface FeatureComment {
+  id: string;
+  featureId: string;
+  /** What the comment is about: the whole feature, a criterion, or a selection. */
+  on: 'feature' | 'criterion' | 'selection';
+  /** The criterion's text or the selected text; null for the whole feature. */
+  quote: string | null;
+  text: string;
+}
+
+/** One comment as a line of the turn ("Regarding …", the AREQ comments' phrasing). */
+export function featureCommentLine(
+  c: FeatureComment,
+  f: Pick<FeatureEntry, 'id' | 'name'>,
+): string {
+  const quote = c.quote?.replace(/\s+/g, ' ').trim();
+  const where =
+    c.on === 'criterion' && quote
+      ? `\`${f.id}\` (${f.name}), acceptance criterion "${quote}"`
+      : quote
+        ? `\`${f.id}\` (${f.name}), regarding "${quote}"`
+        : `\`${f.id}\` (${f.name})`;
+  return `- On ${where}: ${c.text.trim().replace(/\s*\n\s*/g, ' ')}`;
+}
+
+/**
+ * The operator turn that carries the staged review of a catalog to the
+ * Manager — priority edits and comments together, one turn: the catalog is
+ * the session's file, so the UI never writes it behind the agent working on
+ * it (specs/Specialized-Spec-Renderers.md SSR-AREQ10, SSR-AREQ16). Empty when
+ * nothing is staged.
+ */
+export function catalogReviewMessage(input: {
   catalogDir: string;
   features: readonly FeatureEntry[];
   staged: Readonly<Record<string, FeaturePriority>>;
+  comments?: readonly FeatureComment[];
 }): string {
   const byId = new Map(input.features.map(f => [f.id, f]));
   const rows = Object.entries(input.staged)
@@ -778,12 +811,17 @@ export function priorityEditsMessage(input: {
     .filter((r): r is { f: FeatureEntry; p: FeaturePriority } => !!r.f && r.f.priority !== r.p)
     .sort((a, b) => priorityNumber(a.p) - priorityNumber(b.p) || cmp(a.f.name, b.f.name))
     .map(({ f, p }) => `- \`${f.id}\` (${f.name}): ${f.priority} → ${p}`);
-  if (rows.length === 0) return '';
-  return [
-    `Re-prioritise the feature catalog \`${input.catalogDir}/\`:`,
-    '',
-    ...rows,
-    '',
-    'Set `:priority:` in each feature file and rebuild `Feature-Index.org`.',
-  ].join('\n');
+  const notes = (input.comments ?? [])
+    .filter(c => c.text.trim() !== '')
+    .map(c =>
+      featureCommentLine(c, byId.get(c.featureId) ?? { id: c.featureId, name: c.featureId }),
+    );
+  if (rows.length === 0 && notes.length === 0) return '';
+  const out = [`Review of the feature catalog \`${input.catalogDir}/\`:`];
+  if (rows.length) out.push('', 'Re-prioritise:', '', ...rows);
+  if (notes.length) out.push('', 'Comments:', '', ...notes);
+  if (rows.length) {
+    out.push('', 'Set `:priority:` in each feature file and rebuild `Feature-Index.org`.');
+  }
+  return out.join('\n');
 }

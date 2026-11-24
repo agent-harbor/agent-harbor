@@ -623,18 +623,16 @@ Each component that has visual output should have stories covering:
 
 Listed in order of visual complexity and user-facing importance:
 
-| Priority | Component                | Story Count (est.) | Notes                                            |
-| -------- | ------------------------ | ------------------ | ------------------------------------------------ |
-| P0       | `SessionCard`            | 17 (exists)        | Expand with ViewModel-based variants             |
-| P0       | `DraftTaskCard`          | ~10                | All draft states, validation errors, save status |
-| P0       | `AgentActivity`          | ~8                 | Row types, overflow, empty state                 |
-| P1       | `TaskFeed`               | ~6                 | Empty, single session, multiple sections         |
-| P1       | `DiffViewer`             | ~5                 | Single file, multi-file, large diffs             |
-| P1       | `Toast`                  | ~4                 | Error, success, info, queue overflow             |
-| P2       | `Navbar`                 | ~3                 | Default, with breadcrumbs, collapsed             |
-| P2       | `Footer`                 | ~2                 | Default, expanded status                         |
-| P2       | `ChatBox`                | ~5                 | Empty, with messages, streaming                  |
-| P2       | `ContextWindowIndicator` | ~4                 | Green/yellow/red, expanded tooltip               |
+| Priority | Component       | Story Count (est.) | Notes                                            |
+| -------- | --------------- | ------------------ | ------------------------------------------------ |
+| P0       | `SessionCard`   | 17 (exists)        | Expand with ViewModel-based variants             |
+| P0       | `DraftTaskCard` | ~10                | All draft states, validation errors, save status |
+| P0       | `AgentActivity` | ~8                 | Row types, overflow, empty state                 |
+| P1       | `TaskFeed`      | ~6                 | Empty, single session, multiple sections         |
+| P1       | `DiffViewer`    | ~5                 | Single file, multi-file, large diffs             |
+| P1       | `Toast`         | ~4                 | Error, success, info, queue overflow             |
+| P2       | `Navbar`        | ~3                 | Default, with breadcrumbs, collapsed             |
+| P2       | `Footer`        | ~2                 | Default, expanded status                         |
 
 ### Snapshot Testing with Storybook
 
@@ -910,7 +908,8 @@ the stories.
     (`FocusContext`, `SessionContext`, `DraftContext`) and `useNavigate`, and
     lays out its own header, drafts, tasks and sessions sections. The story
     renders `DashboardContent` (draft cards, the filter bar, the session
-    grid) over mock props. The operator prefers the story's look, so the View
+    grid; removed with its story once the page existed, 2026-11-24) over mock
+    props. The operator prefers the story's look, so the View
     adopts the `DashboardContent` composition and keeps the behaviour
     `TaskFeed` has that the story lacks (fleet launch notices, the tasks
     section, keyboard navigation and its announcements, the plugin inbox).
