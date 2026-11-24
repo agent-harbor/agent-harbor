@@ -343,18 +343,42 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   let grid: HTMLUListElement | undefined;
   /** How many cards a row of the grid holds (measured; 1 in a narrow column). */
   const [columns, setColumns] = createSignal(1);
+  /** How a selection still to be brought into view lands; null once the reader scrolls. */
+  let reveal: ScrollLogicalPosition | null = null;
+  /** Whether a selection was revealed yet: the first one (a link's) is centred. */
+  let revealed = false;
+  const revealSelected = () => {
+    const key = vm.selected();
+    if (!reveal || !key || !grid) return;
+    grid.querySelector(`#${cardId(key)}`)?.scrollIntoView?.({ block: reveal });
+  };
 
   onMount(() => {
     const measure = () => {
       if (!grid) return;
       const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
       setColumns(Math.max(1, tracks));
+      // Cards reflow as the columns, fonts and sidebars settle: keep a pending
+      // reveal on its card until the reader scrolls (WSI-28).
+      revealSelected();
     };
     measure();
     if (typeof ResizeObserver !== 'undefined' && grid) {
       const observer = new ResizeObserver(measure);
       observer.observe(grid);
       onCleanup(() => observer.disconnect());
+    }
+    const scroller = grid?.parentElement;
+    if (scroller) {
+      const settle = () => (reveal = null);
+      for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+        scroller.addEventListener(type, settle, { passive: true });
+      }
+      onCleanup(() => {
+        for (const type of ['wheel', 'touchstart', 'pointerdown'] as const) {
+          scroller.removeEventListener(type, settle);
+        }
+      });
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -375,14 +399,16 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   });
 
   // Keep the selected card in view as the keyboard moves it, and bring a
-  // linked item (`?item=`) into view once the listing has loaded (WSI-28):
-  // after the loading skeletons have left and the cards are laid out (the
-  // next frame), so the scroll lands on the whole card, not mid-list.
+  // linked item (`?item=`) into the middle of the view once the listing has
+  // loaded (WSI-28): after the loading skeletons have left and the cards are
+  // laid out (the next frame), and again while the grid reflows (see
+  // `measure`), so the scroll lands on the whole card, not mid-list.
   createEffect(() => {
     const key = vm.selected();
     if (!key || !grid || vm.loading() || vm.keys().length === 0) return;
-    const target = grid.querySelector(`#${cardId(key)}`);
-    const frame = requestAnimationFrame(() => target?.scrollIntoView?.({ block: 'nearest' }));
+    reveal = revealed ? 'nearest' : 'center';
+    revealed = true;
+    const frame = requestAnimationFrame(revealSelected);
     onCleanup(() => cancelAnimationFrame(frame));
   });
 
