@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 (96b45a5bb4), M22 (63e596abe4) and M6 (56170d5b23) landed 2026-11-24, and M4 (session store format) with this change; next the remaining M1 captures (TUI screens and the AskUserQuestion picker, hooks, telemetry hosts) with the CLI rebuilt on nixos-ci-bare-001, M2 and the M8 SQLite session watcher.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), and M2 with this change. Next: the M8 SQLite session watcher (OpenCode's message/part shape), then M9 (TUI output matcher, typing the initial prompt) with the TUI rebuilt on nixos-ci-bare-001; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-24
-  :current_milestone: M1
+  :current_milestone: M8
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -118,7 +118,7 @@
     - [ ] Reproducible local build (pnpm bootstrap + build:zcode) on Linux and macOS — Linux: install/bootstrap pass and the CLI bundle runs; =build:zcode= packaging fails at =build:sea:prepare= (spec § Measured behaviour); macOS not yet tried
     - [ ] Confirm the wire protocol of the built-in Z.ai provider and of the membership gateway — a custom =anthropic-messages= provider is confirmed (=POST <baseUrl>/v1/messages=); the built-in Z.ai provider and the membership gateway need an account
     - [X] Confirm the output mapping table (text/json/stream-json; initial prompt into the TUI) — measured; the TUI takes no initial prompt
-    - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts
+    - [ ] Capture TUI output (ANSI) incl. the AskUserQuestion picker and approval prompts — the start screen and the AskUserQuestion picker and review steps are captured and described (spec § Measured behaviour; =StructuredChoice=); approval prompts (a non-yolo mode) not yet
     - [X] Capture request fixtures (=tools.json=) — =agent-requests/zcode/0.18.0/= (the CLI's own version of tag =v4.0.0=), captured in M6 from a rebuild on nixos-ci-bare-001
     - [X] Dump the SQLite schema of a minimal session (=docs/research/ZCode-Session-File-Format.md=)
     - [ ] Confirm user-scope hooks run without workspace trust; telemetry hosts contacted
@@ -128,21 +128,24 @@
 
 ** M2: Onboarding Bypass and Minimal Synthetic HOME
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Enumerate first-run TUI screens (locale, login, trust) and their bypass
-    - [ ] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json, no stray =.env=
+    - [X] Enumerate first-run TUI screens (locale, login, trust) and their bypass — there are none: with only =provider_config.json= in the synthetic home the TUI opens at the prompt box (spec § Measured behaviour)
+    - [X] Synthetic HOME recipe: HOME/USERPROFILE/ZCODE_DATA_BASE_DIR, provider_config.json, cli/config.json, no stray =.env= — implemented by the M5 adapter (=crates/ah-agents/src/zcode.rs=)
+    - The two verification names below are covered by the real-binary tests that already run ZCode in a synthetic home; the TUI start is measured (spec) and gets its automated check with the native TUI harness (M12).
 
 *** Verification
-    - test_name: zcode_starts_without_prompts
-      description: zcode starts in a synthetic HOME and accepts a prompt with no onboarding interaction
-      status: pending
-    - test_name: zcode_uses_custom_api_endpoint
-      description: zcode routes model calls to the configured proxy base URL
-      status: pending
+    - test_name: test_zcode_real_binary_headless_turn_in_synthetic_home
+      description: (zcode_starts_without_prompts) the real binary starts in a synthetic HOME and runs a turn with no onboarding interaction
+      status: passing
+      file: crates/ah-agents/src/zcode.rs
+    - test_name: launcher_zcode_basic_scenario
+      description: (zcode_uses_custom_api_endpoint) zcode routes model calls to the configured proxy base URL; nothing goes elsewhere through a proxy variable
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:

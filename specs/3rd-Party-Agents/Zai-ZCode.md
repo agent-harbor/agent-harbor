@@ -424,6 +424,39 @@ responder:
 - The TUI takes no initial prompt: the CLI's positionals are subcommands
   (`tui`, `login`, `app-server`, …; `run.ts` `commandName`), so a prompt for
   an interactive session must be typed after the TUI is ready (M9).
+- **The TUI has no first-run screens** in a synthetic home that holds only
+  `.zcode/v2/provider_config.json` (no `cli/config.json`, no login, a fresh
+  working directory): it opens straight at the prompt box (`Build` or the
+  `--mode` given, `Type a prompt`, footer `<model> <provider> | max`) with a
+  `Status: Ready.` side panel listing sub-agents, the six bundled MCP servers,
+  modified files and todos. There is no locale, login or workspace-trust
+  screen to bypass. Text typed into the box and Enter submit it; the reply
+  renders above the box. (Measured 2026-11-24, 0.18.0, 160x45 tmux pane,
+  `TERM=xterm-256color`. The `@zcode/tui` package must be built
+  (`pnpm --filter @zcode/tui... build`) for a source build to have a TUI; `pnpm
+bootstrap` builds only the headless bundle.)
+- **`AskUserQuestion` renders a structured picker**, so the native-TUI
+  recognizer verdict is `StructuredChoice` (§ Agent-Question Automation, no
+  longer provisional). The transcript shows `Tool AskUserQuestion pending`,
+  and a box below it reads:
+
+  ```text
+  ┌─Question 1/1: Colour──────────────────────────────────────────┐
+  │ Which colour should the invented widget be?                     │
+  │ > (*) Teal - An invented first option                           │
+  │   ( ) Amber - An invented second option                         │
+  │   ( ) Other - Type a custom answer                              │
+  │ Enter answers, s skips, o edits Other, Esc declines             │
+  └─────────────────────────────────────────────────────────────────┘
+  ```
+
+  Arrow keys move the cursor; Enter then opens `Review answers`
+  (`Colour: Amber`, `Enter submits, Tab edits, Esc declines`), and a second
+  Enter submits. ZCode adds the `Other` row itself. The model receives Claude
+  Code's answer text as the `tool_result`: `User has answered your questions:
+"<question>"="<answer>". You can now continue with the user's answers in
+mind.` (Measured with a scripted `AskUserQuestion` call, `--mode yolo`.)
+
 - Without `--disallowed-tools` the first request declares 45 tools: the 24
   first-party ones (`Agent`, `AskUserQuestion`, `Bash`, `Edit`,
   `EnterPlanMode`, `ExitPlanMode`, `Read`, `SendMessage`, `Skill`,
@@ -475,10 +508,11 @@ Status per obligation (all _planned_, gated on spec approval):
 3. **Fixtures** `agent-requests/zcode/<version>/tools.json` (or
    `request.json`) captured from a real run against the LLM API proxy, for
    each pinned version. No hand-written tool declarations.
-4. **Native-TUI recognizer verdict: expected `StructuredChoice`**
-   (`recognize_zcode`, screen-size-adaptive) — provisional until a golden
-   screen shows the picker; fall back to `ApprovalPromptOnly` only if the TUI
-   turns out to render the question as free text.
+4. **Native-TUI recognizer verdict: `StructuredChoice`**
+   (`recognize_zcode`, screen-size-adaptive). The picker was observed on
+   0.18.0 (§ Measured behaviour): a `Question i/n: <header>` box with radio
+   rows, an added `Other` row and a `Review answers` step; the golden screen
+   (next item) still has to be committed.
 5. **Golden screen** under `crates/ah-scenario-format/tests/golden-screens/`
    captured from the real TUI.
 6. **Mode entry.** Plan mode: `cli_flag` `--mode plan` at launch; in-session
