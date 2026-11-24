@@ -1,0 +1,61 @@
+#+TITLE: The session-recording e2e tests overflow the test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =session-migration= =87b665e06b7= (no local change to the test or the server), debug build, m3 (macOS); first seen while fixing [[file:2026-11-19-session-recording-e2e-replays-events-out-of-timestamp-order-on-macos.org]]
+  :area: =tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs=, tests =session_recording_full_pipeline= and =multi_session_recording_and_replay=
+  :owner: home-pc:rest-test-fixes@agent-upgrades (the stack-overflow family)
+  :END:
+
+* Expected
+
+  Both tests pass in a debug build on the default test-thread stack, as a
+  test that starts the in-process REST server must
+  ([[file:2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org]],
+  "Expected"). They verify that a session's recording survives a server
+  restart and is replayed in timestamp order (=specs/REST-Service/API.md= §
+  "Stream Task Events": historical events are "ordered by event
+  timestamp"); an abort hides whether that still holds.
+
+* Observed
+
+  #+begin_example
+  SIGABRT [   1.572s] (1/2) acp-client-runs-scenario::session_recording_e2e multi_session_recording_and_replay
+    thread 'multi_session_recording_and_replay' has overflowed its stack
+    fatal runtime error: stack overflow, aborting
+  SIGABRT [   1.607s] (2/2) acp-client-runs-scenario::session_recording_e2e session_recording_full_pipeline
+    thread 'session_recording_full_pipeline' has overflowed its stack
+    fatal runtime error: stack overflow, aborting
+  Summary [   3.375s] 2 tests run: 0 passed, 2 failed, 0 skipped
+  #+end_example
+
+  (=just test-rust-package-focused acp-client-runs-scenario --test
+  session_recording_e2e=, =RUST_MIN_STACK= unset, exit 100.) Both abort
+  within 2 s, before the first assertion, on the tree above and with the
+  uncommitted ordering fix of the 2026-11-19 issue on top; that fix does not
+  touch the test's call path. With =RUST_MIN_STACK=8388608= the same binary
+  runs to its assertions (26–28 s).
+
+* Cause
+
+  Not investigated: found during other work. Both tests are
+  =#[tokio::test(flavor = "multi_thread")]=, and their bodies await
+  =start_test_server= (=DefaultServerDependencies::new=,
+  =Server::with_state=, =Server::bind=), =RestClient::create_task= and the
+  event-collection futures directly, so the debug-build state machines of
+  those futures sit in the test body's poll frame on the test thread.
+  Compare [[file:2026-11-07-gw-operations-e2e-test-overflows-its-stack.org]] and
+  [[file:2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org]].
+
+* Fix
+
+  To be found by the owner; the tests must not be weakened. A known remedy is
+  the =on_heap= helper of =crates/ah-rest-server/tests/gw_operations.rs=,
+  which builds a future and boxes it inside its own short-lived frame, so
+  the awaiting body holds one pointer instead of the whole future. An
+  uncommitted attempt applying it to the server-start, =create_task=,
+  collection, history and shutdown futures of these tests was reported to
+  fit the default stack; it was taken out of the ordering fix unverified, to
+  leave this family to its owner.
