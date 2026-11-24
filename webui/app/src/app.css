@@ -915,8 +915,9 @@ select:not([multiple], [size]) {
   background-size: 0.875rem;
   cursor: pointer;
 }
-/* A call site that draws its own chevron icon after the select keeps it. */
-select:has(+ svg) {
+/* A call site that draws its own chevron icon after the select keeps it (as
+   specific as the rule above, or its chevron is drawn twice). */
+select:not([multiple], [size]):has(+ svg) {
   background-image: none;
 }
 select:not([multiple], [size]):hover:not(:disabled) {
