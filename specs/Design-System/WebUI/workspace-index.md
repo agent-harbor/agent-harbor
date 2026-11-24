@@ -142,14 +142,18 @@ Top workflows:
   (`TopBarSearch`, ⌘K / Ctrl+K, completion dropdown, TDP-AREQ20; operator
   decision). It never filters the listing; the filter box does. Same width,
   height, placeholder style and position as on the task page at every size.
-- **WSI-5** **Electron window controls.** On macOS the Electron app uses
-  `titleBarStyle: 'hiddenInset'`, so the traffic lights overlay the top
-  bar's top-left. The page uses the shared top bar, which reserves the
-  window-controls safe area (WebUI-Design-Brief.md, top-bar.md): with the
-  Storybook global `windowControls: macos` on, the left toggle, hamburger
-  and workspace crumb start right of the safe area, nothing is drawn under
-  the traffic lights, and the bar's height and axis are unchanged. Every
-  review capture of this brief is taken with that global on.
+- **WSI-5** **Electron window controls.** On every OS the Electron app draws
+  the whole window and the OS window controls are drawn over the top bar
+  (macOS's traffic lights at the top-left, Windows' and Linux's buttons at
+  the top-right; Agent-Harbor-GUI.md § Window Management). The page uses the
+  shared top bar, which reserves the window-controls safe area
+  (WebUI-Design-Brief.md WUI-SH-9, top-bar.md TOP-57): with the Storybook
+  global `windowControls` on (`macos`, `windows`, `linux-right`,
+  `linux-left`), the left toggle, hamburger and workspace crumb start right
+  of a leading inset, the trailing controls end left of a trailing one,
+  nothing is drawn under the controls, and the bar's height and axis are
+  unchanged. Every review capture of this brief is taken with that global
+  on (`macos`, and `windows` for the trailing side).
 - **WSI-6** **Document title** `Issues — Agent Harbor` / `AREQs — Agent
 Harbor`; the `<h1>` is the tab's title in the bar, not repeated in the
   centre.
@@ -523,7 +527,7 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   card's brand border ≥ 3:1 on white; pill texts at the darkened tone
   variants; the drawer table's rules visible but quiet.
 - **WSI-72** Every capture in § 9 passes in both themes, with
-  `windowControls: macos` on (WSI-5).
+  `windowControls: macos` and `windowControls: windows` on (WSI-5).
 
 ## 8. Anti-patterns that fail the review
 
@@ -558,7 +562,7 @@ the task and home pages: the same top bar, sidebars, status bar), `popups`
 (the switcher with counters), `cross-screen` (one index page), `themes` (one
 index page). Sizes `900`/`1280`/`1600`/`1920` (height 1000), themes
 `dark`/`light`, every capture with the Storybook global
-`windowControls: macos` on (WSI-5).
+`windowControls: macos`, and again with `windowControls: windows` (WSI-5).
 
 | Story id                                               | Sizes      | Themes | Group                                 |
 | ------------------------------------------------------ | ---------- | ------ | ------------------------------------- |
