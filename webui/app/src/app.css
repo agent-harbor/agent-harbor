@@ -323,8 +323,9 @@
  * the gray scale for dark panels and their text (`bg-gray-900`,
  * `text-gray-400`). On white those were 1.3-2.5:1 or dark panels. In the
  * light theme the light accent shades (100-500) take the hue's 700 tone (AA
- * on white and on its own tints) and the gray scale is inverted, so the same
- * classes keep their role in both themes. New markup uses the semantic
+ * on white and on its own tints), the dark 900/950 fill shades take the hue's
+ * pale tint, and the gray scale is inverted, so the same classes keep their
+ * role in both themes. New markup uses the semantic
  * tokens above; the token audit migrates these classes to them.
  */
 :root.light {
@@ -413,6 +414,43 @@
   --color-fuchsia-300: #a21caf;
   --color-fuchsia-400: #a21caf;
   --color-fuchsia-500: #a21caf;
+  /* The dark tones that dark-first markup uses as tinted fills (`bg-green-900/30`,
+     `bg-cyan-950`) take the hue's pale 100 / 50 tint, so a light chip or banner
+     is a pale tint under its 700 text, not a muddy alpha of a near-black. */
+  --color-cyan-900: #cffafe;
+  --color-cyan-950: #ecfeff;
+  --color-sky-900: #e0f2fe;
+  --color-sky-950: #f0f9ff;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: #eff6ff;
+  --color-teal-900: #ccfbf1;
+  --color-teal-950: #f0fdfa;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: #ecfdf5;
+  --color-green-900: #dcfce7;
+  --color-green-950: #f0fdf4;
+  --color-lime-900: #ecfccb;
+  --color-lime-950: #f7fee7;
+  --color-yellow-900: #fef9c3;
+  --color-yellow-950: #fefce8;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+  --color-orange-900: #ffedd5;
+  --color-orange-950: #fff7ed;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: #fff1f2;
+  --color-pink-900: #fce7f3;
+  --color-pink-950: #fdf2f8;
+  --color-purple-900: #f3e8ff;
+  --color-purple-950: #faf5ff;
+  --color-violet-900: #ede9fe;
+  --color-violet-950: #f5f3ff;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-950: #eef2ff;
+  --color-fuchsia-900: #fae8ff;
+  --color-fuchsia-950: #fdf4ff;
   --color-gray-50: #030712;
   --color-gray-100: #111827;
   --color-gray-200: #1f2937;
