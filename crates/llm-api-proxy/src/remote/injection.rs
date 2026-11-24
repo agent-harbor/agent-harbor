@@ -3062,6 +3062,9 @@ pub(crate) struct RemoteAccounts {
     /// of every capture session is recorded in it; `serve-remote` opens it on
     /// a file in its state directory so a restart rebuilds the counters.
     pub(crate) cold_cache: Arc<crate::cold_cache_loss::ColdCacheFeed>,
+    /// The usage metrics of every upstream response relayed or replayed
+    /// (`super::usage_metrics`, EWS12).
+    pub(crate) usage_metrics: super::usage_metrics::UsageCounters,
 }
 
 impl RemoteAccounts {
@@ -3698,6 +3701,38 @@ impl ConnectionInjection {
         if let Err(error) = self.accounts.cold_cache.record(exchange) {
             tracing::warn!(%error, "cannot record the exchange in the account cache ledger");
         }
+    }
+
+    /// The account an attempt is presented as: a detour's, else the
+    /// session's bound one now.
+    fn attempt_identity(&self, detour: Option<&str>) -> crate::mitm::AttemptAccount {
+        let credential = self.attempt_credential(detour);
+        crate::mitm::AttemptAccount {
+            agent: credential.agent().cli_arg().to_string(),
+            account: credential.account_name().to_string(),
+        }
+    }
+
+    /// Count one upstream response in the usage metrics (EWS12), under the
+    /// account `attempt` was sent on.
+    fn record_usage_metrics(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        response_body: &[u8],
+        attempt: &crate::mitm::AttemptAccount,
+    ) {
+        self.accounts.usage_metrics.record(&super::usage_metrics::UsageExchange {
+            agent: &attempt.agent,
+            account: &attempt.account,
+            origin_host,
+            path: path.split(['?', '#']).next().unwrap_or(""),
+            status,
+            request_body,
+            response_body,
+        });
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -4754,6 +4789,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
+        // RUM-AREQ4: the API-key rate-limit headroom the response reports.
+        self.accounts.usage_metrics.observe_rate_limits(
+            credential.agent().cli_arg(),
+            &account,
+            headers,
+            chrono::Utc::now(),
+        );
         let now_ms = chrono::Utc::now().timestamp_millis();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),
@@ -4816,6 +4858,27 @@ impl UpstreamRequestHooks for ConnectionInjection {
         Box::pin(self.decide_replay(status, headers, body, history))
     }
 
+    /// A replayed or detoured fault answer is an upstream response of the
+    /// account it was sent on (RUM-AREQ2); it carries no usage, so it counts
+    /// one `absent` exchange there and no token.
+    fn record_replayed_fault(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        attempt: Option<&crate::mitm::AttemptAccount>,
+    ) {
+        // The attempt's account was read before the decision; a decision that
+        // switched the session must not move the fault to the new account.
+        let attempt = attempt.cloned().unwrap_or_else(|| self.attempt_identity(None));
+        self.record_usage_metrics(origin_host, path, status, request_body, &[], &attempt);
+    }
+
+    fn attempt_account(&self, detour: Option<&str>) -> Option<crate::mitm::AttemptAccount> {
+        Some(self.attempt_identity(detour))
+    }
+
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
@@ -4835,6 +4898,18 @@ impl UpstreamRequestHooks for ConnectionInjection {
         detour: Option<&str>,
     ) {
         self.record_cold_cache(capture, request_body, response_body, detour);
+        // A proxy-made answer (a switch's local answer) is not an upstream
+        // response: the fault it replaced was counted by the replay loop.
+        if !capture.local_answer {
+            self.record_usage_metrics(
+                capture.origin_host.as_str(),
+                &capture.path,
+                capture.status,
+                request_body,
+                response_body,
+                &self.attempt_identity(detour),
+            );
+        }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
         if sink.is_none() && holder.is_none() {
@@ -5786,6 +5861,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -6204,6 +6280,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         };
         (session, accounts)
     }
