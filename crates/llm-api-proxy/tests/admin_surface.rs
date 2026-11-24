@@ -1640,6 +1640,181 @@ async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
     );
 }
 
+/// A local inference backend serving three models, one per outcome under
+/// test: `good-m` answers a chat completion, `down-m` answers `502`, and
+/// `garbled-m` answers `200` with a body that is not JSON and quotes a
+/// credential.
+///
+/// # Mock
+///
+/// Justification: the outcomes are the upstream's, and a real inference
+/// server cannot be made to fail on demand; everything between it and the
+/// client is the real `llm-api-proxy proxy` process.
+async fn three_outcome_backend() -> String {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    let app = axum::Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/v1/models",
+            get(|| async {
+                r#"{"data":[{"id":"good-m"},{"id":"down-m"},{"id":"garbled-m"}]}"#
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|body: String| async move {
+                let model = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|body| body["model"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                match model.as_str() {
+                    "down-m" => (
+                        StatusCode::BAD_GATEWAY,
+                        r#"{"error":{"message":"the GPU is gone"}}"#.to_string(),
+                    ),
+                    "garbled-m" => (
+                        StatusCode::OK,
+                        format!("<html>proxy said {GARBLED_CANARY}</html>"),
+                    ),
+                    _ => (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "hi"},
+                                "finish_reason": "stop",
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                        })
+                        .to_string(),
+                    ),
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+    let addr = listener.local_addr().expect("backend addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+/// A throwaway credential-shaped value the garbled backend quotes, which the
+/// proxy's log must never carry (FOBS-AREQ4).
+const GARBLED_CANARY: &str = "ahpx_backendquotedcanary0123456789";
+
+#[tokio::test]
+async fn the_proxy_logs_each_request_and_warns_about_a_failed_upstream_with_the_client_status() {
+    let mut log = TestLog::new("proxy_logs_each_request_and_failed_upstreams");
+    let work = tempfile::tempdir().expect("tempdir");
+    let backend = three_outcome_backend().await;
+    let proxy =
+        ForwardingProxy::start(&mut log, work.path(), &["--backends".into(), backend]).await;
+    let logged = || {
+        let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap_or_default();
+        strip_ansi(&format!(
+            "{}\n{}",
+            read("proxy.stdout"),
+            read("proxy.stderr")
+        ))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !logged().contains("Discovered local backend models") {
+        if tokio::time::Instant::now() > deadline {
+            log.fail(format!(
+                "the backend's models were never indexed:\n{}",
+                logged()
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut client_status = std::collections::HashMap::new();
+    for model in ["good-m", "down-m", "garbled-m"] {
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+        .to_string();
+        let response = plain_fetch(
+            proxy.addr(),
+            &plain_post("/v1/chat/completions", &[], &body),
+        )
+        .await;
+        log.line(format!(
+            "{model}: {} {}",
+            response.status,
+            response.body_text()
+        ));
+        client_status.insert(model, response.status);
+    }
+
+    let text = logged();
+    let completed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("llm_proxy_request_completed"))
+        .collect();
+    let failed: Vec<&str> =
+        text.lines().filter(|line| line.contains("llm_proxy_upstream_failed")).collect();
+    log.line(format!("completed: {completed:#?}"));
+    log.line(format!("failed: {failed:#?}"));
+    log.check(completed.len() == 3, "every request is logged once");
+    log.check(
+        completed
+            .iter()
+            .all(|line| line.contains("DEBUG") && line.contains("duration_ms=")),
+        "the per-request lines are DEBUG and carry their duration",
+    );
+    let line_for = |lines: &[&str], model: &str| -> String {
+        lines
+            .iter()
+            .find(|line| line.contains(&format!("model=\"{model}\"")))
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    let good = line_for(&completed, "good-m");
+    log.check(
+        good.contains("client_status=200") && good.contains("upstream_status=200"),
+        "a served request names both statuses",
+    );
+    log.check(
+        failed.len() == 2,
+        "the two failed upstreams warn, the good one does not",
+    );
+    log.check(
+        failed.iter().all(|line| line.contains("WARN") && line.contains("provider=")),
+        "an upstream failure is a WARN naming the upstream",
+    );
+    let down = line_for(&completed, "down-m");
+    log.check(
+        down.contains("upstream_status=502")
+            && down.contains(&format!("client_status={}", client_status["down-m"])),
+        "a server error names the upstream's status and the client's",
+    );
+    // The client of a garbled answer is told of it in a 200 error document,
+    // which is why the log carries the client's status beside the upstream's.
+    let garbled_failure = failed.iter().find(|line| line.contains("upstream_status=200"));
+    log.check(
+        garbled_failure.is_some_and(|line| {
+            line.contains(&format!("client_status={}", client_status["garbled-m"]))
+                && line.contains("Failed to parse backend response")
+        }),
+        "an unreadable answer warns with the status the client got and the reason",
+    );
+    // The whole log, whichever line quotes the upstream's answer: the
+    // `error` field's own scrub is checked by `request_log`'s unit tests,
+    // since the log writer scrubs this token shape too.
+    log.check(
+        !text.contains(GARBLED_CANARY),
+        "the credential the upstream quoted is not logged",
+    );
+}
+
 #[tokio::test]
 async fn proxy_admin_surface_fails_closed_by_default_and_health_is_public() {
     let mut log = TestLog::new("proxy_admin_surface_fails_closed_by_default");
