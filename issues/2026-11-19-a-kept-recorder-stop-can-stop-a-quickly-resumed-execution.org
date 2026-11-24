@@ -135,3 +135,40 @@
   =Signal(15)=. It passes with the fix, together with the existing
   =test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach=
   and the recorder-control and =stop_task= tests.
+
+* Known gap (untested): a live delivery's =session_resumed=
+
+  =Session::route_delivery= (=crates/ah-running-agent/src/session.rs=) also
+  emits =session_resumed= when it pushes a message into a *live* session
+  that was waiting for input, which starts no new execution. In the daemon
+  only the Manager's decision delivery marks a session waiting
+  (=ManagerDelivery::carry_out= calls =set_awaiting_input(true)=;
+  =rest_delivery_session= never does), and the guards below keep that event
+  from following a kept stop, except within one millisecond:
+
+  - The live path is taken only when the row read in the enqueue transaction
+    is =running= (=RestSessionInbox::enqueue= maps =enqueued_status= to
+    =Live= only for ="running"=; =crates/ah-local-db/src/session_delivery_operations.rs=
+    reads it under the session-row lock). A row holding a stop (=stopping=,
+    =stopped=, =cancelled=) routes the message to the dormant path, which
+    is a real resume and writes its reservation's =resuming= first.
+  - The event is written to the session's log only by a delivery that
+    reaches the transport: =RestSessionInbox::send_via= re-reads the row
+    after the event is emitted and rejects the operation before transport
+    unless it is still =running=. A delivery's events enter
+    =session_events= only when its operation is finalized, which requires
+    it to be acknowledged or reconciled as delivered
+    (=SessionDeliveryStore::finalize=), so a rejected operation's events
+    never do.
+  - The event's timestamp is taken when it is emitted, before that re-read,
+    and a stop keeps its time after writing =stopping=. A stop that passes
+    the re-read therefore carries a later time, so the event cannot hold a
+    time at or after it unless both fall in the same millisecond.
+  - A kept stop exists only while the recorder's control link is detached,
+    while the live push itself goes over the recorder's live transport.
+
+  In that millisecond the stop would be dropped, which leaves the stopped
+  execution's recorder unstopped, as any undelivered stop did before stops
+  were kept. No test covers it: it needs the REST delivery path, a Manager
+  decision and the executor's recorder control in one harness, and the
+  only reachable case is the same-millisecond tie.
