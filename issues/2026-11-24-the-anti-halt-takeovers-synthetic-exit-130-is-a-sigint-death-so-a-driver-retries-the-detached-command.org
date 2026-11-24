@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed on branch halt-discovery (see Fix)
   :recorded: 2026-11-24
   :observed_in: agent-harbor @ =263f9bd0f8= (origin/agents); reported by the operator from agent-upgrades, seen on nixos-ci-bare-001 and xps-nixos
   :area: crates/ah-background-proc/src/block.rs (=SYNTHETIC_EXIT_CODE=, =AntiHaltBlock::render=), crates/ah-command-relay/src/relay.rs (=release=), specs/Agent-Anti-Halting.md (§ "Interactive Process Background Management")
@@ -132,6 +132,58 @@
   4. Write the contract into the spec rather than only into the code, since
      the number is load-bearing for callers outside this repo (a gate driver
      is not an agent harness).
+
+* Fix
+
+  Specified in =specs/Agent-Anti-Halting.md= § "The detach exit code" (new) and
+  implemented on the branch =halt-discovery=.
+
+  - *The status is 119.* Non-zero, because the command has not finished;
+    outside the signal band, so it can no longer be read as a Ctrl-C; and
+    outside =1=/=2=, =64=-=78= and =123=-=127=, the bands a caller already
+    reads a meaning into. =ah_background_proc::SYNTHETIC_EXIT_CODE= is the one
+    place that decides it -- the relay carries it as data all the way to
+    =libc::_exit= -- so moving it took one constant.
+  - *The block says in words what the number cannot*, three times over,
+    because four harnesses render a status as text and opencode renders none:
+
+    #+begin_example
+    [AH-ANTI-HALT] Command detached - still running, not a failure
+    ...
+    STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it
+    ...
+    Exit code: 119 (detached - still running, not a failure; do not re-run)
+    #+end_example
+
+    The repetition is deliberate: a renderer that keeps only the head of a long
+    result, or only its tail, still delivers the whole message. The body
+    paragraph also says the command is still running, that nothing interrupted
+    it and nothing failed, and that re-running it starts a second copy beside
+    the one still running.
+
+  Tests:
+
+  - =the_detach_exit_code_is_neither_success_nor_a_recognised_failure=
+    (=ah-background-proc=) asserts the *bands*, not the value, so a future move
+    that lands back in the signal band fails.
+  - =head_status_and_tail_each_say_the_command_is_still_running= asserts each of
+    the three places on its own.
+  - =avoids_sandbox_denial_keywords= already bounded the wording and passes
+    unchanged with the new text.
+  - =test_parse_the_current_detached_feedback= (=llm-api-proxy=) pins the
+    proxy's block parser to what the renderer emits. Its =is_backgrounded=
+    rested on the words "backgrounded" and "moved to background", and the new
+    banner contains neither (the paragraph says "moved to *the* background"), so
+    the detection gained "Command detached". Found by looking for consumers of
+    the banner text, not by a failing test.
+
+  Deliberately left alone: the recorded v1 fixtures that still carry the old
+  banner with its "- waiting for input" suffix
+  (=tests/scenarios/stuck-commands/*.yaml=, =tests/anti-halting-v1-acceptance=,
+  =llm-api-proxy='s own v1 sample, and the OpenAI-format sample in
+  =codex_stuck_commands.rs=). They are simulations of the v1 block, already
+  unlike anything the renderer emits, and they are inputs to a replay rather
+  than assertions on the renderer.
 
 * Related
 

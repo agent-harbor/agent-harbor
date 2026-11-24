@@ -1382,7 +1382,9 @@ The taken-over command's tool result is this block (rendered by
 COMMAND: npm init
 COMMAND ID: cmd-456
 PID: 12345
-STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it
+STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it.
+Check on it with 'ah agent pty-snapshot cmd-456', or find it again with
+'ah agent list-background'.
 
 CLASSIFICATION: interactive (confidence: 95%)
 
