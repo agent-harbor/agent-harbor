@@ -713,7 +713,10 @@ As implemented (amended in RSF-M1 stage 4, pending operator review):
   the directory it happened to be started from. Every key is also a
   `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
   reports a repository's (or an un-enrolled workspace file's) value as
-  ignored.
+  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
+  key scope, declared once for every reader and for `--explain-security`
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
+  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
 - **Ranges.** Durations are strings in the configuration duration syntax
   (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
   zero interval would fetch at every pass, a zero timeout kill every round, a
