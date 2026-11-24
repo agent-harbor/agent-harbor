@@ -15,6 +15,8 @@
 import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
+import type { AutocompleteVM } from '../../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from '../../task-details/ComposerField.js';
 import { SaveStatus } from './SaveStatus.js';
 import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
@@ -37,7 +39,12 @@ const DRAFT_SELECT =
  * Pure presentational view for a draft task card.
  * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
-export const DraftTaskCardView = (props: DraftCardViewProps) => {
+export const DraftTaskCardView = (
+  props: DraftCardViewProps & {
+    /** The prompt's autocomplete (WAC-AREQ1, a new task's); absent: none. */
+    autocomplete?: AutocompleteVM;
+  },
+) => {
   const [arenaMode, setArenaMode] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
@@ -81,24 +88,28 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Prompt area - matches website's text input style */}
       <div class="relative px-3 pt-2 pb-3">
-        <textarea
+        {/* The composer's one field (ComposerField): the autocomplete of a
+            new task and the send keys, Enter launching (PRD "Task Launch
+            Keyboard Shortcuts"). */}
+        <ComposerField
           ref={props.registerPromptTextarea}
-          data-testid="draft-task-textarea"
+          testId="draft-task-textarea"
           value={props.prompt}
-          onInput={event => {
-            props.onPromptInput(event.currentTarget.value);
-          }}
+          onValue={value => props.onPromptInput(value)}
+          onSend={() => props.onSubmit()}
+          autocomplete={props.autocomplete}
           onKeyDown={props.onPromptKeyDown}
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
-            font-manrope text-(length:--content-prose-size) leading-(--content-prose-line) text-primary
+            ${COMPOSER_PROSE} text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
-          rows="3"
-          aria-label="Task description"
+          ghostClass={`${COMPOSER_PROSE} pr-16`}
+          rows={3}
+          ariaLabel="Task description"
         />
 
         <div class="absolute right-3 bottom-2">

@@ -267,7 +267,7 @@ The `viewmodel/` directory already contains pure ViewModels following this patte
 | ViewModel                  | File                                       | Purpose                                             |
 | -------------------------- | ------------------------------------------ | --------------------------------------------------- |
 | `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
-| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
+| `AutocompleteVM`           | `viewmodel/autocomplete-vm.ts`             | The composer's completion by mode (WAC-AREQ1..8)    |
 | `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
 | `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
 | `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |

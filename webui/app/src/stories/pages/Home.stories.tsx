@@ -19,6 +19,7 @@ import { expect, userEvent, within } from 'storybook/test';
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { Initiative } from '../../pages/home/types';
 import { createMockChangesApi } from '../../stand-ins/changes';
+import { createFixtureHomeApi } from '../../stand-ins/home';
 import { page } from './home-page';
 
 const meta = {
@@ -77,6 +78,70 @@ export const AdvancedLaunchOpen: Story = {
     await expect(
       await within(canvasElement.ownerDocument.body).findByTestId('launch-options-apply'),
     ).toBeVisible();
+  },
+};
+
+/** Types into the composer, as the operator does, with the caret at the end. */
+async function typeInComposer(canvasElement: HTMLElement, text: string) {
+  const input = (await within(canvasElement).findByTestId(
+    'instructions-input',
+  )) as HTMLTextAreaElement;
+  await userEvent.click(input);
+  await userEvent.type(input, text);
+  return input;
+}
+
+/**
+ * The new conversation's composer completing a file (WAC-AREQ2, new-task
+ * mode, HOME-49): `@` lists the repository's files.
+ */
+export const AutocompleteOpen: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await typeInComposer(canvasElement, 'Review @autoc');
+    await expect(await within(canvasElement).findByTestId('autocomplete-list')).toBeVisible();
+  },
+};
+
+/** `/` on the new-conversation page: the repository's workflows (a new task's). */
+export const AutocompleteWorkflows: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await typeInComposer(canvasElement, '/');
+    await expect(await within(canvasElement).findByTestId('autocomplete-list')).toBeVisible();
+  },
+};
+
+/**
+ * Rapid fire (WHOME-AREQ10, HOME-48): three messages sent with Ctrl+Enter,
+ * the page kept, each listed with a link to its conversation; the third
+ * fails and offers Retry.
+ */
+export const RapidFire: Story = {
+  render: () => {
+    let calls = 0;
+    const base = createFixtureHomeApi();
+    return page({
+      api: {
+        startConversation: req =>
+          ++calls === 3
+            ? Promise.reject(new Error('POST /api/v1/manager/conversations: 503'))
+            : base.startConversation(req),
+      },
+    });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    for (const text of [
+      'Fix the flaky session-git test',
+      'Draft the 0.9 release notes',
+      'Audit the autocomplete spec',
+    ]) {
+      const input = await typeInComposer(canvasElement, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+    }
+    await expect(await canvas.findByTestId('home-fired-error')).toBeVisible();
+    await expect((await canvas.findAllByTestId('home-fired-link')).length).toBe(2);
   },
 };
 

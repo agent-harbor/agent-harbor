@@ -28,6 +28,8 @@ import type {
   SessionOrigin,
 } from '../lib/api';
 import { apiClient } from '../lib/api';
+import { createRestComposerAutocomplete } from '../lib/composer-autocomplete';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type {
@@ -477,7 +479,15 @@ export type DraftCardState = {
    */
   applyLaunchOptions: (options: LaunchOptions) => void;
   specSuggestionsProps: () => SpecSuggestionsProps;
+  /**
+   * The prompt's autocomplete (WAC-AREQ1): a new task's, completing against
+   * the draft's repository at its branch.
+   */
+  autocomplete: AutocompleteVM;
 };
+
+/** One completion service for every draft card (its repository list is read once). */
+let draftAutocompleteService: ReturnType<typeof createRestComposerAutocomplete> | undefined;
 
 const DraftCardStateContext = createContext<DraftCardState>();
 
@@ -605,6 +615,22 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const selectedBranch = createMemo(() => draft().repo?.branch || '');
 
+  draftAutocompleteService ??= createRestComposerAutocomplete(apiClient);
+  const autocomplete = new AutocompleteVM({
+    service: draftAutocompleteService,
+    context: () => {
+      const repository = selectedRepository();
+      const url = repository?.mode === 'none' ? undefined : repository?.url;
+      const branch = selectedBranch();
+      return {
+        mode: 'new-task' as const,
+        ...(url ? { repositoryUrl: url } : {}),
+        ...(url && branch ? { branch } : {}),
+      };
+    },
+  });
+  onCleanup(() => autocomplete.dispose());
+
   const changeBranch = (branch: string | null) => {
     void updateDraft(draft().id, {
       repo: buildBranchUpdate(draft(), branch),
@@ -703,14 +729,11 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     void submit();
   };
 
-  const handlePromptKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      // Enter launches (PRD "Task Launch Keyboard Shortcuts"); on a form that
-      // cannot launch yet it is a submit attempt that reveals what is missing.
-      event.preventDefault();
-      void submit();
-    }
-  };
+  // Enter launches through the composer's field (ComposerField's `onSend`,
+  // the card's `onSubmit`: PRD "Task Launch Keyboard Shortcuts"); on a form
+  // that cannot launch yet it is a submit attempt that reveals what is
+  // missing. The keys the field leaves (none the draft needs) end here.
+  const handlePromptKeyDown = (_event: KeyboardEvent) => undefined;
 
   // ===========================================================================
   // Spec suggestions — debounced semantic search
@@ -857,6 +880,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     launchAccounts,
     applyLaunchOptions,
     specSuggestionsProps,
+    autocomplete,
   };
 };
 

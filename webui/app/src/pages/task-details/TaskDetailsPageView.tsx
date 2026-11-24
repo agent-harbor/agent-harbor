@@ -403,6 +403,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     approvalRequests,
     loginRequests,
     managerFollowup,
+    composerAutocomplete,
+    managerAutocomplete,
     milestoneProgress,
     modifiedFilesEmptyState,
     navigate,
@@ -592,7 +594,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+            placeholder="Message the Manager: @ a file, / a command or workflow"
+            {...(managerAutocomplete ? { autocomplete: managerAutocomplete } : {})}
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
               managerFollowup.submissionState() === 'submitting'
@@ -1673,6 +1676,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   <InstructionsCard
                     flush
                     onSubmit={text => void handleSubmitPrompt(text)}
+                    {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
                     onStop={() => void handleStopFocusedSession()}
                     isProcessing={false}
                     isForkMode={pendingBranchPoint() !== null}

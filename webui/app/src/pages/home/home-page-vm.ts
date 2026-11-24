@@ -13,6 +13,7 @@ import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
@@ -40,6 +41,19 @@ function settleRefusal(error: unknown): string | undefined {
   const waiting = error.problem?.['proposedAreqs'];
   if (!Array.isArray(waiting) || waiting.length === 0) return undefined;
   return `Settle refused: proposed AREQs wait in this conversation (${waiting.join(', ')}).`;
+}
+
+/** One message fired from the new-conversation page with Ctrl+Enter (WHOME-AREQ10). */
+export interface FiredMessage {
+  /** The row's own key (the conversation's id is known only once it started). */
+  key: string;
+  /** What was sent, kept for Retry. */
+  text: string;
+  /** The conversation's title once it started; the message until then. */
+  title: string;
+  state: 'sending' | 'started' | 'failed';
+  conversationId?: string;
+  error?: string | undefined;
 }
 
 export function createHomePageVM(
@@ -238,6 +252,58 @@ export function createHomePageVM(
     }
   };
 
+  /**
+   * The messages fired with Ctrl+Enter (⌘+Enter) from the new-conversation
+   * page, newest first (WHOME-AREQ10, the operator 2026-11-24: "sends the
+   * tasks for execution while keeping the user on the same page"). Each
+   * shows whether it started, a link to what it started, or why it failed.
+   */
+  const [fired, setFired] = createSignal<FiredMessage[]>([]);
+  let firedSeq = 0;
+  const patchFired = (key: string, patch: Partial<FiredMessage>) =>
+    setFired(list => list.map(f => (f.key === key ? { ...f, ...patch } : f)));
+
+  const fire = async (key: string, text: string) => {
+    try {
+      const started = await api.startConversation({ message: text });
+      patchFired(key, {
+        state: 'started',
+        conversationId: started.id,
+        title: started.title || text,
+        error: undefined,
+      });
+      void sidebar.refresh();
+    } catch (e) {
+      patchFired(key, { state: 'failed', error: message(e) });
+    }
+  };
+
+  /**
+   * Sends without leaving the page (WHOME-AREQ10): on the new-conversation
+   * page the message starts its conversation in the background and the input
+   * is cleared for the next one; in an open conversation it is a plain send
+   * (there is nowhere to go). Several may be in flight at once.
+   */
+  const sendAndStay = (text: string) => {
+    if (params.conversationId()) {
+      void send(text);
+      return;
+    }
+    setNotice(undefined);
+    setActionError(undefined);
+    const target = sendTo() ?? DEFAULT_SEND_TO;
+    if (target === 'web-chat' || target === 'coding-task') {
+      setNotice(
+        `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
+      );
+      setDraft({ text });
+      return;
+    }
+    const key = `fired-${++firedSeq}`;
+    setFired(list => [{ key, text, title: text, state: 'sending' as const }, ...list]);
+    void fire(key, text);
+  };
+
   const setConversationState = async (settle: boolean) => {
     const id = params.conversationId();
     if (!id) return;
@@ -255,12 +321,31 @@ export function createHomePageVM(
    * Manager conversations and the sessions whose titles hold every word of
    * the query, read through the page's API, conversations first.
    */
+  /**
+   * The composer's completion (WAC-AREQ2): a new conversation completes as a
+   * new task (no repository named: the server's default for the workspace);
+   * an open conversation as a running session, against the fork serving it.
+   */
+  const autocomplete = services.autocomplete
+    ? new AutocompleteVM({
+        service: services.autocomplete,
+        context: () => {
+          const id = params.conversationId();
+          const session = detail()?.currentSessionId;
+          return id && session ? { mode: 'session', sessionId: session } : { mode: 'new-task' };
+        },
+      })
+    : undefined;
+  onCleanup(() => autocomplete?.dispose());
+
   const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
     treeSearchCompletions(services.api, query);
 
   return {
     /** The top bar search: its completions, and opening one (its page). */
     searchCompletions,
+    /** The composer's autocomplete (WAC-AREQ1); absent without a service. */
+    autocomplete,
     openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
     /** The left sidebar, the same as the task page's. */
     sidebar,
@@ -288,6 +373,21 @@ export function createHomePageVM(
     sending,
     draft,
     send: (text: string) => void send(text),
+    /** Ctrl+Enter (⌘+Enter): send and stay on the page (WHOME-AREQ10). */
+    sendAndStay,
+    /** What Ctrl+Enter fired from this page, newest first (WHOME-AREQ10). */
+    fired,
+    /** Sends a failed fired message again, in its row. */
+    retryFired: (key: string) => {
+      const item = fired().find(f => f.key === key);
+      if (!item || item.state !== 'failed') return;
+      patchFired(key, { state: 'sending', error: undefined });
+      void fire(key, item.text);
+    },
+    /** Removes a row from the fired list. */
+    dismissFired: (key: string) => setFired(list => list.filter(f => f.key !== key)),
+    /** Removes the rows of the messages that started. */
+    clearFired: () => setFired(list => list.filter(f => f.state !== 'started')),
     settle: () => void setConversationState(true),
     reopen: () => void setConversationState(false),
 

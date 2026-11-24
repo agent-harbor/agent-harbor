@@ -23,6 +23,10 @@ import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
 import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
 import { LOCAL_CAPABILITIES } from '../../stand-ins/capabilities';
+import {
+  createStandInComposerAutocomplete,
+  type StandInComposerAutocompleteOptions,
+} from '../../stand-ins/composer-autocomplete';
 
 export interface HomePageOptions {
   conversationId?: string;
@@ -37,6 +41,8 @@ export interface HomePageOptions {
   history?: ChatHistorySessionItemDto[];
   /** The breadcrumb's workspace switcher; absent: `createFakeWorkspaceSwitcher()`. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /** The composer's completion stand-in's options (WAC-AREQ6). */
+  autocomplete?: StandInComposerAutocompleteOptions;
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -66,6 +72,8 @@ export function page(opts: HomePageOptions = {}) {
       }),
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
+      // The composer's completion: the stand-in workspace (WAC-AREQ2).
+      autocomplete: createStandInComposerAutocomplete(opts.autocomplete),
       // The same menu the app's top bar shows, over the task page stories' capabilities.
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       ...(opts.notice ? { notice: opts.notice } : {}),

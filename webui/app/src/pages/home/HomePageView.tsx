@@ -32,6 +32,7 @@ import {
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
+import { conversationPath } from './config';
 import type { Turn as TurnRecord } from './types';
 
 const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
@@ -39,6 +40,125 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   manager: 'Manager',
   system: 'System',
 };
+
+/**
+ * What Ctrl+Enter (⌘+Enter) fired from the new-conversation page
+ * (WHOME-AREQ10): one row per message, newest first, each saying it is
+ * starting, linking to the conversation it started, or showing why it failed
+ * with Retry. A polite live region, so a screen reader hears each outcome.
+ */
+function FiredList(props: { vm: HomePageVM }) {
+  const vm = props.vm;
+  const started = () => vm.fired().filter(f => f.state === 'started').length;
+  return (
+    <Show when={vm.fired().length > 0}>
+      <section
+        class="mt-3 rounded-lg border border-bdr-subtle bg-surface-overlay"
+        aria-label="Sent from this page"
+        data-testid="home-fired"
+      >
+        <header class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-xs text-secondary">
+          <span class="font-medium text-heading">Sent from this page</span>
+          <span class="tabular-nums">{vm.fired().length}</span>
+          <Show when={started() > 0}>
+            <button
+              type="button"
+              class="ml-auto rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-hover hover:text-primary"
+              data-testid="home-fired-clear"
+              onClick={() => vm.clearFired()}
+            >
+              Clear started
+            </button>
+          </Show>
+        </header>
+        <ul class="max-h-48 divide-y divide-bdr-subtle overflow-y-auto" aria-live="polite">
+          <For each={vm.fired()}>
+            {item => (
+              <li
+                class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-xs"
+                data-testid="home-fired-row"
+                data-state={item.state}
+              >
+                <span class="flex h-4 w-4 flex-none items-center justify-center" aria-hidden="true">
+                  <Show when={item.state === 'sending'}>
+                    <span class="h-3 w-3 animate-spin rounded-full border-2 border-brand border-t-transparent motion-reduce:animate-none" />
+                  </Show>
+                  <Show when={item.state === 'started'}>
+                    <span class="text-status-success">✓</span>
+                  </Show>
+                  <Show when={item.state === 'failed'}>
+                    <span class="text-status-error">!</span>
+                  </Show>
+                </span>
+                <Show
+                  when={item.state === 'started' && item.conversationId}
+                  fallback={
+                    <span class="min-w-0 flex-1 truncate text-primary" title={item.text}>
+                      {item.title}
+                    </span>
+                  }
+                >
+                  {id => (
+                    <a
+                      href={conversationPath(id())}
+                      class="min-w-0 flex-1 truncate text-brand hover:underline"
+                      title={item.text}
+                      data-testid="home-fired-link"
+                      onClick={event => {
+                        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0)
+                          return;
+                        event.preventDefault();
+                        vm.openConversation(id());
+                      }}
+                    >
+                      {item.title}
+                    </a>
+                  )}
+                </Show>
+                <span class="flex-none text-secondary">
+                  {item.state === 'sending'
+                    ? 'Starting…'
+                    : item.state === 'started'
+                      ? 'Started'
+                      : 'Not sent'}
+                </span>
+                <Show when={item.state === 'failed'}>
+                  <button
+                    type="button"
+                    class="flex-none rounded px-1.5 py-0.5 text-xs text-brand hover:bg-surface-hover"
+                    data-testid="home-fired-retry"
+                    onClick={() => vm.retryFired(item.key)}
+                  >
+                    Retry
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="flex h-5 w-5 flex-none items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-primary"
+                  aria-label={`Dismiss ${item.title}`}
+                  data-testid="home-fired-dismiss"
+                  onClick={() => vm.dismissFired(item.key)}
+                >
+                  ✕
+                </button>
+                {/* The reason, on its own line under the title (HOME-48). */}
+                <Show when={item.state === 'failed'}>
+                  <span
+                    class="order-last min-w-0 basis-full truncate pl-6 text-status-error-text"
+                    title={item.error}
+                    data-testid="home-fired-error"
+                  >
+                    {item.error}
+                  </span>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </section>
+    </Show>
+  );
+}
 
 /** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
 function Turn(props: { turn: TurnRecord; index: number }) {
@@ -446,12 +566,16 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       flush
                       initialText={draft.text}
                       onSubmit={text => vm.send(text)}
+                      // Ctrl+Enter (⌘+Enter) sends and stays (WHOME-AREQ10);
+                      // Enter sends and opens the conversation.
+                      {...(vm.conversationId()
+                        ? {}
+                        : { onSubmitAndStay: (text: string) => vm.sendAndStay(text) })}
+                      {...(vm.autocomplete ? { autocomplete: vm.autocomplete } : {})}
                       showModelSelector={false}
                       onOptionsClick={() => vm.openSettings()}
                       placeholder={
-                        vm.conversationId()
-                          ? 'Reply to the Manager… (Ctrl+Enter)'
-                          : 'Message the Manager… (Ctrl+Enter)'
+                        vm.conversationId() ? 'Reply to the Manager…' : 'Message the Manager…'
                       }
                       disabled={vm.sending()}
                       registerPromptTextarea={el => {
@@ -461,6 +585,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       }}
                     />
                   )}
+                </Show>
+                <Show when={!vm.conversationId()}>
+                  <FiredList vm={vm} />
                 </Show>
               </div>
             </Show>

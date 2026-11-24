@@ -21,6 +21,10 @@
  */
 
 import {
+  createStandInComposerAutocomplete,
+  type StandInComposerAutocompleteOptions,
+} from './composer-autocomplete';
+import {
   keyframesFromFrames,
   type FetchKeyframes,
   type RecordedKeyframes,
@@ -91,6 +95,8 @@ import {
 export interface TaskDetailsFixture {
   /** The route's id (a task or a session). */
   taskId: string;
+  /** The composer's completion (WAC-AREQ6); default: the stand-in workspace. */
+  autocomplete?: StandInComposerAutocompleteOptions;
   /** The session the page focuses. */
   session: Session;
   /** The task's session graph. */
@@ -1279,6 +1285,8 @@ export function createMockTaskDetailsServices(
     }),
     // The composer's microphone: a clip as long as the recording lasted.
     voice: createStandInVoiceRecorder(),
+    // The composer's completion: the stand-in session workspace (WAC-AREQ2).
+    autocomplete: createStandInComposerAutocomplete(fixture.autocomplete),
     // The main session's model: a catalog of three agent programs, switches
     // that succeed (or fail, `models.switchFails`) after a short wait, and the
     // spend per model (several, with sub-agents, `models.multiModelSpend`).

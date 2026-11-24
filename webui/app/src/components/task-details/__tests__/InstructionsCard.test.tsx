@@ -363,16 +363,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
 
-    it('does not submit on Enter without modifier', async () => {
+    it('submits on Enter and leaves Shift+Enter to the text area (CARD-31)', async () => {
       const onSubmit = vi.fn();
 
       render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
+      await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
       await fireEvent.keyDown(input, { key: 'Enter' });
 
-      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
   });
 
