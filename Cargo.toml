@@ -237,6 +237,7 @@ members = [
   # an egress sink, the task+workspace taint high-water mark, and the
   # irreversible relay-boundary shielding scan.
   "crates/ah-mcp-egress",
+  "crates/ah-memory-guard",
   # One-shot hosted database migrator and credential-file preflight. The
   # executable owns privileged credentials; serving binaries cannot link a
   # migration URL into their prepared-serving parameter type.
@@ -645,6 +646,7 @@ ah-macos-keychain = { path = "./crates/ah-macos-keychain" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
+ah-memory-guard = { path = "./crates/ah-memory-guard" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }

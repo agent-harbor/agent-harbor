@@ -422,6 +422,7 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
+ah-memory-guard = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }

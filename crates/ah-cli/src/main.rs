@@ -756,6 +756,12 @@ async fn run() -> Result<()> {
         overlay: cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
     };
 
+    // The wrappers and the daemon watch their own memory and stop themselves
+    // cleanly before they can take the host down
+    // (specs/Process-Memory-Bounds.md, PMB-AREQ2). Started after logging is
+    // set up, so that the guard's warnings reach the log file.
+    ah_cli::memory_guard::start_for(cli.command.as_ref());
+
     match cli.command {
         None => match config_result.config.startup().ui.as_deref().unwrap_or("tui") {
             "webui" => {

@@ -102,6 +102,7 @@ pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
 pub mod manager_session_agent;
+pub mod memory_guard;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
