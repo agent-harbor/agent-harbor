@@ -235,10 +235,10 @@ vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
   SudoApprovalCard: () => <div data-testid="sudo-approval-card" />,
 }));
 
-// The real ActivityTimeline pulls the SSE manager; stub it to a marker so the
+// The real ActivityFeed pulls the SSE manager; stub it to a marker so the
 // switch is easy to observe. (The real timeline is covered by its own tests.)
-vi.mock('../../../components/task-details/ActivityTimeline', () => ({
-  ActivityTimeline: (props: { sessionId: string }) => (
+vi.mock('../../../components/task-details/ActivityFeed', () => ({
+  ActivityFeed: (props: { sessionId: string }) => (
     <div data-testid="activity-timeline" data-session-id={props.sessionId} />
   ),
 }));

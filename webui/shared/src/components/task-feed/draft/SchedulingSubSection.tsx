@@ -10,6 +10,7 @@
  * thin presentational wrapper.
  */
 
+import { Switch } from '../../common/Switch.js';
 import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 
 import type { SchedulingVM, SchedulingState } from '../../../viewmodel/scheduling-vm.js';
@@ -49,7 +50,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
               value={state().cronExpression}
               placeholder="0 * * * *"
               onInput={e => props.vm.setCronExpression(e.currentTarget.value)}
-              class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 font-mono text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
             />
           </div>
           <div class="flex items-center justify-between">
@@ -60,7 +61,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
               value={state().timezone}
               placeholder="UTC"
               onInput={e => props.vm.setTimezone(e.currentTarget.value)}
-              class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="w-44 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
             />
           </div>
           <div class="flex items-center justify-between">
@@ -74,7 +75,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                 const parsed = parseInt(e.currentTarget.value, 10);
                 props.vm.setJitterSecs(Number.isNaN(parsed) ? 0 : parsed);
               }}
-              class="w-24 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-right text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="w-24 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-right text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
             />
           </div>
           <div class="flex items-center justify-between">
@@ -87,7 +88,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                   e.currentTarget.value as 'Allow' | 'Forbid' | 'Replace',
                 )
               }
-              class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
+              class="appearance-none rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none cursor-pointer"
             >
               <option value="Allow">Allow overlap</option>
               <option value="Forbid">Forbid overlap</option>
@@ -110,7 +111,7 @@ export function SchedulingSubSection(props: SchedulingSubSectionProps) {
                   });
                 }
               }}
-              class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
+              class="appearance-none rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none cursor-pointer"
             >
               <option value="RunOnce">Run once (drop catch-up)</option>
               <option value="RunAll">Run all (catch up)</option>
@@ -181,23 +182,16 @@ function formatFire(iso: string, timezone: string): string {
   }
 }
 
-// Local copy of the Launch modal's ToggleOption (kept in sync with the parent
-// modal's helper).
 function ToggleOption(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <div class="flex items-center gap-2">
       <span class="text-sm text-primary">{props.label}</span>
-      <div
-        role="switch"
-        aria-checked={props.checked}
-        data-testid="scheduling-enable-toggle"
-        class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${props.checked ? 'bg-brand/60' : 'bg-surface-hover'}`}
-        onClick={() => props.onChange(!props.checked)}
-      >
-        <div
-          class={`h-4 w-4 rounded-full transition-transform ${props.checked ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
-        />
-      </div>
+      <Switch
+        checked={props.checked}
+        label={props.label}
+        onChange={props.onChange}
+        testId="scheduling-enable-toggle"
+      />
     </div>
   );
 }

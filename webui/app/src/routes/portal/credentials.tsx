@@ -474,7 +474,7 @@ export default function PortalCredentialsPage() {
 
         <Show when={error()}>
           <div
-            class="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300"
+            class="rounded-lg border border-status-error/40 bg-status-error/10 px-4 py-2 text-xs text-primary"
             data-testid="credentials-error"
           >
             {error()}
@@ -531,7 +531,7 @@ export default function PortalCredentialsPage() {
             if (form.kind === 'unsupported') {
               return (
                 <div
-                  class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200"
+                  class="rounded-lg border border-status-warning/40 bg-status-warning/10 p-4 text-sm text-primary"
                   data-testid="add-account-unsupported"
                 >
                   {c().displayName} is added with “{form.label}”, which this version of the page
@@ -562,7 +562,7 @@ export default function PortalCredentialsPage() {
                   fallback={
                     <Show when={c().notice}>
                       <div
-                        class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                        class="rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-primary"
                         data-testid="consent-notice"
                       >
                         {c().notice}
@@ -678,7 +678,7 @@ export default function PortalCredentialsPage() {
                           </span>
                         </Show>
                         <Show when={c().issuedToken.recommended}>
-                          <span class="ml-2 rounded bg-green-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-green-300">
+                          <span class="ml-2 rounded bg-status-success/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
                             recommended
                           </span>
                         </Show>
@@ -876,9 +876,9 @@ export default function PortalCredentialsPage() {
                     <span
                       class={
                         row.status === 'established'
-                          ? 'text-green-300'
+                          ? 'text-status-success-text'
                           : row.status === 'failed'
-                            ? 'text-red-300'
+                            ? 'text-status-error-text'
                             : 'text-secondary'
                       }
                     >

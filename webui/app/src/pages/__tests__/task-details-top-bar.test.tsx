@@ -38,7 +38,6 @@ import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
 import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
-import { TopBarLayoutProvider, type TopBarLayout } from '../../contexts/TopBarLayoutContext';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -58,7 +57,6 @@ afterEach(() => {
 function renderPage(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
   tweak: (services: TaskDetailsServices) => void = () => undefined,
-  layout: TopBarLayout = 'classic',
 ) {
   const navigated: string[] = [];
   const services = createMockTaskDetailsServices(fixture, navigated);
@@ -68,21 +66,19 @@ function renderPage(
   let vm: TaskDetailsPageVM | undefined;
   render(() => (
     <StorybookProviders>
-      <TopBarLayoutProvider layout={layout}>
-        <MemoryRouter history={history}>
-          <Route
-            path="/tasks/:id"
-            component={() => {
-              vm = createTaskDetailsPageVM(services);
-              return (
-                <Suspense fallback={<p data-testid="loading">loading</p>}>
-                  <TaskDetailsPageView vm={vm} />
-                </Suspense>
-              );
-            }}
-          />
-        </MemoryRouter>
-      </TopBarLayoutProvider>
+      <MemoryRouter history={history}>
+        <Route
+          path="/tasks/:id"
+          component={() => {
+            vm = createTaskDetailsPageVM(services);
+            return (
+              <Suspense fallback={<p data-testid="loading">loading</p>}>
+                <TaskDetailsPageView vm={vm} />
+              </Suspense>
+            );
+          }}
+        />
+      </MemoryRouter>
     </StorybookProviders>
   ));
   return { navigated, history, vm: () => vm! };
@@ -93,7 +89,7 @@ function renderPage(
 vi.setConfig({ testTimeout: 30_000 });
 
 describe('the task details top bar', () => {
-  it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
+  it('leads the crumbs with the workspace switcher, then the title, the milestone ring and the priority', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
@@ -135,12 +131,12 @@ describe('the task details top bar', () => {
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
       .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
-    // Ring › priority › title.
+    // Title › ring › priority (operator, 2026-11-24; TOP-63).
     const light = within(header).getByTestId('priority-light');
-    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      light.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+      crumbName.compareDocumentPosition(progress) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // The title's ▾ lists the task's sessions.
     expect(crumbName.getAttribute('title')).toBe('Sessions of this task');
     expect(crumbName.getAttribute('aria-label')).toMatch(/: sessions of this task$/);
@@ -150,8 +146,8 @@ describe('the task details top bar', () => {
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
   });
 
-  it('in the workspace-counts layout, shows the workspace counts in its crumb and the title before the ring and the priority (TOP-60, TOP-63)', async () => {
-    renderPage(defaultTaskDetailsFixture(), undefined, 'workspace-counts');
+  it("shows the workspace's counts in its crumb, and the title before the ring and the priority (TOP-60, TOP-63)", async () => {
+    renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
     const switcher = within(crumbs).getByTestId('workspace-switcher');
@@ -176,13 +172,6 @@ describe('the task details top bar', () => {
     expect(after(progress, light)).toBe(true);
     // The live agents and the icons still follow.
     expect(after(light, within(header).getByTestId('breadcrumb-actions-divider'))).toBe(true);
-  });
-
-  it('in the classic layout, the crumb shows no counters', async () => {
-    renderPage();
-    const header = await screen.findByTestId('task-details-header');
-    await within(header).findByTestId('breadcrumb-progress');
-    expect(within(header).queryByTestId('workspace-crumb-counters')).toBeNull();
   });
 
   it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
@@ -278,7 +267,7 @@ describe('the task details top bar', () => {
     ).toBeTruthy();
   });
 
-  it('ends the crumbs with share and IDE; the priority leads the title; the search stays on the right', async () => {
+  it('ends the crumbs with share and IDE; the priority follows the title and the ring; the search stays on the right', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
@@ -354,8 +343,8 @@ describe('the task details top bar', () => {
   });
 });
 
-describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
-  it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
+describe('the activity feed (activity-feed-gui.md)', () => {
+  it("marks the agent's turns with its model by name, the full id in the tooltip", async () => {
     const fixture = defaultTaskDetailsFixture();
     renderPage({ ...fixture, centerView: 'activity' });
     // The sender is the recorded session's model, by its name ("GPT 5.1 Codex").
@@ -363,34 +352,15 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     const sender = modelDisplayName(sessionModel);
     expect(sender).not.toBe('');
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
-    await waitFor(() =>
-      expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
-    );
-    // No gaps between the rows: a transcript, not separate cards.
-    expect(feed.className).not.toMatch(/space-y-/);
-    // The feed's rows (the starting point leads them, outside the rows).
-    const cards = [
-      ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
-    ].filter(card => !card.parentElement?.closest('[data-testid="activity-card"]'));
-    const senders = cards.map(
-      card => card.querySelector('[data-testid="card-sender"]')?.textContent,
-    );
-    expect(senders).toContain(sender);
-    // The fallback type label (EDITED · …) is gone from the agent's rows.
-    for (const card of cards) {
-      if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
-        const head = card.querySelector('[data-testid="card-sender"]');
-        expect(head?.textContent).toBe(sender);
-        // The full id is the tooltip.
-        expect(head?.getAttribute('title')).toBe(sessionModel);
-      }
-    }
-    // Alternating tint (as in c09a6c019): by the card's index in the
-    // timeline, which also counts the rows drawn without an activity card, so
-    // over a recorded run both kinds of row show.
-    const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
-    expect(tinted).toContain(true);
-    expect(tinted).toContain(false);
+    await waitFor(() => expect(feed.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(3));
+    const marks = [
+      ...feed.querySelectorAll<HTMLElement>(
+        '[data-author="agent"] [data-testid="activity-model-mark"]',
+      ),
+    ];
+    expect(marks.map(mark => mark.getAttribute('aria-label'))).toContain(sender);
+    const mark = marks.find(m => m.getAttribute('aria-label') === sender)!;
+    expect(mark.getAttribute('title')).toContain(sessionModel);
   });
 
   it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
@@ -482,11 +452,11 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(context.textContent).toBe('');
     // Squeezed, the changes recorded go first (below 960 px of card), then
     // the halts (740 px), the spending rate (600 px) and the whole group
-    // (540 px): container queries, each where the group's next item no longer
-    // fits beside the view switch and the composer's buttons (measured with
-    // the default story's figures).
+    // (440 px, CARD-10: shown at 1280 with both sidebars, the model name
+    // truncating): container queries, each where the group's next item no
+    // longer fits beside the view switch and the composer's buttons.
     expect(center.className).toContain('hidden');
-    expect(center.className).toContain('@min-[540px]:flex');
+    expect(center.className).toContain('@min-[440px]:flex');
     expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
       expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
     );
@@ -1073,7 +1043,7 @@ describe('the Terminal view download', () => {
   });
 });
 
-describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
+describe('the GUI style control on the GUI choice (activity-feed-gui.md FST-B-25)', () => {
   it('sits in the view switch beside GUI, cycles with Alt+V and leaves GUI switching views', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal'));
     const tabs = await screen.findByTestId('center-view-tabs');
@@ -1081,25 +1051,32 @@ describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
     // No separate control after the switch.
     expect(screen.queryByTestId('activity-verbosity-select')).toBeNull();
     expect(screen.getAllByTestId('activity-verbosity')).toHaveLength(1);
-    // The glyph opens the menu without switching views.
+    expect(glyph.textContent).toBe('C');
+    // The box opens the menu without switching views.
     fireEvent.click(glyph);
     expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
       'true',
     );
-    // Choosing a level from the TUI switches to GUI.
-    fireEvent.click(screen.getByTestId('activity-verbosity-level-2'));
+    // Choosing a style from the TUI switches to GUI.
+    fireEvent.click(
+      screen
+        .getByTestId('gui-style-menu')
+        .querySelector<HTMLElement>('[data-gui-style-item="detailed"]')!,
+    );
     await waitFor(() =>
       expect(screen.getByTestId('center-view-tab-activity').getAttribute('aria-selected')).toBe(
         'true',
       ),
     );
     expect(glyph.getAttribute('data-level')).toBe('2');
+    expect(glyph.textContent).toBe('D');
     fireEvent.keyDown(document.body, { key: 'v', code: 'KeyV', altKey: true });
     await waitFor(() => expect(glyph.getAttribute('data-level')).toBe('3'));
+    expect(glyph.textContent).toBe('F');
     // GUI itself switches views and opens no menu.
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
-    expect(screen.queryByTestId('activity-verbosity-menu')).toBeNull();
+    expect(screen.queryByTestId('gui-style-menu')).toBeNull();
   });
 });
 

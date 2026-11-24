@@ -419,11 +419,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             >
               Reset
             </button>
-            <button
-              type="submit"
-              disabled={saving()}
-              class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
-            >
+            <button type="submit" disabled={saving()} class="btn btn-primary">
               <Show when={saving()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
               </Show>

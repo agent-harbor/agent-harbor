@@ -210,9 +210,23 @@ export const WithNavigation: Story = {
   },
 };
 
+/** The whole file "Load Full File" fetched, shown under the diff (RSB-40). */
+const FULL_FILE_TEXT = [
+  "import { AuthConfig } from './config';",
+  "import { createToken, refreshToken } from './token';",
+  "import { TokenStore } from './store';",
+  '',
+  'export async function authenticate(config: AuthConfig): Promise<Token> {',
+  '  const tokenStore = new TokenStore(config.storePath);',
+  '  const existing = await tokenStore.load();',
+  '  if (existing && !existing.isExpired()) return existing;',
+  '  return createToken(config.clientId, config.secret);',
+  '}',
+].join('\n');
+
 /**
- * Shows the "Load Full File" button. Clicking it fires the
- * onLoadFullFile callback with the file object.
+ * After "Load Full File": the file's whole text in an inset block under the
+ * diff (its type, size and the text).
  */
 export const LoadFullFile: Story = {
   args: {
@@ -222,6 +236,12 @@ export const LoadFullFile: Story = {
     onNavigate: noop,
     onLoadFullFile: logLoadFull,
     diffContent: modifiedDiffContent,
+    preview: {
+      loading: false,
+      metadata: { binary: false, contentType: 'text/typescript', sizeBytes: FULL_FILE_TEXT.length },
+      text: FULL_FILE_TEXT,
+      bytesLoaded: FULL_FILE_TEXT.length,
+    },
   },
 };
 

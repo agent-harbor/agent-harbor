@@ -577,57 +577,38 @@ describe('M7: Session Card Component Tests', () => {
   });
 
   describe('Status Icons', () => {
-    it('test_session_card_status_icon_completed', () => {
-      // Verifies completed status shows ✓ icon
-      const session = createSession({ status: 'completed' });
+    // The status mark is the shared status ring (ProgressDot): its tone is the
+    // state, it pulses while the session runs, and it is named "Status: <state>".
+    const statusDot = (status: Session['status']) => {
+      const session = createSession({ status });
       setupMocks({ sessions: [session] });
-
       render(() => <SessionCard session={session} />);
+      const dot = screen.getByTestId('task-card').querySelector('[aria-label*="Status"]');
+      expect(dot).toBeTruthy();
+      expect(dot!.getAttribute('data-testid')).toBe('session-status-dot');
+      return dot!;
+    };
 
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('✓');
-
-      // Check ARIA label
-      const statusLabel = card.querySelector('[aria-label*="Status"]');
-      expect(statusLabel?.textContent).toContain('✓');
+    it('test_session_card_status_icon_completed', () => {
+      const dot = statusDot('completed');
+      expect(dot.getAttribute('data-tone')).toBe('done');
+      expect(dot.getAttribute('aria-label')).toBe('Status: completed');
     });
 
     it('test_session_card_status_icon_active', () => {
-      // Verifies active/running status shows a pulsing indicator dot (the TaskCard look)
-      const session = createSession({ status: 'running' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-
-      // Running sessions use a pulsing dot element instead of a text ● character
-      const statusIndicator = card.querySelector('[aria-label*="Status"]');
-      expect(statusIndicator).toBeTruthy();
-      expect(statusIndicator!.classList.contains('animate-pulse')).toBe(true);
-      expect(statusIndicator!.classList.contains('bg-emerald-400')).toBe(true);
+      const dot = statusDot('running');
+      expect(dot.getAttribute('data-tone')).toBe('running');
+      expect(dot.classList.contains('animate-pulse')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
-      // Verifies paused status shows ⏸ icon
-      const session = createSession({ status: 'paused' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('⏸');
+      const dot = statusDot('paused');
+      expect(dot.getAttribute('data-tone')).toBe('paused');
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
     });
 
     it('test_session_card_status_icon_failed', () => {
-      // Verifies failed status shows ✗ icon
-      const session = createSession({ status: 'failed' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('✗');
+      expect(statusDot('failed').getAttribute('data-tone')).toBe('failed');
     });
 
     it('test_session_card_status_icon_merged', () => {

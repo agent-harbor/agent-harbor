@@ -20,6 +20,7 @@ so only on macOS, through `run`, and keep their decisions in plain functions.
 Subcommands, in the order the workflow runs them:
 
   check-revision      refuse anything but a full 40-hex commit SHA (item 2)
+  check-on-branch     refuse a revision that is not in `agents`' history (item 2)
   store-plan          decide from the fleet store listing whether to sign (item 7)
   check-identity      the imported certificate carries PROD_MACOS_SIGNING_IDENTITY (item 3)
   profile-expiry      warn from 30 days before a profile expires, refuse an expired one
@@ -40,6 +41,7 @@ Subcommands, in the order the workflow runs them:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import importlib.util
@@ -51,6 +53,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +75,9 @@ IDENTIFIER_PREFIX = "com.agentharbor."
 ARCH = "arm64"
 
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
+# Item 2 (operator decision D1 (b), 2026-11-24): only a commit of this
+# branch's history is signed, whether the run was dispatched or tagged.
+SIGNABLE_BRANCH = "agents"
 # Item 7: the fleet store's bucket and key layout.
 STORE_BUCKET = "agent-harbor-fleet"
 STORE_ENDPOINT = "https://s3.metacraft-labs.com/"
@@ -169,6 +175,77 @@ def check_revision(revision: str) -> str:
             "a branch, tag or abbreviated SHA is refused because the fleet store key and the pin name the exact commit"
         )
     return revision
+
+
+def git_fetch_command(repository: str, branch: str, token: str | None) -> tuple[list[str], dict[str, str]]:
+    """The `git fetch` of `branch`'s commits and the environment that authenticates it.
+
+    Only commits are fetched (`--filter=tree:0`, a partial clone filter
+    GitHub serves), because ancestry needs nothing else. The token goes into
+    an `http.<repository>.extraheader` given through GIT_CONFIG_COUNT /
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n (git-config(1), "ENVIRONMENT"), so
+    it never appears in argv or a URL, and is sent to that repository only;
+    it is base64 basic auth as actions/checkout sends it.
+    """
+    argv = [
+        "git", "fetch", "--quiet", "--no-tags", "--filter=tree:0", "origin",
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+    ]
+    env: dict[str, str] = {}
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{repository}.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+        }
+    return argv, env
+
+
+def check_on_branch(
+    revision: str,
+    repository: str,
+    branch: str = SIGNABLE_BRANCH,
+    token: str | None = None,
+    work_root: Path | None = None,
+) -> str:
+    """Item 2: refuse `revision` unless it is `branch`'s tip or an ancestor of it.
+
+    Fetches `branch` from `repository` into a scratch repository under
+    `work_root` (removed afterwards) and asks `git merge-base --is-ancestor`.
+    A commit the fetch did not bring is not in the branch's history and is
+    refused the same way; lazy fetching is off so that git never asks the
+    remote for it. Returns the branch tip the revision was checked against.
+    """
+    check_revision(revision)
+    with tempfile.TemporaryDirectory(prefix="fleet-sign-ancestry-", dir=work_root) as scratch:
+        base_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+        def git(argv: Sequence[str], extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                list(argv), cwd=scratch, text=True, capture_output=True, check=False,
+                env={**base_env, **(extra or {})},
+            )
+
+        for argv in (["git", "init", "--quiet"], ["git", "remote", "add", "origin", repository]):
+            result = git(argv)
+            if result.returncode != 0:
+                raise FleetSignError(f"{' '.join(argv)} failed: {result.stderr.strip()}")
+        argv, auth = git_fetch_command(repository, branch, token)
+        fetched = git(argv, auth)
+        if fetched.returncode != 0:
+            raise FleetSignError(f"could not fetch {branch} from {repository}: {fetched.stderr.strip()}")
+        ref = f"refs/remotes/origin/{branch}"
+        tip = git(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"]).stdout.strip()
+        ancestry = git(["git", "merge-base", "--is-ancestor", revision, ref])
+        if ancestry.returncode != 0:
+            # 1: a known commit that is not an ancestor; 128: a commit the
+            # fetch of the branch did not bring. Neither is on the branch.
+            raise FleetSignError(
+                f"revision {revision} is not on {branch} (its tip is {tip}); only a commit of {branch}'s "
+                "history is signed (specs/Packaging.md PKG-AREQ9 item 2), so nothing was signed"
+            )
+        return tip
 
 
 @dataclass(frozen=True)
@@ -719,6 +796,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = sub.add_parser("check-revision")
     p.add_argument("revision")
 
+    p = sub.add_parser("check-on-branch")
+    p.add_argument("--revision", required=True)
+    p.add_argument("--repository", required=True, help="clone URL of this repository")
+    p.add_argument("--branch", default=SIGNABLE_BRANCH)
+    p.add_argument("--token-env", default="FLEET_GIT_TOKEN", help="variable holding a read token; unset or empty: none")
+    p.add_argument("--work-root", type=Path, default=os.environ.get("RUNNER_TEMP") or None)
+
     p = sub.add_parser("store-plan")
     p.add_argument("--revision", required=True)
     p.add_argument("--listing", help="file with the object names under macos/<revision>/; omit when the store is not configured")
@@ -803,6 +887,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     command = args.command
     if command == "check-revision":
         check_revision(args.revision)
+        return 0
+    if command == "check-on-branch":
+        tip = check_on_branch(args.revision, args.repository, args.branch, os.environ.get(args.token_env) or None, args.work_root)
+        print(f"{args.revision} is on {args.branch} (tip {tip})")
         return 0
     if command in {"check-identity", "profile-expiry", "zip", "notarize"}:
         names = None

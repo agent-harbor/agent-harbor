@@ -322,7 +322,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   at 14 px (today 11 px mono): what the user types looks like what the feed
   will show. A user may type code; fenced code in the composer may render
   in mono.
-  _Done (2026-11-23, feed-styles.md FST-B-45/46):_ Manrope at
+  _Done (2026-11-23, activity-feed-gui.md FST-B-45/46):_ Manrope at
   `--content-prose-size` / `--content-prose-line`, the feed's own prose
   tokens.
 - **CARD-47** View switch labels 12–13 px (UI sans or mono, one choice

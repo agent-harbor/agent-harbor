@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- local setup recovered; installer gap remains; also seen in a fresh workspace on m3 (2026-11-05)
+  :status: open -- local setup recovered; installer gap remains; also seen in a fresh workspace on m3 (2026-11-05) and, for =pre-push= only, in a checkout whose =pre-commit= was chained (2026-11-24)
   :recorded: 2026-11-04
   :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb; local observation at unpublished b94864a95ff2d0fea55c3831ed43519e7c09cd1e
   :area: scripts/install-git-hooks.sh, .pre-commit-config.yaml, docs/contributors/how-to-fix-pre-commit-issues.md
@@ -98,6 +98,59 @@
   A workspace whose first hook setup is =repro hooks ensure --vcs= (every
   fresh =repro= workspace) therefore never gets one, however often the dev
   shell is entered.
+
+* Additional observation: pre-commit chained, pre-push not (m3, 2026-11-24)
+
+  Measured read-only on m3 in =~/ah/session-migration/agent-harbor= (the
+  =session-migration= checkout this issue named as having
+  =pre-commit.repro-local=). Its common =.git/hooks/= holds the Reprobuild
+  dispatchers =pre-commit= and =pre-push= (the latter rewritten 2026-11-21
+  06:35), =pre-commit.repro-local= (a prek shim, 2026-10-18 10:43) and
+  =pre-commit.repro-managed=, =pre-push.repro-managed=, but *no*
+  =pre-push.repro-local=. The side worktree of that checkout shares the
+  directory. A copy of the directory taken before the hooks were re-anchored
+  to =repro= 0.2.29 on 2026-11-21 (dispatchers dated 2026-11-14) lacks it
+  too, so the re-anchor did not remove it.
+
+  So no prek =pre-push= stage ran on any push from that checkout:
+  =remote-tip-current=, =landing-queue-check=, =submodule-checkout-current=,
+  the whole-workspace clippy gate and =clippy-push-gate-report=. The
+  dispatcher's =run_local_hook= returns 0 at =[ -x "$LOCAL_HOOK" ] || return
+  0= and prints nothing. The full log of the push =fca4bc324e6..bff584bf1b5=
+  (2026-11-23 21:44 EET, from inside the dev shell) shows only the
+  =repro check= pre-push and no prek line, and none of the transcripts of
+  this campaign's pushes to =agents= (2026-10-16 to 2026-11-23) shows output
+  of any prek pre-push hook. That push carried an unused =mut= in
+  =crates/cargo-test-catalog/tests/check_test_daemons.rs= to =agents=, which
+  broke the whole-workspace clippy until =579f219d4a4=.
+
+  It survives every dev-shell entry: =ah_install_prek_hooks= runs
+  =scripts/install-git-hooks.sh --install-hooks=, whose =main()= takes the
+  dispatcher branch (=prek prepare-hooks=, handoff, return) as soon as
+  =ah_hooks_manager_is_chained= finds *any* chained shim. Its comment says so
+  ("Any chained shim answers yes, not the one for a particular stage"). The
+  2026-11-06 fix (=94973914658=) thus repairs a checkout with no chain at
+  all, but not one with a chain for =pre-commit= and none for =pre-push=,
+  although =.pre-commit-config.yaml= installs both
+  (=default_install_hook_types: [pre-commit, pre-push]=). Whether a push
+  ran outside the dev shell does not matter: the hook is skipped the same
+  way inside it.
+
+  Expected (=AGENTS.md= § "Landing on =agents=", unregistered branch): "The
+  full pre-push gate runs on your host." Suggested addition to the direction
+  above: decide "chained" per configured hook type, and have the dispatcher
+  (or the installer's start-time check) report a configured stage with no
+  =<hook>.repro-local= instead of passing silently.
+
+  Repair, 2026-11-24 (the issue's documented recovery). =scripts/install-git-hooks.sh
+  --hook-type pre-push= inside the dev shell created nothing in that
+  checkout: it took the dispatcher branch, although the stage was named
+  explicitly, and installed only =platform='s hooks. =prek install
+  --hook-type pre-push= (which moved the dispatcher to =pre-push.legacy=)
+  followed by the same installer chained prek as =pre-push.repro-local= and
+  put the dispatcher back ("kept the Reprobuild dispatcher at
+  .git/hooks/pre-push (hook manager chained as pre-push.repro-local)"). The
+  hooks directory as it was is kept by the campaign.
 
 * Suggested direction
 

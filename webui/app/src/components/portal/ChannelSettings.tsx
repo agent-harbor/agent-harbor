@@ -9,6 +9,7 @@
  * editing config, and deleting channels.
  */
 
+import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { createSignal, For, Show } from 'solid-js';
 import type { NotificationChannel, ChannelType } from '@agent-harbor/rest-client';
 
@@ -44,10 +45,11 @@ export interface ChannelSettingsProps {
 // Constants
 // =============================================================================
 
+/** The dot carries the status hue; the word stays in a text tone (AA in both themes). */
 const STATUS_COLOR_CLASSES: Record<string, { dot: string; text: string }> = {
-  green: { dot: 'bg-green-400', text: 'text-green-400' },
-  gray: { dot: 'bg-muted', text: 'text-secondary' },
-  red: { dot: 'bg-red-400', text: 'text-red-400' },
+  green: { dot: 'bg-status-success', text: 'text-primary' },
+  gray: { dot: 'bg-text-muted', text: 'text-secondary' },
+  red: { dot: 'bg-status-error', text: 'text-primary' },
 };
 
 const CHANNEL_TYPE_LABELS: Record<ChannelType, string> = {
@@ -79,7 +81,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="font-mono text-sm font-semibold text-heading">Notification Channels</h3>
+          <h3 class="text-base font-semibold text-heading">Notification Channels</h3>
           <p class="mt-0.5 text-xs text-muted">
             Configure where you receive agent notifications and alerts.
           </p>
@@ -87,7 +89,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
         <div class="relative">
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-brand-primary px-3 py-1.5 text-xs font-medium text-black transition-colors hover:bg-brand-primary/90"
+            class="btn btn-primary gap-1.5"
             onClick={() => setShowAddMenu(!showAddMenu())}
           >
             <svg
@@ -143,10 +145,11 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
           const r = result();
           return (
             <div
-              class={`rounded-lg border px-3 py-2 text-xs ${
+              role="status"
+              class={`rounded-lg border px-3 py-2 text-xs text-primary ${
                 r.success
-                  ? 'border-green-500/20 bg-green-500/10 text-green-400'
-                  : 'border-red-500/20 bg-red-500/10 text-red-400'
+                  ? 'border-status-success/40 bg-status-success/10'
+                  : 'border-status-error/40 bg-status-error/10'
               }`}
             >
               {r.success ? 'Test successful' : 'Test failed'}: {r.message}
@@ -245,21 +248,11 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
 
                       {/* Enabled toggle */}
                       <td class="px-4 py-3">
-                        <button
-                          type="button"
-                          class={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                            channel.enabled ? 'bg-brand-primary' : 'bg-surface-hover'
-                          }`}
-                          onClick={() => props.onToggleChannel?.(channel, !channel.enabled)}
-                          role="switch"
-                          aria-checked={channel.enabled}
-                        >
-                          <span
-                            class={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                              channel.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                            }`}
-                          />
-                        </button>
+                        <Switch
+                          checked={channel.enabled}
+                          label={`${channel.name} enabled`}
+                          onChange={on => props.onToggleChannel?.(channel, on)}
+                        />
                       </td>
 
                       {/* Last used */}
@@ -272,7 +265,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                         <div class="flex items-center justify-end gap-1">
                           <button
                             type="button"
-                            class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading disabled:opacity-50"
+                            class="btn btn-secondary btn-sm"
                             onClick={() => props.onTestChannel?.(channel)}
                             disabled={isTesting()}
                           >
@@ -280,7 +273,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                           </button>
                           <button
                             type="button"
-                            class="rounded px-2 py-1 text-xs text-red-400 transition-colors hover:bg-red-500/10"
+                            class="btn btn-danger btn-sm"
                             onClick={() => props.onDeleteChannel?.(channel)}
                           >
                             Delete

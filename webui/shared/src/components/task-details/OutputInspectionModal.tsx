@@ -20,7 +20,9 @@
  * - Animations: 0.2s for interactions
  */
 
-import { createMemo, createSignal, onCleanup, onMount, Show, For, type JSX } from 'solid-js';
+import { createMemo, createSignal, Show, For, type JSX } from 'solid-js';
+import { Modal } from '../common/Modal.js';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 import {
   hex2,
@@ -332,7 +334,6 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
   });
   const [viewMode, setViewMode] = createSignal<ViewMode>(binary() ? 'hex' : 'text');
   const [isCopied, setIsCopied] = createSignal(false);
-  let panel: HTMLDivElement | undefined;
 
   // Get full output as string
   const fullOutput = () =>
@@ -356,234 +357,154 @@ function OutputInspectionPanel(props: OutputInspectionModalProps): JSX.Element {
     }
   };
 
-  // Handle close
-  const handleClose = () => {
-    props.onClose();
-  };
-
-  // Escape closes wherever focus is; focus moves into the dialog on open.
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      handleClose();
-    }
-  };
-  onMount(() => {
-    document.addEventListener('keydown', handleKeyDown);
-    panel?.focus({ preventScroll: true });
-  });
-  onCleanup(() => document.removeEventListener('keydown', handleKeyDown));
-
   return (
-    <div
-      class={`
-        fixed inset-0 z-50
-        flex items-center justify-center
-        bg-black/50 backdrop-blur-sm
-      `}
-      onClick={handleClose}
-      data-testid="output-inspection-overlay"
-    >
-      {/* Modal panel */}
-      <div
-        ref={panel}
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Output of ${props.command}`}
-        tabIndex={-1}
-        class={`
-          w-full max-w-4xl mx-4
-          bg-surface-overlay border border-bdr
-          rounded-lg shadow-2xl
-          overflow-hidden outline-none
-        `}
-        onClick={e => e.stopPropagation()}
-        data-testid="output-inspection-modal"
-        data-view-mode={viewMode()}
-      >
-        {/* Header */}
-        <div
-          class={`
-            flex items-center justify-between gap-3
-            px-4 py-3
-            border-b border-bdr
-            bg-surface-overlay
-          `}
+    <Modal
+      title={
+        <code
+          class="block truncate font-mono text-[13px] font-medium"
+          title={props.command}
+          data-testid="output-inspection-title"
         >
-          <div class="flex items-center gap-3 min-w-0">
-            <Show when={props.exitCode !== null}>
-              <div
-                class={`
-                  flex-shrink-0 px-2 py-1 rounded
-                  text-xs font-mono
-                  ${props.exitCode === 0 ? 'bg-status-success/20 text-status-success' : 'bg-status-error/20 text-status-error'}
-                `}
-              >
-                {props.exitCode === 0 ? 'SUCCESS' : `EXIT ${props.exitCode}`}
-              </div>
-            </Show>
-            <code
-              class="text-sm text-primary font-mono truncate max-w-md"
-              title={props.command}
-              data-testid="output-inspection-title"
+          {props.title ?? `$ ${props.command}`}
+        </code>
+      }
+      ariaLabel={`Output of ${props.command}`}
+      onClose={() => props.onClose()}
+      size="lg"
+      testId="output-inspection-modal"
+      backdropTestId="output-inspection-overlay"
+      closeTestId="close-button"
+      panelAttrs={{ 'data-view-mode': viewMode() }}
+      bodyClass="bg-surface-inset"
+      headerStart={
+        <Show when={props.exitCode !== null}>
+          <span
+            class={`flex-none rounded px-2 py-0.5 font-mono text-xs font-medium ${
+              props.exitCode === 0
+                ? 'bg-status-success/15 text-status-success'
+                : 'bg-status-error/15 text-status-error'
+            }`}
+          >
+            {props.exitCode === 0 ? 'SUCCESS' : `EXIT ${props.exitCode}`}
+          </span>
+        </Show>
+      }
+      headerActions={
+        <>
+          {/* View mode toggle */}
+          <div class="segmented" role="group" aria-label="View">
+            <button
+              type="button"
+              onClick={() => setViewMode('text')}
+              class="segmented-item"
+              aria-pressed={viewMode() === 'text'}
+              data-testid="view-mode-text"
             >
-              {props.title ?? `$ ${props.command}`}
-            </code>
+              Text
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('hex')}
+              class="segmented-item"
+              aria-pressed={viewMode() === 'hex'}
+              data-testid="view-mode-hex"
+            >
+              Hex
+            </button>
           </div>
 
-          <div class="flex items-center gap-2">
-            {/* View mode toggle */}
-            <div class="flex items-center bg-surface-hover rounded-md p-0.5">
-              <button
-                onClick={() => setViewMode('text')}
-                class={`
-                  px-3 py-1 rounded text-xs font-medium
-                  transition-colors duration-200
-                  ${viewMode() === 'text' ? 'bg-default text-heading' : 'text-secondary hover:text-primary'}
-                `}
-                aria-pressed={viewMode() === 'text'}
-                data-testid="view-mode-text"
-              >
-                Text
-              </button>
-              <button
-                onClick={() => setViewMode('hex')}
-                class={`
-                  px-3 py-1 rounded text-xs font-medium
-                  transition-colors duration-200
-                  ${viewMode() === 'hex' ? 'bg-default text-heading' : 'text-secondary hover:text-primary'}
-                `}
-                aria-pressed={viewMode() === 'hex'}
-                data-testid="view-mode-hex"
-              >
-                Hex
-              </button>
-            </div>
-
-            {/* Copy button */}
-            <button
-              onClick={handleCopy}
-              class={`
-                p-1.5 rounded
-                text-secondary
-                hover:text-heading hover:bg-surface-hover
-                transition-colors duration-200
-              `}
-              title={isCopied() ? 'Copied!' : 'Copy output'}
-              aria-label="Copy output"
-              data-testid="copy-button"
-            >
-              <Show
-                when={!isCopied()}
-                fallback={
-                  <svg
-                    class="w-4 h-4 text-green-400"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M5 13l4 4L19 7"
-                    />
-                  </svg>
-                }
-              >
-                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          {/* Copy button */}
+          <button
+            type="button"
+            onClick={handleCopy}
+            class={barIconButtonClass()}
+            title={isCopied() ? 'Copied!' : 'Copy output'}
+            aria-label="Copy output"
+            data-testid="copy-button"
+          >
+            <Show
+              when={!isCopied()}
+              fallback={
+                <svg
+                  class="h-4 w-4 text-status-success"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
                   <path
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     stroke-width="2"
-                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                    d="M5 13l4 4L19 7"
                   />
                 </svg>
-              </Show>
-            </button>
-
-            {/* Close button */}
-            <button
-              onClick={handleClose}
-              class={`
-                p-1.5 rounded
-                text-secondary
-                hover:text-heading hover:bg-surface-hover
-                transition-colors duration-200
-              `}
-              title="Close"
-              aria-label="Close modal"
-              data-testid="close-button"
+              }
             >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
                   stroke-linejoin="round"
                   stroke-width="2"
-                  d="M6 18L18 6M6 6l12 12"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
                 />
               </svg>
-            </button>
-          </div>
-        </div>
-
-        {/* Content */}
-        <div class="bg-surface-page">
-          <Show
-            when={viewMode() === 'text'}
-            fallback={
-              <Show when={props.bytes} fallback={<HexView lines={lines()} />}>
-                {bytes => <BytesHexView bytes={bytes()} />}
-              </Show>
-            }
-          >
-            <Show
-              when={!binary()}
-              fallback={
-                <div class="px-4 py-3 text-sm text-secondary" data-testid="text-view">
-                  Binary output: shown in the Hex view.
-                </div>
-              }
-            >
-              <TextView lines={lines()} />
             </Show>
+          </button>
+        </>
+      }
+      footerStart={
+        <div class="flex items-center gap-4 tabular-nums">
+          <span title={`${props.totalBytes.toLocaleString()} bytes`}>
+            {formatBytes(props.totalBytes)}
+          </span>
+          <Show when={!binary()} fallback={<span>binary</span>}>
+            <span>
+              {lines().length} {lines().length === 1 ? 'line' : 'lines'}
+            </span>
+          </Show>
+          <Show when={binary() && props.bytes && props.bytes.length > HEX_VIEW_LIMIT}>
+            <span>
+              first {formatBytes(HEX_VIEW_LIMIT)} shown,{' '}
+              {((props.bytes?.length ?? 0) - HEX_VIEW_LIMIT).toLocaleString()} more bytes
+            </span>
+          </Show>
+          <Show when={stderrLineCount() > 0}>
+            <span class="text-status-error">
+              {stderrLineCount()} stderr {stderrLineCount() === 1 ? 'line' : 'lines'}
+            </span>
           </Show>
         </div>
-
-        {/* Footer with statistics */}
-        <div
-          class={`
-            flex items-center justify-between
-            px-4 py-2
-            border-t border-bdr
-            bg-surface-overlay/50
-            text-xs text-muted
-          `}
+      }
+    >
+      <Show
+        when={viewMode() === 'text'}
+        fallback={
+          <Show when={props.bytes} fallback={<HexView lines={lines()} />}>
+            {bytes => <BytesHexView bytes={bytes()} />}
+          </Show>
+        }
+      >
+        <Show
+          when={!binary()}
+          fallback={
+            <div class="px-4 py-3 text-sm text-secondary" data-testid="text-view">
+              Binary output: shown in the Hex view.
+            </div>
+          }
         >
-          <div class="flex items-center gap-4">
-            <span title={`${props.totalBytes.toLocaleString()} bytes`}>
-              {formatBytes(props.totalBytes)}
-            </span>
-            <Show when={!binary()} fallback={<span>binary</span>}>
-              <span>{lines().length} lines</span>
-            </Show>
-            <Show when={binary() && props.bytes && props.bytes.length > HEX_VIEW_LIMIT}>
-              <span>
-                first {formatBytes(HEX_VIEW_LIMIT)} shown,{' '}
-                {((props.bytes?.length ?? 0) - HEX_VIEW_LIMIT).toLocaleString()} more bytes
-              </span>
-            </Show>
-            <Show when={stderrLineCount() > 0}>
-              <span class="text-status-error">{stderrLineCount()} stderr lines</span>
-            </Show>
-          </div>
-          <div class="text-muted">
-            Press <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd> to
-            close
-          </div>
-        </div>
-      </div>
-    </div>
+          <Show
+            when={lines().length > 0}
+            fallback={
+              <div class="px-4 py-6 text-center text-[13px] text-muted" data-testid="text-view">
+                No output
+              </div>
+            }
+          >
+            <TextView lines={lines()} />
+          </Show>
+        </Show>
+      </Show>
+    </Modal>
   );
 }
 

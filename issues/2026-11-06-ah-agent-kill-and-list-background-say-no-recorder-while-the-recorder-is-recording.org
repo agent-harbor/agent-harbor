@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (m3:fix-ah-agent-kill-and-list-background-say-no)
   :recorded: 2026-11-06
   :observed_in: agent-harbor-cli 0.6.16-dev (channel release, =/nix/store/5jb4qz707ikxjc6b7hz5k2wfi88lx5lz-agent-harbor-cli-0.6.16=), macOS (m4) and m1-mini; ah-lite launches (=ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host=)
   :area: specs/Agent-Anti-Halting.md ("CLI Commands for Background Process Interaction"), specs/CLI/server.md (=ah agent list-background=); crates/ah-cli/src/agent/background.rs; the recorder's control endpoint

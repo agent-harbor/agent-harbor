@@ -64,7 +64,8 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
               taskId: props.taskId,
               feedbackId: props.feedbackId,
               locale: navigator.language,
-              theme: document.documentElement.dataset['theme'] ?? 'dark',
+              // The WebUI's theme is the `light` class on <html> (ThemeContext).
+              theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
               context: props.context,
             },
           },
@@ -94,14 +95,14 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
           title={props.title}
           sandbox="allow-scripts"
           style={{ height: `${height()}px` }}
-          class="mt-3 w-full rounded border border-gray-700 bg-white"
+          class="mt-3 block w-full rounded-md border border-bdr bg-surface-popup"
           data-testid={props.testId}
         />
       }
     >
       {fit => (
         <div
-          class="relative overflow-hidden rounded border border-gray-700 bg-white"
+          class="relative overflow-hidden rounded-md border border-bdr bg-surface-popup"
           style={{ width: `${fit().box.width}px`, height: `${fit().box.height}px` }}
           data-testid={props.testId}
         >
@@ -110,7 +111,7 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
             src={props.src}
             title={props.title}
             sandbox="allow-scripts"
-            class="absolute left-0 top-0 block border-0 bg-white"
+            class="absolute left-0 top-0 block border-0 bg-surface-popup"
             style={{
               width: `${fit().reference.width}px`,
               height: `${fit().reference.height}px`,

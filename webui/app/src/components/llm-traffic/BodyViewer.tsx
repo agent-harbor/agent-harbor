@@ -89,7 +89,7 @@ function JsonString(props: { value: string; find: string }): JSX.Element {
       <Show when={long() && !all()}>
         <button
           type="button"
-          class="ml-1 text-[10px] text-brand hover:underline"
+          class="ml-1 text-[11px] text-brand hover:underline"
           onClick={() => setAll(true)}
         >
           show {formatBytes(props.value.length)}
@@ -148,7 +148,7 @@ function JsonNode(props: {
           typeof props.value === 'string' ? (
             <JsonString value={props.value} find={props.find} />
           ) : (
-            <span class="text-status-warning">{JSON.stringify(props.value)}</span>
+            <span class="text-status-warning-text">{JSON.stringify(props.value)}</span>
           )
         }
       >
@@ -169,7 +169,7 @@ function JsonNode(props: {
           <Show when={total() > shown()}>
             <button
               type="button"
-              class="pl-4 text-[10px] text-brand hover:underline"
+              class="pl-4 text-[11px] text-brand hover:underline"
               onClick={() => setShown(n => n + TREE_PAGE)}
             >
               show {Math.min(TREE_PAGE, total() - shown())} more of {total() - shown()}
@@ -207,7 +207,7 @@ export function JsonTree(props: {
   return (
     <div data-testid="json-tree">
       <Show when={!props.bare}>
-        <div class="mb-1 flex items-center gap-1 text-[10px] text-muted">
+        <div class="mb-1 flex items-center gap-1 text-[11px] text-muted">
           expand
           <For each={[1, 2, 99] as const}>
             {to => (
@@ -351,7 +351,7 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
   );
   return (
     <div data-testid="sse-events">
-      <div class="mb-1 flex items-center gap-3 text-[10px] text-muted">
+      <div class="mb-1 flex items-center gap-3 text-[11px] text-muted">
         <span>{all().length} events</span>
         <label class="flex cursor-pointer items-center gap-1">
           <button
@@ -377,7 +377,7 @@ export function SseEventsTable(props: { body: string; find: string }): JSX.Eleme
       <div role="table" class="font-mono text-[11px]">
         <div
           role="row"
-          class="flex gap-2 border-b border-bdr-subtle py-0.5 text-[10px] uppercase text-muted"
+          class="flex gap-2 border-b border-bdr-subtle py-0.5 text-[11px] uppercase text-muted"
         >
           <span class="w-8 text-right">#</span>
           <span class="w-40">type</span>
@@ -509,7 +509,7 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
             >
               {headersOpen() ? '▾' : '▸'} Headers ({part().headers.length})
               <Show when={part().headers.some(([, value]) => value.includes('REDACTED'))}>
-                <span class="text-[10px] text-muted">· some redacted</span>
+                <span class="text-[11px] text-muted">· some redacted</span>
               </Show>
             </button>
             <Show when={headersOpen()}>
@@ -533,12 +533,12 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
             </Show>
           </section>
           <Show when={(part().missingChunks ?? []).length > 0}>
-            <p class="text-status-warning" role="note">
+            <p class="text-status-warning-text" role="note">
               Missing chunks: {(part().missingChunks ?? []).join(', ')}; the body below has gaps.
             </p>
           </Show>
           <Show when={part().incomplete}>
-            <p class="text-status-warning" role="note">
+            <p class="text-status-warning-text" role="note">
               Incomplete: the exchange broke off.
             </p>
           </Show>
@@ -595,7 +595,7 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
               >
                 wrap
               </button>
-              <span class="text-[10px] text-muted">{formatBytes(body().length)}</span>
+              <span class="text-[11px] text-muted">{formatBytes(body().length)}</span>
               <span class="flex-1" />
               <input
                 type="search"
@@ -607,7 +607,7 @@ export function BodyViewer(props: BodyViewerProps): JSX.Element {
                 onInput={event => setFind(event.currentTarget.value)}
               />
               <Show when={find()}>
-                <span class="text-[10px] text-muted" data-testid={`${props.what}-find-count`}>
+                <span class="text-[11px] text-muted" data-testid={`${props.what}-find-count`}>
                   {matches()} match{matches() === 1 ? '' : 'es'}
                 </span>
               </Show>
