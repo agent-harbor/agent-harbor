@@ -105,12 +105,16 @@ Top workflows:
   **sessions** (working and waiting-for-input counts and lines, the response
   time), **tok/s** (the burn rate against a thin target line) and, from a row
   width of 250 px, **cpu** ("N/M executors" over the fleet CPU profile).
-  It sits on `--surface-inset` with no border, so it reads as information
+  Nothing in it truncates at any sidebar width from the 220 px minimum up
+  (its width rules:
+  [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row),
+  "Widths: nothing truncates"). It sits on `--surface-inset` with no border, so it reads as information
   beside the bordered + New; its cells are separated by 1 px
   `--border-subtle` rules; text in text tokens, the waiting count in the
   waiting text colour, overload in the error text colour.
 - **LSB-2** **+ New** starts a New Conversation: the `+` glyph in the brand
-  colour and the word **New** (12 px / 500), 34 px tall, 8 px radius, at the
+  colour and the word **New** (12 px / 500), 34 px tall, 10 px horizontal
+  padding, 8 px radius, at the
   row's right; its accessible name and tooltip are "New Conversation". At
   rest it is recognizable as a button: its label ≥ 4.5:1 and its boundary
   ≥ 3:1 against the sidebar (`--border-interactive`). Without fleet

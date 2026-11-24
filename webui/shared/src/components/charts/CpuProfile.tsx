@@ -148,7 +148,8 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
   return (
     <div
       ref={host}
-      class={`relative ${props.class ?? ''}`}
+      // Positioned by the caller when it passes `absolute`, else the readout's anchor.
+      class={`${/\babsolute\b/.test(props.class ?? '') ? '' : 'relative '}${props.class ?? ''}`}
       data-testid={props.testId}
       data-state={props.executors === null ? 'unavailable' : 'ready'}
       data-bars={bars().length}
