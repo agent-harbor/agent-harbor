@@ -75,6 +75,16 @@
   --status-error: #ff716c;
   --status-neutral: #6b7280;
 
+  /* The question accent (feedback.md FB-38/39/40): the kind chip, the row's
+     tint and edge, the open row. Warm, apart from brand cyan and the status
+     hues; the chip text >= 4.5:1 on its tint, the edge >= 3:1 on the page. */
+  --question-fg: #fcd34d;
+  --question-bg: rgb(245 158 11 / 0.08);
+  --question-bg-open: rgb(245 158 11 / 0.18);
+  --question-chip-bg: rgb(245 158 11 / 0.2);
+  --question-border: rgb(245 158 11 / 0.35);
+  --question-edge: #d97706;
+
   /* The command line (CommandLine.tsx, FST-B-32/33): shell syntax, the
      stage statuses on command names, the pipe's inlay byte counter and the
      stop button. Each text colour is >= 4.5:1 on the feed's surfaces. */
@@ -187,6 +197,14 @@
   --status-warning: #ca8a04;
   --status-error: #dc2626;
   --status-neutral: #9ca3af;
+
+  /* The question accent: dark amber text on pale tints (FB-55). */
+  --question-fg: #92400e;
+  --question-bg: #fffbeb;
+  --question-bg-open: #fef3c7;
+  --question-chip-bg: #fde68a;
+  --question-border: #f5d48b;
+  --question-edge: #b45309;
 
   /* The command line: the dark theme's hues at AA on white (>= 4.5:1). */
   --cmd-flag: #a16207;
@@ -405,6 +423,12 @@
   --color-status-active: var(--status-active);
   --color-status-warning: var(--status-warning);
   --color-status-error: var(--status-error);
+  --color-question-fg: var(--question-fg);
+  --color-question-bg: var(--question-bg);
+  --color-question-bg-open: var(--question-bg-open);
+  --color-question-chip-bg: var(--question-chip-bg);
+  --color-question-border: var(--question-border);
+  --color-question-edge: var(--question-edge);
   --color-cmd-flag: var(--cmd-flag);
   --color-cmd-string: var(--cmd-string);
   --color-cmd-path: var(--cmd-path);
