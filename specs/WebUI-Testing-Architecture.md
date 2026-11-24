@@ -284,7 +284,9 @@ leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
 `/changes` (`createChangesPageVM`), sign-out (`createSignOutPageVM`) and
 the hosted auth pages (`createDeviceVerificationPageVM`,
 `createInviteAcceptPageVM`, `createVerifyEmailPageVM`) and the admin
-dashboard (`createAdminDashboardPageVM`); each has a `services.ts`, a
+dashboard (`createAdminDashboardPageVM`) and the global Analytics page
+(`createAnalyticsPageVM`, whose plugin panels take a stand-in plugin-host
+transport in stories, `stand-ins/plugins.ts`); each has a `services.ts`, a
 `live-services.ts` and a `services-context.tsx` through which a route gets
 its services, and its stand-in in `stand-ins/`. The other storied admin and portal pages
 (tenants, audit logs; the portal dashboard, API keys, documentation,
