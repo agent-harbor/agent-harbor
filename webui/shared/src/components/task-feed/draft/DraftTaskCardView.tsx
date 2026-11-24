@@ -185,7 +185,7 @@ export const DraftTaskCardView = (
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-xs truncate"
+              class="draft-compact-select max-w-36 border-0 bg-transparent text-xs truncate"
               testId="repo-selector"
             />
           </div>
@@ -207,7 +207,7 @@ export const DraftTaskCardView = (
                 getKey={(branch: string) => branch}
                 getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
                 placeholder="Branch"
-                class="w-24 border-0 bg-transparent text-xs"
+                class="draft-compact-select max-w-36 border-0 bg-transparent text-xs"
                 testId="branch-selector"
               />
             </div>

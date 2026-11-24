@@ -305,6 +305,9 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   repository and branch selects, the agent picker, Arena at rest and the
   options button are ghost controls (a hover fill and a focus ring, no edge
   of their own); the one rule between the prompt and its toolbar stays.
+  The repository and branch selects hug their value (or placeholder), so
+  each chevron sits right after its label; the box widens only while the
+  reader types to filter (at most 9 rem).
 - **DASH-49** No text clipping or overlap at 900 px in any card state;
   long branch/repo names truncate with ellipsis and keep a `title`.
 
