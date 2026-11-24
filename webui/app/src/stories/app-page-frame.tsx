@@ -5,7 +5,10 @@
  * A page story's frame: the production `AppFrame` with the app's `Navbar`, as
  * `routes/(app).tsx` renders every page that has no top bar of its own. The
  * Navbar carries the window-controls safe area (WUI-SH-9), so a page title
- * never sits under the macOS traffic lights. Wrap it in `StorybookProviders`.
+ * never sits under the macOS traffic lights. Its crumb is the workspace crumb
+ * every page shows (the live routes pass the live switcher services): the
+ * story workspaces with their counters, not the no-data "Agent Harbor"
+ * fallback. Wrap it in `StorybookProviders`.
  */
 
 import type { JSX } from 'solid-js';
@@ -13,6 +16,7 @@ import type { JSX } from 'solid-js';
 import { AppFrame } from '../components/layout/AppFrame';
 import { Navbar } from '../components/layout/Navbar';
 import { FakeInboxProvider } from './fixtures/inbox';
+import { createFakeWorkspaceSwitcher } from './fixtures/workspaces';
 
 export function AppPageFrame(props: {
   children: JSX.Element;
@@ -25,6 +29,7 @@ export function AppPageFrame(props: {
         navbar={
           <Navbar
             {...(props.title ? { title: props.title } : {})}
+            workspaceSwitcher={createFakeWorkspaceSwitcher()}
             // The shell bar's search; a story has nothing to complete.
             search={{ complete: async () => [], onSelect: () => {} }}
           />

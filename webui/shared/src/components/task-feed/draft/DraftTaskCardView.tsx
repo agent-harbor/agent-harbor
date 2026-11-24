@@ -7,7 +7,7 @@
  * Design matches the NewTaskForm demo from agent-harbor.com:
  * - Floating label title (positioned on border like a fieldset legend)
  * - Cyan/brand colored border
- * - Monospace font with small text
+ * - The composer's prose face (the instructions card's prompt), not mono
  * - Badge-style selectors with icons
  * - Styled "Go" button
  */
@@ -51,7 +51,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       // a >= 3:1 edge in both themes, a brand edge and ring when selected or
       // being typed in, no glow.
       class={`
-        group relative rounded-lg border font-mono text-[11px] leading-relaxed
+        group relative rounded-lg border text-xs leading-relaxed
         transition-colors duration-200
         ${sessionCardSurface({ selected: Boolean(props.isSelected) })}
         ${props.isSelected ? '' : 'focus-within:border-brand'}
@@ -93,7 +93,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
-            text-[11px] text-primary font-mono
+            font-manrope text-(length:--content-prose-size) leading-(--content-prose-line) text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
@@ -126,7 +126,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Execution controls - badge-style layout */}
       {/* The controls are UI, not code: the UI face at 12 px, the filter row's
-          select size (the prompt above stays mono). */}
+          select size. */}
       <div class="flex flex-wrap items-center gap-1.5 overflow-visible border-t border-bdr-subtle px-3 py-1.5 font-[family-name:var(--font-manrope)] text-xs">
         {/* Arena mode toggle */}
         <button
