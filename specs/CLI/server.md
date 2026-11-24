@@ -601,6 +601,15 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
+**Performance.** The hub's hot paths (ingest, load, follow, list, the inbox
+and daemon streams) are governed by HPA-AREQ1 to HPA-AREQ3 in
+[REST-Service/API.md § Hot-path performance architecture](../REST-Service/API.md#hot-path-performance-architecture):
+in-memory state for active sessions, the targets they are measured against,
+and the load harness. The server writes its tracing log to
+`acp-access-point.log` in its data directory (not to stdout). ☐ Planned
+(HHP-M1): every request slower than its target and every slow background job
+is logged there with its duration.
+
 ### ah server status
 
 ```text

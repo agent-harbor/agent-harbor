@@ -177,6 +177,8 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  # Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)
+  "crates/ah-hub-loadgen",
   "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
