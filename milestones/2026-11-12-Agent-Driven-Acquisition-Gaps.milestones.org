@@ -1795,6 +1795,12 @@ needs the daemon of its sign-in, following the runbook above:
    grant to the terminal.
 3. Settle M7 with =sudo launchctl procinfo <daemon pid>=.
 4. Do a live hand-over, then a sandboxed request.
+5. Local Network access (=specs/Live-Upgrades.md= OD-21), observed live
+   only, and recorded here:
+   - whether macOS charges the launchd-started daemon to itself (not to the
+     terminal) for Local Network access;
+   - whether a non-bundle or emergency-lane build needs the permission
+     approved again.
 
 Review (2026-11-23):
 - Decisions: D6's own text in =specs/Computer-Use/Computer-Use.md= is
@@ -1834,9 +1840,8 @@ Review (2026-11-23):
     from cursors, the follower socket, new sessions using the new runner
     version, the reaping of runner references, the database left untouched
     by a fallback, and a PID file published before ledger reconciliation.
-    These need macOS end-to-end counterparts before AQ7 closes; until then
-    the live hand-over of step 4 of the operator run is their only macOS
-    check.
+    Their macOS exec-in-place counterparts were added on 2026-11-24: see
+    the status block of that date below.
 - Fixed in review, at the rebase onto =origin/agents=:
   - =origin/agents= added a guard that refuses a test process's change to
     the real host's login registration (=RealHostGuard=, checked by
@@ -1915,11 +1920,213 @@ Review (2026-11-23):
     - where the app bundle is installed, the registration and the start
       redirect make the daemon run the bundle's binary, not the Nix pin.
 
-    This is the AQ7 QUESTION of this date: held for the manager before
-    the push.
+    This was the AQ7 QUESTION of this date. Resolved (operator,
+    2026-11-23, relayed by the manager): AQ7's rule stands as built. On
+    macOS the daemon always starts through launchd, and where the signed
+    bundle is installed, the bundle wins, fleet Macs included. The pin
+    reaches a fleet Mac as the bundle: its deploy installs the CI-signed
+    full app and activates it (=specs/Packaging.md= PKG-AREQ8, BPP-M4).
+    Recorded beside D6 in =specs/Computer-Use/Computer-Use.md= and in
+    =specs/Daemon-Hot-Upgrades.md= § In-place hand-over (macOS).
+    =specs/Live-Upgrades.md= was aligned by its owner (=f31ee6a1d5= on
+    =origin/agents=); AQ7 does not edit it.
 - Revert checks and mutations rerun one at a time after the rebase, each
   against its own test binary, each restored from a saved copy and checked
   identical to =HEAD=: RB1, MB2, MA, RD and RG, all caught.
+
+*** Status (2026-11-24, implementation agent: macOS exec-in-place counterparts, answering first, the exec'd image's environment; uncommitted in =aq7-wt=)
+
+AQ7 stays =in_progress=: the NEEDS-LIVE operator run above is still to do.
+
+The macOS exec-in-place tests the review asked for (all pass on m3; runs
+below):
+- Session runners survive the hand-over:
+  - =e2e_in_place_handover_multi_session_runner_survival= (=daemon_hot_upgrade_m3=):
+    three runners across the exec, one ending inside it; the daemon keeps
+    its pid, the survivors live, and each re-establishes its control link
+    to the new image.
+  - =session_runner_survives_the_in_place_handover_and_reconnects=
+    (=daemon_hot_upgrade_handover=): the runner keeps running, re-
+    establishes its link, exits 0 after its stop file, and its events are
+    exactly start and end.
+- SSE and ACP reconnect from their cursors:
+  =e2e_in_place_handover_rest_sse_acp_reconnect_from_cursors=. A reconnect
+  from a cursor returns exactly the full history after it (same ids,
+  nothing lost or repeated), the completed status only; ACP replays
+  exactly =completed= from the cursor; the REST listener is the same port
+  (passed, not rebound).
+- The follower socket keeps working:
+  =e2e_in_place_handover_follower_socket_survives= (a follower open across
+  the exec reads to the end; one opened after it reads from the start).
+- New sessions use the new runner version:
+  =e2e_in_place_handover_new_sessions_use_new_runner_version= (the new
+  runner's manifest says N+1, and the exec'd daemon identifies itself by
+  the bundle's new binary, the program its sessions run).
+- Runner references are reaped:
+  =e2e_in_place_activation_reaps_runner_references_whose_process_is_gone=.
+  Defect found and fixed: the macOS activation validated and pruned no
+  runner live reference (only the overlapping successor ran
+  =validate_upgrade_before_drain=). It now runs the same validation
+  (=upgrade::validate_runner_references=) before it publishes the pointer.
+  Off Linux a live pid whose start time cannot be read counts as the
+  runner (=specs/Live-Upgrades.md= § Stale runner references), so the
+  reused-pid reference is asserted kept.
+- PID file before ledger reconciliation:
+  =in_place_image_publishes_its_pid_file_without_waiting_for_ledger_reconciliation=
+  (120 ledger rows on a fake substrate answering in 2 s; the hand-over is
+  under 400 s and a ledger target is probed after it).
+- The database untouched by a fallback:
+  =a_fallback_finds_the_database_as_the_previous_build_left_it=
+  (=daemon_exec_in_place=). The new build owes a test-only extra migration
+  and fails after opening its databases; after the fallback the tables and
+  the recorded migrations are unchanged and the previous build answers
+  =/api/v1/sessions= with 200; a later hand-over to a build that starts
+  applies the migration after its commit. Implemented per the manager's
+  answer to the AQ7 QUESTION below (option (a)).
+
+The shared M3 harness counted every recorded event as a status; recorders
+now also record a monitoring capability profile (an =Orchestration= event
+of kind =monitoring_capabilities=), and the unchanged
+=e2e_hot_upgrade_old_runner_compatibility_window= failed on that alone
+(3 events for 2). The helpers now count status events and fail on any
+other non-status event; the in-place scenario compares cursor replays
+with the full history instead of fixed ids.
+
+Answering first (the manager's second task): measured per startup step on
+m3 (load 18 to 25), an image started by an exec in place spent about 80 s
+before it answered (VM launchers 13 to 20 s, the =tart --version= probe
+alone 15 s; sandbox-job manager 47 to 56 s). Both steps now run in the
+background after an exec in place (=ready_or_deferred=,
+=ah_rest_server::deferred_capability=); a VM launch waits for the
+launchers, a sandbox-job request and a sandbox-job lease's liveness wait
+for the manager. After: drain 0.27 s, exec 0.2 s, the new image's start
+to its PID file 0.9 to 1.2 s, slowest client answer 1.3 to 1.7 s. Bound
+12 s (the 8 s drain budget plus that start, below the 15 s the forced-slow
+probe alone costs): =the_exec_d_image_answers_before_its_slow_startup_steps_finish=.
+Cold starts keep the old order. Spec: =specs/Daemon-Hot-Upgrades.md=
+§ In-place hand-over (macOS), step 4, "Answering first".
+
+The Live-Upgrades points (=f31ee6a1d5=):
+- The exec'd image's environment: the daemon's own, =PATH= included
+  (OD-18); =AH_RUNTIME_ROOT= and =AH_ACTIVATION_STORE= are replaced by the
+  values the activation publishes, carried in the private request file
+  (=ExecRequest.runtime=). Test:
+  =the_exec_d_image_runs_with_the_daemons_environment_and_the_published_runtime_root=.
+- Runner connections do not survive the exec; they are made again to the
+  new image, and the runner and SSE/ACP tests assert the reconnect and
+  that nothing is lost.
+- Local Network access: added to step 5 of the NEEDS-LIVE run above.
+
+Revert checks (each an env-gated mutation in one mutated build, each test
+run alone against its own mutation; every mutated file then restored from
+its saved copy and checked byte-identical), all caught:
+- MA1, MA2: a runner exits when its daemon link drops. Multi-session
+  survival fails (runner b exits 1); single-runner survival fails ("the
+  session runner died with the in-place hand-over").
+- MB: the exec'd (unstamped) image ignores SSE cursors. The cursor test
+  fails (ids =[1, 2, 3]= for =[2, 3]=).
+- MC: a runner unlinks its follower socket when its link drops. The
+  follower test fails (the post-exec follower finds no socket).
+- MD: the exec'd image runs (and identifies itself by) the preserved old
+  build through =AH_BIN=. The new-runner-version test fails.
+- ME: the in-place activation skips the runner-reference validation (the
+  fix reverted). The reaping test fails (the dead reference is kept).
+- MF: the PID file waits for the reconciler's startup passes. The ledger
+  test times out at the harness's 450 s.
+- MG: a runner does not reconnect its control link. The survival test
+  fails on the reconnect assertion.
+- MH: the exec'd image runs its slow steps before it answers (the deferral
+  off). The answer-first test fails (slowest answer 16.6 s for 12 s).
+- MI: the exec'd image's =PATH= is rebuilt and the published values
+  dropped. The environment test fails on =PATH=.
+- MJ (behaviour 6, its own mutated build, run alone): the new build
+  migrates as it opens, before ready (the deferral off). The database test
+  fails: after the fallback the schema has the failed build's extra table.
+  =crates/ah-cli/src/daemon/runtime.rs= restored and checked identical
+  with =cmp=.
+
+Runs (m3, through =just test-rust-package-focused ah-cli=, own target
+directory):
+- The five =daemon_hot_upgrade_m3= in-place tests: 5/5 (exit 0), after a
+  run that found the harness drift above (4/5: a runner of the scenario
+  held its exit past 10 s while the test held the daemon before its exec;
+  the hold is now released at once and the runner waits are bounded by
+  =IN_PLACE_BOUND=).
+- The two =daemon_hot_upgrade_handover= in-place tests: 2/2 (exit 0).
+- The two new =daemon_exec_in_place= tests: 2/2 (exit 0), twice.
+- On the final tree (after the database change, 2026-11-24), in this
+  order: prek with every hook on the changed files (exit 0: =clippy=,
+  =cargo fmt=, =prettier=, =milestone-lint= passed); clippy =-D warnings=
+  on all targets of =ah-cli=, =ah-rest-server=, =ah-server= and
+  =ah-local-db= (exit 0, before the last formatting-free prek); the
+  build; then
+  - =ah-local-db= =deferred_migrations_leave_an_existing_schema_until_applied=:
+    1/1;
+  - =ah-server= =exec_handover=: 8/8;
+  - five rounds of every new test, each round 5/5 (=daemon_hot_upgrade_m3=
+    in-place), 2/2 (=daemon_hot_upgrade_handover= in-place), 2/2
+    (answer-first and environment) and 1/1 (database), all exit 0;
+  - the whole =daemon_exec_in_place= binary, its eight tests run at once
+    on a loaded host: 6/8, then 7/8 (exit 100). Both failures are earlier
+    tests of this binary, and each passes alone:
+    =macos_activation_of_an_activation_store_build_is_refused_naming_the_operator_action=
+    (the activation's 15 s =--version= probe of a freshly copied build
+    timed out under load) and
+    =a_failed_build_left_by_a_fallback_never_serves_after_a_crash_or_at_startup=
+    (twice, at its check that the retained copy is gone). Both fixed
+    below ("The two whole-binary failures").
+
+Pre-existing, not AQ7's: =m2_milestone_and_package_docs_track_nix_activation_contract=
+(=daemon_deployed_version_activation=) fails, exit 100, on the needle
+"The current nix-darwin module uses the same installed-version activation
+command" (=daemon_installed_version_activation.rs:2147=). An issue already
+covers it,
+=issues/2026-11-18-the-nix-activation-contract-test-still-expects-a-nix-darwin-sentence-the-spec-dropped.org=;
+the macOS re-observation was added there, and no second issue filed.
+
+The two whole-binary failures, fixed (2026-11-24):
+- =serving= before the cleanup (an ordering defect):
+  =exec_handover::mark_ready= recorded =serving= and then removed the
+  preserved previous build, so the coordinator, and the test, could see
+  =serving= with the copy still there. The new build now removes it (and
+  the known-bad record) first. A removal that fails does not hold =serving=
+  back: the image reports it on standard error and the next hand-over's
+  preservation removes it. Spec: =specs/Daemon-Hot-Upgrades.md= § In-place
+  hand-over (macOS), step 6. Regression test:
+  =serving_is_recorded_only_after_the_preserved_previous_build_is_removed=
+  (=ah-server= =exec_handover=; the cleanup is slowed 3 s by the test hook
+  =AH_TEST_EXEC_HANDOVER_SLOW_CLEANUP_MS=). Revert check MK
+  (=AQ7_MUT_SERVING_FIRST=, the old order): the test fails ("=serving= was
+  visible while the preserved previous build was still there"); without
+  the switch it passes; =exec_handover.rs= restored and identical by =cmp=.
+- The refusal test's 15 s =--version= timeout: the activation runs the
+  target's =--version= under the shared 15 s version-probe bound before it
+  decides, and the test handed it a freshly copied 700 MB debug build,
+  whose first exec on a loaded Mac includes its first-launch assessment.
+  An installed, signed build has had that at install, so the production
+  bound stays. The test now runs the copy once first (=warm=, as its
+  non-bundle sibling already did); its assertions are unchanged.
+- After both fixes, on the final tree: prek with every hook (its
+  =cargo fmt= reformatted the new code; clippy, prettier and
+  milestone-lint passed), clippy =-D warnings= on all targets of =ah-cli=,
+  =ah-rest-server=, =ah-server= and =ah-local-db= (exit 0), the build, then
+  the whole =daemon_exec_in_place= binary three times: 8/8, 8/8, 8/8 (exit
+  0); =ah-server= =exec_handover= five times: 9/9 each (the new ordering
+  test included); the changed refusal test five times: 1/1 each (exit 0).
+  prek with every hook again afterwards: exit 0.
+
+Behaviour 6, settled (the manager's answer of 2026-11-24 to the AQ7
+QUESTION, option (a), from DBISO-AREQ1 and Phase 1 of
+=specs/Daemon-Hot-Upgrades.md=): the image started as the new build opens
+its databases without migrating them, runs its start against the schema
+the previous build left, keeps the REST server and the accept loops shut,
+and commits at the last step before it serves (=ExecStage::Committed=,
+=exec_handover::commit=): it then applies the owed migrations
+(=ah_local_db::connection::deferred_migrations=) and serves. A fallback,
+which can happen only before the commit, always finds the database at the
+previous build's version. Cold starts and fallback images migrate as
+before. Spec: =specs/Daemon-Hot-Upgrades.md= § In-place hand-over
+(macOS), step 6, "The database".
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:

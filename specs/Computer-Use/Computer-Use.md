@@ -608,6 +608,19 @@ The unconditional refusal of an activation-store or Nix store binary written
 earlier was an over-specification of the 2026-11-20 decision; this rule
 replaces it.
 
+**The bundle wins on fleet Macs too (decision, operator 2026-11-23;
+authoritative, beside D6).** The rules above stand as built, fleet Macs
+included: on macOS the daemon always starts through launchd, and where the
+signed app bundle is installed, the bundle's daemon binary is the one that
+runs, not the Nix-pinned `ah`. The fleet's pinned build reaches a fleet Mac as
+that bundle: its deploy installs the CI-signed full end-user app and activates
+it
+([Packaging.md § PKG-AREQ8](../Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved),
+operator decision of 2026-11-21, planned as BPP-M4). This settles the
+conflict with the live-upgrade route described for fleet Macs (a daemon
+started by `ah`, handed over to an overlapping successor), whose description
+its owner is to align.
+
 **Authorization of a desktop request** (the daemon holds a standing OS grant, so
 this is the security boundary):
 

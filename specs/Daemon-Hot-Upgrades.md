@@ -868,6 +868,14 @@ builds too (issue
 > stays launchd's job and keeps the identity its macOS grants follow
 > ([Computer-Use.md](Computer-Use/Computer-Use.md), decision D6). Linux and
 > other platforms keep the overlapping hand-over above, unchanged.
+>
+> **Decision (operator, 2026-11-23), authoritative.** This holds on fleet
+> Macs too: the daemon always starts through launchd, and where the signed
+> app bundle is installed, the bundle wins. The fleet's pinned build reaches a
+> fleet Mac as that bundle, whose deploy installs the CI-signed full end-user
+> app and activates it
+> ([Packaging.md § PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved);
+> [Computer-Use.md](Computer-Use/Computer-Use.md) beside D6).
 
 Why: on macOS the daemon is the job of the LaunchAgent
 `com.agent-harbor.daemon` (D6), launchd runs one instance per label, and a
@@ -898,9 +906,17 @@ it). The mechanism is `ah_server::exec_handover`; the daemon's side is
    included. An activation with no
    live daemon, or one that already runs the binary (same path and the same file
    identity, which an in-place update changes), only publishes the pointer.
-2. **Request.** The coordinator publishes the pointer (the bundle is already
+2. **Request.** The coordinator first validates the runner live references
+   of the activation store as the overlapping successor does before its drain
+   ([Live-Upgrades.md](Live-Upgrades.md) § Stale runner references): a live
+   runner of an unsupported protocol version refuses the hand-over before
+   anything changes, and a reference whose process is gone is removed
+   (test: `e2e_in_place_activation_reaps_runner_references_whose_process_is_gone`,
+   `crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`). It
+   then publishes the pointer (the bundle is already
    updated in place), writes `<pid file>.exec-request` (target, daemon pid, a
-   request id) and sends the daemon `SIGWINCH`, whose default disposition is to
+   request id, and the installed-version directory and store it publishes,
+   step 4) and sends the daemon `SIGWINCH`, whose default disposition is to
    ignore it, so a daemon of an older build is not killed by it: the
    coordinator reports that the request was not taken and names the operator action.
 3. **Check, then drain.** The daemon takes the request, runs the target
@@ -921,7 +937,74 @@ it). The mechanism is `ah_server::exec_handover`; the daemon's side is
    new image adopts each by role instead of binding: the sockets never stop
    listening and their paths never disappear, so a client connecting across the
    exec waits in the listen queue and is never refused. Accepted connections
-   end at the exec; their clients reconnect as after any hand-over.
+   end at the exec; their clients reconnect as after any hand-over. That
+   includes the session runners' established connections: a runner's control
+   link and event uplink to the task-manager socket do not survive the exec;
+   the runner keeps running (it is not the daemon's child) and makes them
+   again to the new image, which takes them from the listen queue. Nothing of
+   the session is lost: the control link re-registers and resends its output
+   from the offset it announces, and the uplink resumes from the last event
+   the daemon confirmed. REST/SSE and ACP clients reconnect from their
+   cursors. Tests: `session_runner_survives_the_in_place_handover_and_reconnects`
+   (`crates/ah-cli/tests/daemon_hot_upgrade_handover.rs`) and the
+   `e2e_in_place_handover_*` scenarios
+   (`crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`) assert the reconnect and
+   the exact events.
+
+   **The new image's environment.** The new image runs with the old image's
+   environment, the daemon's own, `PATH` included: nothing of the
+   coordinator's environment reaches it (an activation hook's `PATH` differs
+   from the sessions'), so the hand-over alone does not change the host-tool
+   fingerprint of the daemon's identity, as the spawned successor's
+   inherited `PATH` does not ([Live-Upgrades.md](Live-Upgrades.md) OD-18).
+   Two values name the build the new image runs, and those are replaced:
+   `AH_RUNTIME_ROOT` (the installed-version directory) and
+   `AH_ACTIVATION_STORE` (its store), with the values the activation
+   publishes, which it writes into the private request file of step 2, not
+   into any environment. The exec does not carry the old image's payload
+   stamp (`AH_DAEMON_PAYLOAD_VERSION`, so the new build publishes the
+   identity it computes) or its spawner's readiness token, and `AH_BIN`, when
+   set, names the program exec'd. A fallback or restart image (steps 5 and 6)
+   runs with the old image's environment as it was. Test:
+   `the_exec_d_image_runs_with_the_daemons_environment_and_the_published_runtime_root`
+   (`crates/ah-cli/tests/daemon_exec_in_place.rs`).
+
+   **Answering first.** The new image adopts the passed listeners and starts
+   its accept loops before the slow parts of its startup: an image started by
+   an exec in place (new build, fallback or restart) sets up the VM launchers
+   (whose `tart --version` probe can take its full 15 s) and opens the
+   sandbox-job manager (snapshot-provider probe and the R4 reconcile) in the
+   background. A request that needs one of them waits for that capability
+   only: a VM launch waits for the launchers, and a sandbox-job request (and
+   the in-use check of a starting point's deletion) waits for the manager, so
+   no sandbox job is launched before the R4 reconcile. The cloud-lease
+   reconciler does not wait: while the manager is still opening, a
+   sandbox-job lease counts as live (it is not reaped), and a later pass
+   decides. In the image started as the new build, the background steps
+   begin only at the commit point of step 6, once the held-back migrations
+   are applied, so they never run against the previous build's schema;
+   nothing of the start before the commit waits for them. A capability whose background setup fails answers
+   as it did when it failed at startup (an unconfigured VM launcher; `501` for
+   sandbox jobs); its readers are never left waiting. Everything else is
+   answered at once. The order of the rest is unchanged: the PID file is
+   still published before ledger reconciliation, and the identity check
+   before `execve`, the descriptor hygiene of this step and the fallback of
+   step 6 are untouched. A cold start keeps the old order (the PID file waits
+   for both steps); the same deferral would be safe there, but is not needed
+   for a hand-over.
+
+   Bound: a client connected across the exec gets its answer within 12 s.
+   Measured in two runs on a loaded Mac (load 18 to 25), with `tart
+--version` forced to its 15 s timeout: drain 0.27 s, exec to the new
+   image's first step 0.2 s, the new image's startup to its PID file 0.9 to
+   1.2 s, slowest answer 1.3 to 1.7 s (before the change: about 80 s, of
+   which the VM launchers took 13 to 20 s and the sandbox-job manager 47 to
+   56 s). 12 s covers a drain that uses its
+   whole 8 s budget plus that start, and stays below the 15 s the forced-slow
+   probe alone costs. Test:
+   `the_exec_d_image_answers_before_its_slow_startup_steps_finish`
+   (`crates/ah-cli/tests/daemon_exec_in_place.rs`).
+
 5. **Previous build, and the target checked again.** Before the exec the
    daemon copies its own running executable (opened at startup, so it is the
    build that runs even after the bundle's file was replaced; a clone on APFS)
@@ -992,8 +1075,52 @@ start --no-access-point-loop --at-startup`). So the first step of every
    a different build at the bundle path serves: after an activation of it from
    this state, or at the first start that finds another file at the bundle
    path (an update installed while no activation ran). A copy preserved for a
-   hand-over that then serves is removed at once; one left by an aborted
-   hand-over (step 5) stays until the next hand-over.
+   hand-over that then serves is removed at once, before the new image
+   records `serving`, so whoever sees `serving` (the coordinator, a client)
+   finds it gone. A removal that fails does not hold `serving` back (the new
+   build serves either way): the image reports it on standard error, and the
+   next hand-over, which removes the earlier copies before it preserves its
+   own, removes it. One left by an aborted hand-over (step 5) stays until the
+   next hand-over. Test:
+   `serving_is_recorded_only_after_the_preserved_previous_build_is_removed`
+   (`crates/ah-server/tests/exec_handover.rs`).
+
+   **The database.** A fallback always finds the database at the previous
+   build's version, because the new image migrates only after the point past
+   which no fallback can happen. This is the rule the overlapping successor
+   keeps in its prepare phase (§ Current implementation: signal-based
+   hand-over, step 1, "Prepare", and
+   [Phase 1: New Daemon Initialization](#phase-1-new-daemon-initialization):
+   migrations must stay compatible with the old daemon until commit), and it
+   follows from
+   [DBISO-AREQ1](Local-State-Isolation.md#dbiso-areq1-a-released-build-always-opens-its-own-state-whatever-else-ran-on-the-machine):
+   a released build always opens its own state, so a rollback must not leave
+   the previous build a database it refuses.
+   - Until it commits, the image started as the new build opens its
+     databases without migrating them: it opens the file, converts a
+     plaintext file under the daemon key and sets WAL (none of which the
+     previous build refuses), and records the migrations it owes. Its
+     startup steps run against the schema as the previous build left it; a
+     step a new migration breaks fails there, and the previous build runs
+     again. The REST server does not serve and the accept loops do not start
+     before the commit, so no request reaches the schema; connections wait
+     in the listen queue.
+   - **The commit point** is the last step of the new image's start before
+     it serves: after every step that can fall back (the test fault of
+     `AH_TEST_EXEC_HANDOVER_FAULT` included) and immediately before it
+     spawns its accept loops and publishes its PID file. There it records
+     `committed` in `<pid file>.exec-record`, disarms the readiness watchdog,
+     applies the owed migrations under each database's migration lock, and
+     then serves and records `serving`. From `committed` on nothing runs the
+     previous build: a failure of the image is not replaced by a fallback,
+     and a start after a crash finds no `exec-pending` record.
+   - A fresh start, and a fallback or restart image, migrate as they open,
+     as before.
+
+   Test: `a_fallback_finds_the_database_as_the_previous_build_left_it`
+   (`crates/ah-cli/tests/daemon_exec_in_place.rs`), with the test-only
+   extra migration of `AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`, which only
+   the image started as the new build owes.
 
 7. **State is private.** The request, the state and the record are this user's
    private files: written atomically with mode `0600`, honoured only as a
@@ -1001,7 +1128,9 @@ start --no-access-point-loop --at-startup`). So the first step of every
    (`ah_server::private_request`, shared with the launchd start request); the
    request and the state count once and only while fresh, the state only for
    the same pid. Nothing of the hand-over goes through the environment; the
-   exec drops the old image's payload stamp and readiness token.
+   exec drops the old image's payload stamp and readiness token, and the
+   values the new build runs with come from the request (step 4, "The new
+   image's environment").
 
 ### Persistent Daemon Identity
 
