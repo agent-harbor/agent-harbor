@@ -21,7 +21,9 @@ describe('the bar icon buttons share one look (the operator, 2026-11-19)', () =>
     expect(rest.split(/\s+/)).not.toContain('text-muted');
     expect(rest).toContain('focus-visible:ring-brand/60');
     const on = barIconButtonClass({ on: true });
-    expect(on).toContain('text-brand');
+    // Pressed is a fill (a brand tint), never only a ring (POP-13, WUI-HF-8).
+    expect(on).toContain('bg-brand/15');
+    expect(on).toContain('text-heading');
     expect(on).not.toContain('text-secondary');
     expect(barIconToneClass()).toContain('text-secondary');
   });
