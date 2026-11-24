@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 
-import { ProgressDot, ringDashArray, ringStroke } from '../ProgressDot';
+import { PROGRESS_DOT_TRACK, ProgressDot, ringDashArray, ringStroke } from '../ProgressDot';
 
 afterEach(() => cleanup());
 
@@ -33,7 +33,7 @@ describe('ProgressDot as a ring', () => {
       expect(circle.getAttribute('stroke-width')).toBe('1.5');
     }
     const track = dot.querySelector('[data-testid="progress-dot-track"]')!;
-    expect(track.getAttribute('stroke')).toBe('var(--border-interactive)');
+    expect(track.getAttribute('stroke')).toBe(PROGRESS_DOT_TRACK);
     const arc = dot.querySelector('[data-testid="progress-dot-wedge"]')!;
     // Radius 4.25 (10 px less the 1.5 px stroke, halved): a quarter of 8.5π.
     expect(arc.getAttribute('stroke-dasharray')).toBe(ringDashArray(0.25, 4.25));

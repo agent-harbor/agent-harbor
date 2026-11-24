@@ -335,8 +335,9 @@ describe('the left sidebar', () => {
     fireEvent.click(initiativePie);
     const viewer = await screen.findByTestId('task-progress-viewer');
     await waitFor(() => expect(viewer.textContent).toContain('Inbox Prioritization'));
-    fireEvent.click(viewer);
-    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    // An anchored popup: a press outside it closes it.
+    fireEvent.pointerDown(document.body);
+    await waitFor(() => expect(screen.queryByTestId('task-progress-viewer')).toBeNull());
 
     const sessionPie = row('sess-inbox')!.querySelector('button[aria-label]')!;
     expect(sessionPie.getAttribute('aria-label')).toBe('2 of 5 milestones');
@@ -474,7 +475,10 @@ describe('the left sidebar', () => {
         },
       },
     );
-    expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
+    const error = await screen.findByTestId('sidebar-error');
+    // It names the list that failed and the status in words (LSB-26).
+    expect(error.textContent).toContain("Couldn't load conversations");
+    expect(screen.getByTestId('sidebar-error-summary').textContent).toBe('Server error 500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
   });
 });
@@ -511,14 +515,15 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
     }
   });
 
-  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
+  it('lays the cards out in 2, 3 and 4 masonry columns by container queries', async () => {
     const { sidebar, loaded } = setup();
     await loaded();
     const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
     for (const cls of [
-      '@min-[600px]:grid-cols-2',
-      '@min-[900px]:grid-cols-3',
-      '@min-[1200px]:grid-cols-4',
+      '@min-[600px]:columns-2',
+      '@min-[900px]:columns-3',
+      '@min-[1200px]:columns-4',
+      '@min-[600px]:*:break-inside-avoid',
     ])
       expect(grid.classList).toContain(cls);
   });
