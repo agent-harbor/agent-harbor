@@ -207,8 +207,15 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       setIsDropdownOpen(!isDropdownOpen());
                     }}
                     class={`
-                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[40rem]
-                      ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
+                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 transition-colors sm:max-w-[40rem]
+                      ${
+                        // The page's title: the one title-slot style of every shell
+                        // page (PageTitleCrumbs: 14 px / 600 in the heading colour,
+                        // TOP-63), not a brand link.
+                        session.isActive
+                          ? 'text-sm font-semibold text-heading'
+                          : 'text-xs text-secondary'
+                      }
                       hover:bg-surface-hover cursor-pointer aria-expanded:bg-brand/15
                       focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60
                     `}
