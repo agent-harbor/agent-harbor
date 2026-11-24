@@ -31,6 +31,8 @@ const apiClientMock = vi.hoisted(() => ({
   promptSession: vi.fn(),
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 function writeTestLog(name: string, body: string): string {

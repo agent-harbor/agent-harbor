@@ -598,7 +598,11 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_status_icon_active', () => {
       const dot = statusDot('running');
       expect(dot.getAttribute('data-tone')).toBe('running');
-      expect(dot.classList.contains('animate-pulse')).toBe(true);
+      // A running ring pulses its centre, never the ring itself (the ring keeps
+      // its full colour, >= 3:1).
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
+      const pulse = dot.querySelector('[data-testid="progress-dot-pulse"]');
+      expect(pulse?.classList.contains('animate-pulse')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
