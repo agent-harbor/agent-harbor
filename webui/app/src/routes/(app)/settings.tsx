@@ -977,9 +977,7 @@ function KeyboardSettings() {
                 <tr class="transition-colors hover:bg-surface-hover/50">
                   <td class="px-4 py-3 text-primary">{s.action}</td>
                   <td class="px-4 py-3 text-right">
-                    <kbd class="rounded border border-bdr bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
-                      {s.keys}
-                    </kbd>
+                    <kbd class="kbd">{s.keys}</kbd>
                   </td>
                 </tr>
               )}

@@ -439,11 +439,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
         footerStart={
           <>
-            <kbd class="font-semibold text-secondary">Enter</kbd> Apply
+            <kbd class="kbd">Enter</kbd> Apply
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Esc</kbd> Cancel
+            <kbd class="kbd">Esc</kbd> Cancel
             <span class="mx-2">•</span>
-            <kbd class="font-semibold text-secondary">Space</kbd> Edit Value
+            <kbd class="kbd">Space</kbd> Edit Value
           </>
         }
         footer={
@@ -735,7 +735,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               {shortcut => (
                 <div class="flex items-center justify-between py-1">
                   <span class="text-sm text-primary">{shortcut.label}</span>
-                  <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                  <kbd class="kbd">{shortcut.key}</kbd>
                 </div>
               )}
             </For>
@@ -754,7 +754,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                 {shortcut => (
                   <div class="flex items-center justify-between py-1">
                     <span class="text-sm text-primary">{shortcut.label}</span>
-                    <kbd class={KEYCAP}>{shortcut.key}</kbd>
+                    <kbd class="kbd">{shortcut.key}</kbd>
                   </div>
                 )}
               </For>
@@ -765,10 +765,6 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     </Show>
   );
 }
-
-/** A key in the shortcut lists, a keycap with a >= 3:1 edge. */
-const KEYCAP =
-  'min-w-6 rounded border border-bdr-interactive bg-surface-input px-1.5 py-0.5 text-center font-mono text-xs text-primary';
 
 function OptionSection(props: { title: string; children: any }) {
   return (

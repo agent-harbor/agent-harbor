@@ -301,16 +301,16 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
           <Show when={props.results.length > 0}>
             <div class="flex items-center gap-4 border-t border-bdr-subtle px-4 py-2 text-xs text-muted">
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↑↓</kbd>
-                navigate
+                <kbd class="kbd">↑↓</kbd>
+                Navigate
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↵</kbd>
-                select
+                <kbd class="kbd">Enter</kbd>
+                Select
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">esc</kbd>
-                close
+                <kbd class="kbd">Esc</kbd>
+                Close
               </span>
             </div>
           </Show>

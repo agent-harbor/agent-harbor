@@ -59,7 +59,7 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
       bodyClass="space-y-4 px-5 py-4"
       footerStart={
         <>
-          <kbd class="font-semibold text-secondary">Esc</kbd> Close
+          <kbd class="kbd">Esc</kbd> Close
         </>
       }
       footer={
