@@ -17,6 +17,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { fireEvent, waitFor } from 'storybook/test';
 import { Tooltip } from './Tooltip';
 
 // =============================================================================
@@ -225,9 +226,16 @@ export const WithDelay: Story = {
  * Tooltip on an icon button.
  */
 export const OnIconButton: Story = {
+  // Shows the bubble, as a pointer resting on the button does.
+  play: async ({ canvasElement }) => {
+    fireEvent.mouseEnter(canvasElement.querySelector('[data-testid="tooltip-trigger"]')!);
+    await waitFor(() => {
+      if (!document.querySelector('[data-testid="tooltip-popup"]')) throw new Error('no tooltip');
+    });
+  },
   render: () => (
     <Tooltip content="Copy to clipboard" delay={0}>
-      <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white hover:bg-gray-700">
+      <button class="p-2 text-secondary rounded hover:text-heading hover:bg-surface-hover">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
             stroke-linecap="round"
