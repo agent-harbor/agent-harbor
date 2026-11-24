@@ -60,6 +60,12 @@ import {
   parseChangesQuery,
 } from './changes-query';
 import { HistorySearch } from '../task-details/HistorySearch';
+import {
+  ADVANCED_PANEL_FRAME,
+  AdvancedPanelClear,
+  AdvancedPanelSection,
+  AdvancedPanelSegmented,
+} from '@agent-harbor/webui-shared/components/task-details/HistoryAdvancedSearchPanel';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
@@ -805,12 +811,11 @@ function ChangesFilterPanel(props: {
     return clause?.values[0] ?? '';
   };
   const termSelect = (key: 'status' | 'branch', label: string) => (
-    <label class="flex items-center gap-2">
-      <span class="w-20 flex-none text-muted">{label}</span>
+    <AdvancedPanelSection title={label}>
       <select
         data-testid={`changes-filter-${key}`}
         aria-label={`Filter by ${key}`}
-        class="min-w-0 flex-1 rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+        class="h-7 w-full min-w-0 pl-2 text-xs"
         value={chosen(key)}
         onChange={e =>
           props.onFilter(
@@ -828,48 +833,37 @@ function ChangesFilterPanel(props: {
           {v => <option value={v.value}>{v.value}</option>}
         </For>
       </select>
-    </label>
+    </AdvancedPanelSection>
   );
   return (
-    <div
-      id={props.id}
-      class="space-y-2 rounded-lg border border-bdr-subtle bg-surface-page p-2 text-xs"
-      data-testid="changes-filter-panel"
-    >
-      <label class="flex items-center gap-2">
-        <span class="w-20 flex-none text-muted">Group by</span>
+    <div id={props.id} class={ADVANCED_PANEL_FRAME} data-testid="changes-filter-panel">
+      <AdvancedPanelSection title="Group by">
         <Show
           when={props.scope === 'branch'}
-          fallback={<span class="text-secondary">Branch (the Manager's scope)</span>}
+          fallback={<span class="text-xs text-secondary">Branch (the Manager's scope)</span>}
         >
-          <select
-            data-testid="changes-grouping"
-            aria-label="Group changes by"
-            class="rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
-            value={props.grouping}
-            onChange={e => props.onGrouping(e.currentTarget.value as BranchGrouping)}
-          >
-            <option value="milestone">Milestone</option>
-            <option value="commit">Commit</option>
-          </select>
+          <AdvancedPanelSegmented
+            name="Group changes by"
+            testIdPrefix="changes-grouping"
+            options={[
+              { value: 'milestone', label: 'Milestone' },
+              { value: 'commit', label: 'Commit' },
+            ]}
+            selected={props.grouping}
+            onSelect={props.onGrouping}
+          />
         </Show>
-      </label>
+      </AdvancedPanelSection>
       {termSelect('status', 'Status (!)')}
       {termSelect('branch', 'Branch (#)')}
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-[11px] text-muted">
-          Type ? for the keys; #branch, @agent, !status; - excludes.
-        </span>
-        <button
-          type="button"
-          class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading disabled:opacity-50"
-          disabled={props.filter === ''}
-          data-testid="changes-filter-clear"
-          onClick={props.onClear}
-        >
-          Clear
-        </button>
-      </div>
+      <p class="text-[11px] text-muted">
+        Type ? for the keys; #branch, @agent, !status; - excludes.
+      </p>
+      <AdvancedPanelClear
+        testId="changes-filter-clear"
+        disabled={props.filter === ''}
+        onClick={props.onClear}
+      />
     </div>
   );
 }

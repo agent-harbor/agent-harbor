@@ -99,6 +99,14 @@ function mirrorSegments(text: string, terms: readonly MirrorTerm[]): MirrorSegme
   return segments;
 }
 
+/**
+ * The one look of a sidebar's text input (the filter boxes, the changed-files
+ * search): the input fill, the >= 3:1 interactive boundary and the brand edge
+ * on focus, on the input itself or on a frame around it.
+ */
+export const SIDEBAR_INPUT_FRAME =
+  'rounded-lg border border-bdr-interactive bg-surface-input focus-within:border-brand';
+
 export function HistorySearch(props: HistorySearchProps): JSX.Element {
   let inputRef: HTMLInputElement | undefined;
   const listboxId = createUniqueId();
@@ -204,7 +212,9 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   return (
     <div class="space-y-2" data-testid={props.testId ?? 'history-search'}>
       <div class="relative">
-        <div class="relative rounded-lg border border-bdr-subtle bg-surface-input focus-within:border-brand/50">
+        {/* The one sidebar input (WUI-HF-5, RSB-7): the input fill and the >= 3:1
+            interactive boundary, the brand edge on focus. */}
+        <div class={`relative ${SIDEBAR_INPUT_FRAME}`}>
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
           <div
             aria-hidden="true"
@@ -276,7 +286,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             value={props.value}
             placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
-            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-sans placeholder:text-text-muted focus:outline-none"
+            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-manrope placeholder:text-text-muted focus:outline-none"
             onInput={event => {
               props.onChange(event.currentTarget.value);
               setPopupWanted(true);
@@ -304,8 +314,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
           <Show when={!props.noAdvanced}>
             <button
               type="button"
-              class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
-                panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
+              // Open: a brand glyph on a brand tint with a 1 px edge; the 2 px
+              // brand ring is the keyboard focus only (no browser ring).
+              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand ${
+                panelOpen()
+                  ? 'border-bdr-interactive bg-brand/10 text-brand'
+                  : 'border-transparent text-muted hover:bg-surface-hover hover:text-primary'
               }`}
               aria-label={props.advancedLabel ?? 'Advanced search'}
               title={props.advancedLabel ?? 'Advanced search'}

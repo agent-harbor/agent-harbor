@@ -5,6 +5,7 @@
 
 import { Present } from '../common/Present';
 import { For, Show } from 'solid-js';
+import { SIDEBAR_INPUT_FRAME } from './HistorySearch.js';
 
 import {
   LINES_ADDED_CLASS,
@@ -58,12 +59,9 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     <div class="mb-3 flex-shrink-0 space-y-2">
       <input
         type="text"
-        placeholder="Search files..."
-        class={`
-          w-full rounded-md border border-bdr px-3 py-1 text-sm
-          focus:ring-1 focus:ring-brand/30 focus:border-brand/50
-          focus:outline-none
-        `}
+        placeholder="Filter files…"
+        aria-label="Filter files"
+        class={`w-full px-2.5 py-1.5 text-xs leading-5 text-primary placeholder:text-text-muted focus:outline-none ${SIDEBAR_INPUT_FRAME}`}
         value={props.searchQuery}
         onInput={event => props.onSearchChange(event.currentTarget.value)}
       />

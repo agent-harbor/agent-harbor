@@ -257,7 +257,7 @@ describe('ChangesSidebar', () => {
     fireEvent.click(screen.getByRole('tab', { name: /^Code/ }));
     fireEvent.click(screen.getByRole('tab', { name: /^Code/ }));
     fireEvent.click(screen.getByTestId('changes-filter-advanced-toggle'));
-    fireEvent.change(screen.getByTestId('changes-grouping'), { target: { value: 'commit' } });
+    fireEvent.click(screen.getByTestId('changes-grouping-commit'));
     await waitFor(() =>
       expect(
         screen.getAllByTestId(/^scope-group-/).map(g => g.getAttribute('data-testid')),
