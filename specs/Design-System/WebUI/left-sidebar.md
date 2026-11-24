@@ -105,8 +105,9 @@ Top workflows:
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
   repeated here), **tok/s** (the burn rate against a thin target line) and,
-  from a row width of 250 px, **cpu** ("N/M" over the horizontal fleet CPU
-  profile). The shown cells are **equal in width** (the operator,
+  from a row width of 250 px, **cpu** ("N/M" over the fleet CPU profile,
+  a line like the other two plots). The strip pads its cells by 4 px, the
+  same distance as its gap to + New (one token, `pulse`). The shown cells are **equal in width** (the operator,
   2026-11-24: "the sessions/tokens/cpu indicators should be equal in
   width"), and nothing in them truncates at any sidebar width from the
   220 px minimum up (its width rules:

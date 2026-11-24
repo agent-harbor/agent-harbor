@@ -18,10 +18,12 @@
  *   at two thirds of the height, and a glyph that says below, on or above
  *   the target without colour;
  * - **cpu**: "N/M" executors (the executor summary) over the fleet CPU
- *   profile: one horizontal row per executor, stacked with no gaps, the most
- *   loaded at the top, the ideal a dashed vertical line, overload a tip past
- *   it, offline machines empty rows at the bottom; from a row width of 250 px.
+ *   profile, a line like the other two plots: the executors along x, the most
+ *   loaded in the centre, each one's demand over the ideal as y, the ideal a
+ *   thin reference line, excess above it shaded warning to error, offline
+ *   machines a dotted baseline at the ends; from a row width of 250 px.
  *
+ * The strip pads its cells by the same `pulse` spacing as its gap to + New.
  * The three cells are equal thirds of the strip at every width (the
  * operator, 2026-11-24), and nothing in them truncates: each value has a
  * compact form that fits a third at the narrowest width that shows it
@@ -44,10 +46,10 @@ import type { BurnView, FleetPulseVM } from './fleet-pulse-vm';
  * content; the values' compact forms keep each within its share, so nothing
  * truncates (Fleet-Summary.md § The top row → Widths; `StripFits` checks it).
  */
-const CELL = 'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] px-[3px]';
-const SEP = 'my-1.5 w-px flex-none bg-bdr-subtle';
+const CELL = 'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] px-0.5';
+const SEP = 'my-0.5 w-px flex-none bg-bdr-subtle';
 /** A graphic fills its cell's width without adding to it: the text sets the width. */
-const GRAPHIC_SLOT = 'relative block h-[11px]';
+const GRAPHIC_SLOT = 'relative block h-[10px]';
 const SPARK = 'absolute inset-0 block h-full w-full';
 
 /** The burn glyph: the position against the target in a shape, not a colour. */
@@ -115,7 +117,7 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <button
       type="button"
-      class="flex h-[34px] min-w-0 flex-1 items-stretch overflow-hidden rounded-lg border border-transparent bg-surface-inset text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+      class="flex h-[34px] min-w-0 flex-1 items-stretch overflow-hidden rounded-lg bg-surface-inset p-pulse text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
       aria-label={vm.stripLabel()}
       aria-haspopup="dialog"
       aria-expanded={vm.isOpen()}

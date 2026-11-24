@@ -2,23 +2,26 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * CpuProfile -- the fleet CPU profile (specs/Fleet-Balance/Fleet-Summary.md
- * § Fleet CPU profile), horizontal (the operator, 2026-11-24): one row per
- * executor stacked top to bottom with no gaps, the most loaded at the top;
- * its length the demand over the ideal, against a dashed vertical ideal line.
- * A healthy fleet fills the box up to the ideal as a rectangle; under-used
- * machines leave short rows at the bottom; demand past the ideal runs on as a
- * tip shaded from the warning to the error colour. Offline executors are the
- * bottom rows, left empty (no track), in proportion to their number. A row
- * that averages several machines and holds an overloaded one carries an
- * error tick at its end, so averaging never hides an overload.
+ * CpuProfile -- the fleet CPU profile as a line
+ * (specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU profile), drawn like the
+ * strip's other two plots (the operator, 2026-11-24): the executors along x,
+ * the most loaded in the centre and the less loaded towards both ends (a
+ * hump), each one's CPU demand over the ideal as y; one uninterrupted line
+ * through them, a faint area under it, and the ideal as a thin horizontal
+ * reference line at two thirds of the height (the tok/s target's style). A
+ * healthy fleet is a straight line on the ideal; one executor is a flat line
+ * at its load. The part of the area above the ideal is shaded from the
+ * warning to the error colour. Offline executors are the ends of the box,
+ * where the line breaks and a dotted baseline marks them, in proportion to
+ * their number. With more executors than pixels, a point is a pixel column's
+ * mean, with an error dot when any machine in it is overloaded.
  *
  * With `executors === null` (the server does not report CPU) it draws the
- * dashed ideal over empty tracks, and, given the executor counts, the offline
- * share as empty rows: the designed unavailable state.
+ * reference line alone over the online share and, given the executor counts,
+ * the offline ends: the designed unavailable state.
  *
- * Interactive (the dialog): hover or the arrow keys show a row's machines
- * and numbers; a visually hidden table lists every executor.
+ * Interactive (the dialog): hover or the left and right arrows show a point's
+ * machines and numbers; a visually hidden table lists every executor.
  */
 
 import {
@@ -36,20 +39,22 @@ import {
   CPU_TARGET,
   MAX_LENGTH,
   cpuDemand,
-  profileRows,
+  profileLine,
   type ExecutorCpu,
-  type ProfileRow,
+  type ProfileLine,
+  type ProfileOrder,
 } from '../../lib/fleet-summary/cpu-profile.js';
 
 export interface CpuProfileProps {
   executors: readonly ExecutorCpu[] | null;
   /**
    * Without CPU samples (`executors === null`): the online and total
-   * executor counts from the executor summary, so the offline share still
-   * shows beside the ideal.
+   * executor counts from the executor summary, so the offline ends still show.
    */
   counts?: { online: number; total: number } | null;
   target?: number;
+  /** How the executors are laid along x; the hump by default. */
+  order?: ProfileOrder;
   /** The accessible name: what it shows and the fleet's numbers. */
   label: string;
   /** Size classes (height and width), or `absolute inset-0` to fill a slot. */
@@ -61,11 +66,13 @@ export interface CpuProfileProps {
 
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const TABLE_ROWS = 50;
+const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 
 export function CpuProfile(props: CpuProfileProps): JSX.Element {
   let host: HTMLDivElement | undefined;
   const gradientId = `cpu-excess-${createUniqueId()}`;
-  const [box, setBox] = createSignal({ w: 64, h: 11 });
+  const clipId = `cpu-above-${createUniqueId()}`;
+  const [box, setBox] = createSignal({ w: 64, h: 10 });
   const [cursor, setCursor] = createSignal<number | null>(null);
   onMount(() => {
     if (!host) return;
@@ -80,30 +87,45 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
     onCleanup(() => observer.disconnect());
   });
   const target = () => props.target ?? CPU_TARGET;
-  const rows = createMemo<ProfileRow[]>(() => {
-    if (props.executors) return profileRows(props.executors, box().h, target());
-    // No samples: placeholder machines from the counts, for the offline share alone.
+  const line = createMemo<ProfileLine>(() => {
+    if (props.executors)
+      return profileLine(props.executors, box().w, target(), props.order ?? 'hump');
+    // No samples: placeholder machines from the counts, for the offline ends alone.
     const c = props.counts;
-    if (!c || c.total <= 0) return [];
-    const placeholders = Array.from({ length: c.total }, (_, i) => ({
+    const placeholders = Array.from({ length: c && c.total > 0 ? c.total : 0 }, (_, i) => ({
       executor: `#${i}`,
       cores: 1,
       cpu_util: 0,
       load1: null,
       psi_cpu_some: null,
       steal: null,
-      online: i < c.online,
+      online: i < (c?.online ?? 0),
     }));
-    return profileRows(placeholders, box().h, target())
-      .filter(r => r.offline)
-      .map(r => ({ ...r }));
+    return { ...profileLine(placeholders, box().w, target(), 'hump'), points: [] };
   });
-  /** Pixels per ideal length: the box holds MAX_LENGTH ideals. */
-  const unit = () => box().w / MAX_LENGTH;
-  const idealX = () => unit();
-  const onlineBottom = () => {
-    const first = rows().find(r => r.offline);
-    return first ? first.y : box().h;
+  // 1.5 px of inset top and bottom so the stroke is not clipped.
+  const inner = () => Math.max(1, box().h - 3);
+  const yOf = (v: number) =>
+    1.5 + inner() - (Math.min(Math.max(v, 0), MAX_LENGTH) / MAX_LENGTH) * inner();
+  const idealY = () => yOf(1);
+  /** The line: flat from the online share's left edge to the first point, through every point, flat to its right edge. */
+  const path = createMemo(() => {
+    const l = line();
+    const pts = l.points;
+    if (pts.length === 0) return '';
+    const seq: Array<[number, number]> = [
+      [l.x0, yOf(pts[0]!.length)],
+      ...pts.map(p => [p.x, yOf(p.length)] as [number, number]),
+      [l.x1, yOf(pts[pts.length - 1]!.length)],
+    ];
+    return seq.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join('');
+  });
+  const area = () => {
+    const l = line();
+    const d = path();
+    if (!d) return '';
+    const base = (1.5 + inner()).toFixed(1);
+    return `${d}L${l.x1.toFixed(1)},${base}L${l.x0.toFixed(1)},${base}Z`;
   };
   const demands = createMemo(() =>
     (props.executors ?? [])
@@ -112,20 +134,24 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
       .sort((a, b) => b.d.length - a.d.length),
   );
 
-  const visible = () => rows().filter(r => !r.offline);
   const onPointer = (event: PointerEvent) => {
     const rect = (event.currentTarget as SVGElement).getBoundingClientRect();
-    const y = event.clientY - rect.top;
-    const i = visible().findIndex(r => y >= r.y && y < r.y + Math.max(r.h, 1));
-    setCursor(i < 0 ? null : i);
+    const x = event.clientX - rect.left;
+    const pts = line().points;
+    if (pts.length === 0) return setCursor(null);
+    let best = 0;
+    pts.forEach((p, i) => {
+      if (Math.abs(p.x - x) < Math.abs(pts[best]!.x - x)) best = i;
+    });
+    setCursor(best);
   };
   const onKey = (event: KeyboardEvent) => {
-    const n = visible().length;
+    const n = line().points.length;
     if (n === 0) return;
     const at = cursor();
     let next: number | null = at;
-    if (event.key === 'ArrowUp') next = Math.max(0, (at ?? n) - 1);
-    else if (event.key === 'ArrowDown') next = Math.min(n - 1, (at ?? -1) + 1);
+    if (event.key === 'ArrowLeft') next = Math.max(0, (at ?? n) - 1);
+    else if (event.key === 'ArrowRight') next = Math.min(n - 1, (at ?? -1) + 1);
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = n - 1;
     else if (event.key === 'Escape' && at !== null) next = null;
@@ -137,12 +163,12 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
   const readout = () => {
     const i = cursor();
     if (i === null) return null;
-    const row = visible()[i];
-    if (!row) return null;
-    const detail = row.executors
+    const point = line().points[i];
+    if (!point) return null;
+    const detail = point.executors
       .map(name => demands().find(r => r.e.executor === name))
       .filter((r): r is NonNullable<typeof r> => r !== undefined);
-    return { row, detail };
+    return { point, detail };
   };
 
   return (
@@ -152,7 +178,7 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
       class={`${/\babsolute\b/.test(props.class ?? '') ? '' : 'relative '}${props.class ?? ''}`}
       data-testid={props.testId}
       data-state={props.executors === null ? 'unavailable' : 'ready'}
-      data-rows={visible().length}
+      data-points={line().points.length}
     >
       <svg
         role="img"
@@ -176,114 +202,107 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
           <linearGradient
             id={gradientId}
             gradientUnits="userSpaceOnUse"
-            x1={idealX()}
-            x2={box().w}
-            y1="0"
-            y2="0"
+            x1="0"
+            x2="0"
+            y1={idealY()}
+            y2="1.5"
           >
             <stop offset="0" stop-color="var(--status-warning)" />
             <stop offset="1" stop-color="var(--status-error)" />
           </linearGradient>
+          <clipPath id={clipId}>
+            <rect x="0" y="0" width={box().w} height={idealY()} />
+          </clipPath>
         </defs>
-        {/* The online share's track: what a row could fill. Offline rows have
-            none: they are the cell's own background, "empty". */}
-        <rect
-          x="0"
-          y="0"
-          width={box().w}
-          height={onlineBottom()}
-          class="fill-surface-hover"
-          data-track=""
-        />
-        <For each={rows()}>
-          {row => (
-            <Show when={!row.offline}>
-              {(() => {
-                const i = () => visible().indexOf(row);
-                const base = () => Math.min(row.length, 1) * unit();
-                const excess = () => Math.max(0, Math.min(row.length, MAX_LENGTH) - 1) * unit();
-                return (
-                  <g
-                    data-row=""
-                    data-overloaded={row.overloaded ? '' : undefined}
-                    opacity={cursor() !== null && cursor() !== i() ? 0.55 : 1}
-                  >
-                    <rect
-                      x="0"
-                      y={row.y}
-                      width={base()}
-                      height={row.h}
-                      class="fill-brand-primary"
-                    />
-                    <Show when={excess() > 0}>
-                      <rect
-                        x={idealX()}
-                        y={row.y}
-                        width={excess()}
-                        height={row.h}
-                        fill={`url(#${gradientId})`}
-                        data-excess=""
-                      />
-                    </Show>
-                    <Show when={row.overloaded && excess() < unit() * 0.25}>
-                      <rect
-                        x={Math.max(0, base() + excess() - 1.5)}
-                        y={row.y}
-                        width="1.5"
-                        height={row.h}
-                        class="fill-status-error"
-                        data-overload-tick=""
-                      />
-                    </Show>
-                  </g>
-                );
-              })()}
-            </Show>
-          )}
-        </For>
-        <Show when={rows().some(r => r.offline)}>
-          <g
-            data-offline={rows()
-              .filter(r => r.offline)
-              .reduce((n, r) => n + r.executors.length, 0)}
-          >
-            <For each={rows().filter(r => r.offline)}>
-              {row => (
-                <rect
-                  x="0"
-                  y={row.y}
-                  width={box().w}
-                  height={row.h}
-                  fill="transparent"
-                  data-offline-row=""
-                />
-              )}
-            </For>
-          </g>
+        {/* The area under the line, and its part above the ideal: the excess. */}
+        <Show when={area()}>
+          <path d={area()} class="fill-brand-primary" fill-opacity="0.14" />
+          <path
+            d={area()}
+            fill={`url(#${gradientId})`}
+            clip-path={`url(#${clipId})`}
+            data-excess=""
+          />
         </Show>
-        {/* The ideal: a dashed vertical line across the online rows. */}
+        {/* The ideal: the tok/s target's thin solid line, across the online share. */}
         <line
-          x1={idealX() + 0.5}
-          x2={idealX() + 0.5}
-          y1="0"
-          y2={onlineBottom()}
+          x1={line().x0}
+          x2={line().x1}
+          y1={idealY()}
+          y2={idealY()}
           stroke="var(--text-secondary)"
+          stroke-opacity="0.75"
           stroke-width="1"
-          stroke-dasharray="2 1.5"
           data-ideal=""
         />
+        <Show when={path()}>
+          <path
+            d={path()}
+            fill="none"
+            stroke="var(--brand-primary)"
+            stroke-width="1.5"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+            data-line=""
+          />
+        </Show>
+        {/* Offline executors: the line breaks; a dotted baseline marks them. */}
+        <For each={line().offline}>
+          {o => (
+            <line
+              x1={o.x0 + 1}
+              x2={o.x1 - 1}
+              y1={1.5 + inner()}
+              y2={1.5 + inner()}
+              stroke="var(--text-secondary)"
+              stroke-width="1.5"
+              stroke-dasharray="1 2"
+              stroke-linecap="round"
+              data-offline={o.count}
+            />
+          )}
+        </For>
+        {/* A point that stands for several machines and holds an overloaded one. */}
+        <For each={line().points.filter(p => p.overloaded && p.executors.length > 1)}>
+          {p => (
+            <circle
+              cx={p.x}
+              cy={yOf(p.length)}
+              r="1.75"
+              class="fill-status-error"
+              data-overload-dot=""
+            />
+          )}
+        </For>
+        <Show when={cursor() !== null && line().points[cursor()!]}>
+          {p => (
+            <circle
+              cx={p().x}
+              cy={yOf(p().length)}
+              r="3"
+              fill="var(--brand-primary)"
+              stroke="var(--surface-popup)"
+              stroke-width="1.5"
+            />
+          )}
+        </Show>
       </svg>
       <Show when={props.interactive && readout()}>
         {r => (
           <div
             role="status"
-            class="pointer-events-none absolute left-full z-10 ml-2 min-w-36 rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] shadow-md"
-            style={{ top: `${r().row.y}px` }}
+            class="pointer-events-none absolute bottom-full z-10 mb-1 min-w-36 rounded-md border border-bdr-popup bg-surface-popup px-2 py-1 text-[11px] shadow-md"
+            style={
+              r().point.x > box().w / 2
+                ? { right: `${box().w - r().point.x}px` }
+                : { left: `${r().point.x}px` }
+            }
             data-testid={props.testId ? `${props.testId}-readout` : undefined}
           >
             <Show when={r().detail.length > 1}>
               <div class="text-secondary">
-                {r().detail.length} machines, mean {pct(r().row.length * target())} of capacity
+                {r().detail.length} machines, mean{' '}
+                {fmt(Math.round(r().point.length * target() * 100))}% of capacity
               </div>
             </Show>
             <For each={r().detail.slice(0, 3)}>

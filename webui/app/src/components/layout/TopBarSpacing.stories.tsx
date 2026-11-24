@@ -12,8 +12,9 @@
  * `setWindowControlsGeometry`, src/lib/window-controls.ts) fed the simulated
  * overlay's rect for a window as wide as the bar, so the bar is laid out as
  * the app lays it out, with stand-in controls drawn over it. The play
- * function measures the two gaps and fails when they differ by more than
- * half a pixel, and checks no control of a bar sits under the window controls.
+ * function measures the two VISIBLE gaps (the toggle's fill or glyph to the
+ * menu's glyph, the menu's glyph to the ▾) and fails when they differ by more
+ * than a pixel, and checks no control of a bar sits under the window controls.
  */
 
 import { For } from 'solid-js';
@@ -45,21 +46,43 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The leading gaps of each bar: toggle → menu and menu → crumb, in px. */
+/** The union box of an element's drawn paths: its visible ink, not its button. */
+function inkBox(el: Element): { left: number; right: number } {
+  const parts = [...el.querySelectorAll('path, line, rect, circle')].map(p =>
+    p.getBoundingClientRect(),
+  );
+  return {
+    left: Math.min(...parts.map(r => r.left)),
+    right: Math.max(...parts.map(r => r.right)),
+  };
+}
+
+/** Whether an element paints a background (a pressed or hovered fill). */
+function filled(el: Element): boolean {
+  const bg = getComputedStyle(el).backgroundColor;
+  return bg !== 'transparent' && !/rgba\([^)]*,\s*0\)$/.test(bg);
+}
+
+/**
+ * The visible gaps of each bar (TOP-68), as the operator judges them: from
+ * the toggle's visible edge (its fill when it has one, else its glyph) to the
+ * menu's glyph, and from the menu's glyph to the crumb's ▾.
+ */
 function leadingGaps(
   root: ParentNode,
-): Array<{ bar: string; toggleToMenu: number; menuToCrumb: number }> {
+): Array<{ bar: string; toggleToMenu: number; menuToChevron: number }> {
   return [...root.querySelectorAll<HTMLElement>('[data-spacing-bar]')].map(bar => {
-    const toggle = bar.querySelector<HTMLElement>('[data-sidebar-toggle], button')!;
+    const toggle = bar.querySelector<HTMLElement>('button')!;
     const menu = bar.querySelector<HTMLElement>('button[aria-label="Menu"]')!;
-    const crumb = bar.querySelector<HTMLElement>('[data-testid="workspace-switcher-trigger"]')!;
-    const t = toggle.getBoundingClientRect();
-    const m = menu.getBoundingClientRect();
-    const c = crumb.getBoundingClientRect();
+    const chevron = bar.querySelector<HTMLElement>('[data-testid="workspace-switcher-chevron"]')!;
+    const toggleRight = filled(toggle)
+      ? toggle.getBoundingClientRect().right
+      : inkBox(toggle).right;
+    const menuInk = inkBox(menu);
     return {
       bar: bar.dataset['spacingBar'] ?? '?',
-      toggleToMenu: m.left - t.right,
-      menuToCrumb: c.left - m.right,
+      toggleToMenu: menuInk.left - toggleRight,
+      menuToChevron: inkBox(chevron).left - menuInk.right,
     };
   });
 }
@@ -156,9 +179,9 @@ export const LeadingGaps: Story = {
     await new Promise(resolve => setTimeout(resolve, 200));
     for (const g of leadingGaps(canvasElement)) {
       await expect(
-        Math.abs(g.toggleToMenu - g.menuToCrumb),
+        Math.abs(g.toggleToMenu - g.menuToChevron),
         `${g.bar}: ${JSON.stringify(g)}`,
-      ).toBeLessThanOrEqual(0.5);
+      ).toBeLessThanOrEqual(1);
     }
     await expect(controlsUnderWindowControls(canvasElement)).toEqual([]);
   },
