@@ -139,3 +139,6 @@ export const TenantApiKeys: Story = { render: () => tenantSection('api-keys') };
 
 /** Acme's quotas: requests per day, storage, sessions. */
 export const TenantQuotas: Story = { render: () => tenantSection('quotas') };
+
+/** Acme's usage against its quotas. */
+export const TenantUsage: Story = { render: () => tenantSection('usage') };
