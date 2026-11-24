@@ -143,7 +143,10 @@ describe('connector_catalog_client', () => {
     const answer: ExtensionCredentialStatusResponse = {
       name: 'stripe-finance',
       vault: 'readable',
-      credentials: [{ name: 'stripe-restricted-key', kind: 'api_key', state: 'missing' }],
+      credentials: [
+        { name: 'stripe-restricted-key', role: 'session', kind: 'api_key', state: 'missing' },
+        { name: 'stripe-write-key', role: 'executor', kind: 'api_key', state: 'missing' },
+      ],
     };
     const fetchMock = vi.fn(async () => jsonResponse(answer));
     const client = makeClient(fetchMock);
@@ -158,6 +161,7 @@ describe('connector_catalog_client', () => {
       'http://localhost:8080/api/v1/extensions/..%2Fa%20b/credential-status',
     );
     expect(status.credentials[0]!.state).toBe('missing');
+    expect(status.credentials.map(c => c.role)).toEqual(['session', 'executor']);
     const init = fetchMock.mock.calls[0]![1] as RequestInit | undefined;
     expect(init?.method ?? 'GET').toBe('GET');
   });

@@ -198,7 +198,7 @@ function ConfigRow(props: {
               value={editValue()}
               onInput={e => setEditValue(e.currentTarget.value)}
               onKeyDown={handleKeyDown}
-              class="h-8 flex-1 rounded-md border border-brand bg-surface-input px-2 font-mono text-sm text-primary focus:outline-none focus:ring-1 focus:ring-brand/40"
+              class="input h-8 flex-1 px-2 font-mono text-sm"
               autofocus
               data-testid="config-edit-input"
             />
@@ -301,7 +301,7 @@ export function ConfigurationPanel(props: ConfigurationPanelProps): JSX.Element 
             placeholder="Search configuration..."
             value={searchQuery()}
             onInput={e => setSearchQuery(e.currentTarget.value)}
-            class="w-full pl-9 pr-3 py-2 text-sm bg-surface-input border border-bdr-interactive rounded-lg text-primary placeholder:text-muted focus:outline-none focus:border-brand"
+            class="input w-full pl-9 pr-3 text-sm"
             data-testid="config-search"
           />
         </div>

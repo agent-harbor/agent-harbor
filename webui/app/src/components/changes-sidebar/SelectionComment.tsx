@@ -52,18 +52,61 @@ function clampX(x: number, width: number): number {
   return Math.max(8, Math.min(x, vw - width - 8));
 }
 
+/** The nearest ancestor that clips its overflow (a diff hunk's scroller), if any. */
+function clipBoxOf(node: Node, root: HTMLElement): DOMRect | undefined {
+  for (
+    let el: Element | null = node instanceof Element ? node : node.parentElement;
+    el && el !== root.parentElement;
+    el = el.parentElement
+  ) {
+    const style = getComputedStyle(el);
+    if (style.overflowX !== 'visible' || style.overflowY !== 'visible')
+      return el.getBoundingClientRect();
+  }
+  return undefined;
+}
+
+/**
+ * The highlight's boxes: one per line (the line's token boxes unioned, so no
+ * overlaps or gaps), clipped to the scroller the selection sits in, so it
+ * never runs past a hunk's edge.
+ */
+function lineBoxes(range: Range, root: HTMLElement): Anchor['rects'] {
+  const lines: { left: number; right: number; top: number; bottom: number }[] = [];
+  for (const r of Array.from(range.getClientRects())) {
+    if (r.width <= 0 || r.height <= 0) continue;
+    const mid = (r.top + r.bottom) / 2;
+    const line = lines.find(l => mid > l.top && mid < l.bottom);
+    if (line) {
+      line.left = Math.min(line.left, r.left);
+      line.right = Math.max(line.right, r.right);
+      line.top = Math.min(line.top, r.top);
+      line.bottom = Math.max(line.bottom, r.bottom);
+    } else lines.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+  }
+  const clip = clipBoxOf(range.commonAncestorContainer, root);
+  return lines
+    .map(l =>
+      clip
+        ? {
+            left: Math.max(l.left, clip.left),
+            right: Math.min(l.right, clip.right),
+            top: Math.max(l.top, clip.top),
+            bottom: Math.min(l.bottom, clip.bottom),
+          }
+        : l,
+    )
+    .filter(l => l.right > l.left && l.bottom > l.top)
+    .map(l => ({ left: l.left, top: l.top, width: l.right - l.left, height: l.bottom - l.top }));
+}
+
 function anchorOf(range: Range, fallback: HTMLElement): Anchor {
   // jsdom has no layout: fall back to the wrapper's own box.
   const box =
     typeof range.getBoundingClientRect === 'function'
       ? range.getBoundingClientRect()
       : fallback.getBoundingClientRect();
-  const rects =
-    typeof range.getClientRects === 'function'
-      ? Array.from(range.getClientRects())
-          .filter(r => r.width > 0 && r.height > 0)
-          .map(r => ({ left: r.left, top: r.top, width: r.width, height: r.height }))
-      : [];
+  const rects = typeof range.getClientRects === 'function' ? lineBoxes(range, fallback) : [];
   return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, rects };
 }
 
@@ -98,7 +141,10 @@ function rangeOfText(root: HTMLElement, quote: string): Range | null {
 
 export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Element {
   let root: HTMLDivElement | undefined;
-  const [pending, setPending] = createSignal<(SelectedRange<T> & { at: Anchor }) | undefined>();
+  // `code`: the selection is in a diff's code, so its quote is shown in mono.
+  const [pending, setPending] = createSignal<
+    (SelectedRange<T> & { at: Anchor; code: boolean }) | undefined
+  >();
   const [open, setOpen] = createSignal(false);
   const [comment, setComment] = createSignal('');
   const [sending, setSending] = createSignal(false);
@@ -123,7 +169,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
       setPending(undefined);
       return;
     }
-    setPending({ quote, where, at: anchorOf(range, root) });
+    setPending({ quote, where, at: anchorOf(range, root), code: inCode(range) });
   }
 
   // After the browser has updated the selection for this mouse-up or key-up.
@@ -184,6 +230,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
           quote: initial.quote,
           where: initial.where,
           at: range ? anchorOf(range, wrapper) : anchorOf(document.createRange(), wrapper),
+          code: !!range && inCode(range),
         });
         setOpen(true);
         setComment(initial.comment ?? '');
@@ -264,59 +311,19 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
                 aria-label="Comment on the selection"
                 data-testid="selection-comment-popover"
               >
-                <blockquote class="mb-2 line-clamp-3 border-l-2 border-brand/60 pl-2 text-secondary">
-                  {p().quote}
-                </blockquote>
-                <Show
-                  when={!sent()}
-                  fallback={
-                    <p
-                      class="py-2 text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]"
-                      data-testid="selection-comment-sent"
-                    >
-                      Sent to the Manager.
-                    </p>
-                  }
-                >
-                  <textarea
-                    ref={el => setTimeout(() => el.focus(), 0)}
-                    class="w-full resize-y rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
-                    rows={3}
-                    placeholder="Your comment for the Manager…"
-                    value={comment()}
-                    data-testid="selection-comment-input"
-                    onInput={e => setComment(e.currentTarget.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        close();
-                      } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                        e.preventDefault();
-                        void send();
-                      }
-                    }}
-                  />
-                  <Show when={failure()}>
-                    {message => <p class="mt-1 text-status-error-text">{message()}</p>}
-                  </Show>
-                  <div class="mt-2 flex items-center gap-2">
-                    <span class="min-w-0 flex-1 truncate text-[11px] text-muted">
-                      To the Manager{props.destination ? `, ${props.destination}` : ''}
-                    </span>
-                    <button type="button" class="btn btn-secondary btn-sm" onClick={close}>
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-primary btn-sm"
-                      disabled={sending() || comment().trim() === ''}
-                      data-testid="selection-comment-send"
-                      onClick={() => void send()}
-                    >
-                      {sending() ? 'Sending…' : 'Send'}
-                    </button>
-                  </div>
-                </Show>
+                <CommentComposer
+                  quote={p().quote}
+                  code={p().code}
+                  destination={props.destination}
+                  value={comment()}
+                  onInput={setComment}
+                  sending={sending()}
+                  sent={sent()}
+                  error={failure()}
+                  onCancel={close}
+                  onSend={() => void send()}
+                  testId={part => `selection-comment-${part}`}
+                />
               </div>
             </Show>
           </Portal>
@@ -324,6 +331,107 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
       </Show>
     </div>
   );
+}
+
+export interface CommentComposerProps {
+  /** The selected text, or null for a comment on the whole item. */
+  quote: string | null;
+  /** What a null quote is about, e.g. "the whole AREQ". */
+  whole?: string;
+  /** The quote is code (a diff selection): set in mono, as the selected text. */
+  code?: boolean;
+  /** Where the comment goes, e.g. "in the conversation it came from". */
+  destination?: string | undefined;
+  value: string;
+  onInput: (value: string) => void;
+  sending: boolean;
+  sent: boolean;
+  error?: string | undefined;
+  onCancel: () => void;
+  onSend: () => void;
+  testId: (part: 'input' | 'send' | 'sent') => string;
+}
+
+/**
+ * The one comment composer (RSB-22/23): the range popover's and the AREQ
+ * card's docked one. The quote in a left-ruled block (<= 3 lines), a 3-row
+ * textarea, the destination on its own line (it wraps, never truncated), then
+ * Cancel and Send; "Sent to the Manager." in the success tone once sent.
+ * Escape cancels, Ctrl/⌘+Enter sends.
+ */
+export function CommentComposer(props: CommentComposerProps): JSX.Element {
+  return (
+    <>
+      <blockquote
+        class="mb-2 line-clamp-3 border-l-2 border-brand/60 pl-2 text-secondary"
+        classList={{ 'font-mono whitespace-pre-wrap': !!props.quote && !!props.code }}
+      >
+        {props.quote ?? (
+          <span class="italic text-muted">Regarding {props.whole ?? 'all of it'}</span>
+        )}
+      </blockquote>
+      <Show
+        when={!props.sent}
+        fallback={
+          <p
+            class="py-2 text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]"
+            data-testid={props.testId('sent')}
+          >
+            Sent to the Manager.
+          </p>
+        }
+      >
+        <textarea
+          ref={el => setTimeout(() => el.focus(), 0)}
+          class="w-full resize-y rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
+          rows={3}
+          placeholder="Your comment for the Manager…"
+          aria-label="Comment for the Manager"
+          value={props.value}
+          data-testid={props.testId('input')}
+          onInput={e => props.onInput(e.currentTarget.value)}
+          onKeyDown={e => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              props.onCancel();
+            } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              props.onSend();
+            }
+          }}
+        />
+        <Show when={props.error}>
+          {message => <p class="mt-1 text-status-error-text">{message()}</p>}
+        </Show>
+        <p class="mt-1 text-[11px] text-muted">
+          To the Manager{props.destination ? `, ${props.destination}` : ''}
+        </p>
+        <div class="mt-2 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm h-7"
+            onClick={() => props.onCancel()}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm h-7"
+            disabled={props.sending || props.value.trim() === ''}
+            data-testid={props.testId('send')}
+            onClick={() => props.onSend()}
+          >
+            {props.sending ? 'Sending…' : 'Send'}
+          </button>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** Whether the range starts in a diff's code (a DiffViewer row). */
+function inCode(range: Range): boolean {
+  return diffLineOf(range.startContainer) !== undefined;
 }
 
 /** The diff line number of the row holding `node` (DiffViewer's `data-line`), if any. */

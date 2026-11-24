@@ -25,6 +25,16 @@
 import { createHighlighter, type Highlighter, type BundledLanguage } from 'shiki';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 
+/**
+ * Both GitHub themes colour comments #6a737d: 2.8:1 on the dark theme's
+ * added-line tint and 4.1:1 on the light one's. Their own lighter / darker
+ * greys keep comments quiet and AA (>= 4.5:1) on every diff tint (RSB-32).
+ */
+const COMMENT_COLOR_REPLACEMENTS = {
+  'github-dark': { '#6a737d': '#959da5' },
+  'github-light': { '#6a737d': '#57606a' },
+};
+
 let highlighterPromise: Promise<Highlighter> | null = null;
 
 /** Lazy-load the highlighter (Shiki bundles are large, load on demand) */
@@ -81,6 +91,7 @@ export async function highlightCode(code: string, language?: string): Promise<st
         light: 'github-light',
       },
       defaultColor: false,
+      colorReplacements: COMMENT_COLOR_REPLACEMENTS,
     });
   } catch {
     return escapeHtml(code);
@@ -113,6 +124,7 @@ export async function highlightLines(code: string, language?: string): Promise<s
         light: 'github-light',
       },
       defaultColor: false,
+      colorReplacements: COMMENT_COLOR_REPLACEMENTS,
     });
 
     // Shiki wraps each line in <span class="line">...tokens...</span>

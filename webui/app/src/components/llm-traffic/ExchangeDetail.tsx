@@ -11,7 +11,6 @@
  */
 
 import { createMemo, For, Show, Switch, Match, type JSX } from 'solid-js';
-import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import type { LlmTrafficExchangeDetail } from '@agent-harbor/rest-client';
@@ -77,11 +76,14 @@ export interface ExchangeDetailProps {
 /** The changes sidebar's tabs (VIEW-26): an underline, 28 px. */
 const TAB_SELECTED = 'border-brand font-medium text-heading';
 const TAB_IDLE = 'border-transparent text-secondary hover:text-heading';
-/** `◀ ▶` and maximize: the shared 24 px icon button (VIEW-25). */
-const STEP_BUTTON = `${barIconButtonClass({ size: 'sm' })} text-[12px] disabled:opacity-40`;
+/**
+ * `◀ ▶` and maximize: a 24 px square in the toolbar toggles' bordered look
+ * (VIEW-25, WUI-HF-8), so the header's actions read as buttons at rest.
+ */
+const STEP_BUTTON = 'btn btn-secondary btn-sm w-6 flex-none px-0 text-[11px]';
 /** A text action of the header (Copy ▾, Show list): the same look, sized by its label. */
 const textButton = (on = false) =>
-  `${barIconButtonClass({ size: 'none', on })} h-6 gap-1 px-2 text-xs`;
+  `btn btn-secondary btn-sm flex-none gap-1 ${on ? 'bg-surface-hover text-heading' : ''}`;
 
 export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
   let copyButton: HTMLButtonElement | undefined;
@@ -196,7 +198,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
               class="flex flex-none flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-bdr-subtle px-2 py-1 text-xs"
               data-testid="detail-header"
             >
-              <span class="flex items-center gap-0.5">
+              <span class="flex items-center gap-1">
                 <button
                   type="button"
                   class={STEP_BUTTON}
@@ -242,7 +244,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
               >
                 {header().join(' · ')}
               </span>
-              <span class="ml-auto flex items-center gap-0.5">
+              <span class="ml-auto flex items-center gap-1">
                 <button
                   ref={copyButton}
                   type="button"

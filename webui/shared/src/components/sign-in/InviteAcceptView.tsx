@@ -5,7 +5,8 @@
  * `InviteAcceptView`: the `/auth/invite/:token` page, drawn in the sign-in
  * family's `SignInShell` (AUTH-1/2/3, AUTH-43/44). A link without a token
  * says so and offers no Accept (AUTH-43); a refused acceptance (an expired or
- * used invitation) shows the server's reason (AUTH-44). The invite API returns
+ * used invitation) shows the server's reason and no Accept or retry either,
+ * only the way back (AUTH-44). The invite API returns
  * no details before acceptance, so the page cannot yet name the inviter, the
  * organization or the role (AUTH-40). A pure View: the route owns the request.
  */
@@ -33,10 +34,11 @@ export interface InviteAcceptViewProps {
 }
 
 export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
+  const valid = () => props.hasToken && props.state !== 'error';
   return (
     <SignInShell
       heading="Join an organization"
-      context="You've been invited to Agent Harbor."
+      {...(valid() ? { context: "You've been invited to Agent Harbor." } : {})}
       testId="invite-accept"
       footer={
         <Show when={props.state !== 'success'}>
@@ -49,12 +51,9 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
       <Show
         when={props.hasToken}
         fallback={
-          <SignInMessage tone="error">
-            <p class="font-medium text-text-heading">This invitation link is invalid.</p>
-            <p class="mt-0.5 text-text-secondary">
-              Open the link from your invitation email again, or ask the person who invited you to
-              send a new one.
-            </p>
+          <SignInMessage tone="error" title="This invitation link is incomplete.">
+            Open the link from your invitation email again, or ask the person who invited you to
+            send a new one.
           </SignInMessage>
         }
       >
@@ -71,22 +70,35 @@ export function InviteAcceptView(props: InviteAcceptViewProps): JSX.Element {
             </>
           }
         >
-          <p class="text-sm text-text-secondary">
-            You have been invited to join an organization on Agent Harbor. Accept to join it with
-            the account you are signed in with.
-          </p>
-          <Show when={props.state === 'error'}>
-            <SignInMessage tone="error">{props.message}</SignInMessage>
-          </Show>
-          <Show when={props.needsAccount}>
-            <a href={props.signUpHref} class="btn btn-primary h-10 w-full">
-              Create an account to accept
-            </a>
-          </Show>
-          <Show when={!props.needsAccount}>
+          <Show
+            when={props.state !== 'error'}
+            fallback={
+              <>
+                <SignInMessage tone="error" title="This invitation can't be accepted.">
+                  {props.message}
+                </SignInMessage>
+                <Show
+                  when={props.needsAccount}
+                  fallback={
+                    <a href={props.homeHref ?? '/'} class="btn btn-secondary h-10 w-full">
+                      Back to dashboard
+                    </a>
+                  }
+                >
+                  <a href={props.signUpHref} class="btn btn-primary h-10 w-full">
+                    Create an account to accept
+                  </a>
+                </Show>
+              </>
+            }
+          >
+            <p class="text-sm text-text-secondary">
+              You have been invited to join an organization on Agent Harbor. Accept to join it with
+              the account you are signed in with.
+            </p>
             <SignInButton
               type="button"
-              label={props.state === 'error' ? 'Try again' : 'Accept invitation'}
+              label="Accept invitation"
               busyLabel="Accepting…"
               busy={props.state === 'submitting'}
               onClick={() => props.onAccept()}

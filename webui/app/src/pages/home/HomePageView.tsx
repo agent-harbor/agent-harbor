@@ -402,7 +402,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
       <Show when={vm.settingsOpen()}>
         <LaunchOptionsModal
           isOpen
-          title="Advanced Launch Task"
           onClose={() => vm.closeSettings()}
           onApply={options => vm.applySettings(options)}
           sendTo={{

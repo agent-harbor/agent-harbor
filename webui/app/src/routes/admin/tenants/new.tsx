@@ -211,7 +211,7 @@ export default function CreateTenantPage() {
                 placeholder="e.g., Acme Corporation"
                 maxLength={255}
                 required
-                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="input mt-1 block w-full px-3"
               />
               <p class="mt-1 text-xs text-secondary">
                 The display name for this tenant organization.
@@ -232,7 +232,7 @@ export default function CreateTenantPage() {
                 maxLength={64}
                 pattern="^[a-z]([a-z0-9-]*[a-z0-9])?$"
                 required
-                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="input mt-1 block w-full px-3 font-mono"
               />
               <p class="mt-1 text-xs text-secondary">
                 A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only.
