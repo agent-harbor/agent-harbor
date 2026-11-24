@@ -760,12 +760,27 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         data-testid="terminal-watch-only-toggle"
         title="Watch the terminal without typing into it"
         onClick={() => setTerminalWatchOnly(value => !value)}
-        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+        class={`btn btn-secondary btn-sm h-7 flex-none ${
           terminalWatchOnly()
-            ? 'bg-amber-500/15 text-amber-300'
-            : 'text-secondary hover:text-primary'
+            ? 'border-brand-primary bg-brand-primary/15 font-semibold text-heading'
+            : ''
         }`}
       >
+        {/* A toggle button (CARD-25): the bordered button with an eye; on,
+            the brand edge and tint with heading text. */}
+        <svg
+          class="h-3.5 w-3.5 flex-none"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
         Watch only
       </button>
     </Show>
