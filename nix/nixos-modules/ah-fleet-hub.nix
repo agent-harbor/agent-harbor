@@ -1733,7 +1733,7 @@ in
       timerConfig = {
         OnBootSec = "30s";
         OnUnitInactiveSec = "1h";
-        RandomizedDelaySec = "5min";
+        RandomizedDelaySec = "1min";
         Unit = "ah-hub-acme.service";
       };
     };
